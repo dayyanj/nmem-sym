@@ -14,6 +14,17 @@ nmem gives agents persistent memory. But some questions require **connecting** f
 
 nmem-sym pre-computes these connections as a typed graph and injects them into the LLM's context when relevant.
 
+## Features
+
+- **Triple extraction** — LLM reads memory entries and produces typed triples, round-robin across multiple vLLM backends
+- **Spreading activation** — threshold-gated neural traversal with groundedness-weighted seed selection
+- **Entity resolution** — embedding-based clustering with merge (>0.90) and alias (>0.80) thresholds
+- **Graph plasticity** — LTP/LTD feedback loops, myelinated fast paths, Hebbian shortcut creation
+- **Hypothesis generation** — three-stage cascade (novelty → filter → plausibility) for creative inference
+- **Dreamstate cycle** — autonomous O(log N) exploration, structural hole detection, salience decay
+- **nmem bridge** — crash-safe adapter that hooks into nmem's consolidation lifecycle, with curiosity feedback loop
+- **Domain-agnostic** — supply your own edge types and domain hint for any domain
+
 ## Quickstart (5 minutes)
 
 ### 1. Install
@@ -59,6 +70,22 @@ async with SymbolGraph(
     print(context)
 ```
 
+### 4. Connect to nmem (optional)
+
+```python
+from nmem_sym import SymbolBridge, BridgeConfig
+
+bridge = SymbolBridge(graph, BridgeConfig(
+    extract_on_ltm_saved=True,      # auto-extract when nmem saves LTM entries
+    cluster_on_full_cycle=True,      # cluster every consolidation cycle
+    dreamstate_on_nightly=True,      # explore the graph overnight
+    emit_curiosity_for_hypotheses=True,  # feed hypotheses back to nmem
+))
+bridge.connect(mem)  # registers hooks into nmem's lifecycle
+```
+
+The bridge is crash-safe — failures are logged, never propagated to nmem.
+
 ## Configuration
 
 All settings are passed to `SymbolGraph()` or set via environment variables:
@@ -91,8 +118,9 @@ Each module is runnable standalone for prototyping:
 # Extract triples (round-robin across backends)
 python -m nmem_sym.extract --all --domain "healthcare" --db-dsn "postgresql://..."
 
-# Run spreading activation
+# Run spreading activation (query mode or exploration mode)
 python -m nmem_sym.activation "metformin safety" --db-dsn "postgresql://..."
+python -m nmem_sym.activation "metformin safety" --explore --db-dsn "postgresql://..."
 
 # Entity resolution clustering
 python -m nmem_sym.cluster --dry-run --db-dsn "postgresql://..."
@@ -126,7 +154,9 @@ nmem-sym enriches nmem search results silently. Agents never interact with it di
 2. **Build graph**: Triples become nodes and typed edges in PostgreSQL (with pgvector embeddings)
 3. **Cluster**: Near-duplicate nodes are merged (>0.90 similarity) or linked (>0.80)
 4. **Activate**: Given a query, find matching nodes via embedding similarity, then traverse edges with threshold-gated spreading activation. Hub nodes require stronger signals to fire (neural gating model)
-5. **Inject**: Activated symbols above a relevance threshold are formatted as additional LLM context
+5. **Learn**: Edges strengthen when results are used (LTP), weaken when unused (LTD), and get myelinated when frequently useful
+6. **Dream**: Overnight, the dreamstate explores under-visited graph regions, detects structural holes, and generates hypotheses
+7. **Bridge**: Hypotheses flow back to nmem as curiosity signals for belief revision grounding
 
 ## Benchmark results
 
@@ -138,13 +168,16 @@ Tested on the [nmem healthcare benchmark](https://github.com/dayyanj/nmem-bench)
 | Cross-agent synthesis | 53-80% | 60-100% | +7% |
 | Key win: Friday discharge pattern | 0% | 100% | +100% |
 
-Graph: 408 nodes, 1131 edges. Activation latency: 1-15ms.
+Graph: 408 nodes, 1,131 edges. Activation latency: 1-15ms. See [full benchmark results](docs/benchmark-results.md).
 
-## Design documents
+## Documentation
 
+- [Quickstart](docs/quickstart.md) — step-by-step setup guide
+- [Configuration](docs/configuration.md) — all settings and tuning parameters
+- [Benchmark Results](docs/benchmark-results.md) — detailed findings with per-question analysis
 - [Symbolic Cognition Design](docs/symbolic-cognition.md) — three-layer model, neural gating, diagnostician example
 - [Adversarial Critique](docs/symbolic-cognition-critique.md) — 10-point critical analysis of every major claim
 
 ## License
 
-Proprietary. All rights reserved.
+Business Source License. See [LICENSE](LICENSE) for details.
