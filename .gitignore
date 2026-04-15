@@ -6,3 +6,4 @@ build/
 .venv/
 *.egg
 .pytest_cache/
+.deploy-key
