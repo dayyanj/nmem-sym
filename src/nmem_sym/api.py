@@ -17,6 +17,12 @@ from nmem_sym.activation import (
 from nmem_sym.cluster import run_clustering
 from nmem_sym.extract import run_extraction
 from nmem_sym.graph import graph_stats
+from nmem_sym.hypothesis import (
+    HypothesisCandidate,
+    generate_hypotheses as _generate_hypotheses,
+    update_hypothesis_status as _update_hypothesis_status,
+    hypothesis_stats as _hypothesis_stats,
+)
 from nmem_sym.plasticity import (
     apply_ltp,
     apply_ltd,
@@ -157,3 +163,39 @@ class SymbolGraph:
     async def plasticity_stats(self) -> dict:
         """Return plasticity metrics: myelinated edges, avg LTP/LTD, Hebbian shortcuts."""
         return await _plasticity_stats(self.pool)
+
+    # ── Hypothesis generation ───────────────────────────────
+
+    async def generate_hypotheses(
+        self,
+        result: ActivationResult,
+        use_llm: bool = True,
+    ) -> list[HypothesisCandidate]:
+        """Generate hypotheses from activation result via cascade filtering.
+
+        Set use_llm=False to skip plausibility scoring (faster, novelty-only).
+        """
+        client = None
+        backend = None
+        model = None
+        if use_llm and self.vllm_backends:
+            import httpx
+            client = httpx.AsyncClient()
+            backend = self.vllm_backends[0]
+            model = self.vllm_model
+        try:
+            return await _generate_hypotheses(
+                self.pool, result,
+                client=client, backend_url=backend, model=model,
+            )
+        finally:
+            if client:
+                await client.aclose()
+
+    async def update_hypothesis(self, hypothesis_id: int, status: str, grounded_by: list[int] | None = None):
+        """Transition hypothesis: speculative → grounded | disputed | archived."""
+        await _update_hypothesis_status(self.pool, hypothesis_id, status, grounded_by)
+
+    async def hypothesis_stats(self) -> dict:
+        """Return hypothesis metrics: total, by status, hit rate."""
+        return await _hypothesis_stats(self.pool)

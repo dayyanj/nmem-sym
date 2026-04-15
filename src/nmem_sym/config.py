@@ -52,6 +52,13 @@ LTD_WEIGHT_FLOOR = 0.05      # minimum edge weight after LTD decay
 HEBBIAN_MIN_COACTIVATIONS = 3 # co-activation count before shortcut creation
 RECORD_TRAVERSALS = True      # toggle traversal bookkeeping
 
+# Hypothesis generation
+HYPOTHESIS_MIN_HOPS = 2           # minimum path length to consider
+HYPOTHESIS_MIN_NOVELTY = 0.3      # stage 2 filter threshold
+HYPOTHESIS_MIN_PLAUSIBILITY = 0.5 # stage 3 minimum to store
+HYPOTHESIS_MAX_PER_ACTIVATION = 3 # cap hypotheses per activate() call
+HYPOTHESIS_AUTO_GENERATE = False  # opt-in: generate on every activate()
+
 # ── Edge types ──────────────────────────────────────────────
 # Generic types that apply to any domain.
 DEFAULT_EDGE_TYPES: frozenset[str] = frozenset({
