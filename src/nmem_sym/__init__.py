@@ -11,6 +11,10 @@ __version__ = "0.2.0"
 
 from nmem_sym.api import SymbolGraph
 from nmem_sym.activation import ActivatedNode, ActivationResult, ActivationParams
+from nmem_sym.bridge import SymbolBridge, BridgeConfig, BridgeStats
 from nmem_sym.dreamstate import DreamstateStats
 
-__all__ = ["SymbolGraph", "ActivatedNode", "ActivationResult", "ActivationParams", "DreamstateStats"]
+__all__ = [
+    "SymbolGraph", "ActivatedNode", "ActivationResult", "ActivationParams",
+    "SymbolBridge", "BridgeConfig", "BridgeStats", "DreamstateStats",
+]
