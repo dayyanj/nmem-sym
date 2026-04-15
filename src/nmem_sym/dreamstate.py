@@ -47,6 +47,7 @@ class DreamstateStats:
     holes_bridged: int = 0
     hypotheses_generated: int = 0
     hypotheses_stored: int = 0
+    hypotheses_archived: int = 0
     hebbian_shortcuts_created: int = 0
     salience_decayed: int = 0
     duration_seconds: float = 0.0
@@ -163,6 +164,27 @@ async def detect_structural_holes(
 
 
 # ── Salience decay ──────────────────────────────────────────
+
+async def archive_stale_hypotheses(pool: asyncpg.Pool, max_age_days: int = 30) -> int:
+    """Archive hypotheses older than max_age_days.
+
+    Hypotheses are a write-ahead log — nmem-sym generates them, the bridge
+    emits them as curiosity signals to nmem, and nmem owns grounding.
+    From nmem-sym's perspective they stay 'speculative' forever, so we
+    archive them after a TTL to prevent unbounded growth.
+    """
+    result = await pool.execute(
+        """
+        DELETE FROM symbol_hypotheses
+        WHERE created_at < NOW() - make_interval(days => $1)
+        """,
+        max_age_days,
+    )
+    count = int(result.split()[-1]) if result else 0
+    if count:
+        log.info("  Hypotheses archived: %d (older than %d days)", count, max_age_days)
+    return count
+
 
 async def decay_salience(pool: asyncpg.Pool) -> int:
     """Decay salience on nodes not activated recently.
@@ -404,6 +426,12 @@ class DreamstateScheduler:
             stats.salience_decayed = await decay_salience(self._pool)
         except Exception as e:
             log.warning("  Salience decay failed: %s", e)
+
+        # Step 9: Archive stale hypotheses (TTL cleanup)
+        try:
+            stats.hypotheses_archived = await archive_stale_hypotheses(self._pool)
+        except Exception as e:
+            log.warning("  Hypothesis archival failed: %s", e)
 
         stats.duration_seconds = time.monotonic() - t0
         self._update_diminishing_returns(stats)
