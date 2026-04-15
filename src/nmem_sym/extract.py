@@ -155,7 +155,7 @@ async def run_extraction(limit: int = 10, entry_ids: list[int] | None = None):
     else:
         rows = await pool.fetch(
             "SELECT id, agent_id, category, key, content, importance, record_type, grounding "
-            "FROM nmem_long_term_memory WHERE importance >= 9 ORDER BY id LIMIT $1",
+            "FROM nmem_long_term_memory ORDER BY id LIMIT $1",
             limit,
         )
     entries = [dict(r) for r in rows]
@@ -189,24 +189,25 @@ async def run_extraction(limit: int = 10, entry_ids: list[int] | None = None):
                     log.error(f"  Failed for LTM {entry['id']}: {result}")
                     continue
 
+                agent = entry["agent_id"]
                 for t in result:
                     cache_key_s = f"{normalize_label(t.subject_label)}:{t.subject_type}"
                     cache_key_o = f"{normalize_label(t.object_label)}:{t.object_type}"
 
                     if cache_key_s not in node_cache:
                         emb = embedder.encode(t.subject_label).tolist()
-                        nid = await upsert_node(pool, t.subject_label, t.subject_type, emb, entry["id"])
+                        nid = await upsert_node(pool, t.subject_label, t.subject_type, emb, entry["id"], agent)
                         node_cache[cache_key_s] = nid
                         total_nodes += 1
 
                     if cache_key_o not in node_cache:
                         emb = embedder.encode(t.object_label).tolist()
-                        nid = await upsert_node(pool, t.object_label, t.object_type, emb, entry["id"])
+                        nid = await upsert_node(pool, t.object_label, t.object_type, emb, entry["id"], agent)
                         node_cache[cache_key_o] = nid
                         total_nodes += 1
 
                     await upsert_edge(pool, node_cache[cache_key_s], node_cache[cache_key_o],
-                                      t.edge_type, t.confidence, entry["id"])
+                                      t.edge_type, t.confidence, entry["id"], agent)
                     total_edges += 1
                 total_triples += len(result)
 

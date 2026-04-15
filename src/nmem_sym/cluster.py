@@ -164,10 +164,11 @@ async def run_clustering(
     merge_pairs = [p for p in pairs if p["similarity"] >= merge_threshold]
     alias_pairs = [p for p in pairs if alias_threshold <= p["similarity"] < merge_threshold]
 
-    # Cluster with union-find
+    # Cluster with union-find (skip temporal nodes — date embeddings are too similar)
+    SKIP_MERGE_TYPES = {"temporal", "event"}
     uf = UnionFind()
     for p in merge_pairs:
-        if p["type_a"] == p["type_b"]:
+        if p["type_a"] == p["type_b"] and p["type_a"] not in SKIP_MERGE_TYPES:
             uf.union(p["id_a"], p["id_b"])
 
     clusters = uf.clusters()

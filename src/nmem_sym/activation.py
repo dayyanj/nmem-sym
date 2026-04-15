@@ -50,21 +50,30 @@ class ActivationResult:
 
 
 async def find_seed_nodes(pool: asyncpg.Pool, query_embedding: list[float], top_k: int = None) -> list[dict]:
-    """Find initial nodes via vector similarity."""
+    """Find initial nodes via vector similarity, weighted by groundedness.
+
+    Uses a composite score: similarity * (1 + log(groundedness)) to prefer
+    nodes that are supported by more memory entries over obscure one-off nodes.
+    """
     top_k = top_k or config.SEED_TOP_K
     rows = await pool.fetch(
         """
-        SELECT id, label, node_type, firing_threshold, salience,
-               1 - (embedding <=> $1::vector) AS similarity
+        SELECT id, label, node_type, firing_threshold, salience, groundedness,
+               1 - (embedding <=> $1::vector) AS similarity,
+               (1 - (embedding <=> $1::vector)) * (1 + ln(GREATEST(groundedness, 1))) AS weighted_score
         FROM symbol_nodes
         WHERE NOT archived AND embedding IS NOT NULL
-        ORDER BY embedding <=> $1::vector
+        ORDER BY weighted_score DESC
         LIMIT $2
         """,
         json.dumps(query_embedding),
         top_k,
     )
-    return [dict(r) for r in rows]
+    # Use weighted_score as the effective similarity for activation
+    return [
+        {**dict(r), "similarity": r["weighted_score"]}
+        for r in rows
+    ]
 
 
 async def get_outgoing_edges(pool: asyncpg.Pool, node_ids: list[int]) -> list[dict]:
@@ -220,6 +229,41 @@ def format_result(result: ActivationResult) -> str:
                 edge_desc = f" via {', '.join(e['edge_type'] for e in n.edges_in)}"
             lines.append(f"    [{n.label}] ({n.node_type}) activation={n.activation:.3f}{edge_desc}")
     return "\n".join(lines)
+
+
+def format_symbol_context(
+    result: ActivationResult,
+    min_activation: float = 0.15,
+    max_symbols: int = 10,
+) -> str:
+    """Format activated symbols as LLM context, with relevance filtering.
+
+    Only includes non-seed nodes above min_activation threshold,
+    capped at max_symbols to avoid context noise.
+    """
+    if not result.activated_nodes:
+        return ""
+
+    # Filter: non-seed, above threshold, sorted by activation
+    candidates = [
+        n for n in result.activated_nodes
+        if n.hop > 0 and n.activation >= min_activation
+    ]
+    candidates.sort(key=lambda n: -n.activation)
+    candidates = candidates[:max_symbols]
+
+    if not candidates:
+        return ""
+
+    parts = ["[Symbol Graph — Associated Concepts]"]
+    for node in candidates:
+        edge_desc = ""
+        if node.edges_in:
+            edge_types = list(set(e["edge_type"] for e in node.edges_in))
+            edge_desc = f" (relationship: {', '.join(edge_types)})"
+        parts.append(f"- {node.label} ({node.node_type}){edge_desc}")
+
+    return "\n".join(parts)
 
 
 def main():

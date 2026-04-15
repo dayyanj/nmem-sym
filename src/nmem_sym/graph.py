@@ -22,9 +22,13 @@ async def upsert_node(
     node_type: str,
     embedding: list[float],
     source_ltm_id: int,
+    agent_id: str | None = None,
 ) -> int:
     """Insert or update a symbol node. Returns node ID."""
     norm = normalize_label(label)
+    source_ref = {"tier": "ltm", "id": source_ltm_id}
+    if agent_id:
+        source_ref["agent"] = agent_id
     row = await pool.fetchrow(
         """
         INSERT INTO symbol_nodes (label, node_type, normalized_label, embedding, groundedness, source_ids)
@@ -40,7 +44,7 @@ async def upsert_node(
         node_type,
         norm,
         json.dumps(embedding),
-        json.dumps([{"tier": "ltm", "id": source_ltm_id}]),
+        json.dumps([source_ref]),
     )
     return row["id"]
 
@@ -52,8 +56,12 @@ async def upsert_edge(
     edge_type: str,
     confidence: float,
     source_ltm_id: int,
+    agent_id: str | None = None,
 ) -> int:
     """Insert or update a symbol edge. Returns edge ID."""
+    source_ref = {"tier": "ltm", "id": source_ltm_id}
+    if agent_id:
+        source_ref["agent"] = agent_id
     row = await pool.fetchrow(
         """
         INSERT INTO symbol_edges (source_id, target_id, edge_type, weight, confidence, groundedness, source_ids)
@@ -72,7 +80,7 @@ async def upsert_edge(
         edge_type,
         confidence,
         confidence,
-        json.dumps([{"tier": "ltm", "id": source_ltm_id}]),
+        json.dumps([source_ref]),
     )
     return row["id"]
 
