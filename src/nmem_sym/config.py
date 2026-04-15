@@ -1,24 +1,21 @@
 """
 Central configuration for nmem-sym.
 
-All infrastructure endpoints and model settings live here.
-Override via environment variables or pass directly to functions.
+Infrastructure settings are env-var driven with no hardcoded defaults.
+Edge types ship with a generic set; callers extend with domain-specific types.
 """
 import os
 
-# Database
-DB_DSN = os.environ.get(
-    "NMEM_SYM_DB_DSN",
-    "postgresql://nmem_bench:nmem_bench@localhost:5435/healthcare_bench",
-)
+# Database — must be set by caller or env
+DB_DSN = os.environ.get("NMEM_SYM_DB_DSN")
 
 # vLLM backends for triple extraction (round-robin)
-VLLM_BACKENDS = [
-    os.environ.get("NMEM_SYM_VLLM_0", "http://192.168.68.11:8100/v1"),
-    os.environ.get("NMEM_SYM_VLLM_1", "http://192.168.68.68:8001/v1"),
-    os.environ.get("NMEM_SYM_VLLM_2", "http://192.168.68.68:8002/v1"),
-]
-VLLM_MODEL = os.environ.get("NMEM_SYM_VLLM_MODEL", "Qwen/Qwen3-14B-AWQ")
+VLLM_BACKENDS = [b for b in [
+    os.environ.get("NMEM_SYM_VLLM_0"),
+    os.environ.get("NMEM_SYM_VLLM_1"),
+    os.environ.get("NMEM_SYM_VLLM_2"),
+] if b]
+VLLM_MODEL = os.environ.get("NMEM_SYM_VLLM_MODEL", "")
 
 # Embedding
 EMBED_MODEL = os.environ.get(
@@ -39,12 +36,9 @@ MIN_SEED_SIMILARITY = 0.05
 MERGE_THRESHOLD = 0.90
 ALIAS_THRESHOLD = 0.80
 
-# Edge type taxonomy
-VALID_EDGE_TYPES = {
-    # Medical / clinical
-    "treats", "causes", "inhibits", "activates", "contraindicates",
-    "interacts_with", "side_effect_of", "prescribed_for",
-    "diagnosed_with", "presents_with", "replaces", "recalled",
+# ── Edge types ──────────────────────────────────────────────
+# Generic types that apply to any domain.
+DEFAULT_EDGE_TYPES: frozenset[str] = frozenset({
     # Temporal
     "temporal_before", "temporal_after", "concurrent_with",
     "supersedes", "preceded_by",
@@ -54,9 +48,6 @@ VALID_EDGE_TYPES = {
     # Agent / observation
     "observed_by", "reported_by", "confirmed_by", "disputed_by",
     # Causal
-    "prevents", "increases_risk", "decreases_risk",
+    "causes", "prevents", "increases_risk", "decreases_risk",
     "triggers", "resolves",
-    # Actions
-    "prescribed", "discontinued", "switched_to", "blocked",
-    "readmitted", "discharged",
-}
+})

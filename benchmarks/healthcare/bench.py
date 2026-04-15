@@ -1,10 +1,11 @@
 """
-Integration benchmark: compare LLM answers with and without symbol augmentation.
+Healthcare integration benchmark: compare LLM answers with and without symbols.
 
-Tests 5 temporal reasoning + 5 cross-agent synthesis questions.
+Tests 5 temporal reasoning + 5 cross-agent synthesis questions from the
+healthcare multi-agent benchmark (180-day hospital ward simulation).
 
 Usage:
-    CUDA_VISIBLE_DEVICES="" python -m nmem_sym.bench
+    CUDA_VISIBLE_DEVICES="" python -m benchmarks.healthcare.bench
 """
 import asyncio
 import json
@@ -12,11 +13,11 @@ import logging
 
 import asyncpg
 import httpx
-from sentence_transformers import SentenceTransformer
 
-from nmem_sym import config
-from nmem_sym.activation import spread_activation, format_symbol_context
-from nmem_sym.graph import graph_stats
+from nmem_sym import SymbolGraph
+from benchmarks.healthcare.config import (
+    DB_DSN, VLLM_BACKENDS, VLLM_MODEL, HEALTHCARE_EDGE_TYPES, DOMAIN,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
@@ -92,9 +93,9 @@ Question: {question}
 Answer:"""
     try:
         resp = await client.post(
-            f"{config.VLLM_BACKENDS[0]}/chat/completions",
+            f"{VLLM_BACKENDS[0]}/chat/completions",
             json={
-                "model": config.VLLM_MODEL,
+                "model": VLLM_MODEL,
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0.1,
                 "max_tokens": 512,
@@ -118,81 +119,73 @@ def score_answer(answer: str, expected: list[str]) -> tuple[float, list[str], li
 
 
 async def run_bench():
-    pool = await asyncpg.create_pool(config.DB_DSN)
-    embedder = SentenceTransformer(config.EMBED_MODEL, device="cpu")
+    graph = SymbolGraph(
+        db_dsn=DB_DSN,
+        edge_types=HEALTHCARE_EDGE_TYPES,
+        domain=DOMAIN,
+        vllm_backends=VLLM_BACKENDS,
+        vllm_model=VLLM_MODEL,
+    )
+    async with graph:
+        stats = await graph.stats()
+        log.info(f"Graph: {stats['nodes']} nodes, {stats['edges']} edges ({stats['archived']} archived)")
 
-    stats = await graph_stats(pool)
-    log.info(f"Graph: {stats['nodes']} nodes, {stats['edges']} edges ({stats['archived']} archived)")
+        results_without = []
+        results_with = []
 
-    results_without = []
-    results_with = []
+        async with httpx.AsyncClient() as client:
+            for q in TEST_QUESTIONS:
+                log.info(f"\n{'='*60}")
+                log.info(f"[{q['id']}] ({q['category']}) {q['question']}")
 
-    async with httpx.AsyncClient() as client:
-        for q in TEST_QUESTIONS:
-            log.info(f"\n{'='*60}")
-            log.info(f"[{q['id']}] ({q['category']}) {q['question']}")
+                emb = graph.embedder.encode(q["question"]).tolist()
+                nmem_results = await nmem_search(graph.pool, emb, top_k=5)
+                nmem_context = format_nmem_context(nmem_results)
 
-            emb = embedder.encode(q["question"]).tolist()
+                activation = await graph.activate(q["question"])
+                symbol_context = graph.format_context(activation, min_activation=0.10, max_symbols=8)
+                log.info(f"  nmem: {len(nmem_results)}, symbols: {activation.total_nodes} nodes ({activation.elapsed_ms:.1f}ms)")
 
-            # nmem search
-            nmem_results = await nmem_search(pool, emb, top_k=5)
-            nmem_context = format_nmem_context(nmem_results)
+                answer_without = await ask_llm(client, q["question"], nmem_context)
+                score_w, found_w, missed_w = score_answer(answer_without, q["expected_keywords"])
 
-            # Symbol activation (with relevance filtering)
-            activation = await spread_activation(pool, emb, q["question"])
-            symbol_context = format_symbol_context(activation, min_activation=0.10, max_symbols=8)
-            log.info(f"  nmem: {len(nmem_results)} results, symbols: {activation.total_nodes} nodes ({activation.elapsed_ms:.1f}ms)")
+                combined = nmem_context + ("\n\n" + symbol_context if symbol_context else "")
+                answer_with = await ask_llm(client, q["question"], combined)
+                score_s, found_s, missed_s = score_answer(answer_with, q["expected_keywords"])
 
-            if symbol_context:
-                sym_lines = symbol_context.count("\n")
-                log.info(f"  Symbol context: {sym_lines} items (filtered from {activation.total_nodes} activated)")
+                log.info(f"  WITHOUT: {score_w:.0%} (found={found_w}, missed={missed_w})")
+                log.info(f"  WITH:    {score_s:.0%} (found={found_s}, missed={missed_s})")
 
-            # WITHOUT symbols
-            answer_without = await ask_llm(client, q["question"], nmem_context)
-            score_w, found_w, missed_w = score_answer(answer_without, q["expected_keywords"])
+                results_without.append({"id": q["id"], "category": q["category"], "score": score_w})
+                results_with.append({"id": q["id"], "category": q["category"], "score": score_s})
 
-            # WITH symbols
-            combined = nmem_context + ("\n\n" + symbol_context if symbol_context else "")
-            answer_with = await ask_llm(client, q["question"], combined)
-            score_s, found_s, missed_s = score_answer(answer_with, q["expected_keywords"])
+        log.info(f"\n\n{'='*60}")
+        log.info(f"BENCHMARK RESULTS")
+        log.info(f"{'='*60}")
+        log.info(f"Graph: {stats['nodes']} nodes, {stats['edges']} edges")
 
-            log.info(f"  WITHOUT: {score_w:.0%} (found={found_w}, missed={missed_w})")
-            log.info(f"  WITH:    {score_s:.0%} (found={found_s}, missed={missed_s})")
+        for cat in ["temporal", "cross-agent"]:
+            wo = [r for r in results_without if r["category"] == cat]
+            wi = [r for r in results_with if r["category"] == cat]
+            avg_wo = sum(r["score"] for r in wo) / len(wo)
+            avg_wi = sum(r["score"] for r in wi) / len(wi)
+            log.info(f"\n  {cat}:")
+            log.info(f"    Without: {avg_wo:.0%}")
+            log.info(f"    With:    {avg_wi:.0%}")
+            log.info(f"    Delta:   {avg_wi - avg_wo:+.0%}")
 
-            results_without.append({"id": q["id"], "category": q["category"], "score": score_w})
-            results_with.append({"id": q["id"], "category": q["category"], "score": score_s})
+        all_wo = sum(r["score"] for r in results_without) / len(results_without)
+        all_wi = sum(r["score"] for r in results_with) / len(results_with)
+        log.info(f"\n  Overall:")
+        log.info(f"    Without: {all_wo:.0%}")
+        log.info(f"    With:    {all_wi:.0%}")
+        log.info(f"    Delta:   {all_wi - all_wo:+.0%}")
 
-    # Summary
-    log.info(f"\n\n{'='*60}")
-    log.info(f"BENCHMARK RESULTS")
-    log.info(f"{'='*60}")
-    log.info(f"Graph: {stats['nodes']} nodes, {stats['edges']} edges")
-
-    for cat in ["temporal", "cross-agent"]:
-        wo = [r for r in results_without if r["category"] == cat]
-        wi = [r for r in results_with if r["category"] == cat]
-        avg_wo = sum(r["score"] for r in wo) / len(wo)
-        avg_wi = sum(r["score"] for r in wi) / len(wi)
-        log.info(f"\n  {cat}:")
-        log.info(f"    Without: {avg_wo:.0%}")
-        log.info(f"    With:    {avg_wi:.0%}")
-        log.info(f"    Delta:   {avg_wi - avg_wo:+.0%}")
-
-    all_wo = sum(r["score"] for r in results_without) / len(results_without)
-    all_wi = sum(r["score"] for r in results_with) / len(results_with)
-    log.info(f"\n  Overall:")
-    log.info(f"    Without: {all_wo:.0%}")
-    log.info(f"    With:    {all_wi:.0%}")
-    log.info(f"    Delta:   {all_wi - all_wo:+.0%}")
-
-    # Per-question detail
-    log.info(f"\n  Per-question:")
-    for wo, wi in zip(results_without, results_with):
-        delta = wi["score"] - wo["score"]
-        marker = "+" if delta > 0 else ("-" if delta < 0 else "=")
-        log.info(f"    {wo['id']}: {wo['score']:.0%} → {wi['score']:.0%} ({marker})")
-
-    await pool.close()
+        log.info(f"\n  Per-question:")
+        for wo, wi in zip(results_without, results_with):
+            delta = wi["score"] - wo["score"]
+            marker = "+" if delta > 0 else ("-" if delta < 0 else "=")
+            log.info(f"    {wo['id']}: {wo['score']:.0%} → {wi['score']:.0%} ({marker})")
 
 
 if __name__ == "__main__":

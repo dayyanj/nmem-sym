@@ -277,12 +277,16 @@ def format_symbol_context(
 def main():
     parser = argparse.ArgumentParser(description="Spreading activation over symbol graph")
     parser.add_argument("queries", nargs="+", help="Query strings")
+    parser.add_argument("--db-dsn", type=str, help="Database DSN")
     args = parser.parse_args()
 
+    dsn = args.db_dsn or config.DB_DSN
+    if not dsn:
+        parser.error("--db-dsn required (or set NMEM_SYM_DB_DSN)")
+
     async def _run():
-        pool = await asyncpg.create_pool(config.DB_DSN)
+        pool = await asyncpg.create_pool(dsn)
         embedder = SentenceTransformer(config.EMBED_MODEL, device="cpu")
-        stats = await asyncpg.connect(config.DB_DSN)
         for query in args.queries:
             log.info(f'\nActivating: "{query}"')
             emb = embedder.encode(query).tolist()

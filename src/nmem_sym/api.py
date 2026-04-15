@@ -1,0 +1,135 @@
+"""
+Public API for nmem-sym.
+
+SymbolGraph is the single entry point for library consumers.
+"""
+import asyncpg
+from sentence_transformers import SentenceTransformer
+
+from nmem_sym import config
+from nmem_sym.activation import (
+    ActivatedNode,
+    ActivationResult,
+    format_result,
+    format_symbol_context,
+    spread_activation,
+)
+from nmem_sym.cluster import run_clustering
+from nmem_sym.extract import run_extraction
+from nmem_sym.graph import graph_stats
+
+
+class SymbolGraph:
+    """Typed knowledge graph with spreading activation.
+
+    Usage::
+
+        async with SymbolGraph(db_dsn="postgresql://...", domain="e-commerce") as g:
+            await g.extract(limit=100)
+            await g.cluster()
+            result = await g.activate("product return policy")
+            context = g.format_context(result)
+    """
+
+    def __init__(
+        self,
+        db_dsn: str | None = None,
+        edge_types: set[str] | None = None,
+        domain: str | None = None,
+        vllm_backends: list[str] | None = None,
+        vllm_model: str | None = None,
+        embed_model: str | None = None,
+    ):
+        self.db_dsn = db_dsn or config.DB_DSN
+        if not self.db_dsn:
+            raise ValueError("db_dsn required — set NMEM_SYM_DB_DSN or pass explicitly")
+
+        self.edge_types: set[str] = (edge_types or set()) | config.DEFAULT_EDGE_TYPES
+        self.domain = domain
+        self.vllm_backends = vllm_backends or config.VLLM_BACKENDS
+        self.vllm_model = vllm_model or config.VLLM_MODEL
+        self.embed_model_name = embed_model or config.EMBED_MODEL
+
+        self._pool: asyncpg.Pool | None = None
+        self._embedder: SentenceTransformer | None = None
+
+    async def connect(self):
+        """Initialize connection pool and embedding model."""
+        self._pool = await asyncpg.create_pool(self.db_dsn)
+        self._embedder = SentenceTransformer(self.embed_model_name, device="cpu")
+
+    async def close(self):
+        """Close the connection pool."""
+        if self._pool:
+            await self._pool.close()
+            self._pool = None
+
+    async def __aenter__(self):
+        await self.connect()
+        return self
+
+    async def __aexit__(self, *exc):
+        await self.close()
+
+    @property
+    def pool(self) -> asyncpg.Pool:
+        if not self._pool:
+            raise RuntimeError("Not connected — call connect() or use as async context manager")
+        return self._pool
+
+    @property
+    def embedder(self) -> SentenceTransformer:
+        if not self._embedder:
+            raise RuntimeError("Not connected — call connect() or use as async context manager")
+        return self._embedder
+
+    # ── Core operations ─────────────────────────────────────
+
+    async def extract(
+        self,
+        limit: int = 10,
+        entry_ids: list[int] | None = None,
+        source_table: str = "nmem_long_term_memory",
+    ):
+        """Extract triples from memory entries into the graph."""
+        await run_extraction(
+            db_dsn=self.db_dsn,
+            limit=limit,
+            entry_ids=entry_ids,
+            edge_types=self.edge_types,
+            domain=self.domain,
+            backends=self.vllm_backends,
+            model=self.vllm_model,
+            source_table=source_table,
+        )
+
+    async def activate(self, query: str) -> ActivationResult:
+        """Run spreading activation for a query."""
+        emb = self.embedder.encode(query).tolist()
+        return await spread_activation(self.pool, emb, query)
+
+    def format_context(
+        self,
+        result: ActivationResult,
+        min_activation: float = 0.10,
+        max_symbols: int = 8,
+    ) -> str:
+        """Format activation result as LLM context string."""
+        return format_symbol_context(result, min_activation=min_activation, max_symbols=max_symbols)
+
+    def format_debug(self, result: ActivationResult) -> str:
+        """Pretty-print activation result for diagnostics (hypnosis mode)."""
+        return format_result(result)
+
+    async def cluster(self, dry_run: bool = False):
+        """Run entity resolution clustering on the graph."""
+        await run_clustering(
+            merge_threshold=config.MERGE_THRESHOLD,
+            alias_threshold=config.ALIAS_THRESHOLD,
+            dry_run=dry_run,
+            db_dsn=self.db_dsn,
+        )
+
+    async def stats(self) -> dict:
+        """Return current graph statistics."""
+        return await graph_stats(self.pool)

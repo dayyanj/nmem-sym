@@ -4,5 +4,12 @@ nmem-sym — Symbolic Cognition: Associative Reasoning for AI Agents
 Layer 3 companion to nmem. Extracts a typed knowledge graph from memory
 entries, then uses spreading activation to surface connections the LLM
 would not find from unstructured context alone.
+
+Domain-agnostic: supply your own edge types and domain hint.
 """
-__version__ = "0.1.0"
+__version__ = "0.2.0"
+
+from nmem_sym.api import SymbolGraph
+from nmem_sym.activation import ActivatedNode, ActivationResult
+
+__all__ = ["SymbolGraph", "ActivatedNode", "ActivationResult"]

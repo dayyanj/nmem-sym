@@ -104,25 +104,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_symbol_edges_unique ON symbol_edges (sourc
 -- ============================================================
 -- EDGE TYPE TAXONOMY
 -- ============================================================
--- Medical/clinical domain:
---   treats, causes, inhibits, activates, contraindicates,
---   interacts_with, side_effect_of, prescribed_for,
---   diagnosed_with, presents_with, replaces, recalled
---
--- Temporal:
---   temporal_before, temporal_after, concurrent_with,
---   supersedes, preceded_by
---
--- Structural:
---   instance_of, part_of, subtype_of, related_to,
---   correlates_with, contradicts
---
--- Agent/observation:
---   observed_by, reported_by, confirmed_by, disputed_by
---
--- Causal:
---   causes, prevents, increases_risk, decreases_risk,
---   triggers, resolves
+-- Edge types are caller-configurable. The library ships generic defaults
+-- (see config.DEFAULT_EDGE_TYPES) covering temporal, structural, causal,
+-- and agent/observation relationships. Domain-specific types (e.g.,
+-- "treats", "prescribed_for" for healthcare) are added by the caller
+-- via SymbolGraph(edge_types={...}).
 
 
 -- ============================================================

@@ -151,8 +151,12 @@ async def run_clustering(
     merge_threshold: float = config.MERGE_THRESHOLD,
     alias_threshold: float = config.ALIAS_THRESHOLD,
     dry_run: bool = False,
+    db_dsn: str | None = None,
 ):
-    pool = await asyncpg.create_pool(config.DB_DSN)
+    dsn = db_dsn or config.DB_DSN
+    if not dsn:
+        raise ValueError("db_dsn required — set NMEM_SYM_DB_DSN or pass explicitly")
+    pool = await asyncpg.create_pool(dsn)
 
     node_count = await pool.fetchval("SELECT COUNT(*) FROM symbol_nodes WHERE NOT archived")
     edge_count = await pool.fetchval("SELECT COUNT(*) FROM symbol_edges")
@@ -207,8 +211,9 @@ def main():
     parser.add_argument("--merge-threshold", type=float, default=config.MERGE_THRESHOLD)
     parser.add_argument("--alias-threshold", type=float, default=config.ALIAS_THRESHOLD)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--db-dsn", type=str, help="Database DSN")
     args = parser.parse_args()
-    asyncio.run(run_clustering(args.merge_threshold, args.alias_threshold, args.dry_run))
+    asyncio.run(run_clustering(args.merge_threshold, args.alias_threshold, args.dry_run, args.db_dsn))
 
 
 if __name__ == "__main__":
