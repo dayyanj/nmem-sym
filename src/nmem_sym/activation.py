@@ -1,0 +1,245 @@
+"""
+Spreading Activation Engine
+
+Given a query, finds matching nodes via vector similarity, then traverses
+edges with threshold-gated spreading activation.
+
+Hard limits: max 50 nodes, 3 hops, 100ms timeout.
+
+Usage:
+    python -m nmem_sym.activation "metformin safety" "Friday discharge"
+"""
+import argparse
+import asyncio
+import json
+import logging
+import time
+from dataclasses import dataclass, field
+
+import asyncpg
+from sentence_transformers import SentenceTransformer
+
+from nmem_sym import config
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class ActivatedNode:
+    id: int
+    label: str
+    node_type: str
+    activation: float
+    hop: int
+    path: list[int] = field(default_factory=list)
+    edges_in: list[dict] = field(default_factory=list)
+
+
+@dataclass
+class ActivationResult:
+    query: str
+    seed_nodes: list[ActivatedNode]
+    activated_nodes: list[ActivatedNode]
+    total_nodes: int
+    total_edges_traversed: int
+    elapsed_ms: float
+    hops_reached: int
+    budget_exhausted: bool
+    timeout_hit: bool
+
+
+async def find_seed_nodes(pool: asyncpg.Pool, query_embedding: list[float], top_k: int = None) -> list[dict]:
+    """Find initial nodes via vector similarity."""
+    top_k = top_k or config.SEED_TOP_K
+    rows = await pool.fetch(
+        """
+        SELECT id, label, node_type, firing_threshold, salience,
+               1 - (embedding <=> $1::vector) AS similarity
+        FROM symbol_nodes
+        WHERE NOT archived AND embedding IS NOT NULL
+        ORDER BY embedding <=> $1::vector
+        LIMIT $2
+        """,
+        json.dumps(query_embedding),
+        top_k,
+    )
+    return [dict(r) for r in rows]
+
+
+async def get_outgoing_edges(pool: asyncpg.Pool, node_ids: list[int]) -> list[dict]:
+    """Get outgoing edges from a set of nodes, myelinated first."""
+    rows = await pool.fetch(
+        """
+        SELECT e.id, e.source_id, e.target_id, e.edge_type, e.weight,
+               e.ltp_score, e.myelinated, e.confidence,
+               n.label AS target_label, n.node_type AS target_type,
+               n.firing_threshold AS target_threshold,
+               n.salience AS target_salience
+        FROM symbol_edges e
+        JOIN symbol_nodes n ON n.id = e.target_id
+        WHERE e.source_id = ANY($1) AND NOT n.archived
+        ORDER BY e.myelinated DESC, e.weight DESC
+        """,
+        node_ids,
+    )
+    return [dict(r) for r in rows]
+
+
+async def spread_activation(
+    pool: asyncpg.Pool,
+    query_embedding: list[float],
+    query_text: str,
+) -> ActivationResult:
+    """Spreading activation from seed nodes through the symbol graph."""
+    t0 = time.monotonic()
+    seeds = await find_seed_nodes(pool, query_embedding)
+
+    if not seeds:
+        return ActivationResult(
+            query=query_text, seed_nodes=[], activated_nodes=[],
+            total_nodes=0, total_edges_traversed=0, elapsed_ms=0,
+            hops_reached=0, budget_exhausted=False, timeout_hit=False,
+        )
+
+    seed_desc = [(s['label'], round(s['similarity'], 3)) for s in seeds]
+    log.info(f"  Seeds: {seed_desc}")
+
+    activated: dict[int, ActivatedNode] = {}
+    for s in seeds:
+        if s["similarity"] < config.MIN_SEED_SIMILARITY:
+            continue
+        node = ActivatedNode(
+            id=s["id"], label=s["label"], node_type=s["node_type"],
+            activation=s["similarity"] * s["salience"],
+            hop=0, path=[s["id"]],
+        )
+        activated[s["id"]] = node
+
+    seed_nodes = list(activated.values())
+    total_edges_traversed = 0
+    hops_reached = 0
+    frontier = list(activated.keys())
+
+    for hop in range(1, config.MAX_HOPS + 1):
+        elapsed_ms = (time.monotonic() - t0) * 1000
+        if elapsed_ms >= config.TIMEOUT_MS:
+            log.info(f"  Timeout at hop {hop} ({elapsed_ms:.1f}ms)")
+            return ActivationResult(
+                query=query_text, seed_nodes=seed_nodes,
+                activated_nodes=list(activated.values()),
+                total_nodes=len(activated), total_edges_traversed=total_edges_traversed,
+                elapsed_ms=elapsed_ms, hops_reached=hops_reached,
+                budget_exhausted=False, timeout_hit=True,
+            )
+
+        if len(activated) >= config.MAX_ACTIVATED_NODES or not frontier:
+            break
+
+        edges = await get_outgoing_edges(pool, frontier)
+        total_edges_traversed += len(edges)
+
+        pending: dict[int, float] = {}
+        pending_info: dict[int, list[dict]] = {}
+
+        for e in edges:
+            target_id = e["target_id"]
+            if target_id in activated:
+                continue
+            parent = activated.get(e["source_id"])
+            if not parent:
+                continue
+            signal = parent.activation * e["weight"] * config.DECAY_FACTOR
+            if e["myelinated"]:
+                signal *= 1.5
+            pending.setdefault(target_id, 0.0)
+            pending[target_id] += signal
+            pending_info.setdefault(target_id, []).append(e)
+
+        new_frontier = []
+        for target_id, total_activation in pending.items():
+            if len(activated) >= config.MAX_ACTIVATED_NODES:
+                break
+            info = pending_info[target_id]
+            threshold = info[0]["target_threshold"]
+            if total_activation >= threshold:
+                node = ActivatedNode(
+                    id=target_id,
+                    label=info[0]["target_label"],
+                    node_type=info[0]["target_type"],
+                    activation=total_activation,
+                    hop=hop,
+                    path=activated[info[0]["source_id"]].path + [target_id],
+                    edges_in=[{
+                        "edge_id": e["id"], "source_id": e["source_id"],
+                        "edge_type": e["edge_type"], "weight": e["weight"],
+                    } for e in info if e["source_id"] in activated],
+                )
+                activated[target_id] = node
+                new_frontier.append(target_id)
+                log.info(
+                    f"    Hop {hop}: [{node.label}] activation={total_activation:.3f} "
+                    f"(threshold={threshold:.3f}) via {[e['edge_type'] for e in info]}"
+                )
+
+        frontier = new_frontier
+        hops_reached = hop
+
+    elapsed_ms = (time.monotonic() - t0) * 1000
+    return ActivationResult(
+        query=query_text, seed_nodes=seed_nodes,
+        activated_nodes=list(activated.values()),
+        total_nodes=len(activated), total_edges_traversed=total_edges_traversed,
+        elapsed_ms=elapsed_ms, hops_reached=hops_reached,
+        budget_exhausted=len(activated) >= config.MAX_ACTIVATED_NODES,
+        timeout_hit=False,
+    )
+
+
+def format_result(result: ActivationResult) -> str:
+    """Pretty-print an activation result."""
+    lines = [
+        f"\n{'='*60}",
+        f'Query: "{result.query}"',
+        f"{'='*60}",
+        f"Seeds: {len(result.seed_nodes)}, Activated: {result.total_nodes}, "
+        f"Edges traversed: {result.total_edges_traversed}",
+        f"Hops: {result.hops_reached}, Time: {result.elapsed_ms:.1f}ms",
+        f"Budget exhausted: {result.budget_exhausted}, Timeout: {result.timeout_hit}",
+        "", "Activated subgraph:",
+    ]
+    by_hop: dict[int, list[ActivatedNode]] = {}
+    for n in result.activated_nodes:
+        by_hop.setdefault(n.hop, []).append(n)
+    for hop in sorted(by_hop):
+        nodes = sorted(by_hop[hop], key=lambda n: -n.activation)
+        lines.append(f"\n  Hop {hop}:")
+        for n in nodes:
+            edge_desc = ""
+            if n.edges_in:
+                edge_desc = f" via {', '.join(e['edge_type'] for e in n.edges_in)}"
+            lines.append(f"    [{n.label}] ({n.node_type}) activation={n.activation:.3f}{edge_desc}")
+    return "\n".join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Spreading activation over symbol graph")
+    parser.add_argument("queries", nargs="+", help="Query strings")
+    args = parser.parse_args()
+
+    async def _run():
+        pool = await asyncpg.create_pool(config.DB_DSN)
+        embedder = SentenceTransformer(config.EMBED_MODEL, device="cpu")
+        stats = await asyncpg.connect(config.DB_DSN)
+        for query in args.queries:
+            log.info(f'\nActivating: "{query}"')
+            emb = embedder.encode(query).tolist()
+            result = await spread_activation(pool, emb, query)
+            print(format_result(result))
+        await pool.close()
+
+    asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    main()
