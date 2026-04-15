@@ -50,26 +50,34 @@ class ActivationResult:
 
 
 async def find_seed_nodes(pool: asyncpg.Pool, query_embedding: list[float], top_k: int = None) -> list[dict]:
-    """Find initial nodes via vector similarity, weighted by groundedness.
+    """Find initial nodes via vector similarity, weighted by relative groundedness.
 
-    Uses a composite score: similarity * (1 + log(groundedness)) to prefer
-    nodes that are supported by more memory entries over obscure one-off nodes.
+    Composite score: similarity * (1 + ln(groundedness) / ln(max_groundedness))
+    - At groundedness=1 (minimum): boost = 1.0 (no change)
+    - At groundedness=max: boost = 2.0 (double)
+    - Logarithmic: diminishing returns, no outlier domination
+    - Scales with graph size via max_groundedness denominator
     """
     top_k = top_k or config.SEED_TOP_K
     rows = await pool.fetch(
         """
-        SELECT id, label, node_type, firing_threshold, salience, groundedness,
-               1 - (embedding <=> $1::vector) AS similarity,
-               (1 - (embedding <=> $1::vector)) * (1 + ln(GREATEST(groundedness, 1))) AS weighted_score
-        FROM symbol_nodes
-        WHERE NOT archived AND embedding IS NOT NULL
+        WITH graph_stats AS (
+            SELECT GREATEST(MAX(groundedness), 2) AS max_g
+            FROM symbol_nodes
+            WHERE NOT archived
+        )
+        SELECT n.id, n.label, n.node_type, n.firing_threshold, n.salience, n.groundedness,
+               1 - (n.embedding <=> $1::vector) AS similarity,
+               (1 - (n.embedding <=> $1::vector))
+                 * (1.0 + ln(GREATEST(n.groundedness, 1)) / ln(gs.max_g)) AS weighted_score
+        FROM symbol_nodes n, graph_stats gs
+        WHERE NOT n.archived AND n.embedding IS NOT NULL
         ORDER BY weighted_score DESC
         LIMIT $2
         """,
         json.dumps(query_embedding),
         top_k,
     )
-    # Use weighted_score as the effective similarity for activation
     return [
         {**dict(r), "similarity": r["weighted_score"]}
         for r in rows
