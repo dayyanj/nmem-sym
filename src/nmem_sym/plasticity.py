@@ -1,0 +1,244 @@
+"""
+LTP/LTD Feedback Loops — Graph Plasticity
+
+Edges strengthen when their activation results are used (LTP),
+weaken when traversed but unused (LTD), and get myelinated when
+LTP exceeds a threshold. Nodes that consistently co-activate
+can form Hebbian shortcut edges.
+
+All functions are fire-and-forget safe — they catch exceptions
+internally so callers never fail due to plasticity bookkeeping.
+"""
+import itertools
+import logging
+
+import asyncpg
+
+from nmem_sym import config
+
+log = logging.getLogger(__name__)
+
+
+async def record_traversal(pool: asyncpg.Pool, edge_ids: list[int], node_ids: list[int]):
+    """Update traversal counts and timestamps on edges and nodes.
+
+    Called automatically after every activation when RECORD_TRAVERSALS is True.
+    """
+    if not config.RECORD_TRAVERSALS:
+        return
+    try:
+        if edge_ids:
+            await pool.execute(
+                """
+                UPDATE symbol_edges
+                SET traversal_count = traversal_count + 1,
+                    last_traversed = NOW()
+                WHERE id = ANY($1)
+                """,
+                edge_ids,
+            )
+        if node_ids:
+            await pool.execute(
+                """
+                UPDATE symbol_nodes
+                SET activation_count = activation_count + 1,
+                    last_activated = NOW()
+                WHERE id = ANY($1)
+                """,
+                node_ids,
+            )
+        log.info(f"Traversal recorded: {len(edge_ids)} edges, {len(node_ids)} nodes")
+    except Exception as e:
+        log.warning(f"Failed to record traversal: {e}")
+
+
+async def apply_ltp(pool: asyncpg.Pool, edge_ids: list[int], strength: float | None = None):
+    """Strengthen edges — caller reports these results were useful.
+
+    Increases ltp_score, decreases ltd_score (recovery).
+    If ltp_score exceeds MYELINATION_THRESHOLD, sets myelinated=TRUE.
+    """
+    if not edge_ids:
+        return
+    incr = strength or config.LTP_INCREMENT
+    try:
+        await pool.execute(
+            """
+            UPDATE symbol_edges
+            SET ltp_score = LEAST(ltp_score + $2, 1.0),
+                ltd_score = GREATEST(ltd_score - $2 * 0.5, 0.0),
+                weight = LEAST(weight + $2 * 0.5, 1.0),
+                updated_at = NOW()
+            WHERE id = ANY($1)
+            """,
+            edge_ids,
+            incr,
+        )
+        # Myelinate edges that crossed the threshold
+        myelinated = await pool.fetch(
+            """
+            UPDATE symbol_edges
+            SET myelinated = TRUE, updated_at = NOW()
+            WHERE id = ANY($1) AND ltp_score >= $2 AND NOT myelinated
+            RETURNING id, source_id, target_id, edge_type, ltp_score
+            """,
+            edge_ids,
+            config.MYELINATION_THRESHOLD,
+        )
+        for m in myelinated:
+            log.info(
+                f"Edge #{m['id']} myelinated: {m['source_id']} --{m['edge_type']}--> "
+                f"{m['target_id']} (ltp={m['ltp_score']:.2f})"
+            )
+        log.info(f"LTP applied: {len(edge_ids)} edges (+{incr}), {len(myelinated)} newly myelinated")
+    except Exception as e:
+        log.warning(f"Failed to apply LTP: {e}")
+
+
+async def apply_ltd(pool: asyncpg.Pool, edge_ids: list[int], strength: float | None = None):
+    """Weaken edges — caller reports these results were traversed but unused.
+
+    Increases ltd_score. Reduces weight but never below LTD_WEIGHT_FLOOR.
+    """
+    if not edge_ids:
+        return
+    incr = strength or config.LTD_INCREMENT
+    try:
+        await pool.execute(
+            """
+            UPDATE symbol_edges
+            SET ltd_score = LEAST(ltd_score + $2, 1.0),
+                weight = GREATEST(weight - $2 * 0.3, $3),
+                updated_at = NOW()
+            WHERE id = ANY($1)
+            """,
+            edge_ids,
+            incr,
+            config.LTD_WEIGHT_FLOOR,
+        )
+        log.info(f"LTD applied: {len(edge_ids)} edges (+{incr})")
+    except Exception as e:
+        log.warning(f"Failed to apply LTD: {e}")
+
+
+async def record_coactivations(pool: asyncpg.Pool, node_ids: list[int]):
+    """Record co-activation for all pairs of activated nodes.
+
+    Used for Hebbian shortcut detection. Only records pairs where
+    node_a < node_b to avoid duplicates.
+    """
+    if len(node_ids) < 2:
+        return
+    # Limit to avoid quadratic explosion on large activations
+    ids = sorted(set(node_ids))[:20]
+    pairs = [(a, b) for a, b in itertools.combinations(ids, 2)]
+    if not pairs:
+        return
+    try:
+        await pool.executemany(
+            """
+            INSERT INTO symbol_coactivations (node_a, node_b, count, last_seen)
+            VALUES ($1, $2, 1, NOW())
+            ON CONFLICT (node_a, node_b)
+            DO UPDATE SET count = symbol_coactivations.count + 1, last_seen = NOW()
+            """,
+            pairs,
+        )
+    except Exception as e:
+        log.warning(f"Failed to record coactivations: {e}")
+
+
+async def detect_hebbian_candidates(
+    pool: asyncpg.Pool,
+    min_coactivations: int | None = None,
+) -> list[dict]:
+    """Find node pairs that consistently co-activate but lack a direct edge.
+
+    Returns candidates for shortcut creation.
+    """
+    threshold = min_coactivations or config.HEBBIAN_MIN_COACTIVATIONS
+    rows = await pool.fetch(
+        """
+        SELECT c.node_a, c.node_b, c.count,
+               a.label AS label_a, b.label AS label_b
+        FROM symbol_coactivations c
+        JOIN symbol_nodes a ON a.id = c.node_a
+        JOIN symbol_nodes b ON b.id = c.node_b
+        WHERE c.count >= $1
+          AND NOT EXISTS (
+              SELECT 1 FROM symbol_edges e
+              WHERE (e.source_id = c.node_a AND e.target_id = c.node_b)
+                 OR (e.source_id = c.node_b AND e.target_id = c.node_a)
+          )
+        ORDER BY c.count DESC
+        LIMIT 50
+        """,
+        threshold,
+    )
+    return [dict(r) for r in rows]
+
+
+async def create_hebbian_shortcut(
+    pool: asyncpg.Pool,
+    node_a: int,
+    node_b: int,
+) -> int | None:
+    """Create a direct 'co_activates' edge between two frequently co-activated nodes."""
+    try:
+        row = await pool.fetchrow(
+            """
+            INSERT INTO symbol_edges (source_id, target_id, edge_type, weight, confidence, groundedness,
+                                      source_ids, metadata)
+            VALUES ($1, $2, 'co_activates', 0.5, 0.5, 1, '[]'::jsonb,
+                    '{"provenance": "hebbian"}'::jsonb)
+            ON CONFLICT (source_id, target_id, edge_type) DO NOTHING
+            RETURNING id
+            """,
+            node_a, node_b,
+        )
+        if row:
+            log.info(f"Hebbian shortcut created: {node_a} --co_activates--> {node_b}")
+            return row["id"]
+        return None
+    except Exception as e:
+        log.warning(f"Failed to create Hebbian shortcut: {e}")
+        return None
+
+
+async def run_hebbian_pass(pool: asyncpg.Pool) -> int:
+    """Detect and create all pending Hebbian shortcuts. Returns count created."""
+    candidates = await detect_hebbian_candidates(pool)
+    created = 0
+    for c in candidates:
+        result = await create_hebbian_shortcut(pool, c["node_a"], c["node_b"])
+        if result:
+            created += 1
+    if created:
+        log.info(f"Hebbian pass: {created} shortcuts created from {len(candidates)} candidates")
+    return created
+
+
+async def plasticity_stats(pool: asyncpg.Pool) -> dict:
+    """Return plasticity metrics."""
+    myelinated = await pool.fetchval(
+        "SELECT COUNT(*) FROM symbol_edges WHERE myelinated"
+    )
+    avg_ltp = await pool.fetchval(
+        "SELECT COALESCE(AVG(ltp_score), 0) FROM symbol_edges WHERE ltp_score > 0"
+    )
+    avg_ltd = await pool.fetchval(
+        "SELECT COALESCE(AVG(ltd_score), 0) FROM symbol_edges WHERE ltd_score > 0"
+    )
+    hebbian = await pool.fetchval(
+        "SELECT COUNT(*) FROM symbol_edges WHERE edge_type = 'co_activates'"
+    )
+    coactivation_pairs = await pool.fetchval(
+        "SELECT COUNT(*) FROM symbol_coactivations"
+    )
+    return {
+        "myelinated_edges": myelinated,
+        "avg_ltp_score": round(float(avg_ltp), 3),
+        "avg_ltd_score": round(float(avg_ltd), 3),
+        "hebbian_shortcuts": hebbian,
+        "coactivation_pairs": coactivation_pairs,
+    }

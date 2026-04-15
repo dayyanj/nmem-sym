@@ -17,6 +17,12 @@ from nmem_sym.activation import (
 from nmem_sym.cluster import run_clustering
 from nmem_sym.extract import run_extraction
 from nmem_sym.graph import graph_stats
+from nmem_sym.plasticity import (
+    apply_ltp,
+    apply_ltd,
+    run_hebbian_pass,
+    plasticity_stats as _plasticity_stats,
+)
 
 
 class SymbolGraph:
@@ -133,3 +139,21 @@ class SymbolGraph:
     async def stats(self) -> dict:
         """Return current graph statistics."""
         return await graph_stats(self.pool)
+
+    # ── Plasticity ──────────────────────────────────────────
+
+    async def report_useful(self, result: ActivationResult):
+        """Report that activation results were used by the caller. Strengthens traversed edges (LTP)."""
+        await apply_ltp(self.pool, result.traversed_edge_ids)
+
+    async def report_unused(self, result: ActivationResult):
+        """Report that activation results were traversed but not used. Weakens edges (LTD)."""
+        await apply_ltd(self.pool, result.traversed_edge_ids)
+
+    async def run_hebbian(self) -> int:
+        """Detect and create Hebbian shortcut edges. Returns count created."""
+        return await run_hebbian_pass(self.pool)
+
+    async def plasticity_stats(self) -> dict:
+        """Return plasticity metrics: myelinated edges, avg LTP/LTD, Hebbian shortcuts."""
+        return await _plasticity_stats(self.pool)

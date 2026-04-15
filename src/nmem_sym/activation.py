@@ -20,6 +20,7 @@ import asyncpg
 from sentence_transformers import SentenceTransformer
 
 from nmem_sym import config
+from nmem_sym.plasticity import record_traversal, record_coactivations
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
@@ -47,6 +48,8 @@ class ActivationResult:
     hops_reached: int
     budget_exhausted: bool
     timeout_hit: bool
+    traversed_edge_ids: list[int] = field(default_factory=list)
+    activated_node_ids: list[int] = field(default_factory=list)
 
 
 async def find_seed_nodes(pool: asyncpg.Pool, query_embedding: list[float], top_k: int = None) -> list[dict]:
@@ -203,6 +206,19 @@ async def spread_activation(
         hops_reached = hop
 
     elapsed_ms = (time.monotonic() - t0) * 1000
+
+    # Collect all traversed edge IDs and activated node IDs for plasticity
+    all_edge_ids = []
+    all_node_ids = list(activated.keys())
+    for node in activated.values():
+        for e in node.edges_in:
+            if e.get("edge_id"):
+                all_edge_ids.append(e["edge_id"])
+
+    # Record traversals and coactivations (fire-and-forget)
+    await record_traversal(pool, all_edge_ids, all_node_ids)
+    await record_coactivations(pool, all_node_ids)
+
     return ActivationResult(
         query=query_text, seed_nodes=seed_nodes,
         activated_nodes=list(activated.values()),
@@ -210,6 +226,8 @@ async def spread_activation(
         elapsed_ms=elapsed_ms, hops_reached=hops_reached,
         budget_exhausted=len(activated) >= config.MAX_ACTIVATED_NODES,
         timeout_hit=False,
+        traversed_edge_ids=all_edge_ids,
+        activated_node_ids=all_node_ids,
     )
 
 

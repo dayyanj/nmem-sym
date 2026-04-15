@@ -44,6 +44,14 @@ MIN_SEED_SIMILARITY = 0.05
 MERGE_THRESHOLD = 0.90
 ALIAS_THRESHOLD = 0.80
 
+# Plasticity (LTP/LTD)
+LTP_INCREMENT = 0.1           # ltp_score increase per useful report
+LTD_INCREMENT = 0.05          # ltd_score increase per unused report
+MYELINATION_THRESHOLD = 0.8   # ltp_score to set myelinated=TRUE
+LTD_WEIGHT_FLOOR = 0.05      # minimum edge weight after LTD decay
+HEBBIAN_MIN_COACTIVATIONS = 3 # co-activation count before shortcut creation
+RECORD_TRAVERSALS = True      # toggle traversal bookkeeping
+
 # ── Edge types ──────────────────────────────────────────────
 # Generic types that apply to any domain.
 DEFAULT_EDGE_TYPES: frozenset[str] = frozenset({

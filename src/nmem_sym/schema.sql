@@ -134,3 +134,15 @@ CREATE TABLE IF NOT EXISTS symbol_hypotheses (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     evaluated_at    TIMESTAMPTZ
 );
+
+
+-- ============================================================
+-- CO-ACTIVATIONS: Track node pairs that fire together (Hebbian)
+-- ============================================================
+CREATE TABLE IF NOT EXISTS symbol_coactivations (
+    node_a      BIGINT NOT NULL REFERENCES symbol_nodes(id) ON DELETE CASCADE,
+    node_b      BIGINT NOT NULL REFERENCES symbol_nodes(id) ON DELETE CASCADE,
+    count       INTEGER NOT NULL DEFAULT 1,
+    last_seen   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (node_a, node_b)
+);
