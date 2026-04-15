@@ -10,6 +10,7 @@ Domain-agnostic: supply your own edge types and domain hint.
 __version__ = "0.2.0"
 
 from nmem_sym.api import SymbolGraph
-from nmem_sym.activation import ActivatedNode, ActivationResult
+from nmem_sym.activation import ActivatedNode, ActivationResult, ActivationParams
+from nmem_sym.dreamstate import DreamstateStats
 
-__all__ = ["SymbolGraph", "ActivatedNode", "ActivationResult"]
+__all__ = ["SymbolGraph", "ActivatedNode", "ActivationResult", "ActivationParams", "DreamstateStats"]

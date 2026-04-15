@@ -3,6 +3,8 @@ Public API for nmem-sym.
 
 SymbolGraph is the single entry point for library consumers.
 """
+import asyncio
+
 import asyncpg
 from sentence_transformers import SentenceTransformer
 
@@ -15,6 +17,7 @@ from nmem_sym.activation import (
     spread_activation,
 )
 from nmem_sym.cluster import run_clustering
+from nmem_sym.dreamstate import DreamstateScheduler, DreamstateStats
 from nmem_sym.extract import run_extraction
 from nmem_sym.graph import graph_stats
 from nmem_sym.hypothesis import (
@@ -64,6 +67,7 @@ class SymbolGraph:
 
         self._pool: asyncpg.Pool | None = None
         self._embedder: SentenceTransformer | None = None
+        self._dreamstate: DreamstateScheduler | None = None
 
     async def connect(self):
         """Initialize connection pool and embedding model."""
@@ -199,3 +203,35 @@ class SymbolGraph:
     async def hypothesis_stats(self) -> dict:
         """Return hypothesis metrics: total, by status, hit rate."""
         return await _hypothesis_stats(self.pool)
+
+    # ── Dreamstate ──────────────────────────────────────────
+
+    async def start_dreamstate(self) -> asyncio.Task:
+        """Start background dreamstate exploration loop."""
+        self._dreamstate = DreamstateScheduler(
+            self.pool, self.embedder,
+            vllm_backends=self.vllm_backends, vllm_model=self.vllm_model,
+        )
+        return self._dreamstate.start()
+
+    def stop_dreamstate(self):
+        """Stop background dreamstate loop."""
+        if self._dreamstate:
+            self._dreamstate.stop()
+            self._dreamstate = None
+
+    async def dreamstate_once(self) -> DreamstateStats:
+        """Run a single dreamstate exploration cycle (for testing/manual)."""
+        scheduler = DreamstateScheduler(
+            self.pool, self.embedder,
+            vllm_backends=self.vllm_backends, vllm_model=self.vllm_model,
+        )
+        return await scheduler.run_once()
+
+    async def dreamstate_session(self, max_cycles: int | None = None) -> list[DreamstateStats]:
+        """Run a full dreamstate session with convergence gating."""
+        scheduler = DreamstateScheduler(
+            self.pool, self.embedder,
+            vllm_backends=self.vllm_backends, vllm_model=self.vllm_model,
+        )
+        return await scheduler.run_session(max_cycles=max_cycles)

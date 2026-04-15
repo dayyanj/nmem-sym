@@ -4,7 +4,9 @@ Spreading Activation Engine
 Given a query, finds matching nodes via vector similarity, then traverses
 edges with threshold-gated spreading activation.
 
-Hard limits: max 50 nodes, 3 hops, 100ms timeout.
+Supports two modes via ActivationParams:
+- QUERY_PARAMS: fast, conservative (default — for real-time queries)
+- EXPLORATION_PARAMS: deep, permissive (for dreamstate exploration)
 
 Usage:
     python -m nmem_sym.activation "metformin safety" "Friday discharge"
@@ -25,6 +27,33 @@ from nmem_sym.plasticity import record_traversal, record_coactivations
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 
+
+# ── Activation parameters ───────────────────────────────────
+
+@dataclass(frozen=True)
+class ActivationParams:
+    """Tunable parameters for a single activation run."""
+    max_hops: int = config.MAX_HOPS
+    decay_factor: float = config.DECAY_FACTOR
+    max_activated_nodes: int = config.MAX_ACTIVATED_NODES
+    timeout_ms: int = config.TIMEOUT_MS
+    seed_top_k: int = config.SEED_TOP_K
+    min_seed_similarity: float = config.MIN_SEED_SIMILARITY
+    threshold_scale: float = 1.0  # multiplier on firing_threshold (<1 = more permissive)
+
+
+QUERY_PARAMS = ActivationParams()
+
+EXPLORATION_PARAMS = ActivationParams(
+    max_hops=config.EXPLORATION_MAX_HOPS,
+    decay_factor=config.EXPLORATION_DECAY_FACTOR,
+    max_activated_nodes=config.EXPLORATION_MAX_NODES,
+    timeout_ms=config.EXPLORATION_TIMEOUT_MS,
+    threshold_scale=config.EXPLORATION_THRESHOLD_SCALE,
+)
+
+
+# ── Data classes ────────────────────────────────────────────
 
 @dataclass
 class ActivatedNode:
@@ -52,14 +81,12 @@ class ActivationResult:
     activated_node_ids: list[int] = field(default_factory=list)
 
 
+# ── Core functions ──────────────────────────────────────────
+
 async def find_seed_nodes(pool: asyncpg.Pool, query_embedding: list[float], top_k: int = None) -> list[dict]:
     """Find initial nodes via vector similarity, weighted by relative groundedness.
 
     Composite score: similarity * (1 + ln(groundedness) / ln(max_groundedness))
-    - At groundedness=1 (minimum): boost = 1.0 (no change)
-    - At groundedness=max: boost = 2.0 (double)
-    - Logarithmic: diminishing returns, no outlier domination
-    - Scales with graph size via max_groundedness denominator
     """
     top_k = top_k or config.SEED_TOP_K
     rows = await pool.fetch(
@@ -110,10 +137,17 @@ async def spread_activation(
     pool: asyncpg.Pool,
     query_embedding: list[float],
     query_text: str,
+    params: ActivationParams | None = None,
 ) -> ActivationResult:
-    """Spreading activation from seed nodes through the symbol graph."""
+    """Spreading activation from seed nodes through the symbol graph.
+
+    Args:
+        params: Activation parameters. Defaults to QUERY_PARAMS (fast, conservative).
+                Use EXPLORATION_PARAMS for dreamstate deep exploration.
+    """
+    p = params or QUERY_PARAMS
     t0 = time.monotonic()
-    seeds = await find_seed_nodes(pool, query_embedding)
+    seeds = await find_seed_nodes(pool, query_embedding, top_k=p.seed_top_k)
 
     if not seeds:
         return ActivationResult(
@@ -127,7 +161,7 @@ async def spread_activation(
 
     activated: dict[int, ActivatedNode] = {}
     for s in seeds:
-        if s["similarity"] < config.MIN_SEED_SIMILARITY:
+        if s["similarity"] < p.min_seed_similarity:
             continue
         node = ActivatedNode(
             id=s["id"], label=s["label"], node_type=s["node_type"],
@@ -141,9 +175,9 @@ async def spread_activation(
     hops_reached = 0
     frontier = list(activated.keys())
 
-    for hop in range(1, config.MAX_HOPS + 1):
+    for hop in range(1, p.max_hops + 1):
         elapsed_ms = (time.monotonic() - t0) * 1000
-        if elapsed_ms >= config.TIMEOUT_MS:
+        if elapsed_ms >= p.timeout_ms:
             log.info(f"  Timeout at hop {hop} ({elapsed_ms:.1f}ms)")
             return ActivationResult(
                 query=query_text, seed_nodes=seed_nodes,
@@ -153,7 +187,7 @@ async def spread_activation(
                 budget_exhausted=False, timeout_hit=True,
             )
 
-        if len(activated) >= config.MAX_ACTIVATED_NODES or not frontier:
+        if len(activated) >= p.max_activated_nodes or not frontier:
             break
 
         edges = await get_outgoing_edges(pool, frontier)
@@ -169,7 +203,7 @@ async def spread_activation(
             parent = activated.get(e["source_id"])
             if not parent:
                 continue
-            signal = parent.activation * e["weight"] * config.DECAY_FACTOR
+            signal = parent.activation * e["weight"] * p.decay_factor
             if e["myelinated"]:
                 signal *= 1.5
             pending.setdefault(target_id, 0.0)
@@ -178,10 +212,10 @@ async def spread_activation(
 
         new_frontier = []
         for target_id, total_activation in pending.items():
-            if len(activated) >= config.MAX_ACTIVATED_NODES:
+            if len(activated) >= p.max_activated_nodes:
                 break
             info = pending_info[target_id]
-            threshold = info[0]["target_threshold"]
+            threshold = info[0]["target_threshold"] * p.threshold_scale
             if total_activation >= threshold:
                 node = ActivatedNode(
                     id=target_id,
@@ -224,12 +258,14 @@ async def spread_activation(
         activated_nodes=list(activated.values()),
         total_nodes=len(activated), total_edges_traversed=total_edges_traversed,
         elapsed_ms=elapsed_ms, hops_reached=hops_reached,
-        budget_exhausted=len(activated) >= config.MAX_ACTIVATED_NODES,
+        budget_exhausted=len(activated) >= p.max_activated_nodes,
         timeout_hit=False,
         traversed_edge_ids=all_edge_ids,
         activated_node_ids=all_node_ids,
     )
 
+
+# ── Formatting ──────────────────────────────────────────────
 
 def format_result(result: ActivationResult) -> str:
     """Pretty-print an activation result."""
@@ -262,15 +298,10 @@ def format_symbol_context(
     min_activation: float = 0.15,
     max_symbols: int = 10,
 ) -> str:
-    """Format activated symbols as LLM context, with relevance filtering.
-
-    Only includes non-seed nodes above min_activation threshold,
-    capped at max_symbols to avoid context noise.
-    """
+    """Format activated symbols as LLM context, with relevance filtering."""
     if not result.activated_nodes:
         return ""
 
-    # Filter: non-seed, above threshold, sorted by activation
     candidates = [
         n for n in result.activated_nodes
         if n.hop > 0 and n.activation >= min_activation
@@ -292,23 +323,28 @@ def format_symbol_context(
     return "\n".join(parts)
 
 
+# ── CLI ─────────────────────────────────────────────────────
+
 def main():
     parser = argparse.ArgumentParser(description="Spreading activation over symbol graph")
     parser.add_argument("queries", nargs="+", help="Query strings")
     parser.add_argument("--db-dsn", type=str, help="Database DSN")
+    parser.add_argument("--explore", action="store_true", help="Use exploration params (deeper, slower)")
     args = parser.parse_args()
 
     dsn = args.db_dsn or config.DB_DSN
     if not dsn:
         parser.error("--db-dsn required (or set NMEM_SYM_DB_DSN)")
 
+    p = EXPLORATION_PARAMS if args.explore else QUERY_PARAMS
+
     async def _run():
         pool = await asyncpg.create_pool(dsn)
         embedder = SentenceTransformer(config.EMBED_MODEL, device="cpu")
         for query in args.queries:
-            log.info(f'\nActivating: "{query}"')
+            log.info(f'\nActivating: "{query}" ({"exploration" if args.explore else "query"} mode)')
             emb = embedder.encode(query).tolist()
-            result = await spread_activation(pool, emb, query)
+            result = await spread_activation(pool, emb, query, params=p)
             print(format_result(result))
         await pool.close()
 

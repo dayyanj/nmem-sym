@@ -1,0 +1,479 @@
+"""
+Dreamstate Cycle — Autonomous Graph Exploration
+
+Explores under-visited graph regions, detects structural holes,
+generates hypotheses, runs Hebbian shortcuts, and decays stale salience.
+
+Follows nmem's consolidation patterns: convergence-gated multi-cycle
+sessions, crash-safe error handling, diminishing returns detection.
+
+Usage:
+    # Background loop
+    scheduler = DreamstateScheduler(pool, embedder)
+    task = scheduler.start()
+
+    # Manual / testing
+    stats = await scheduler.run_once()
+"""
+import asyncio
+import json
+import logging
+import math
+import time
+from dataclasses import dataclass
+from datetime import datetime, date
+
+import asyncpg
+from sentence_transformers import SentenceTransformer
+
+from nmem_sym import config
+from nmem_sym.activation import spread_activation, EXPLORATION_PARAMS
+from nmem_sym.hypothesis import generate_hypotheses
+from nmem_sym.plasticity import run_hebbian_pass
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class DreamstateStats:
+    """Statistics from a single dreamstate exploration cycle."""
+    targets_budget: int = 0
+    targets_selected: int = 0
+    explorations_run: int = 0
+    nodes_reached: int = 0
+    max_hops_reached: int = 0
+    edges_traversed: int = 0
+    holes_detected: int = 0
+    holes_bridged: int = 0
+    hypotheses_generated: int = 0
+    hypotheses_stored: int = 0
+    hebbian_shortcuts_created: int = 0
+    salience_decayed: int = 0
+    duration_seconds: float = 0.0
+    cycle_number: int = 0
+
+
+# ── Target selection ────────────────────────────────────────
+
+async def compute_budget(pool: asyncpg.Pool) -> int:
+    """Exploration budget: ceil(log2(N)) targets per cycle."""
+    node_count = await pool.fetchval(
+        "SELECT COUNT(*) FROM symbol_nodes WHERE NOT archived"
+    )
+    if node_count < 2:
+        return 0
+    return math.ceil(math.log2(node_count))
+
+
+async def select_exploration_targets(
+    pool: asyncpg.Pool,
+    budget: int,
+    budget_multiplier: float = 1.0,
+) -> list[dict]:
+    """Select under-explored but well-grounded nodes.
+
+    Score = groundedness / (1 + activation_count)
+    High groundedness = real node. Low activation = unexplored.
+    """
+    effective = max(1, int(budget * budget_multiplier))
+    rows = await pool.fetch(
+        """
+        SELECT id, label, node_type, groundedness, activation_count,
+               salience, last_activated, embedding,
+               groundedness::float / (1.0 + activation_count) AS exploration_score
+        FROM symbol_nodes
+        WHERE NOT archived
+          AND groundedness >= 2
+          AND embedding IS NOT NULL
+        ORDER BY exploration_score DESC, last_activated ASC NULLS FIRST
+        LIMIT $1
+        """,
+        effective,
+    )
+    return [dict(r) for r in rows]
+
+
+# ── Structural hole detection ───────────────────────────────
+
+async def detect_structural_holes(
+    pool: asyncpg.Pool,
+    sample_size: int = 50,
+    limit: int = 20,
+    min_similarity: float | None = None,
+) -> list[dict]:
+    """Sample-based: find semantically similar nodes with no direct edge.
+
+    Scales to 50K+ nodes — each iteration is one pgvector ANN query.
+    """
+    sim_threshold = min_similarity or config.DREAMSTATE_HOLE_MIN_SIMILARITY
+
+    # Step 1: Sample under-explored nodes
+    sample = await pool.fetch(
+        """
+        SELECT id, label, node_type, embedding, groundedness
+        FROM symbol_nodes
+        WHERE NOT archived AND embedding IS NOT NULL AND groundedness >= 2
+        ORDER BY activation_count ASC, groundedness DESC
+        LIMIT $1
+        """,
+        sample_size,
+    )
+
+    holes = []
+    for node in sample:
+        if not node["embedding"]:
+            continue
+        # Step 2: Find similar nodes with no direct edge
+        # Use the node's own ID for a self-join approach (avoids vector serialization issues)
+        neighbors = await pool.fetch(
+            """
+            SELECT n.id, n.label, n.node_type,
+                   1 - (n.embedding <=> src.embedding) AS similarity
+            FROM symbol_nodes n, symbol_nodes src
+            WHERE src.id = $1
+              AND n.id != $1 AND NOT n.archived AND n.embedding IS NOT NULL
+              AND 1 - (n.embedding <=> src.embedding) > $2
+              AND NOT EXISTS (
+                  SELECT 1 FROM symbol_edges e
+                  WHERE (e.source_id = $1 AND e.target_id = n.id)
+                     OR (e.source_id = n.id AND e.target_id = $1)
+              )
+            ORDER BY n.embedding <=> src.embedding
+            LIMIT 3
+            """,
+            node["id"],
+            sim_threshold,
+        )
+        for nb in neighbors:
+            holes.append({
+                "id_a": node["id"], "label_a": node["label"], "type_a": node["node_type"],
+                "id_b": nb["id"], "label_b": nb["label"], "type_b": nb["node_type"],
+                "similarity": nb["similarity"],
+            })
+
+    # Deduplicate and sort
+    seen: set[tuple[int, int]] = set()
+    unique = []
+    for h in sorted(holes, key=lambda x: -x["similarity"]):
+        pair = (min(h["id_a"], h["id_b"]), max(h["id_a"], h["id_b"]))
+        if pair not in seen:
+            seen.add(pair)
+            unique.append(h)
+    return unique[:limit]
+
+
+# ── Salience decay ──────────────────────────────────────────
+
+async def decay_salience(pool: asyncpg.Pool) -> int:
+    """Decay salience on nodes not activated recently.
+
+    salience *= DECAY_FACTOR for nodes stale beyond STALE_DAYS.
+    Floor at SALIENCE_FLOOR (never fully invisible, still reachable by dreamstate).
+    """
+    result = await pool.execute(
+        """
+        UPDATE symbol_nodes
+        SET salience = GREATEST(salience * $1, $2),
+            updated_at = NOW()
+        WHERE NOT archived
+          AND (last_activated IS NULL OR last_activated < NOW() - make_interval(days => $3))
+          AND salience > $2
+        """,
+        config.DREAMSTATE_SALIENCE_DECAY_FACTOR,
+        config.DREAMSTATE_SALIENCE_FLOOR,
+        config.DREAMSTATE_SALIENCE_STALE_DAYS,
+    )
+    count = int(result.split()[-1]) if result else 0
+    if count:
+        log.info(f"  Salience decayed: {count} nodes")
+    return count
+
+
+# ── Scheduler ───────────────────────────────────────────────
+
+class DreamstateScheduler:
+    """Background graph exploration engine.
+
+    Runs its own async task with convergence-gated multi-cycle sessions,
+    separate from nmem's consolidation loop.
+    """
+
+    def __init__(
+        self,
+        pool: asyncpg.Pool,
+        embedder: SentenceTransformer,
+        *,
+        vllm_backends: list[str] | None = None,
+        vllm_model: str | None = None,
+    ):
+        self._pool = pool
+        self._embedder = embedder
+        self._vllm_backends = vllm_backends or config.VLLM_BACKENDS
+        self._vllm_model = vllm_model or config.VLLM_MODEL
+
+        self._running = False
+        self._task: asyncio.Task | None = None
+        self._last_session_date: date | None = None
+        self._consecutive_empty: int = 0
+        self._budget_multiplier: float = 1.0
+
+    def start(self) -> asyncio.Task:
+        """Start background dreamstate loop."""
+        if self._task and not self._task.done():
+            return self._task
+        self._running = True
+        self._task = asyncio.create_task(self._loop(), name="nmem-sym-dreamstate")
+        log.info("Dreamstate scheduler started (interval=%dh, hour=%02d:00 UTC)",
+                 config.DREAMSTATE_INTERVAL_HOURS, config.DREAMSTATE_HOUR_UTC)
+        return self._task
+
+    def stop(self):
+        """Stop background dreamstate loop."""
+        self._running = False
+        if self._task:
+            self._task.cancel()
+            self._task = None
+        log.info("Dreamstate scheduler stopped")
+
+    async def run_once(self) -> DreamstateStats:
+        """Run a single exploration cycle. For testing and manual invocation."""
+        return await self._run_cycle(cycle_number=1)
+
+    async def run_session(self, max_cycles: int | None = None) -> list[DreamstateStats]:
+        """Run a full dreamstate session with convergence gating.
+
+        Stops when 2 consecutive cycles have material actions below threshold.
+        """
+        max_cycles = max_cycles or config.DREAMSTATE_MAX_SESSION_CYCLES
+        all_stats: list[DreamstateStats] = []
+        prev_stats: DreamstateStats | None = None
+
+        for i in range(max_cycles):
+            stats = await self._run_cycle(cycle_number=i + 1)
+            all_stats.append(stats)
+
+            if self._is_converged(stats, prev_stats):
+                log.info("Dreamstate converged after %d cycle(s) (material=%d)",
+                         i + 1, self._material_actions(stats))
+                break
+            prev_stats = stats
+
+        return all_stats
+
+    async def _loop(self):
+        """Background loop. Checks every 5 minutes, runs session at configured hour."""
+        await asyncio.sleep(60)  # startup delay
+
+        while self._running:
+            try:
+                now = datetime.utcnow()
+                if (now.hour == config.DREAMSTATE_HOUR_UTC
+                        and self._last_session_date != now.date()):
+                    self._last_session_date = now.date()
+                    log.info("Starting dreamstate session")
+                    session_stats = await self.run_session()
+                    total_hyp = sum(s.hypotheses_stored for s in session_stats)
+                    log.info("Dreamstate session complete: %d cycles, %d hypotheses",
+                             len(session_stats), total_hyp)
+
+                await asyncio.sleep(300)  # check every 5 minutes
+
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                log.error("Dreamstate loop error: %s", e)
+                await asyncio.sleep(60)  # backoff
+
+    async def _run_cycle(self, cycle_number: int) -> DreamstateStats:
+        """Execute one dreamstate exploration cycle.
+
+        Steps (each wrapped in try-except for crash safety):
+        1. Compute budget
+        2. Select exploration targets
+        3. Explore from each target (deep activation)
+        4. Detect structural holes
+        5. Generate hypotheses from explorations (novelty-only, no LLM)
+        6. Generate hypotheses for structural holes
+        7. Run Hebbian pass
+        8. Salience decay
+        """
+        t0 = time.monotonic()
+        stats = DreamstateStats(cycle_number=cycle_number)
+
+        # Step 1: Compute budget
+        budget = await compute_budget(self._pool)
+        stats.targets_budget = budget
+        if budget == 0:
+            log.info("Dreamstate cycle %d: empty graph, skipping", cycle_number)
+            stats.duration_seconds = time.monotonic() - t0
+            return stats
+
+        effective_budget = max(1, int(budget * self._budget_multiplier))
+        log.info("Dreamstate cycle %d: budget=%d (base=%d, multiplier=%.2f)",
+                 cycle_number, effective_budget, budget, self._budget_multiplier)
+
+        # Step 2: Select targets
+        try:
+            targets = await select_exploration_targets(
+                self._pool, effective_budget, self._budget_multiplier,
+            )
+            stats.targets_selected = len(targets)
+        except Exception as e:
+            log.warning("  Target selection failed: %s", e)
+            targets = []
+
+        if not targets:
+            log.info("Dreamstate cycle %d: no valid targets", cycle_number)
+            stats.duration_seconds = time.monotonic() - t0
+            self._update_diminishing_returns(stats)
+            return stats
+
+        # Step 3: Explore from each target
+        all_results = []
+        for target in targets:
+            try:
+                if not target.get("embedding"):
+                    continue
+                # Fetch embedding as proper float list via a clean query
+                emb_row = await self._pool.fetchval(
+                    "SELECT embedding::text FROM symbol_nodes WHERE id = $1",
+                    target["id"],
+                )
+                if not emb_row:
+                    continue
+                # pgvector text format: "[0.1,0.2,...]" — parse it
+                emb = json.loads(emb_row)
+                result = await spread_activation(
+                    self._pool, emb,
+                    f"[dreamstate:{target['id']}:{target['label']}]",
+                    params=EXPLORATION_PARAMS,
+                )
+                all_results.append(result)
+                stats.explorations_run += 1
+                stats.nodes_reached += result.total_nodes
+                stats.edges_traversed += result.total_edges_traversed
+                stats.max_hops_reached = max(stats.max_hops_reached, result.hops_reached)
+
+                log.info("  Explored [%s]: %d nodes, %d hops, %.1fms",
+                         target["label"], result.total_nodes,
+                         result.hops_reached, result.elapsed_ms)
+            except Exception as e:
+                log.warning("  Exploration failed for node %d: %s", target["id"], e)
+
+        # Step 4: Detect structural holes
+        try:
+            sample_size = effective_budget * config.DREAMSTATE_HOLE_SAMPLE_MULTIPLIER
+            holes = await detect_structural_holes(self._pool, sample_size=sample_size)
+            stats.holes_detected = len(holes)
+            if holes:
+                log.info("  Structural holes: %d detected", len(holes))
+        except Exception as e:
+            log.warning("  Structural hole detection failed: %s", e)
+            holes = []
+
+        # Step 5: Generate hypotheses from explorations (novelty-only, no LLM)
+        for result in all_results:
+            try:
+                hypotheses = await generate_hypotheses(
+                    self._pool, result,
+                    client=None, backend_url=None, model=None,
+                )
+                stats.hypotheses_generated += len(hypotheses)
+                stats.hypotheses_stored += len(hypotheses)
+            except Exception as e:
+                log.warning("  Hypothesis generation failed: %s", e)
+
+        # Step 6: Hypotheses for structural holes (top 5)
+        if holes:
+            try:
+                bridged = await self._hypothesize_holes(holes[:5])
+                stats.holes_bridged += len(bridged)
+                stats.hypotheses_stored += len(bridged)
+            except Exception as e:
+                log.warning("  Hole hypothesis generation failed: %s", e)
+
+        # Step 7: Hebbian pass
+        try:
+            shortcuts = await run_hebbian_pass(self._pool)
+            stats.hebbian_shortcuts_created = shortcuts
+        except Exception as e:
+            log.warning("  Hebbian pass failed: %s", e)
+
+        # Step 8: Salience decay
+        try:
+            stats.salience_decayed = await decay_salience(self._pool)
+        except Exception as e:
+            log.warning("  Salience decay failed: %s", e)
+
+        stats.duration_seconds = time.monotonic() - t0
+        self._update_diminishing_returns(stats)
+
+        log.info(
+            "Dreamstate cycle %d complete: %d targets, %d nodes reached, "
+            "%d hypotheses, %d holes bridged, %d hebbian, %.1fs",
+            cycle_number, stats.targets_selected, stats.nodes_reached,
+            stats.hypotheses_stored, stats.holes_bridged,
+            stats.hebbian_shortcuts_created, stats.duration_seconds,
+        )
+        return stats
+
+    async def _hypothesize_holes(self, holes: list[dict]) -> list[int]:
+        """Store hypotheses for structural holes (high-value: similar nodes, no edge)."""
+        stored_ids = []
+        for hole in holes:
+            try:
+                description = (
+                    f"[{hole['label_a']}] ({hole['type_a']}) and "
+                    f"[{hole['label_b']}] ({hole['type_b']}) "
+                    f"have {hole['similarity']:.2f} semantic similarity but no graph connection."
+                )
+                row = await self._pool.fetchrow(
+                    """
+                    INSERT INTO symbol_hypotheses
+                        (description, path_nodes, path_edges,
+                         novelty_score, plausibility, confidence, status)
+                    VALUES ($1, $2::jsonb, '[]'::jsonb, $3, 0.0, $3, 'speculative')
+                    RETURNING id
+                    """,
+                    description,
+                    json.dumps([hole["id_a"], hole["id_b"]]),
+                    hole["similarity"],
+                )
+                stored_ids.append(row["id"])
+                log.info("  Hole hypothesis #%d: [%s] <-> [%s] (sim=%.2f)",
+                         row["id"], hole["label_a"], hole["label_b"],
+                         hole["similarity"])
+            except Exception as e:
+                log.warning("  Failed to store hole hypothesis: %s", e)
+        return stored_ids
+
+    # ── Convergence & diminishing returns ───────────────────
+
+    @staticmethod
+    def _material_actions(stats: DreamstateStats) -> int:
+        return stats.hypotheses_stored + stats.hebbian_shortcuts_created + stats.holes_bridged
+
+    def _is_converged(self, current: DreamstateStats, previous: DreamstateStats | None) -> bool:
+        """Convergence: 2 consecutive low-action cycles."""
+        threshold = config.DREAMSTATE_CONVERGENCE_THRESHOLD
+        cur = self._material_actions(current)
+        if previous is None:
+            return cur < threshold
+        prev = self._material_actions(previous)
+        return cur < threshold and prev < threshold
+
+    def _update_diminishing_returns(self, stats: DreamstateStats):
+        """Reduce budget after K consecutive empty cycles. Reset on success."""
+        material = self._material_actions(stats)
+        if material == 0:
+            self._consecutive_empty += 1
+            if self._consecutive_empty >= config.DREAMSTATE_EMPTY_CYCLE_PATIENCE:
+                self._budget_multiplier = max(0.25, self._budget_multiplier * 0.5)
+                log.info("Diminishing returns: %d consecutive empty, budget multiplier → %.2f",
+                         self._consecutive_empty, self._budget_multiplier)
+        else:
+            if self._consecutive_empty > 0:
+                log.info("Diminishing returns reset: %d material actions after %d empty",
+                         material, self._consecutive_empty)
+            self._consecutive_empty = 0
+            self._budget_multiplier = 1.0
