@@ -66,7 +66,7 @@ All settings are passed to `SymbolGraph()` or set via environment variables:
 | Parameter | Env var | Description |
 |-----------|---------|-------------|
 | `db_dsn` | `NMEM_SYM_DB_DSN` | PostgreSQL connection string (required) |
-| `vllm_backends` | `NMEM_SYM_VLLM_0`, `_1`, `_2` | vLLM endpoints for triple extraction (round-robin) |
+| `vllm_backends` | `NMEM_SYM_VLLM_0`, `_1`, `_2`, ... | vLLM endpoints for triple extraction (round-robin, auto-discovered) |
 | `vllm_model` | `NMEM_SYM_VLLM_MODEL` | Model name on the vLLM backend |
 | `embed_model` | `NMEM_SYM_EMBED_MODEL` | Sentence-transformers model (default: all-MiniLM-L6-v2) |
 | `domain` | — | Domain hint for extraction prompt (e.g., "healthcare", "e-commerce") |

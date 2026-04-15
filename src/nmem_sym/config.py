@@ -10,11 +10,19 @@ import os
 DB_DSN = os.environ.get("NMEM_SYM_DB_DSN")
 
 # vLLM backends for triple extraction (round-robin)
-VLLM_BACKENDS = [b for b in [
-    os.environ.get("NMEM_SYM_VLLM_0"),
-    os.environ.get("NMEM_SYM_VLLM_1"),
-    os.environ.get("NMEM_SYM_VLLM_2"),
-] if b]
+# Discovers all NMEM_SYM_VLLM_0, NMEM_SYM_VLLM_1, ... env vars dynamically.
+def _discover_backends() -> list[str]:
+    backends = []
+    i = 0
+    while True:
+        url = os.environ.get(f"NMEM_SYM_VLLM_{i}")
+        if url is None:
+            break
+        backends.append(url)
+        i += 1
+    return backends
+
+VLLM_BACKENDS = _discover_backends()
 VLLM_MODEL = os.environ.get("NMEM_SYM_VLLM_MODEL", "")
 
 # Embedding

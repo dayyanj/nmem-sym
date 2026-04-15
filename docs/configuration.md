@@ -78,9 +78,9 @@ Default: `all-MiniLM-L6-v2` (384 dimensions). Must match the dimensions in the `
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `NMEM_SYM_DB_DSN` | — | PostgreSQL connection string |
-| `NMEM_SYM_VLLM_0` | — | Primary vLLM backend URL |
-| `NMEM_SYM_VLLM_1` | — | Secondary vLLM backend (optional) |
-| `NMEM_SYM_VLLM_2` | — | Tertiary vLLM backend (optional) |
+| `NMEM_SYM_VLLM_0` | — | First vLLM backend URL |
+| `NMEM_SYM_VLLM_1` | — | Second vLLM backend (optional) |
+| `NMEM_SYM_VLLM_N` | — | N-th backend — auto-discovered sequentially |
 | `NMEM_SYM_VLLM_MODEL` | — | Model name on vLLM backends |
 | `NMEM_SYM_EMBED_MODEL` | `sentence-transformers/all-MiniLM-L6-v2` | Embedding model |
 
