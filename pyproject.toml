@@ -7,7 +7,7 @@ name = "nmem-sym"
 version = "0.2.0"
 description = "Symbolic Cognition — Associative reasoning layer for nmem"
 readme = "README.md"
-license = "LicenseRef-Proprietary"
+license = {file = "LICENSE"}
 requires-python = ">=3.11"
 authors = [
     { name = "Dayyan Janjua" },
