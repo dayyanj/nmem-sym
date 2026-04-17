@@ -35,10 +35,9 @@ from nmem_sym import config
 from nmem_sym.activation import (
     ActivatedNode,
     ActivationParams,
-    ActivationResult,
     spread_activation,
 )
-from nmem_sym.plasticity import apply_ltp, apply_ltd
+from nmem_sym.plasticity import apply_ltp
 
 if TYPE_CHECKING:
     from nmem_sym.api import SymbolGraph
@@ -112,7 +111,10 @@ class PredictedOutcome:
     activation_strength: float  # raw activation at outcome node
     causal_chain: list[str]     # edge types along the path
     path_labels: list[str]      # node labels along the path
+    path_node_ids: list[int]    # node IDs along the causal path
+    path_edge_ids: list[int]    # edge IDs along the causal path (for LTP/LTD)
     uncertain: bool             # True if path_reliability < threshold
+    is_cascade: bool = False    # True if reached at hop >= 2
 
 
 @dataclass
@@ -368,7 +370,10 @@ class PredictionPlugin:
                 activation_strength=round(node.activation, 4),
                 causal_chain=edge_types,
                 path_labels=path_labels,
+                path_node_ids=list(node.path),
+                path_edge_ids=edge_ids,
                 uncertain=reliability < self._config.uncertain_threshold,
+                is_cascade=node.hop >= 2,
             ))
 
         # Step 4: Sort into categories
@@ -390,10 +395,6 @@ class PredictionPlugin:
                 result.cascades.append(o)
             else:
                 result.effects.append(o)
-
-            # Multi-hop outcomes also appear in cascades
-            if _is_cascade(o, nodes_by_id) and o.outcome_type != "sequela":
-                result.cascades.append(o)
 
         # Step 5: Optionally store
         if store:
@@ -476,8 +477,8 @@ class PredictionPlugin:
                     outcome.node_id,
                     outcome.label,
                     outcome.outcome_type,
-                    json.dumps([]),  # path nodes — populated from path_labels
-                    json.dumps([]),  # path edges
+                    json.dumps(outcome.path_node_ids),
+                    json.dumps(outcome.path_edge_ids),
                     json.dumps(outcome.causal_chain),
                     outcome.activation_strength,
                     outcome.path_reliability,
@@ -657,7 +658,13 @@ class PredictionPlugin:
                     stats.confirmed += 1
 
                     # Apply LTP to causal path edges
-                    path_edges = json.loads(pred["causal_path_edges"]) if pred["causal_path_edges"] else []
+                    # asyncpg returns JSONB as parsed Python objects
+                    raw_edges = pred["causal_path_edges"]
+                    path_edges = (
+                        raw_edges if isinstance(raw_edges, list)
+                        else json.loads(raw_edges) if raw_edges
+                        else []
+                    )
                     if path_edges:
                         await apply_ltp(self.pool, path_edges)
                         stats.ltp_applied += len(path_edges)
@@ -693,16 +700,7 @@ class PredictionPlugin:
         return stats
 
 
-# ── Helpers (module-level) ─────────────────────────────────
-
-def _is_cascade(
-    outcome: PredictedOutcome,
-    nodes_by_id: dict[int, ActivatedNode],
-) -> bool:
-    """An outcome is a cascade if it was reached at hop >= 2."""
-    node = nodes_by_id.get(outcome.node_id)
-    return node is not None and node.hop >= 2
-
+# ── Formatting ─────────────────────────────────────────────
 
 def format_prediction(result: PredictionResult) -> str:
     """Pretty-print a prediction result for diagnostics."""
