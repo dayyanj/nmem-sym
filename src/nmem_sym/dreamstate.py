@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from datetime import datetime, date
 
 import asyncpg
+import httpx
 from sentence_transformers import SentenceTransformer
 
 from nmem_sym import config
@@ -50,6 +51,8 @@ class DreamstateStats:
     hypotheses_archived: int = 0
     hebbian_shortcuts_created: int = 0
     salience_decayed: int = 0
+    predictions_explored: int = 0
+    predictions_grounded: int = 0
     duration_seconds: float = 0.0
     cycle_number: int = 0
 
@@ -393,17 +396,43 @@ class DreamstateScheduler:
             log.warning("  Structural hole detection failed: %s", e)
             holes = []
 
-        # Step 5: Generate hypotheses from explorations (novelty-only, no LLM)
-        for result in all_results:
-            try:
-                hypotheses = await generate_hypotheses(
-                    self._pool, result,
-                    client=None, backend_url=None, model=None,
-                )
-                stats.hypotheses_generated += len(hypotheses)
-                stats.hypotheses_stored += len(hypotheses)
-            except Exception as e:
-                log.warning("  Hypothesis generation failed: %s", e)
+        # Step 5: Generate hypotheses from explorations.
+        #         If LLM backends are configured, plausibility-score each
+        #         hypothesis and only store ones above threshold. Otherwise
+        #         fall back to novelty-only storage.
+        llm_client: httpx.AsyncClient | None = None
+        llm_backend: str | None = None
+        if self._vllm_backends and self._vllm_model:
+            llm_client = httpx.AsyncClient(
+                limits=httpx.Limits(max_connections=6, max_keepalive_connections=6),
+            )
+            # Round-robin by cycle_number for load distribution
+            llm_backend = self._vllm_backends[
+                (cycle_number - 1) % len(self._vllm_backends)
+            ]
+
+        try:
+            for result in all_results:
+                try:
+                    # min_plausibility=0.0: store ALL LLM-scored hypotheses
+                    # regardless of score. Plausibility becomes a ranking
+                    # signal during search augmentation rather than a hard
+                    # filter — preserves speculative hypotheses that an LLM
+                    # might discount but a diagnostician could value.
+                    hypotheses = await generate_hypotheses(
+                        self._pool, result,
+                        client=llm_client,
+                        backend_url=llm_backend,
+                        model=self._vllm_model if llm_backend else None,
+                        min_plausibility=0.0 if llm_backend else None,
+                    )
+                    stats.hypotheses_generated += len(hypotheses)
+                    stats.hypotheses_stored += len(hypotheses)
+                except Exception as e:
+                    log.warning("  Hypothesis generation failed: %s", e)
+        finally:
+            if llm_client:
+                await llm_client.aclose()
 
         # Step 6: Hypotheses for structural holes (top 5)
         if holes:

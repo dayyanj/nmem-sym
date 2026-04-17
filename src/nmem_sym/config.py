@@ -75,8 +75,21 @@ DREAMSTATE_HOLE_SAMPLE_MULTIPLIER = 3
 HYPOTHESIS_MIN_HOPS = 2           # minimum path length to consider
 HYPOTHESIS_MIN_NOVELTY = 0.3      # stage 2 filter threshold
 HYPOTHESIS_MIN_PLAUSIBILITY = 0.5 # stage 3 minimum to store
-HYPOTHESIS_MAX_PER_ACTIVATION = 3 # cap hypotheses per activate() call
+HYPOTHESIS_MAX_PER_ACTIVATION = 10 # cap hypotheses per activate() call
 HYPOTHESIS_AUTO_GENERATE = False  # opt-in: generate on every activate()
+
+# Prediction plugin
+PREDICTION_MAX_HOPS = 4
+PREDICTION_DECAY_FACTOR = 0.7
+PREDICTION_MAX_NODES = 30
+PREDICTION_TIMEOUT_MS = 200
+PREDICTION_THRESHOLD_SCALE = 0.7
+PREDICTION_MIN_CONFIDENCE_TO_STORE = 0.1
+PREDICTION_UNCERTAIN_THRESHOLD = 0.3
+PREDICTION_DREAMSTATE_ENABLED = True
+PREDICTION_MAX_RECENT_ACTIONS = 10
+PREDICTION_ACTION_LOOKBACK_HOURS = 24
+PREDICTION_GROUNDING_LOOKBACK_HOURS = 48
 
 # ── Edge types ──────────────────────────────────────────────
 # Generic types that apply to any domain.

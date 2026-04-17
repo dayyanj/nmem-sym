@@ -40,6 +40,7 @@ class ActivationParams:
     seed_top_k: int = config.SEED_TOP_K
     min_seed_similarity: float = config.MIN_SEED_SIMILARITY
     threshold_scale: float = 1.0  # multiplier on firing_threshold (<1 = more permissive)
+    edge_type_filter: frozenset[str] | None = None  # restrict traversal to these edge types
 
 
 QUERY_PARAMS = ActivationParams()
@@ -114,22 +115,47 @@ async def find_seed_nodes(pool: asyncpg.Pool, query_embedding: list[float], top_
     ]
 
 
-async def get_outgoing_edges(pool: asyncpg.Pool, node_ids: list[int]) -> list[dict]:
-    """Get outgoing edges from a set of nodes, myelinated first."""
-    rows = await pool.fetch(
-        """
-        SELECT e.id, e.source_id, e.target_id, e.edge_type, e.weight,
-               e.ltp_score, e.myelinated, e.confidence,
-               n.label AS target_label, n.node_type AS target_type,
-               n.firing_threshold AS target_threshold,
-               n.salience AS target_salience
-        FROM symbol_edges e
-        JOIN symbol_nodes n ON n.id = e.target_id
-        WHERE e.source_id = ANY($1) AND NOT n.archived
-        ORDER BY e.myelinated DESC, e.weight DESC
-        """,
-        node_ids,
-    )
+async def get_outgoing_edges(
+    pool: asyncpg.Pool,
+    node_ids: list[int],
+    edge_type_filter: frozenset[str] | None = None,
+) -> list[dict]:
+    """Get outgoing edges from a set of nodes, myelinated first.
+
+    When edge_type_filter is set, only edges of those types are returned.
+    """
+    if edge_type_filter:
+        rows = await pool.fetch(
+            """
+            SELECT e.id, e.source_id, e.target_id, e.edge_type, e.weight,
+                   e.ltp_score, e.myelinated, e.confidence,
+                   n.label AS target_label, n.node_type AS target_type,
+                   n.firing_threshold AS target_threshold,
+                   n.salience AS target_salience
+            FROM symbol_edges e
+            JOIN symbol_nodes n ON n.id = e.target_id
+            WHERE e.source_id = ANY($1) AND NOT n.archived
+              AND e.edge_type = ANY($2)
+            ORDER BY e.myelinated DESC, e.weight DESC
+            """,
+            node_ids,
+            list(edge_type_filter),
+        )
+    else:
+        rows = await pool.fetch(
+            """
+            SELECT e.id, e.source_id, e.target_id, e.edge_type, e.weight,
+                   e.ltp_score, e.myelinated, e.confidence,
+                   n.label AS target_label, n.node_type AS target_type,
+                   n.firing_threshold AS target_threshold,
+                   n.salience AS target_salience
+            FROM symbol_edges e
+            JOIN symbol_nodes n ON n.id = e.target_id
+            WHERE e.source_id = ANY($1) AND NOT n.archived
+            ORDER BY e.myelinated DESC, e.weight DESC
+            """,
+            node_ids,
+        )
     return [dict(r) for r in rows]
 
 
@@ -138,12 +164,15 @@ async def spread_activation(
     query_embedding: list[float],
     query_text: str,
     params: ActivationParams | None = None,
+    skip_plasticity: bool = False,
 ) -> ActivationResult:
     """Spreading activation from seed nodes through the symbol graph.
 
     Args:
         params: Activation parameters. Defaults to QUERY_PARAMS (fast, conservative).
                 Use EXPLORATION_PARAMS for dreamstate deep exploration.
+        skip_plasticity: If True, skip recording traversals and coactivations.
+                         Used by prediction plugin to avoid inflating counts.
     """
     p = params or QUERY_PARAMS
     t0 = time.monotonic()
@@ -190,7 +219,7 @@ async def spread_activation(
         if len(activated) >= p.max_activated_nodes or not frontier:
             break
 
-        edges = await get_outgoing_edges(pool, frontier)
+        edges = await get_outgoing_edges(pool, frontier, edge_type_filter=p.edge_type_filter)
         total_edges_traversed += len(edges)
 
         pending: dict[int, float] = {}
@@ -250,8 +279,9 @@ async def spread_activation(
                 all_edge_ids.append(e["edge_id"])
 
     # Record traversals and coactivations (fire-and-forget)
-    await record_traversal(pool, all_edge_ids, all_node_ids)
-    await record_coactivations(pool, all_node_ids)
+    if not skip_plasticity:
+        await record_traversal(pool, all_edge_ids, all_node_ids)
+        await record_coactivations(pool, all_node_ids)
 
     return ActivationResult(
         query=query_text, seed_nodes=seed_nodes,

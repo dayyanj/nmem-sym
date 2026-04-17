@@ -146,3 +146,46 @@ CREATE TABLE IF NOT EXISTS symbol_coactivations (
     last_seen   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (node_a, node_b)
 );
+
+
+-- ============================================================
+-- PREDICTIONS: Causal-forward action outcome projections
+-- ============================================================
+-- Optional table, created by PredictionPlugin.setup().
+-- Separate from symbol_hypotheses: hypotheses find hidden connections,
+-- predictions project future outcomes of actions.
+CREATE TABLE IF NOT EXISTS symbol_predictions (
+    id                  BIGSERIAL PRIMARY KEY,
+
+    -- What action was projected
+    action_description  TEXT NOT NULL,
+    action_embedding    vector(384),        -- for finding similar past predictions
+
+    -- What outcome was predicted
+    outcome_node_id     BIGINT REFERENCES symbol_nodes(id),
+    outcome_label       TEXT NOT NULL,
+    outcome_type        TEXT NOT NULL,       -- 'benefit', 'risk', 'effect', 'protective', 'sequela'
+
+    -- The causal path from action to outcome
+    causal_path_nodes   JSONB NOT NULL DEFAULT '[]',   -- [node_id, ...]
+    causal_path_edges   JSONB NOT NULL DEFAULT '[]',   -- [edge_id, ...]
+    causal_chain        JSONB NOT NULL DEFAULT '[]',   -- [edge_type, ...] human-readable
+
+    -- Confidence
+    activation_strength FLOAT NOT NULL,     -- raw activation at outcome node
+    path_reliability    FLOAT NOT NULL,     -- mean LTP score along causal path
+    confidence          FLOAT NOT NULL,     -- activation_strength × path_reliability
+
+    -- Lifecycle
+    status              TEXT NOT NULL DEFAULT 'pending',  -- pending | confirmed | refuted | expired
+    confirmed_by        JSONB,              -- nmem LTM entry IDs that confirmed/refuted
+    source              TEXT NOT NULL DEFAULT 'deliberative', -- 'deliberative' | 'reflective'
+
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    resolved_at         TIMESTAMPTZ
+);
+
+-- Indexes
+CREATE INDEX IF NOT EXISTS idx_predictions_status ON symbol_predictions (status);
+CREATE INDEX IF NOT EXISTS idx_predictions_outcome ON symbol_predictions (outcome_node_id);
+CREATE INDEX IF NOT EXISTS idx_predictions_created ON symbol_predictions (created_at DESC);

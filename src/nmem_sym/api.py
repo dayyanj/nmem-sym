@@ -235,3 +235,26 @@ class SymbolGraph:
             vllm_backends=self.vllm_backends, vllm_model=self.vllm_model,
         )
         return await scheduler.run_session(max_cycles=max_cycles)
+
+    # ── Prediction (optional plugin) ────────────────────────
+
+    async def predict(self, action: str, config=None):
+        """Convenience: run a one-shot causal-forward prediction.
+
+        Returns a PredictionResult with categorised outcomes.
+        """
+        from nmem_sym.prediction import PredictionPlugin, PredictionConfig
+        plugin = PredictionPlugin(self, config=config)
+        return await plugin.predict(action)
+
+    async def predict_baseline(self, context: str, config=None):
+        """Convenience: predict outcomes from context without an action."""
+        from nmem_sym.prediction import PredictionPlugin
+        plugin = PredictionPlugin(self, config=config)
+        return await plugin.predict_baseline(context)
+
+    @staticmethod
+    def compare_predictions(with_action, baseline):
+        """Convenience: diff two PredictionResults for marginal impact."""
+        from nmem_sym.prediction import PredictionPlugin
+        return PredictionPlugin.compare(with_action, baseline)

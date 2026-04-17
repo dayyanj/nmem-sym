@@ -206,12 +206,23 @@ async def score_plausibility(
 ) -> list[HypothesisCandidate]:
     """LLM scores plausibility of surviving candidates.
 
-    Only candidates above min_plausibility are returned.
+    Only candidates above min_plausibility are returned. Candidates are
+    ranked by novelty_score descending before the MAX_PER_ACTIVATION
+    budget is applied, so the most novel paths are preferred over
+    arbitrary ordering from the search.
     """
-    threshold = min_plausibility or config.HYPOTHESIS_MIN_PLAUSIBILITY
+    # Use `is not None` — `0.0 or X` would short-circuit to X (0.0 is falsy)
+    threshold = (
+        min_plausibility if min_plausibility is not None
+        else config.HYPOTHESIS_MIN_PLAUSIBILITY
+    )
     scored = []
 
-    for c in candidates[:config.HYPOTHESIS_MAX_PER_ACTIVATION]:
+    # Pick the top-N most novel candidates for LLM scoring. Without this
+    # sort, the slice takes whichever candidates happen to be first in
+    # the search order, potentially discarding more interesting paths.
+    ranked = sorted(candidates, key=lambda c: c.novelty_score, reverse=True)
+    for c in ranked[:config.HYPOTHESIS_MAX_PER_ACTIVATION]:
         # Build path description
         parts = []
         for i, label in enumerate(c.path_labels):
@@ -336,11 +347,18 @@ async def generate_hypotheses(
     client: httpx.AsyncClient | None = None,
     backend_url: str | None = None,
     model: str | None = None,
+    min_plausibility: float | None = None,
 ) -> list[HypothesisCandidate]:
     """Full pipeline: find novel paths → filter → score → store.
 
     Returns stored hypotheses. If no LLM client is provided, skips
     plausibility scoring and stores based on novelty alone.
+
+    Args:
+        min_plausibility: Override the global threshold for storing
+            LLM-scored hypotheses. Pass 0.0 to keep all scored
+            candidates (retains speculative hypotheses an LLM would
+            discount but a human diagnostician might value).
     """
     t0 = time.monotonic()
 
@@ -358,7 +376,10 @@ async def generate_hypotheses(
 
     # Stage 3 (if LLM available)
     if client and backend_url and model:
-        scored = await score_plausibility(client, filtered, backend_url, model)
+        scored = await score_plausibility(
+            client, filtered, backend_url, model,
+            min_plausibility=min_plausibility,
+        )
     else:
         # No LLM: store based on novelty alone (for testing)
         scored = [c for c in filtered if c.novelty_score >= config.HYPOTHESIS_MIN_NOVELTY]

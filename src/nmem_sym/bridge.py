@@ -55,6 +55,8 @@ class BridgeStats:
     dreamstate_runs: int = 0
     curiosity_signals_emitted: int = 0
     search_augmentations: int = 0
+    predictions_explored: int = 0
+    predictions_grounded: int = 0
     errors: int = 0
 
 
@@ -75,6 +77,7 @@ class SymbolBridge:
         self._memory: Any = None
         self._connected = False
         self._stats = BridgeStats()
+        self._post_dreamstate_hooks: list[tuple[str, Any]] = []
 
     @property
     def stats(self) -> BridgeStats:
@@ -127,6 +130,18 @@ class SymbolBridge:
             self._config.emit_curiosity_for_hypotheses,
         )
 
+    # ── Plugin hooks ─────────────────────────────────────────
+
+    def register_post_dreamstate(self, name: str, fn) -> None:
+        """Register a coroutine to run after each dreamstate cycle.
+
+        Used by optional plugins (e.g., PredictionPlugin) to hook into
+        the nightly dreamstate cycle without modifying core code.
+        Each hook is wrapped in _safe() — failures are isolated.
+        """
+        self._post_dreamstate_hooks.append((name, fn))
+        log.info("Bridge: registered post-dreamstate hook '%s'", name)
+
     # ── Error isolation ─────────────────────────────────────
 
     async def _safe(self, name: str, coro) -> None:
@@ -177,6 +192,10 @@ class SymbolBridge:
         if stats.hypotheses_stored > 0 and self._config.emit_curiosity_for_hypotheses:
             await self._emit_hypothesis_curiosity()
 
+        # Run post-dreamstate plugin hooks (prediction, etc.)
+        for name, hook in self._post_dreamstate_hooks:
+            await self._safe(f"post_dreamstate_{name}", hook())
+
     async def _emit_hypothesis_curiosity(self) -> None:
         """Read recent hypotheses and emit curiosity signals back to nmem."""
         if not self._memory or not hasattr(self._memory, 'cognitive'):
@@ -220,6 +239,11 @@ class SymbolBridge:
 
         Callers append this to their prompt alongside nmem results.
         Returns empty string if augmentation is disabled or fails.
+
+        When hypotheses exist whose path nodes overlap with the activated
+        subgraph, the most plausible ones are appended. This surfaces
+        speculative graph inferences (e.g. "X may relate to Y via ...")
+        alongside the activated factual context.
         """
         if not self._config.search_augmentation:
             return ""
@@ -234,8 +258,67 @@ class SymbolBridge:
                 min_activation=self._config.search_min_activation,
                 max_symbols=self._config.search_max_symbols,
             )
+
+            # ── C1: surface hypotheses overlapping activated nodes ──
+            hypothesis_context = await self._surface_hypotheses(result.activated_nodes)
+            if hypothesis_context:
+                context = f"{context}\n\n{hypothesis_context}" if context else hypothesis_context
+
             self._stats.search_augmentations += 1
             return context
         except Exception:
             log.warning("Bridge: search augmentation failed", exc_info=True)
             return ""
+
+    async def _surface_hypotheses(self, activated_nodes) -> str:
+        """Return top hypotheses whose path_nodes overlap activated subgraph.
+
+        Picks up to 5 hypotheses ranked by confidence × path-overlap ratio.
+        Returns empty string if nothing relevant.
+        """
+        if not activated_nodes:
+            return ""
+        node_ids = [n.id for n in activated_nodes]
+        if not node_ids:
+            return ""
+
+        pool = self._graph.pool
+        try:
+            rows = await pool.fetch(
+                """
+                WITH scored AS (
+                    SELECT
+                        id, description, plausibility, confidence, novelty_score,
+                        status, path_nodes,
+                        (
+                            SELECT COUNT(*)::float / GREATEST(jsonb_array_length(path_nodes), 1)
+                            FROM jsonb_array_elements_text(path_nodes) elem
+                            WHERE elem::bigint = ANY($1::bigint[])
+                        ) AS overlap_ratio
+                    FROM symbol_hypotheses
+                    WHERE status IN ('speculative', 'grounded')
+                      AND jsonb_array_length(path_nodes) > 0
+                )
+                SELECT id, description, plausibility, confidence, status, overlap_ratio
+                FROM scored
+                WHERE overlap_ratio > 0
+                ORDER BY confidence * overlap_ratio DESC, plausibility DESC
+                LIMIT 5
+                """,
+                node_ids,
+            )
+        except Exception as e:
+            log.debug("Hypothesis surfacing failed: %s", e)
+            return ""
+
+        if not rows:
+            return ""
+
+        lines = ["=== Graph Hypotheses (speculative) ==="]
+        for r in rows:
+            tag = "grounded" if r["status"] == "grounded" else "speculative"
+            plaus = f"{r['plausibility']:.2f}" if r["plausibility"] else "—"
+            lines.append(
+                f"• [{tag}, plausibility={plaus}] {r['description']}"
+            )
+        return "\n".join(lines)
