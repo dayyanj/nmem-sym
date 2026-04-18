@@ -466,6 +466,54 @@ class PredictionDelta:
 
 **Full: Phases 0-6.** Complete predictive reasoning with counterfactuals and reactive anomaly-driven prediction. ~1-2 weeks.
 
+## Neuroscience-Inspired Refinements (v2)
+
+Four refinements inspired by human predictive reasoning neuroscience, each mapping to a documented brain system:
+
+### R1: Adaptive Depth (Coarse-to-Detailed Planning)
+
+**Brain parallel:** Humans trade off between coarse and detailed planning depending on cost and horizon. They don't exhaustively simulate everything.
+
+**Implementation:** `predict()` now runs a two-phase scan when `adaptive_depth=True` (default):
+1. Phase 1 (coarse): `max_hops=2`, `max_nodes=15`, `timeout=100ms` — quick shallow scan
+2. Decision gate: if risks found OR ambiguity ratio > threshold → Phase 2
+3. Phase 2 (deep): full `max_hops=4`, `max_nodes=30`, `timeout=200ms`
+
+`PredictionResult.depth_mode` reports which path was taken: `"adaptive_coarse"` or `"adaptive_deep"`.
+
+### R2: Cross-Turn Deliberation (Working Memory Persistence)
+
+**Brain parallel:** Prefrontal cortex holds problems across time, not just within a single reasoning episode.
+
+**Implementation:** `begin_deliberation() → UUID`, then `predict(deliberation_id=...)` links predictions across agent turns. `resume_deliberation(id)` loads full history. `close_deliberation(id, chosen_action)` marks resolution.
+
+Schema: `deliberation_id UUID` column on `symbol_predictions`.
+
+### R3: Retrospective→Prospective Coupling (Replay Integration)
+
+**Brain parallel:** Hippocampal backward replay and forward simulation interact within the same consolidation session. Past memories influence future projections.
+
+**Implementation:** Dreamstate hooks now run in dependency order: ground → explore → imagine.
+- Grounding runs first and produces coupling signals: `confirmed_outcome_node_ids`, `refuted_action_descriptions`
+- Exploration uses these signals for retrospective projections:
+  - Confirmed outcomes → forward projection ("what happens AFTER the confirmed consequence?")
+  - Refuted actions → re-prediction with boosted depth ("why was this wrong?")
+- Results stored with `source="retrospective"`
+
+Bridge change: `register_post_dreamstate()` gains `depends_on` for topological hook ordering.
+
+### R4: Unexperienced State Exploration (Counterfactual Imagination)
+
+**Brain parallel:** MEG studies show replay about states never visited — the brain imagines outcomes of actions it has never taken.
+
+**Implementation:** `imagine_unexplored()` finds graph nodes with outgoing causal edges but low activation counts — actions that exist in the knowledge base but have never been explored. Runs predictions from each, stores with `source="imaginative"`.
+
+Budget-aware: only runs during dreamstate if grounding confirmed at least one prediction (the graph has reliable causal paths worth exploring further).
+
+### LTD Fix: Refuted Prediction Weakening
+
+`ground_predictions()` now applies LTD (Long-Term Depression) to causal path edges when predictions are refuted. Previously only LTP was applied for confirmations. Refutation is detected when the action was observed in LTM but the predicted outcome was absent.
+
 ## Why This Matters
 
 Any agent can ask an LLM "what might happen if I do X?" The LLM will produce a plausible-sounding answer from its training data. But:

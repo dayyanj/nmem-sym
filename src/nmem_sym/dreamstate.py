@@ -31,6 +31,7 @@ from nmem_sym import config
 from nmem_sym.activation import spread_activation, EXPLORATION_PARAMS
 from nmem_sym.hypothesis import generate_hypotheses
 from nmem_sym.plasticity import run_hebbian_pass
+from nmem_sym.viz_events import viz_emit
 
 log = logging.getLogger(__name__)
 
@@ -53,6 +54,8 @@ class DreamstateStats:
     salience_decayed: int = 0
     predictions_explored: int = 0
     predictions_grounded: int = 0
+    predictions_imagined: int = 0
+    predictions_retrospective: int = 0
     duration_seconds: float = 0.0
     cycle_number: int = 0
 
@@ -354,6 +357,11 @@ class DreamstateScheduler:
             return stats
 
         # Step 3: Explore from each target
+        for t in targets:
+            await viz_emit('dreamstate.target', {
+                'node_id': t['id'], 'label': t.get('label', ''),
+                'exploration_score': float(t.get('salience', 0)),
+            })
         all_results = []
         for target in targets:
             try:
@@ -453,6 +461,8 @@ class DreamstateScheduler:
         # Step 8: Salience decay
         try:
             stats.salience_decayed = await decay_salience(self._pool)
+            if stats.salience_decayed:
+                await viz_emit('dreamstate.salience_decay', {'count': stats.salience_decayed})
         except Exception as e:
             log.warning("  Salience decay failed: %s", e)
 

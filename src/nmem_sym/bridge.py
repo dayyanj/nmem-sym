@@ -24,6 +24,7 @@ Usage:
 from __future__ import annotations
 
 import logging
+from nmem_sym.viz_events import viz_emit
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -36,7 +37,7 @@ log = logging.getLogger(__name__)
 @dataclass
 class BridgeConfig:
     """All bridge behaviors individually toggleable."""
-    extract_on_ltm_saved: bool = True
+    extract_on_ltm_saved: bool = False
     cluster_on_full_cycle: bool = True
     dreamstate_on_nightly: bool = True
     emit_curiosity_for_hypotheses: bool = True
@@ -132,15 +133,23 @@ class SymbolBridge:
 
     # ── Plugin hooks ─────────────────────────────────────────
 
-    def register_post_dreamstate(self, name: str, fn) -> None:
+    def register_post_dreamstate(
+        self, name: str, fn, *, depends_on: str | None = None,
+    ) -> None:
         """Register a coroutine to run after each dreamstate cycle.
 
         Used by optional plugins (e.g., PredictionPlugin) to hook into
         the nightly dreamstate cycle without modifying core code.
         Each hook is wrapped in _safe() — failures are isolated.
+
+        Args:
+            depends_on: Name of a hook that must run before this one.
+                        Enables sequential chaining for coupled hooks
+                        (e.g., grounding must complete before exploration).
         """
-        self._post_dreamstate_hooks.append((name, fn))
-        log.info("Bridge: registered post-dreamstate hook '%s'", name)
+        self._post_dreamstate_hooks.append((name, fn, depends_on))
+        dep_info = f" (depends_on={depends_on})" if depends_on else ""
+        log.info("Bridge: registered post-dreamstate hook '%s'%s", name, dep_info)
 
     # ── Error isolation ─────────────────────────────────────
 
@@ -163,6 +172,11 @@ class SymbolBridge:
         self._stats.extractions_triggered += 1
         await self._graph.extract(entry_ids=[entry_id])
         self._stats.extractions_completed += 1
+        await viz_emit('extraction.triple', {
+            'source_id': entry_id, 'target_id': 0, 'edge_id': 0,
+            'source_label': f'LTM#{entry_id}', 'edge_type': 'extracted_from',
+            'target_label': '',
+        })
         log.debug("Bridge: extracted triples for LTM entry %d", entry_id)
 
     # ── Consolidation hooks ─────────────────────────────────
@@ -173,7 +187,12 @@ class SymbolBridge:
 
     async def _do_cluster(self) -> None:
         self._stats.clusters_run += 1
-        await self._graph.cluster()
+        # Pass last consolidation time for incremental clustering —
+        # only compare new nodes vs existing, not all-pairs.
+        since = None
+        if self._memory is not None:
+            since = getattr(self._memory.consolidation, '_last_full_cycle', None)
+        await self._graph.cluster(since=since)
         log.debug("Bridge: clustering completed")
 
     async def _handle_nightly(self) -> None:
@@ -193,8 +212,28 @@ class SymbolBridge:
             await self._emit_hypothesis_curiosity()
 
         # Run post-dreamstate plugin hooks (prediction, etc.)
-        for name, hook in self._post_dreamstate_hooks:
-            await self._safe(f"post_dreamstate_{name}", hook())
+        # Topological sort: hooks with depends_on run after their dependency
+        executed: set[str] = set()
+        remaining = list(self._post_dreamstate_hooks)
+        max_passes = len(remaining) + 1  # guard against cycles
+        for _ in range(max_passes):
+            if not remaining:
+                break
+            still_waiting = []
+            for name, hook, dep in remaining:
+                if dep is None or dep in executed:
+                    await self._safe(f"post_dreamstate_{name}", hook())
+                    executed.add(name)
+                else:
+                    still_waiting.append((name, hook, dep))
+            if len(still_waiting) == len(remaining):
+                # No progress — run remaining hooks anyway (broken dep)
+                for name, hook, dep in still_waiting:
+                    log.warning("Bridge: hook '%s' has unmet dependency '%s', running anyway",
+                                name, dep)
+                    await self._safe(f"post_dreamstate_{name}", hook())
+                break
+            remaining = still_waiting
 
     async def _emit_hypothesis_curiosity(self) -> None:
         """Read recent hypotheses and emit curiosity signals back to nmem."""
@@ -227,6 +266,11 @@ class SymbolBridge:
                     business_impact=0.5,
                 )
                 self._stats.curiosity_signals_emitted += 1
+                await viz_emit('bridge.curiosity', {
+                    'hypothesis_id': row['id'],
+                    'description': row['description'],
+                    'novelty_score': float(row['novelty_score'] or 0),
+                })
                 log.debug("Bridge: emitted curiosity for hypothesis #%d", row["id"])
             except Exception:
                 log.warning("Bridge: failed to emit curiosity for hypothesis #%d",

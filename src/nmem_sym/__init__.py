@@ -15,12 +15,12 @@ from nmem_sym.bridge import SymbolBridge, BridgeConfig, BridgeStats
 from nmem_sym.dreamstate import DreamstateStats
 from nmem_sym.prediction import (
     PredictionPlugin, PredictionConfig, PredictionResult,
-    PredictedOutcome, PredictionDelta,
+    PredictedOutcome, PredictionDelta, GroundingStats, Deliberation,
 )
 
 __all__ = [
     "SymbolGraph", "ActivatedNode", "ActivationResult", "ActivationParams",
     "SymbolBridge", "BridgeConfig", "BridgeStats", "DreamstateStats",
     "PredictionPlugin", "PredictionConfig", "PredictionResult",
-    "PredictedOutcome", "PredictionDelta",
+    "PredictedOutcome", "PredictionDelta", "GroundingStats", "Deliberation",
 ]

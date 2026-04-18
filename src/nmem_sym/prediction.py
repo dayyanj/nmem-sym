@@ -26,7 +26,9 @@ from __future__ import annotations
 import json
 import logging
 import time
+import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 import asyncpg
@@ -37,7 +39,7 @@ from nmem_sym.activation import (
     ActivationParams,
     spread_activation,
 )
-from nmem_sym.plasticity import apply_ltp
+from nmem_sym.plasticity import apply_ltp, apply_ltd
 
 if TYPE_CHECKING:
     from nmem_sym.api import SymbolGraph
@@ -97,6 +99,19 @@ class PredictionConfig:
     grounding_lookback_hours: int = config.PREDICTION_GROUNDING_LOOKBACK_HOURS
     min_confidence_to_store: float = config.PREDICTION_MIN_CONFIDENCE_TO_STORE
     uncertain_threshold: float = config.PREDICTION_UNCERTAIN_THRESHOLD
+    # Adaptive depth (R1)
+    adaptive_depth: bool = config.PREDICTION_ADAPTIVE_DEPTH
+    coarse_max_hops: int = config.PREDICTION_COARSE_MAX_HOPS
+    coarse_max_nodes: int = config.PREDICTION_COARSE_MAX_NODES
+    coarse_timeout_ms: int = config.PREDICTION_COARSE_TIMEOUT_MS
+    ambiguity_threshold: float = config.PREDICTION_AMBIGUITY_THRESHOLD
+    risk_triggers_deep: bool = config.PREDICTION_RISK_TRIGGERS_DEEP
+    # Deliberation (R2)
+    deliberation_ttl_hours: int = config.PREDICTION_DELIBERATION_TTL_HOURS
+    # Imagination (R4)
+    imagine_limit: int = config.PREDICTION_IMAGINE_LIMIT
+    imagine_min_causal_edges: int = config.PREDICTION_IMAGINE_MIN_CAUSAL_EDGES
+    imagine_max_activation_count: int = config.PREDICTION_IMAGINE_MAX_ACTIVATION_COUNT
 
 
 @dataclass
@@ -129,6 +144,7 @@ class PredictionResult:
     elapsed_ms: float = 0.0
     seeds_found: int = 0
     nodes_activated: int = 0
+    depth_mode: str = "full"  # "coarse" | "full" | "adaptive_coarse" | "adaptive_deep"
 
     @property
     def all_outcomes(self) -> list[PredictedOutcome]:
@@ -156,6 +172,21 @@ class GroundingStats:
     expired: int = 0
     ltp_applied: int = 0
     ltd_applied: int = 0
+    # R3: Retrospective→Prospective coupling signals
+    confirmed_outcome_node_ids: list[int] = field(default_factory=list)
+    confirmed_causal_paths: list[list[int]] = field(default_factory=list)
+    refuted_action_descriptions: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Deliberation:
+    """Cross-turn deliberation state (R2)."""
+    id: str  # UUID as string
+    predictions: list[PredictionResult] = field(default_factory=list)
+    actions_considered: list[str] = field(default_factory=list)
+    started_at: datetime | None = None
+    status: str = "open"  # "open" | "resolved"
+    chosen_action: str | None = None
 
 
 # ── Schema ─────────────────────────────────────────────────
@@ -187,6 +218,7 @@ CREATE TABLE IF NOT EXISTS symbol_predictions (
     status              TEXT NOT NULL DEFAULT 'pending',
     confirmed_by        JSONB,
     source              TEXT NOT NULL DEFAULT 'deliberative',
+    deliberation_id     UUID,
 
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     resolved_at         TIMESTAMPTZ
@@ -198,6 +230,8 @@ CREATE INDEX IF NOT EXISTS idx_predictions_outcome
     ON symbol_predictions (outcome_node_id);
 CREATE INDEX IF NOT EXISTS idx_predictions_created
     ON symbol_predictions (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_predictions_deliberation
+    ON symbol_predictions (deliberation_id) WHERE deliberation_id IS NOT NULL;
 """
 
 
@@ -305,28 +339,102 @@ class PredictionPlugin:
         params: ActivationParams | None = None,
         store: bool = False,
         source: str = "deliberative",
+        deliberation_id: str | None = None,
     ) -> PredictionResult:
         """Run causal-forward activation for an action.
 
+        When adaptive_depth is enabled (default) and no explicit params are
+        provided, runs a two-phase coarse→deep scan inspired by human
+        prefrontal planning:
+          Phase 1 (coarse): shallow, fast scan (2 hops, ~50ms)
+          Decision gate: if risks found or ambiguity is high → Phase 2
+          Phase 2 (deep): full-depth scan (4 hops, ~200ms)
+
         Args:
             action: Natural language description of the action.
-            params: Override activation params (default: PREDICTION_PARAMS).
+            params: Override activation params (bypasses adaptive depth).
             store: If True, persist predictions to symbol_predictions table.
-            source: 'deliberative' (on-demand) or 'reflective' (dreamstate).
-
-        Returns:
-            PredictionResult with categorised outcomes.
+            source: 'deliberative' | 'reflective' | 'retrospective' | 'imaginative'.
+            deliberation_id: Link this prediction to a cross-turn deliberation.
         """
         t0 = time.monotonic()
-        p = params or self._config.params
-
-        # Step 1: Embed action
         embedding = self._graph.embedder.encode(action).tolist()
 
-        # Step 2: Causal-forward activation (skip plasticity — speculative)
+        # Adaptive depth: coarse scan first, deep only if needed
+        if params is None and self._config.adaptive_depth:
+            coarse_params = ActivationParams(
+                max_hops=self._config.coarse_max_hops,
+                decay_factor=self._config.params.decay_factor,
+                max_activated_nodes=self._config.coarse_max_nodes,
+                timeout_ms=self._config.coarse_timeout_ms,
+                threshold_scale=self._config.params.threshold_scale,
+                edge_type_filter=CAUSAL_EDGE_TYPES,
+            )
+            coarse_result = await self._run_activation_pass(
+                action, embedding, coarse_params, t0,
+            )
+
+            # Decision gate: do we need to go deeper?
+            needs_deep = self._needs_deep_scan(coarse_result)
+
+            if needs_deep:
+                # Re-run with full depth
+                result = await self._run_activation_pass(
+                    action, embedding, self._config.params, t0,
+                )
+                result.depth_mode = "adaptive_deep"
+                log.info("Adaptive depth: coarse found %s → deep scan (%d outcomes)",
+                         "risks" if coarse_result.risks else "ambiguity",
+                         len(result.all_outcomes))
+            else:
+                result = coarse_result
+                result.depth_mode = "adaptive_coarse"
+        else:
+            p = params or self._config.params
+            result = await self._run_activation_pass(action, embedding, p, t0)
+            result.depth_mode = "full" if params else "full"
+
+        if store:
+            await self.store_predictions(
+                result, embedding, source=source,
+                deliberation_id=deliberation_id,
+            )
+
+        return result
+
+    def _needs_deep_scan(self, coarse: PredictionResult) -> bool:
+        """Decision gate: should we escalate from coarse to deep scan?
+
+        Triggers deep scan if:
+        1. Any risks were found (configurable)
+        2. Ambiguity ratio exceeds threshold (too many uncertain outcomes)
+        3. No outcomes at all (coarse scan was too shallow)
+        """
+        if not coarse.all_outcomes:
+            return True  # nothing found at shallow depth — go deeper
+
+        if self._config.risk_triggers_deep and coarse.risks:
+            return True
+
+        uncertain_count = sum(1 for o in coarse.all_outcomes if o.uncertain)
+        total = len(coarse.all_outcomes)
+        ambiguity = uncertain_count / total if total > 0 else 0
+        return ambiguity > self._config.ambiguity_threshold
+
+    async def _run_activation_pass(
+        self,
+        action: str,
+        embedding: list[float],
+        params: ActivationParams,
+        t0: float,
+    ) -> PredictionResult:
+        """Run a single activation pass and classify outcomes.
+
+        Internal method shared by adaptive and non-adaptive paths.
+        """
         activation = await spread_activation(
             self.pool, embedding, action,
-            params=p,
+            params=params,
             skip_plasticity=True,
         )
 
@@ -338,26 +446,18 @@ class PredictionPlugin:
                 nodes_activated=0,
             )
 
-        # Step 3: Build lookup and classify each non-seed node
         nodes_by_id = {n.id: n for n in activation.activated_nodes}
         outcomes: list[PredictedOutcome] = []
 
         for node in activation.activated_nodes:
             if node.hop == 0:
-                continue  # seeds are inputs, not outcomes
+                continue
 
-            # Collect path edges
             edge_ids, edge_types, path_labels = _collect_path_edges(
                 node, nodes_by_id,
             )
-
-            # Compute path reliability (mean LTP)
             reliability = await _compute_path_reliability(self.pool, edge_ids)
-
-            # Classify
             outcome_type = _classify_node(node, self._config.classification_map)
-
-            # Confidence = activation × reliability
             confidence = node.activation * reliability if reliability > 0 else node.activation * 0.1
 
             outcomes.append(PredictedOutcome(
@@ -376,7 +476,6 @@ class PredictionPlugin:
                 is_cascade=node.hop >= 2,
             ))
 
-        # Step 4: Sort into categories
         result = PredictionResult(
             action=action,
             elapsed_ms=round((time.monotonic() - t0) * 1000, 1),
@@ -395,10 +494,6 @@ class PredictionPlugin:
                 result.cascades.append(o)
             else:
                 result.effects.append(o)
-
-        # Step 5: Optionally store
-        if store:
-            await self.store_predictions(result, embedding, source=source)
 
         return result
 
@@ -448,6 +543,7 @@ class PredictionPlugin:
         result: PredictionResult,
         action_embedding: list[float],
         source: str = "deliberative",
+        deliberation_id: str | None = None,
     ) -> list[int]:
         """Persist prediction outcomes to symbol_predictions table.
 
@@ -467,9 +563,9 @@ class PredictionPlugin:
                         (action_description, action_embedding, outcome_node_id,
                          outcome_label, outcome_type, causal_path_nodes,
                          causal_path_edges, causal_chain, activation_strength,
-                         path_reliability, confidence, source)
+                         path_reliability, confidence, source, deliberation_id)
                     VALUES ($1, $2::vector, $3, $4, $5, $6::jsonb, $7::jsonb,
-                            $8::jsonb, $9, $10, $11, $12)
+                            $8::jsonb, $9, $10, $11, $12, $13)
                     RETURNING id
                     """,
                     result.action,
@@ -484,6 +580,7 @@ class PredictionPlugin:
                     outcome.path_reliability,
                     outcome.confidence,
                     source,
+                    deliberation_id,
                 )
                 ids.append(row["id"])
             except Exception as e:
@@ -511,31 +608,213 @@ class PredictionPlugin:
     # ── Dreamstate integration ─────────────────────────────
 
     def register_dreamstate(self, bridge: SymbolBridge) -> None:
-        """Register prediction exploration + grounding as dreamstate steps."""
-        bridge.register_post_dreamstate(
-            "prediction_explore", self._dreamstate_explore,
-        )
+        """Register prediction hooks in dreamstate cycle.
+
+        R3 ordering: grounding runs FIRST so its signals feed into
+        exploration (retrospective→prospective coupling). Imagination
+        runs last, gated on grounding having confirmed predictions.
+        """
         bridge.register_post_dreamstate(
             "prediction_ground", self._dreamstate_ground,
         )
-        log.info("Prediction plugin: registered dreamstate hooks")
+        bridge.register_post_dreamstate(
+            "prediction_explore", self._dreamstate_explore,
+            depends_on="prediction_ground",
+        )
+        bridge.register_post_dreamstate(
+            "prediction_imagine", self._dreamstate_imagine,
+            depends_on="prediction_explore",
+        )
+        log.info("Prediction plugin: registered dreamstate hooks "
+                 "(ground → explore → imagine)")
+
+    async def _dreamstate_ground(self) -> GroundingStats:
+        """Ground previous predictions against observed outcomes.
+
+        Returns GroundingStats with R3 coupling signals for the
+        exploration phase that follows.
+        """
+        stats = await self.ground_predictions()
+        # Store grounding results for the coupled exploration phase
+        self._last_grounding = stats
+        log.info(
+            "Prediction grounding: %d checked, %d confirmed, %d refuted, %d expired",
+            stats.checked, stats.confirmed, stats.refuted, stats.expired,
+        )
+        return stats
 
     async def _dreamstate_explore(self) -> None:
-        """Explore predicted outcomes for recent actions."""
+        """Explore predicted outcomes for recent actions.
+
+        R3: Also runs retrospective exploration from grounding signals —
+        confirmed outcomes get forward projection ("what happens after
+        the confirmed consequence?"), refuted actions get re-prediction
+        with boosted depth ("what actually happened instead?").
+        """
+        # Standard reflective exploration
         results = await self.explore_recent_actions()
         total = sum(len(r.all_outcomes) for r in results)
+
+        # R3: Retrospective exploration from grounding signals
+        retro_results: list[PredictionResult] = []
+        grounding = getattr(self, "_last_grounding", None)
+        if grounding:
+            retro_results = await self._explore_from_grounding(grounding)
+
+        retro_total = sum(len(r.all_outcomes) for r in retro_results)
         log.info(
-            "Prediction exploration: %d actions → %d outcomes",
+            "Prediction exploration: %d reflective → %d outcomes, "
+            "%d retrospective → %d outcomes",
+            len(results), total, len(retro_results), retro_total,
+        )
+
+    async def _dreamstate_imagine(self) -> None:
+        """Explore outcomes of never-taken actions (R4).
+
+        Budget-aware: only runs if grounding confirmed at least one
+        prediction, meaning the graph has reliable causal paths worth
+        exploring further.
+        """
+        grounding = getattr(self, "_last_grounding", None)
+        if not grounding or grounding.confirmed == 0:
+            log.info("Prediction imagination: skipped (no confirmed predictions)")
+            return
+
+        results = await self.imagine_unexplored()
+        total = sum(len(r.all_outcomes) for r in results)
+        log.info(
+            "Prediction imagination: %d unexplored actions → %d outcomes",
             len(results), total,
         )
 
-    async def _dreamstate_ground(self) -> None:
-        """Ground previous predictions against observed outcomes."""
-        stats = await self.ground_predictions()
-        log.info(
-            "Prediction grounding: %d checked, %d confirmed, %d expired",
-            stats.checked, stats.confirmed, stats.expired,
+    # ── R3: Retrospective exploration ─────────────────────
+
+    async def _explore_from_grounding(
+        self,
+        grounding: GroundingStats,
+    ) -> list[PredictionResult]:
+        """Run forward projections from grounding signals.
+
+        For confirmed outcomes: "what happens AFTER the confirmed consequence?"
+        For refuted actions: re-predict with deeper params.
+        """
+        results: list[PredictionResult] = []
+
+        # Forward from confirmed outcome nodes
+        for node_id in grounding.confirmed_outcome_node_ids[:5]:
+            try:
+                # Get the node's label for embedding
+                label = await self.pool.fetchval(
+                    "SELECT label FROM symbol_nodes WHERE id = $1", node_id,
+                )
+                if not label:
+                    continue
+                result = await self.predict(
+                    f"consequence of confirmed outcome: {label}",
+                    params=EXPLORATION_PREDICTION_PARAMS,
+                    store=True,
+                    source="retrospective",
+                )
+                if result.all_outcomes:
+                    results.append(result)
+            except Exception as e:
+                log.warning("Retrospective forward exploration failed for node %d: %s",
+                            node_id, e)
+
+        # Re-predict refuted actions with deeper params
+        deep_params = ActivationParams(
+            max_hops=self._config.params.max_hops + 1,
+            decay_factor=self._config.params.decay_factor,
+            max_activated_nodes=self._config.params.max_activated_nodes + 20,
+            timeout_ms=self._config.params.timeout_ms * 2,
+            threshold_scale=self._config.params.threshold_scale * 0.8,
+            edge_type_filter=CAUSAL_EDGE_TYPES,
         )
+        for action_desc in grounding.refuted_action_descriptions[:3]:
+            try:
+                result = await self.predict(
+                    action_desc,
+                    params=deep_params,
+                    store=True,
+                    source="retrospective",
+                )
+                if result.all_outcomes:
+                    results.append(result)
+            except Exception as e:
+                log.warning("Retrospective re-prediction failed: %s", e)
+
+        return results
+
+    # ── R4: Unexperienced state exploration ────────────────
+
+    async def imagine_unexplored(
+        self,
+        limit: int | None = None,
+        min_outgoing_causal: int | None = None,
+        max_activation_count: int | None = None,
+    ) -> list[PredictionResult]:
+        """Predict outcomes of actions the agent has NEVER taken.
+
+        Finds nodes in the graph with outgoing causal edges but low
+        activation counts — actions that exist in the knowledge base
+        but have rarely or never been explored. Runs predictions from
+        each, storing results with source='imaginative'.
+
+        This is counterfactual imagination: "what WOULD happen if we
+        did something we've never tried?"
+        """
+        _limit = limit or self._config.imagine_limit
+        _min_causal = min_outgoing_causal or self._config.imagine_min_causal_edges
+        _max_act = max_activation_count or self._config.imagine_max_activation_count
+
+        # Find unexplored causal source nodes
+        try:
+            rows = await self.pool.fetch(
+                """
+                SELECT n.id, n.label, n.node_type, n.activation_count,
+                       COUNT(e.id) AS causal_edge_count
+                FROM symbol_nodes n
+                JOIN symbol_edges e ON e.source_id = n.id
+                WHERE NOT n.archived
+                  AND n.activation_count <= $1
+                  AND e.edge_type = ANY($2)
+                GROUP BY n.id, n.label, n.node_type, n.activation_count
+                HAVING COUNT(e.id) >= $3
+                ORDER BY n.activation_count ASC, COUNT(e.id) DESC
+                LIMIT $4
+                """,
+                _max_act,
+                list(CAUSAL_EDGE_TYPES),
+                _min_causal,
+                _limit,
+            )
+        except Exception as e:
+            log.warning("Failed to find unexplored causal nodes: %s", e)
+            return []
+
+        results: list[PredictionResult] = []
+        for row in rows:
+            try:
+                result = await self.predict(
+                    f"hypothetical action: {row['label']}",
+                    params=EXPLORATION_PREDICTION_PARAMS,
+                    store=True,
+                    source="imaginative",
+                )
+                if result.all_outcomes:
+                    results.append(result)
+                    log.info(
+                        "Imagined [%s] (activated %d times, %d causal edges): %d outcomes",
+                        row["label"], row["activation_count"],
+                        row["causal_edge_count"], len(result.all_outcomes),
+                    )
+            except Exception as e:
+                log.warning("Imagination failed for node %d (%s): %s",
+                            row["id"], row["label"], e)
+
+        return results
+
+    # ── Standard reflective exploration ────────────────────
 
     async def explore_recent_actions(self) -> list[PredictionResult]:
         """Find recent actions from nmem LTM and run predictions for each.
@@ -545,7 +824,6 @@ class PredictionPlugin:
         lookback = self._config.action_lookback_hours
         limit = self._config.max_recent_actions
 
-        # Query recent LTM entries that look like actions/events
         try:
             rows = await self.pool.fetch(
                 """
@@ -569,7 +847,7 @@ class PredictionPlugin:
                 continue
             try:
                 result = await self.predict(
-                    content[:500],  # cap length for embedding
+                    content[:500],
                     params=EXPLORATION_PREDICTION_PARAMS,
                     store=True,
                     source="reflective",
@@ -581,6 +859,8 @@ class PredictionPlugin:
 
         return results
 
+    # ── Grounding (with LTD fix + R3 signals) ──────────────
+
     async def ground_predictions(
         self,
         lookback_hours: int | None = None,
@@ -590,19 +870,19 @@ class PredictionPlugin:
         For each pending prediction older than 24h:
         - Search LTM for entries matching the predicted outcome
         - If found: confirm + apply LTP to causal path edges
-        - If not found and older than grounding_lookback_hours: expire
+        - If not found after grounding window: check for contradicting
+          evidence → refute + apply LTD, or expire
 
-        Returns grounding statistics.
+        Returns GroundingStats with R3 coupling signals.
         """
         max_age = lookback_hours or self._config.grounding_lookback_hours
         stats = GroundingStats()
 
-        # Fetch pending predictions older than 24h
         try:
             predictions = await self.pool.fetch(
                 """
-                SELECT id, outcome_label, outcome_node_id, causal_chain,
-                       causal_path_edges, created_at
+                SELECT id, action_description, outcome_label, outcome_node_id,
+                       causal_chain, causal_path_edges, created_at
                 FROM symbol_predictions
                 WHERE status = 'pending'
                   AND created_at < NOW() - INTERVAL '24 hours'
@@ -622,10 +902,9 @@ class PredictionPlugin:
         for pred in predictions:
             stats.checked += 1
             try:
-                # Embed the predicted outcome label
                 outcome_emb = embedder.encode(pred["outcome_label"]).tolist()
 
-                # Search for confirming LTM entries created after the prediction
+                # Search for confirming LTM entries
                 confirming = await self.pool.fetch(
                     """
                     SELECT id, content,
@@ -641,8 +920,15 @@ class PredictionPlugin:
                     pred["created_at"],
                 )
 
+                raw_edges = pred["causal_path_edges"]
+                path_edges = (
+                    raw_edges if isinstance(raw_edges, list)
+                    else json.loads(raw_edges) if raw_edges
+                    else []
+                )
+
                 if confirming:
-                    # Confirmed — update status and apply LTP
+                    # Confirmed — LTP + R3 coupling signals
                     entry_ids = [r["id"] for r in confirming]
                     await self.pool.execute(
                         """
@@ -657,24 +943,21 @@ class PredictionPlugin:
                     )
                     stats.confirmed += 1
 
-                    # Apply LTP to causal path edges
-                    # asyncpg returns JSONB as parsed Python objects
-                    raw_edges = pred["causal_path_edges"]
-                    path_edges = (
-                        raw_edges if isinstance(raw_edges, list)
-                        else json.loads(raw_edges) if raw_edges
-                        else []
-                    )
                     if path_edges:
                         await apply_ltp(self.pool, path_edges)
                         stats.ltp_applied += len(path_edges)
+
+                    # R3: Record coupling signals
+                    if pred["outcome_node_id"]:
+                        stats.confirmed_outcome_node_ids.append(pred["outcome_node_id"])
+                    stats.confirmed_causal_paths.append(path_edges)
 
                     log.info(
                         "Prediction #%d confirmed: %s (by LTM entries %s)",
                         pred["id"], pred["outcome_label"], entry_ids,
                     )
                 else:
-                    # Check if expired (older than grounding window)
+                    # Check if expired
                     age_check = await self.pool.fetchval(
                         """
                         SELECT created_at < NOW() - make_interval(hours => $1)
@@ -684,20 +967,135 @@ class PredictionPlugin:
                         pred["id"],
                     )
                     if age_check:
-                        await self.pool.execute(
+                        # Check for contradicting evidence before expiring
+                        # If LTM entries exist about the action but NOT the
+                        # predicted outcome, that's a refutation signal
+                        action_emb = embedder.encode(
+                            pred["action_description"]
+                        ).tolist()
+                        action_mentioned = await self.pool.fetchval(
                             """
-                            UPDATE symbol_predictions
-                            SET status = 'expired', resolved_at = NOW()
-                            WHERE id = $1
+                            SELECT COUNT(*) FROM nmem_long_term_memory
+                            WHERE created_at > $2
+                              AND embedding IS NOT NULL
+                              AND 1 - (embedding <=> $1::vector) > 0.6
                             """,
-                            pred["id"],
+                            json.dumps(action_emb),
+                            pred["created_at"],
                         )
-                        stats.expired += 1
+
+                        if action_mentioned and action_mentioned > 0:
+                            # Action was observed but outcome didn't happen → refute
+                            await self.pool.execute(
+                                """
+                                UPDATE symbol_predictions
+                                SET status = 'refuted', resolved_at = NOW()
+                                WHERE id = $1
+                                """,
+                                pred["id"],
+                            )
+                            stats.refuted += 1
+
+                            # Apply LTD to weaken the causal path
+                            if path_edges:
+                                await apply_ltd(self.pool, path_edges)
+                                stats.ltd_applied += len(path_edges)
+
+                            # R3: Record for retrospective re-prediction
+                            stats.refuted_action_descriptions.append(
+                                pred["action_description"]
+                            )
+
+                            log.info(
+                                "Prediction #%d refuted: %s (action observed, "
+                                "outcome absent)",
+                                pred["id"], pred["outcome_label"],
+                            )
+                        else:
+                            # No evidence either way → expire
+                            await self.pool.execute(
+                                """
+                                UPDATE symbol_predictions
+                                SET status = 'expired', resolved_at = NOW()
+                                WHERE id = $1
+                                """,
+                                pred["id"],
+                            )
+                            stats.expired += 1
 
             except Exception as e:
                 log.warning("Grounding failed for prediction #%d: %s", pred["id"], e)
 
         return stats
+
+    # ── R2: Cross-turn deliberation ────────────────────────
+
+    async def begin_deliberation(self) -> str:
+        """Start a new cross-turn deliberation. Returns a UUID string."""
+        return str(uuid.uuid4())
+
+    async def resume_deliberation(self, deliberation_id: str) -> Deliberation:
+        """Load all predictions linked to a deliberation.
+
+        Returns a Deliberation with all predictions grouped by action,
+        including any grounding that has occurred since predictions were made.
+        """
+        try:
+            rows = await self.pool.fetch(
+                """
+                SELECT action_description, outcome_label, outcome_type,
+                       confidence, path_reliability, status, created_at
+                FROM symbol_predictions
+                WHERE deliberation_id = $1
+                ORDER BY created_at ASC
+                """,
+                deliberation_id,
+            )
+        except Exception as e:
+            log.warning("Failed to load deliberation %s: %s", deliberation_id, e)
+            rows = []
+
+        actions = list(dict.fromkeys(r["action_description"] for r in rows))
+        started = rows[0]["created_at"] if rows else None
+
+        return Deliberation(
+            id=deliberation_id,
+            actions_considered=actions,
+            started_at=started,
+            status="open",
+        )
+
+    async def close_deliberation(
+        self,
+        deliberation_id: str,
+        chosen_action: str,
+    ) -> int:
+        """Mark a deliberation as resolved with the chosen action.
+
+        Updates all predictions in this deliberation. Returns count updated.
+        """
+        try:
+            result = await self.pool.execute(
+                """
+                UPDATE symbol_predictions
+                SET source = CASE
+                    WHEN action_description = $2 THEN 'deliberative_chosen'
+                    ELSE 'deliberative_rejected'
+                END
+                WHERE deliberation_id = $1
+                """,
+                deliberation_id,
+                chosen_action,
+            )
+            count = int(result.split()[-1]) if result else 0
+            log.info(
+                "Deliberation %s closed: chose '%s' (%d predictions updated)",
+                deliberation_id[:8], chosen_action[:50], count,
+            )
+            return count
+        except Exception as e:
+            log.warning("Failed to close deliberation %s: %s", deliberation_id, e)
+            return 0
 
 
 # ── Formatting ─────────────────────────────────────────────

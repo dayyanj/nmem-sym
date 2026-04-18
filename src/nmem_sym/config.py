@@ -91,6 +91,22 @@ PREDICTION_MAX_RECENT_ACTIONS = 10
 PREDICTION_ACTION_LOOKBACK_HOURS = 24
 PREDICTION_GROUNDING_LOOKBACK_HOURS = 48
 
+# Adaptive depth (coarse-to-detailed planning)
+PREDICTION_ADAPTIVE_DEPTH = True
+PREDICTION_COARSE_MAX_HOPS = 2
+PREDICTION_COARSE_MAX_NODES = 15
+PREDICTION_COARSE_TIMEOUT_MS = 100
+PREDICTION_AMBIGUITY_THRESHOLD = 0.5   # uncertain/total ratio triggering deep scan
+PREDICTION_RISK_TRIGGERS_DEEP = True   # any risk in coarse scan → automatic deep
+
+# Cross-turn deliberation
+PREDICTION_DELIBERATION_TTL_HOURS = 72
+
+# Unexperienced state exploration (counterfactual imagination)
+PREDICTION_IMAGINE_LIMIT = 5
+PREDICTION_IMAGINE_MIN_CAUSAL_EDGES = 2
+PREDICTION_IMAGINE_MAX_ACTIVATION_COUNT = 3
+
 # ── Edge types ──────────────────────────────────────────────
 # Generic types that apply to any domain.
 DEFAULT_EDGE_TYPES: frozenset[str] = frozenset({

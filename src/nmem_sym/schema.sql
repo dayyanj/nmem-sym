@@ -179,7 +179,8 @@ CREATE TABLE IF NOT EXISTS symbol_predictions (
     -- Lifecycle
     status              TEXT NOT NULL DEFAULT 'pending',  -- pending | confirmed | refuted | expired
     confirmed_by        JSONB,              -- nmem LTM entry IDs that confirmed/refuted
-    source              TEXT NOT NULL DEFAULT 'deliberative', -- 'deliberative' | 'reflective'
+    source              TEXT NOT NULL DEFAULT 'deliberative',
+    deliberation_id     UUID,
 
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     resolved_at         TIMESTAMPTZ
@@ -189,3 +190,23 @@ CREATE TABLE IF NOT EXISTS symbol_predictions (
 CREATE INDEX IF NOT EXISTS idx_predictions_status ON symbol_predictions (status);
 CREATE INDEX IF NOT EXISTS idx_predictions_outcome ON symbol_predictions (outcome_node_id);
 CREATE INDEX IF NOT EXISTS idx_predictions_created ON symbol_predictions (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_predictions_deliberation
+    ON symbol_predictions (deliberation_id) WHERE deliberation_id IS NOT NULL;
+
+
+-- ============================================================
+-- HNSW index for symbol_nodes embedding (faster ANN search)
+-- ============================================================
+CREATE INDEX IF NOT EXISTS ix_symbol_nodes_embedding_hnsw
+ON symbol_nodes USING hnsw (embedding vector_cosine_ops)
+WITH (m = 16, ef_construction = 64);
+
+
+-- ============================================================
+-- EXTRACTION LOG: Track which LTM entries have been processed
+-- ============================================================
+CREATE TABLE IF NOT EXISTS symbol_extraction_log (
+    ltm_id BIGINT PRIMARY KEY,
+    attempted_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    triples_found INTEGER NOT NULL DEFAULT 0
+);
