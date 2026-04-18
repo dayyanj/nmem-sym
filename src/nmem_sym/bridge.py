@@ -78,7 +78,7 @@ class SymbolBridge:
         self._memory: Any = None
         self._connected = False
         self._stats = BridgeStats()
-        self._post_dreamstate_hooks: list[tuple[str, Any]] = []
+        self._post_dreamstate_hooks: list[tuple[str, Any, str | None]] = []
 
     @property
     def stats(self) -> BridgeStats:

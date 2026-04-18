@@ -392,7 +392,7 @@ class PredictionPlugin:
         else:
             p = params or self._config.params
             result = await self._run_activation_pass(action, embedding, p, t0)
-            result.depth_mode = "full" if params else "full"
+            result.depth_mode = "full"
 
         if store:
             await self.store_predictions(
@@ -580,7 +580,7 @@ class PredictionPlugin:
                     outcome.path_reliability,
                     outcome.confidence,
                     source,
-                    deliberation_id,
+                    uuid.UUID(deliberation_id) if deliberation_id else None,
                 )
                 ids.append(row["id"])
             except Exception as e:
@@ -1049,7 +1049,7 @@ class PredictionPlugin:
                 WHERE deliberation_id = $1
                 ORDER BY created_at ASC
                 """,
-                deliberation_id,
+                uuid.UUID(deliberation_id),
             )
         except Exception as e:
             log.warning("Failed to load deliberation %s: %s", deliberation_id, e)
@@ -1084,7 +1084,7 @@ class PredictionPlugin:
                 END
                 WHERE deliberation_id = $1
                 """,
-                deliberation_id,
+                uuid.UUID(deliberation_id),
                 chosen_action,
             )
             count = int(result.split()[-1]) if result else 0
