@@ -4,6 +4,7 @@ Public API for nmem-sym.
 SymbolGraph is the single entry point for library consumers.
 """
 import asyncio
+from datetime import datetime
 
 import asyncpg
 from sentence_transformers import SentenceTransformer
@@ -75,10 +76,13 @@ class SymbolGraph:
         self._embedder = SentenceTransformer(self.embed_model_name, device="cpu")
 
     async def close(self):
-        """Close the connection pool."""
+        """Close the connection pool and any sensory context connections."""
         if self._pool:
             await self._pool.close()
             self._pool = None
+        if config.SENSORY_CONTEXT_ENABLED:
+            from nmem_sym.sensory_context import close as close_sensory
+            await close_sensory()
 
     async def __aenter__(self):
         await self.connect()
@@ -130,20 +134,65 @@ class SymbolGraph:
         min_activation: float = 0.10,
         max_symbols: int = 8,
     ) -> str:
-        """Format activation result as LLM context string."""
-        return format_symbol_context(result, min_activation=min_activation, max_symbols=max_symbols)
+        """Format activation result as LLM context string.
+
+        When sensory context injection is enabled (NMEM_SYM_SENSORY_CONTEXT=1),
+        enriches activated nodes with sensory descriptions from nmem-sym-sensor.
+        """
+        base = format_symbol_context(result, min_activation=min_activation, max_symbols=max_symbols)
+
+        if not config.SENSORY_CONTEXT_ENABLED or not base:
+            return base
+
+        # Inject sensory context asynchronously — but format_context is sync.
+        # Use the cached results from activate() if available, otherwise skip.
+        # The sensory enrichment is best done via enrich_with_sensory() async method.
+        return base
+
+    async def enrich_with_sensory(self, context: str, result: ActivationResult) -> str:
+        """Enrich a formatted context string with sensory descriptions.
+
+        Call this after format_context() when sensory context injection is enabled.
+        Appends sensory descriptions for any activated nodes that have
+        grounded sensory clusters.
+
+        This is opt-in and non-blocking — if the sensory DB is unavailable,
+        the original context is returned unchanged.
+        """
+        if not config.SENSORY_CONTEXT_ENABLED:
+            return context
+
+        from nmem_sym.sensory_context import get_sensory_context
+
+        sensory_parts = []
+        for node in result.activated_nodes[:8]:
+            desc = await get_sensory_context(node.id)
+            if desc:
+                sensory_parts.append(desc)
+
+        if not sensory_parts:
+            return context
+
+        return context + "\n\n[Sensory Context]\n" + "\n".join(sensory_parts)
 
     def format_debug(self, result: ActivationResult) -> str:
         """Pretty-print activation result for diagnostics (hypnosis mode)."""
         return format_result(result)
 
-    async def cluster(self, dry_run: bool = False):
-        """Run entity resolution clustering on the graph."""
+    async def cluster(self, dry_run: bool = False, since: datetime | None = None):
+        """Run entity resolution clustering on the graph.
+
+        Args:
+            dry_run: If True, log merges but don't apply.
+            since: If set, only compare node pairs where at least one
+                node was created after this timestamp (incremental mode).
+        """
         await run_clustering(
             merge_threshold=config.MERGE_THRESHOLD,
             alias_threshold=config.ALIAS_THRESHOLD,
             dry_run=dry_run,
             db_dsn=self.db_dsn,
+            since=since,
         )
 
     async def stats(self) -> dict:
@@ -258,3 +307,24 @@ class SymbolGraph:
         """Convenience: diff two PredictionResults for marginal impact."""
         from nmem_sym.prediction import PredictionPlugin
         return PredictionPlugin.compare(with_action, baseline)
+
+    async def predict_causal(
+        self,
+        action: str,
+        mode: str = "observe",
+        llm_reasoning: bool = False,
+        config=None,
+    ):
+        """Convenience: run a causal prediction with do-operator support.
+
+        Args:
+            action: Natural language description of the proposed action.
+            mode: "observe" = standard. "do" = interventional (Pearl's do-operator).
+            llm_reasoning: If True, run LLM phase for confounder/condition analysis.
+            config: Optional PredictionConfig override.
+        """
+        from nmem_sym.prediction import PredictionPlugin
+        plugin = PredictionPlugin(self, config=config)
+        return await plugin.predict_causal(
+            action, mode=mode, llm_reasoning=llm_reasoning,
+        )

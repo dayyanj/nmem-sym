@@ -57,21 +57,29 @@ async def upsert_edge(
     confidence: float,
     source_ltm_id: int,
     agent_id: str | None = None,
+    metadata: dict | None = None,
 ) -> int:
-    """Insert or update a symbol edge. Returns edge ID."""
+    """Insert or update a symbol edge. Returns edge ID.
+
+    When metadata is provided, it is merged into the edge's metadata JSONB
+    column (existing keys preserved, new keys added). This is used by causal
+    extraction to store conditions, mechanism, and causal_strength.
+    """
     source_ref = {"tier": "ltm", "id": source_ltm_id}
     if agent_id:
         source_ref["agent"] = agent_id
+    meta_json = json.dumps(metadata) if metadata else "{}"
     row = await pool.fetchrow(
         """
-        INSERT INTO symbol_edges (source_id, target_id, edge_type, weight, confidence, groundedness, source_ids)
-        VALUES ($1, $2, $3, $4, $5, 1, $6::jsonb)
+        INSERT INTO symbol_edges (source_id, target_id, edge_type, weight, confidence, groundedness, source_ids, metadata)
+        VALUES ($1, $2, $3, $4, $5, 1, $6::jsonb, $7::jsonb)
         ON CONFLICT (source_id, target_id, edge_type)
         DO UPDATE SET
             weight = GREATEST(symbol_edges.weight, $4),
             confidence = GREATEST(symbol_edges.confidence, $5),
             groundedness = symbol_edges.groundedness + 1,
             source_ids = symbol_edges.source_ids || $6::jsonb,
+            metadata = symbol_edges.metadata || $7::jsonb,
             updated_at = NOW()
         RETURNING id
         """,
@@ -81,6 +89,7 @@ async def upsert_edge(
         confidence,
         confidence,
         json.dumps([source_ref]),
+        meta_json,
     )
     return row["id"]
 

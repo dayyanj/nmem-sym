@@ -15,6 +15,7 @@ import logging
 import asyncpg
 
 from nmem_sym import config
+from nmem_sym.viz_events import viz_emit
 
 log = logging.getLogger(__name__)
 
@@ -91,6 +92,11 @@ async def apply_ltp(pool: asyncpg.Pool, edge_ids: list[int], strength: float | N
                 f"{m['target_id']} (ltp={m['ltp_score']:.2f})"
             )
         log.info(f"LTP applied: {len(edge_ids)} edges (+{incr}), {len(myelinated)} newly myelinated")
+        await viz_emit('plasticity.ltp', {
+            'edge_ids': edge_ids, 'strength': incr,
+            'newly_myelinated': [{'id': m['id'], 'source_id': m['source_id'],
+                'target_id': m['target_id']} for m in myelinated],
+        })
     except Exception as e:
         log.warning(f"Failed to apply LTP: {e}")
 
@@ -117,6 +123,7 @@ async def apply_ltd(pool: asyncpg.Pool, edge_ids: list[int], strength: float | N
             config.LTD_WEIGHT_FLOOR,
         )
         log.info(f"LTD applied: {len(edge_ids)} edges (+{incr})")
+        await viz_emit('plasticity.ltd', {'edge_ids': edge_ids, 'strength': incr})
     except Exception as e:
         log.warning(f"Failed to apply LTD: {e}")
 
@@ -198,6 +205,9 @@ async def create_hebbian_shortcut(
         )
         if row:
             log.info(f"Hebbian shortcut created: {node_a} --co_activates--> {node_b}")
+            await viz_emit('plasticity.hebbian', {
+                'edge_id': row['id'], 'node_a': node_a, 'node_b': node_b,
+            })
             return row["id"]
         return None
     except Exception as e:

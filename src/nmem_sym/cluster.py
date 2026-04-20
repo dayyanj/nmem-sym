@@ -11,6 +11,7 @@ import argparse
 import asyncio
 import logging
 from collections import defaultdict
+from datetime import datetime
 
 import asyncpg
 
@@ -51,24 +52,56 @@ class UnionFind:
         return {root: members for root, members in groups.items() if len(members) > 1}
 
 
-async def find_similar_pairs(pool: asyncpg.Pool, threshold: float) -> list[dict]:
-    """Find all active node pairs above similarity threshold."""
-    rows = await pool.fetch(
-        """
-        SELECT a.id AS id_a, a.label AS label_a, a.node_type AS type_a,
-               a.groundedness AS ground_a,
-               b.id AS id_b, b.label AS label_b, b.node_type AS type_b,
-               b.groundedness AS ground_b,
-               1 - (a.embedding <=> b.embedding) AS similarity
-        FROM symbol_nodes a, symbol_nodes b
-        WHERE a.id < b.id
-          AND NOT a.archived AND NOT b.archived
-          AND 1 - (a.embedding <=> b.embedding) > $1
-        ORDER BY similarity DESC
-        """,
-        threshold,
-    )
-    return [dict(r) for r in rows]
+async def find_similar_pairs(
+    pool: asyncpg.Pool, threshold: float,
+    since: datetime | None = None,
+    knn_k: int = 20,
+) -> list[dict]:
+    """Find active node pairs above similarity threshold using KNN.
+
+    Uses pgvector HNSW index via LATERAL + ORDER BY for O(K·log N) per
+    seed node instead of O(N²) cross-join.
+
+    Incremental: if ``since`` is provided, only seeds are nodes created
+    after that timestamp — their K nearest neighbors are found via index.
+    Full mode (since=None): all nodes are seeds (first run / cold start).
+    """
+    # Build seed set: new nodes only (incremental) or all (cold start)
+    if since is not None:
+        seed_filter = "AND created_at > $3"
+        params = [threshold, knn_k, since]
+    else:
+        seed_filter = ""
+        params = [threshold, knn_k]
+
+    query = f"""
+        WITH seeds AS (
+            SELECT id, label, node_type, groundedness, embedding
+            FROM symbol_nodes
+            WHERE NOT archived {seed_filter}
+        )
+        SELECT DISTINCT ON (LEAST(s.id, nb.id), GREATEST(s.id, nb.id))
+               s.id AS id_a, s.label AS label_a, s.node_type AS type_a,
+               s.groundedness AS ground_a,
+               nb.id AS id_b, nb.label AS label_b, nb.node_type AS type_b,
+               nb.groundedness AS ground_b,
+               1 - (s.embedding <=> nb.embedding) AS similarity
+        FROM seeds s
+        CROSS JOIN LATERAL (
+            SELECT id, label, node_type, groundedness, embedding
+            FROM symbol_nodes
+            WHERE NOT archived AND id != s.id
+            ORDER BY embedding <=> s.embedding
+            LIMIT $2
+        ) nb
+        WHERE 1 - (s.embedding <=> nb.embedding) > $1
+        ORDER BY LEAST(s.id, nb.id), GREATEST(s.id, nb.id),
+                 similarity DESC
+    """
+    rows = await pool.fetch(query, *params)
+    # Re-sort by similarity descending (DISTINCT ON resets ordering)
+    result = sorted([dict(r) for r in rows], key=lambda x: x["similarity"], reverse=True)
+    return result
 
 
 async def merge_nodes(pool: asyncpg.Pool, keep_id: int, remove_id: int, dry_run: bool):
@@ -152,6 +185,7 @@ async def run_clustering(
     alias_threshold: float = config.ALIAS_THRESHOLD,
     dry_run: bool = False,
     db_dsn: str | None = None,
+    since: datetime | None = None,
 ):
     dsn = db_dsn or config.DB_DSN
     if not dsn:
@@ -162,7 +196,7 @@ async def run_clustering(
     edge_count = await pool.fetchval("SELECT COUNT(*) FROM symbol_edges")
     log.info(f"Before: {node_count} active nodes, {edge_count} edges")
 
-    pairs = await find_similar_pairs(pool, alias_threshold)
+    pairs = await find_similar_pairs(pool, alias_threshold, since=since)
     log.info(f"Found {len(pairs)} pairs above {alias_threshold} similarity")
 
     merge_pairs = [p for p in pairs if p["similarity"] >= merge_threshold]

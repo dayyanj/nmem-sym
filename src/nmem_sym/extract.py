@@ -13,6 +13,8 @@ import itertools
 import json
 import logging
 import time
+
+from nmem_sym.viz_events import viz_emit
 from dataclasses import dataclass
 
 import asyncpg
@@ -58,6 +60,30 @@ Memory entry:
 
 Extract all triples from this entry. Return ONLY valid JSON, no other text."""
 
+CAUSAL_EDGE_TYPES = frozenset({
+    "causes", "prevents", "increases_risk", "decreases_risk",
+    "triggers", "resolves",
+})
+
+CAUSAL_EXTRACTION_ADDENDUM = """
+
+IMPORTANT — For CAUSAL edge types ({causal_types}), add these optional fields to each triple:
+- "conditions": list of circumstances under which this causal relationship holds (empty list [] if always true)
+- "mechanism": brief description of the causal mechanism if stated in the text (null if not stated)
+- "causal_strength": "strong" if well-established, "moderate" if likely, "weak" if speculative
+
+Example causal triple:
+{{
+  "subject": {{"label": "Metformin", "type": "entity"}},
+  "edge_type": "causes",
+  "object": {{"label": "Lactic acidosis", "type": "concept"}},
+  "confidence": 0.7,
+  "conditions": ["renal impairment", "high dose"],
+  "mechanism": "accumulation due to reduced renal clearance",
+  "causal_strength": "moderate"
+}}
+"""
+
 
 @dataclass
 class Triple:
@@ -68,6 +94,10 @@ class Triple:
     object_type: str
     confidence: float
     source_ltm_id: int
+    # Causal metadata (optional — populated for causal edge types)
+    conditions: list[str] | None = None       # when does this causal link hold?
+    mechanism: str | None = None              # how does the cause produce the effect?
+    causal_strength: str | None = None        # "strong" | "moderate" | "weak"
 
 
 async def extract_triples_llm(
@@ -94,6 +124,13 @@ async def extract_triples_llm(
         content=content,
         domain_line=domain_line,
     )
+
+    # Append causal metadata instructions when causal edge types are present
+    if types & CAUSAL_EDGE_TYPES:
+        active_causal = sorted(types & CAUSAL_EDGE_TYPES)
+        prompt += CAUSAL_EXTRACTION_ADDENDUM.format(
+            causal_types=", ".join(active_causal),
+        )
 
     t0 = time.monotonic()
     try:
@@ -146,6 +183,9 @@ async def extract_triples_llm(
                 object_type=t["object"].get("type", "concept"),
                 confidence=float(t.get("confidence", 0.5)),
                 source_ltm_id=ltm_id,
+                conditions=t.get("conditions"),
+                mechanism=t.get("mechanism"),
+                causal_strength=t.get("causal_strength"),
             ))
         except (KeyError, TypeError) as e:
             log.warning(f"  Malformed triple in entry {ltm_id}: {e}")
@@ -177,7 +217,16 @@ async def run_extraction(
     if not backend_list:
         raise ValueError("No vLLM backends configured — set NMEM_SYM_VLLM_0 or pass backends")
 
-    # Fetch entries
+    # Ensure extraction log table exists
+    await pool.execute("""
+        CREATE TABLE IF NOT EXISTS symbol_extraction_log (
+            ltm_id BIGINT PRIMARY KEY,
+            attempted_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+            triples_found INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+
+    # Fetch entries — exclude already-extracted entries (unless specific IDs requested)
     if entry_ids:
         rows = await pool.fetch(
             f"SELECT id, agent_id, category, key, content, importance, record_type, grounding "
@@ -187,7 +236,9 @@ async def run_extraction(
     else:
         rows = await pool.fetch(
             f"SELECT id, agent_id, category, key, content, importance, record_type, grounding "
-            f"FROM {source_table} ORDER BY id LIMIT $1",
+            f"FROM {source_table} s "
+            f"WHERE NOT EXISTS (SELECT 1 FROM symbol_extraction_log l WHERE l.ltm_id = s.id) "
+            f"ORDER BY id LIMIT $1",
             limit,
         )
     entries = [dict(r) for r in rows]
@@ -241,10 +292,45 @@ async def run_extraction(
                         node_cache[cache_key_o] = nid
                         total_nodes += 1
 
-                    await upsert_edge(pool, node_cache[cache_key_s], node_cache[cache_key_o],
-                                      t.edge_type, t.confidence, entry["id"], agent)
+                    src_id = node_cache[cache_key_s]
+                    tgt_id = node_cache[cache_key_o]
+
+                    # Build causal metadata if present
+                    edge_meta = None
+                    if t.conditions or t.mechanism or t.causal_strength:
+                        edge_meta = {}
+                        if t.conditions:
+                            edge_meta["conditions"] = t.conditions
+                        if t.mechanism:
+                            edge_meta["mechanism"] = t.mechanism
+                        if t.causal_strength:
+                            edge_meta["causal_strength"] = t.causal_strength
+
+                    await upsert_edge(pool, src_id, tgt_id,
+                                      t.edge_type, t.confidence, entry["id"], agent,
+                                      metadata=edge_meta)
                     total_edges += 1
+
+                    # Semantic encoding — raw memory → structured knowledge
+                    await viz_emit('extraction.triple', {
+                        'source_id': src_id,
+                        'target_id': tgt_id,
+                        'edge_type': t.edge_type,
+                        'source_label': t.subject_label,
+                        'target_label': t.object_label,
+                        'confidence': t.confidence,
+                        'ltm_id': entry["id"],
+                    })
                 total_triples += len(result)
+
+                # Record extraction attempt so this entry is skipped in future runs
+                await pool.execute(
+                    """INSERT INTO symbol_extraction_log (ltm_id, triples_found)
+                       VALUES ($1, $2)
+                       ON CONFLICT (ltm_id) DO UPDATE
+                       SET attempted_at = NOW(), triples_found = $2""",
+                    entry["id"], len(result),
+                )
 
     await update_firing_thresholds(pool)
     elapsed = time.monotonic() - t_start

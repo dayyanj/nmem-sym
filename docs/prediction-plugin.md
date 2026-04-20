@@ -514,6 +514,82 @@ Budget-aware: only runs during dreamstate if grounding confirmed at least one pr
 
 `ground_predictions()` now applies LTD (Long-Term Depression) to causal path edges when predictions are refuted. Previously only LTP was applied for confirmations. Refutation is detected when the action was observed in LTM but the predicted outcome was absent.
 
+## Phase 3: True Causal Reasoning (do-operator + LLM-mediated analysis)
+
+The prediction plugin's v1 and v2 refinements do pattern matching over causal edges — following paths labeled "causes" via spreading activation. This is **associative retrieval**, not causal inference. It cannot distinguish:
+
+- **Intervention from observation** — Pearl's rung 1 vs rung 2
+- **Genuine causation from confounding** — A→B might be spurious because C→A and C→B
+- **Conditional causation** — A causes B only when D is present
+
+Phase 3 closes these gaps with three additions:
+
+### Pearl's do-operator
+
+`ActivationParams` gains `interventional: bool = False`. When `True`, `spread_activation()` implements Pearl's do(X) by removing seeds that are targets of other seeds from the frontier. This severs incoming causal edges to the intervention node, preventing confounders (common causes of both the action and outcome) from propagating through the intervention.
+
+```python
+# Observation mode (default): "what correlates with prescribing metformin?"
+result = await graph.predict_causal("prescribe metformin", mode="observe")
+
+# Intervention mode (do-operator): "what does prescribing metformin CAUSE?"
+result = await graph.predict_causal("prescribe metformin", mode="do")
+```
+
+In observation mode, if "Obesity" appears as a seed alongside "Metformin" (via embedding similarity to "prescribe metformin for obese patient"), the prediction includes outcomes of obesity too (e.g., "Heart Disease"). In intervention mode, if "Obesity" is a target of another seed edge, it's removed from the frontier — only direct downstream effects of the intervention propagate.
+
+### Causal Edge Metadata
+
+Triple extraction is enhanced to capture causal metadata on edges:
+
+- **conditions**: list of circumstances under which the causal link holds (e.g., `["renal impairment", "high dose"]`)
+- **mechanism**: brief description of the causal mechanism (e.g., `"accumulation due to reduced clearance"`)
+- **causal_strength**: `"strong"` | `"moderate"` | `"weak"`
+
+This metadata is stored in the existing `metadata` JSONB column on `symbol_edges` — no schema migration needed. The extraction prompt appends a causal addendum when causal edge types are present in the edge type set.
+
+### Confounder Detection (Dreamstate)
+
+A new dreamstate hook `_dreamstate_detect_confounders()` finds triangle patterns in the graph: A→B, A→C, B→C where A is a common cause of both B and C — making the B→C edge potentially spurious. Detected edges are marked with `confounder_node_ids` and `confounder_labels` in their metadata.
+
+This runs after grounding in the dreamstate cycle and is idempotent (each edge is only checked once via a `confounder_checked` flag).
+
+### LLM-Mediated Causal Reasoning
+
+`predict_causal()` adds an optional second phase: after graph retrieval (~50-200ms), an LLM reasons over the causal subgraph (~2-5s) to:
+
+1. **Identify confounders** — outcomes that might be explained by a common cause
+2. **Evaluate conditions** — whether conditional causal links are active in the current context
+3. **Adjust confidence** — lower confidence for confounded or conditional edges
+4. **Provide reasoning** — free-text causal analysis
+
+The LLM phase is gated: it only runs when `llm_reasoning=True` AND the prediction contains risks above a configurable threshold. This means the fast graph-only path handles dreamstate exploration (high volume, low stakes), while the LLM path handles deliberative predictions (low volume, high stakes).
+
+```python
+# Fast graph-only (dreamstate/bulk): ~50-200ms
+result = await predictor.predict("prescribe metformin")
+
+# Full causal reasoning (deliberative): ~2-5s
+result = await predictor.predict_causal(
+    "prescribe metformin for Patient Tom",
+    mode="do",
+    llm_reasoning=True,
+)
+# result.causal_reasoning contains:
+#   confounders_identified, conditional_edges, adjusted_outcomes, reasoning
+```
+
+The LLM receives the causal subgraph as structured triples with confidence scores and confounder annotations from edge metadata. It uses structured output (`response_format` with `json_schema`) for reliable parsing.
+
+### Two Speed Tiers
+
+| Tier | Method | Speed | Use case |
+|------|--------|-------|----------|
+| Fast | `predict()` | ~50-200ms | Dreamstate exploration, bulk screening |
+| Full | `predict_causal(mode="do", llm_reasoning=True)` | ~2-5s | Deliberative decisions, risk assessment |
+
+Both tiers use the same graph infrastructure. The fast tier is the existing v1/v2 code. The full tier adds the do-operator and LLM reasoning on top.
+
 ## Why This Matters
 
 Any agent can ask an LLM "what might happen if I do X?" The LLM will produce a plausible-sounding answer from its training data. But:

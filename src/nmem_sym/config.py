@@ -107,6 +107,45 @@ PREDICTION_IMAGINE_LIMIT = 5
 PREDICTION_IMAGINE_MIN_CAUSAL_EDGES = 2
 PREDICTION_IMAGINE_MAX_ACTIVATION_COUNT = 3
 
+# Causal reasoning (LLM-mediated)
+PREDICTION_LLM_REASONING_ENABLED = os.environ.get("NMEM_SYM_PREDICTION_LLM_REASONING", "0") == "1"
+PREDICTION_LLM_REASONING_THRESHOLD = float(os.environ.get("NMEM_SYM_PREDICTION_LLM_REASONING_THRESHOLD", "0.5"))
+PREDICTION_LLM_REASONING_TIMEOUT_MS = int(os.environ.get("NMEM_SYM_PREDICTION_LLM_REASONING_TIMEOUT_MS", "5000"))
+PREDICTION_CONFOUNDER_DETECTION = os.environ.get("NMEM_SYM_PREDICTION_CONFOUNDER_DETECTION", "1") == "1"
+
+# ── Sensory context injection ────────────────────────────────
+# When set, nmem-sym can enrich symbol node activations with
+# sensory descriptions (what a concept looks/sounds like).
+# Points to the nmem-sym-sensor database.
+SENSORY_DB_DSN = os.environ.get("NMEM_SYM_SENSORY_DB_DSN")
+
+# Enable sensory context injection during activation.
+# Only works when SENSORY_DB_DSN is set.
+SENSORY_CONTEXT_ENABLED = os.environ.get("NMEM_SYM_SENSORY_CONTEXT", "0") == "1"
+
+# ── Drive system (intrinsic motivation) ──────────────────────
+# Replaces scheduled triggers with homeostatic pressure accumulation.
+# When enabled, dreamstate/exploration/consolidation run based on
+# internal state rather than timers.
+DRIVES_ENABLED = os.environ.get("NMEM_SYM_DRIVES_ENABLED", "0") == "1"
+
+# ── Schema induction ─────────────────────────────────────────
+# Discovers recurring edge patterns and promotes them to abstract templates.
+SCHEMAS_ENABLED = os.environ.get("NMEM_SYM_SCHEMAS_ENABLED", "0") == "1"
+SCHEMA_MIN_INSTANCES = int(os.environ.get("NMEM_SYM_SCHEMA_MIN_INSTANCES", "5"))
+SCHEMA_MIN_CONFIDENCE = float(os.environ.get("NMEM_SYM_SCHEMA_MIN_CONFIDENCE", "0.3"))
+SCHEMA_MAX_PATTERN_LENGTH = int(os.environ.get("NMEM_SYM_SCHEMA_MAX_PATTERN_LENGTH", "5"))
+SCHEMA_MAX_PATTERNS_PER_CYCLE = int(os.environ.get("NMEM_SYM_SCHEMA_MAX_PATTERNS_PER_CYCLE", "20"))
+
+# ── Analogy engine ───────────────────────────────────────────
+# Finds structurally similar subgraphs across disjoint graph regions.
+ANALOGY_ENABLED = os.environ.get("NMEM_SYM_ANALOGY_ENABLED", "0") == "1"
+ANALOGY_MIN_SCORE = float(os.environ.get("NMEM_SYM_ANALOGY_MIN_SCORE", "0.6"))
+ANALOGY_MAX_PER_CYCLE = int(os.environ.get("NMEM_SYM_ANALOGY_MAX_PER_CYCLE", "10"))
+ANALOGY_STRUCTURAL_WEIGHT = 0.4
+ANALOGY_SEMANTIC_WEIGHT = 0.4
+ANALOGY_WEIGHT_WEIGHT = 0.2
+
 # ── Edge types ──────────────────────────────────────────────
 # Generic types that apply to any domain.
 DEFAULT_EDGE_TYPES: frozenset[str] = frozenset({

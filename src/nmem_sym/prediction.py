@@ -32,6 +32,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 import asyncpg
+import httpx
 
 from nmem_sym import config
 from nmem_sym.activation import (
@@ -112,6 +113,11 @@ class PredictionConfig:
     imagine_limit: int = config.PREDICTION_IMAGINE_LIMIT
     imagine_min_causal_edges: int = config.PREDICTION_IMAGINE_MIN_CAUSAL_EDGES
     imagine_max_activation_count: int = config.PREDICTION_IMAGINE_MAX_ACTIVATION_COUNT
+    # Causal reasoning (LLM-mediated)
+    llm_reasoning_enabled: bool = config.PREDICTION_LLM_REASONING_ENABLED
+    llm_reasoning_threshold: float = config.PREDICTION_LLM_REASONING_THRESHOLD
+    llm_reasoning_timeout_ms: int = config.PREDICTION_LLM_REASONING_TIMEOUT_MS
+    confounder_detection: bool = config.PREDICTION_CONFOUNDER_DETECTION
 
 
 @dataclass
@@ -145,6 +151,7 @@ class PredictionResult:
     seeds_found: int = 0
     nodes_activated: int = 0
     depth_mode: str = "full"  # "coarse" | "full" | "adaptive_coarse" | "adaptive_deep"
+    causal_reasoning: CausalReasoning | None = None  # populated by predict_causal()
 
     @property
     def all_outcomes(self) -> list[PredictedOutcome]:
@@ -153,6 +160,16 @@ class PredictionResult:
     @property
     def outcome_node_ids(self) -> set[int]:
         return {o.node_id for o in self.all_outcomes}
+
+
+@dataclass
+class CausalReasoning:
+    """LLM-mediated causal analysis of graph-retrieved predictions."""
+    confounders_identified: list[dict] = field(default_factory=list)
+    conditional_edges: list[dict] = field(default_factory=list)
+    adjusted_outcomes: list[dict] = field(default_factory=list)
+    reasoning: str = ""
+    elapsed_ms: float = 0.0
 
 
 @dataclass
@@ -536,6 +553,267 @@ class PredictionPlugin:
 
         return delta
 
+    # ── Causal reasoning (LLM-mediated) ──────────────────────
+
+    CAUSAL_REASONING_PROMPT = """\
+You are a causal reasoning engine analyzing a knowledge graph. Given a causal \
+subgraph retrieved for a proposed action, determine whether predicted outcomes \
+are genuinely caused by the action or might be spurious correlations.
+
+Action: {action}
+Mode: {mode}
+
+Retrieved causal subgraph (each edge has reliability scores from observed data):
+{subgraph}
+
+Known confounder annotations (edges flagged by structural analysis):
+{confounders}
+
+For each predicted outcome, evaluate:
+1. Is this a genuine causal effect, or could a confounder explain it?
+2. Are there conditions under which this causal link holds or breaks?
+3. What is the adjusted confidence after accounting for confounders and conditions?
+
+Return a JSON object with this exact structure:
+{{
+  "confounders": [
+    {{"label": "...", "affects": ["outcome1", "outcome2"], "explanation": "..."}}
+  ],
+  "conditional_edges": [
+    {{"from_label": "...", "to_label": "...", "condition": "...", "condition_likely_met": true}}
+  ],
+  "adjusted_outcomes": [
+    {{"label": "...", "original_confidence": 0.7, "adjusted_confidence": 0.3, "reason": "..."}}
+  ],
+  "reasoning": "Brief overall causal analysis..."
+}}
+
+Return ONLY valid JSON."""
+
+    CAUSAL_REASONING_SCHEMA = {
+        "type": "object",
+        "properties": {
+            "confounders": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "label": {"type": "string"},
+                        "affects": {"type": "array", "items": {"type": "string"}},
+                        "explanation": {"type": "string"},
+                    },
+                    "required": ["label", "affects", "explanation"],
+                },
+            },
+            "conditional_edges": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "from_label": {"type": "string"},
+                        "to_label": {"type": "string"},
+                        "condition": {"type": "string"},
+                        "condition_likely_met": {"type": "boolean"},
+                    },
+                    "required": ["from_label", "to_label", "condition", "condition_likely_met"],
+                },
+            },
+            "adjusted_outcomes": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "label": {"type": "string"},
+                        "original_confidence": {"type": "number"},
+                        "adjusted_confidence": {"type": "number"},
+                        "reason": {"type": "string"},
+                    },
+                    "required": ["label", "original_confidence", "adjusted_confidence", "reason"],
+                },
+            },
+            "reasoning": {"type": "string"},
+        },
+        "required": ["confounders", "conditional_edges", "adjusted_outcomes", "reasoning"],
+    }
+
+    async def predict_causal(
+        self,
+        action: str,
+        mode: str = "observe",
+        llm_reasoning: bool | None = None,
+        store: bool = False,
+        source: str = "deliberative",
+        deliberation_id: str | None = None,
+    ) -> PredictionResult:
+        """Two-phase causal prediction: graph retrieval + optional LLM reasoning.
+
+        Phase 1 (graph, ~50-200ms): Spreading activation with causal edge filter.
+            When mode="do", applies Pearl's do-operator (cuts incoming edges to
+            seed nodes, removing confounding paths).
+
+        Phase 2 (LLM, ~2-5s, optional): LLM reasons over the retrieved causal
+            subgraph to identify confounders, evaluate conditions, and adjust
+            confidence scores.
+
+        Args:
+            action: Natural language description of the proposed action.
+            mode: "observe" = standard activation. "do" = interventional.
+            llm_reasoning: Override for LLM reasoning. None = use config default.
+            store: Persist predictions to DB.
+            source: Prediction source tag.
+            deliberation_id: Link to cross-turn deliberation.
+        """
+        # Phase 1: Graph retrieval with optional do-operator
+        interventional = mode == "do"
+        params = ActivationParams(
+            max_hops=self._config.params.max_hops,
+            decay_factor=self._config.params.decay_factor,
+            max_activated_nodes=self._config.params.max_activated_nodes,
+            timeout_ms=self._config.params.timeout_ms,
+            threshold_scale=self._config.params.threshold_scale,
+            edge_type_filter=CAUSAL_EDGE_TYPES,
+            interventional=interventional,
+        )
+
+        result = await self.predict(
+            action, params=params, store=store,
+            source=source, deliberation_id=deliberation_id,
+        )
+
+        # Phase 2: LLM causal reasoning (optional)
+        use_llm = llm_reasoning if llm_reasoning is not None else self._config.llm_reasoning_enabled
+        if use_llm and result.risks:
+            max_risk_conf = max((r.confidence for r in result.risks), default=0)
+            if max_risk_conf >= self._config.llm_reasoning_threshold:
+                reasoning = await self._run_causal_reasoning(action, mode, result)
+                result.causal_reasoning = reasoning
+
+        return result
+
+    async def _run_causal_reasoning(
+        self,
+        action: str,
+        mode: str,
+        result: PredictionResult,
+    ) -> CausalReasoning:
+        """Call LLM to reason over the causal subgraph."""
+        t0 = time.monotonic()
+
+        # Build subgraph summary
+        subgraph_lines = []
+        all_edge_ids: set[int] = set()
+        for outcome in result.all_outcomes:
+            chain = " → ".join(outcome.causal_chain) if outcome.causal_chain else "direct"
+            path = " → ".join(outcome.path_labels) if outcome.path_labels else outcome.label
+            subgraph_lines.append(
+                f"- [{outcome.label}] ({outcome.outcome_type}) "
+                f"confidence={outcome.confidence:.3f} "
+                f"reliability={outcome.path_reliability:.3f} "
+                f"via {chain} | path: {path}"
+                f"{' [UNCERTAIN]' if outcome.uncertain else ''}"
+            )
+            all_edge_ids.update(outcome.path_edge_ids)
+
+        # Fetch confounder annotations from edge metadata
+        confounder_lines = []
+        if all_edge_ids:
+            try:
+                rows = await self.pool.fetch(
+                    """
+                    SELECT id, metadata->>'confounder_labels' AS confounder_labels,
+                           metadata->>'conditions' AS conditions,
+                           metadata->>'mechanism' AS mechanism
+                    FROM symbol_edges
+                    WHERE id = ANY($1)
+                      AND (metadata->>'confounder_checked' = 'true'
+                           OR metadata->>'conditions' IS NOT NULL)
+                    """,
+                    list(all_edge_ids),
+                )
+                for row in rows:
+                    parts = []
+                    if row["confounder_labels"]:
+                        parts.append(f"confounders: {row['confounder_labels']}")
+                    if row["conditions"]:
+                        parts.append(f"conditions: {row['conditions']}")
+                    if row["mechanism"]:
+                        parts.append(f"mechanism: {row['mechanism']}")
+                    if parts:
+                        confounder_lines.append(f"  Edge #{row['id']}: {', '.join(parts)}")
+            except Exception as e:
+                log.warning("Failed to fetch edge metadata for causal reasoning: %s", e)
+
+        # Call LLM
+        backends = config.VLLM_BACKENDS
+        if not backends:
+            log.warning("No vLLM backends configured — skipping causal reasoning")
+            return CausalReasoning(elapsed_ms=(time.monotonic() - t0) * 1000)
+
+        prompt = self.CAUSAL_REASONING_PROMPT.format(
+            action=action,
+            mode=f"{'interventional (do-operator applied)' if mode == 'do' else 'observational'}",
+            subgraph="\n".join(subgraph_lines) or "(no outcomes)",
+            confounders="\n".join(confounder_lines) or "(none annotated)",
+        )
+
+        try:
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(
+                    f"{backends[0]}/chat/completions",
+                    json={
+                        "model": config.VLLM_MODEL,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0.2,
+                        "max_tokens": 2048,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": {
+                                "name": "causal_reasoning",
+                                "schema": self.CAUSAL_REASONING_SCHEMA,
+                            },
+                        },
+                    },
+                    timeout=self._config.llm_reasoning_timeout_ms / 1000,
+                )
+                resp.raise_for_status()
+        except Exception as e:
+            log.warning("Causal reasoning LLM call failed: %s", e)
+            return CausalReasoning(elapsed_ms=(time.monotonic() - t0) * 1000)
+
+        elapsed = (time.monotonic() - t0) * 1000
+        raw = resp.json()["choices"][0]["message"].get("content", "")
+
+        # Parse response
+        text = raw.strip()
+        if text.startswith("```"):
+            lines = text.split("\n")
+            text = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])
+
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as e:
+            log.warning("Causal reasoning JSON parse failed: %s", e)
+            return CausalReasoning(elapsed_ms=elapsed)
+
+        reasoning = CausalReasoning(
+            confounders_identified=data.get("confounders", []),
+            conditional_edges=data.get("conditional_edges", []),
+            adjusted_outcomes=data.get("adjusted_outcomes", []),
+            reasoning=data.get("reasoning", ""),
+            elapsed_ms=round(elapsed, 1),
+        )
+
+        log.info(
+            "Causal reasoning: %d confounders, %d conditional edges, "
+            "%d adjusted outcomes (%.1fms)",
+            len(reasoning.confounders_identified),
+            len(reasoning.conditional_edges),
+            len(reasoning.adjusted_outcomes),
+            reasoning.elapsed_ms,
+        )
+        return reasoning
+
     # ── Storage ────────────────────────────────────────────
 
     async def store_predictions(
@@ -625,8 +903,12 @@ class PredictionPlugin:
             "prediction_imagine", self._dreamstate_imagine,
             depends_on="prediction_explore",
         )
+        bridge.register_post_dreamstate(
+            "prediction_confounders", self._dreamstate_detect_confounders,
+            depends_on="prediction_ground",
+        )
         log.info("Prediction plugin: registered dreamstate hooks "
-                 "(ground → explore → imagine)")
+                 "(ground → explore → imagine → confounders)")
 
     async def _dreamstate_ground(self) -> GroundingStats:
         """Ground previous predictions against observed outcomes.
@@ -686,6 +968,85 @@ class PredictionPlugin:
             "Prediction imagination: %d unexplored actions → %d outcomes",
             len(results), total,
         )
+
+    # ── Confounder detection (dreamstate) ───────────────────
+
+    async def _dreamstate_detect_confounders(self) -> int:
+        """Detect potential confounder patterns in the causal graph.
+
+        Finds triangle patterns A→B, A→C, B→C where A is a common cause
+        of both B and C — making the B→C edge potentially spurious.
+        Marks B→C edge metadata with confounder_node_ids.
+
+        Returns the number of edges marked.
+        """
+        try:
+            rows = await self.pool.fetch(
+                """
+                SELECT
+                    bc.id AS edge_id,
+                    a.id AS confounder_id,
+                    a.label AS confounder_label,
+                    b.label AS source_label,
+                    c.label AS target_label
+                FROM symbol_edges bc
+                JOIN symbol_edges ab ON ab.target_id = bc.source_id
+                JOIN symbol_edges ac ON ac.source_id = ab.source_id
+                    AND ac.target_id = bc.target_id
+                JOIN symbol_nodes a ON a.id = ab.source_id
+                JOIN symbol_nodes b ON b.id = bc.source_id
+                JOIN symbol_nodes c ON c.id = bc.target_id
+                WHERE bc.edge_type = ANY($1)
+                  AND ab.edge_type = ANY($1)
+                  AND ac.edge_type = ANY($1)
+                  AND NOT a.archived AND NOT b.archived AND NOT c.archived
+                  AND bc.metadata->>'confounder_checked' IS NULL
+                LIMIT 50
+                """,
+                list(CAUSAL_EDGE_TYPES),
+            )
+        except Exception as e:
+            log.warning("Confounder detection query failed: %s", e)
+            return 0
+
+        if not rows:
+            log.info("Confounder detection: no unchecked causal triangles found")
+            return 0
+
+        # Group confounders by edge
+        edge_confounders: dict[int, list[dict]] = {}
+        for row in rows:
+            eid = row["edge_id"]
+            edge_confounders.setdefault(eid, []).append({
+                "node_id": row["confounder_id"],
+                "label": row["confounder_label"],
+            })
+
+        marked = 0
+        for edge_id, confounders in edge_confounders.items():
+            try:
+                await self.pool.execute(
+                    """
+                    UPDATE symbol_edges
+                    SET metadata = metadata || $2::jsonb
+                    WHERE id = $1
+                    """,
+                    edge_id,
+                    json.dumps({
+                        "confounder_checked": True,
+                        "confounder_node_ids": [c["node_id"] for c in confounders],
+                        "confounder_labels": [c["label"] for c in confounders],
+                    }),
+                )
+                marked += 1
+            except Exception as e:
+                log.warning("Failed to mark confounder on edge %d: %s", edge_id, e)
+
+        log.info(
+            "Confounder detection: marked %d edges with potential confounders",
+            marked,
+        )
+        return marked
 
     # ── R3: Retrospective exploration ─────────────────────
 

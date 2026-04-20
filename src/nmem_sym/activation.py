@@ -23,6 +23,7 @@ from sentence_transformers import SentenceTransformer
 
 from nmem_sym import config
 from nmem_sym.plasticity import record_traversal, record_coactivations
+from nmem_sym.viz_events import viz_emit
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
@@ -41,6 +42,7 @@ class ActivationParams:
     min_seed_similarity: float = config.MIN_SEED_SIMILARITY
     threshold_scale: float = 1.0  # multiplier on firing_threshold (<1 = more permissive)
     edge_type_filter: frozenset[str] | None = None  # restrict traversal to these edge types
+    interventional: bool = False  # do-operator: cut incoming edges to seed nodes (Pearl's do(X))
 
 
 QUERY_PARAMS = ActivationParams()
@@ -200,9 +202,29 @@ async def spread_activation(
         activated[s["id"]] = node
 
     seed_nodes = list(activated.values())
+    for sn in seed_nodes:
+        await viz_emit('activation.seed', {
+            'node_id': sn.id, 'label': sn.label,
+            'node_type': sn.node_type, 'similarity': sn.activation,
+        })
     total_edges_traversed = 0
     hops_reached = 0
     frontier = list(activated.keys())
+
+    # do-operator (Pearl): remove seeds that are targets of other seeds.
+    # This severs incoming causal edges to the intervention node, preventing
+    # confounders (common causes) from propagating through the intervention.
+    if p.interventional and len(activated) > 1:
+        seed_ids = list(activated.keys())
+        confounded = await pool.fetch(
+            """SELECT DISTINCT target_id FROM symbol_edges
+               WHERE source_id = ANY($1) AND target_id = ANY($1)""",
+            seed_ids,
+        )
+        confounded_ids = {r["target_id"] for r in confounded}
+        if confounded_ids:
+            frontier = [sid for sid in frontier if sid not in confounded_ids]
+            log.info("  do-operator: removed %d confounded seeds from frontier", len(confounded_ids))
 
     for hop in range(1, p.max_hops + 1):
         elapsed_ms = (time.monotonic() - t0) * 1000
@@ -260,6 +282,11 @@ async def spread_activation(
                 )
                 activated[target_id] = node
                 new_frontier.append(target_id)
+                await viz_emit('activation.fired', {
+                    'node_id': target_id, 'label': node.label,
+                    'node_type': node.node_type, 'activation': total_activation,
+                    'hop': hop, 'edge_ids': [e['id'] for e in info],
+                })
                 log.info(
                     f"    Hop {hop}: [{node.label}] activation={total_activation:.3f} "
                     f"(threshold={threshold:.3f}) via {[e['edge_type'] for e in info]}"

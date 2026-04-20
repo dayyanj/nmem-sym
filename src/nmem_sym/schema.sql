@@ -210,3 +210,59 @@ CREATE TABLE IF NOT EXISTS symbol_extraction_log (
     attempted_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
     triples_found INTEGER NOT NULL DEFAULT 0
 );
+
+
+-- ============================================================
+-- SCHEMAS: Abstract edge patterns promoted from recurring instances.
+-- A schema like ["treats", "causes"] with roles ["entity", "condition", "symptom"]
+-- represents the abstract pattern: entity→treats→condition→causes→symptom.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS symbol_schemas (
+    id              BIGSERIAL PRIMARY KEY,
+    name            TEXT NOT NULL,
+    edge_pattern    JSONB NOT NULL,
+    role_types      JSONB NOT NULL DEFAULT '[]',
+    pattern_length  INTEGER NOT NULL,
+    instance_count  INTEGER NOT NULL DEFAULT 0,
+    confidence      FLOAT NOT NULL DEFAULT 0.0,
+    last_matched    TIMESTAMP WITH TIME ZONE,
+    instance_ids    JSONB NOT NULL DEFAULT '[]',
+    status          TEXT NOT NULL DEFAULT 'active',
+    created_at      TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    metadata        JSONB NOT NULL DEFAULT '{}'
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_schemas_pattern
+    ON symbol_schemas (edge_pattern, role_types) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_schemas_confidence
+    ON symbol_schemas (confidence DESC) WHERE status = 'active';
+
+
+-- ============================================================
+-- ANALOGIES: Structural matches across disjoint graph regions.
+-- Each analogy links two subgraphs that share the same schema
+-- (edge pattern) but involve different nodes.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS symbol_analogies (
+    id               BIGSERIAL PRIMARY KEY,
+    schema_id        BIGINT REFERENCES symbol_schemas(id),
+    source_nodes     JSONB NOT NULL DEFAULT '[]',
+    source_edges     JSONB NOT NULL DEFAULT '[]',
+    target_nodes     JSONB NOT NULL DEFAULT '[]',
+    target_edges     JSONB NOT NULL DEFAULT '[]',
+    alignment        JSONB NOT NULL DEFAULT '{}',
+    structural_score FLOAT NOT NULL DEFAULT 0.0,
+    semantic_score   FLOAT NOT NULL DEFAULT 0.0,
+    weight_score     FLOAT NOT NULL DEFAULT 0.0,
+    overall_score    FLOAT NOT NULL DEFAULT 0.0,
+    status           TEXT NOT NULL DEFAULT 'candidate',
+    created_at       TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    confirmed_at     TIMESTAMP WITH TIME ZONE,
+    metadata         JSONB NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_analogies_schema
+    ON symbol_analogies (schema_id) WHERE status != 'rejected';
+CREATE INDEX IF NOT EXISTS idx_analogies_score
+    ON symbol_analogies (overall_score DESC) WHERE status != 'rejected';
