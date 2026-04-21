@@ -1,0 +1,463 @@
+-- Symbolic Cognition: Symbol Graph Schema
+-- PostgreSQL + pgvector
+--
+-- Design: Two tables (nodes + edges) with boolean archive flag.
+-- Separate archive table rejected — simpler to filter with partial index.
+
+-- Enable pgvector if not already enabled
+CREATE EXTENSION IF NOT EXISTS vector;
+
+-- ============================================================
+-- NODES: Symbols extracted from nmem memory entries
+-- ============================================================
+CREATE TABLE IF NOT EXISTS symbol_nodes (
+    id              BIGSERIAL PRIMARY KEY,
+
+    -- Identity
+    label           TEXT NOT NULL,                  -- canonical form: "metformin", "Patient Tom", "Type 2 Diabetes"
+    node_type       TEXT NOT NULL DEFAULT 'entity', -- entity | concept | event | property | agent | temporal
+    normalized_label TEXT NOT NULL,                 -- lowercase, stripped — for dedup/merge
+
+    -- Embedding for vector similarity search
+    embedding       vector(384),                    -- same model as nmem (all-MiniLM-L6-v2)
+
+    -- Provenance: which nmem entries support this node
+    groundedness    INTEGER NOT NULL DEFAULT 0,     -- count of source memory entries
+    source_ids      JSONB NOT NULL DEFAULT '[]',    -- [{tier, id}] references to nmem entries
+
+    -- Activation dynamics
+    salience        FLOAT NOT NULL DEFAULT 1.0,     -- decays over time, boosted on access
+    activation_count INTEGER NOT NULL DEFAULT 0,    -- total times activated in queries
+    last_activated  TIMESTAMPTZ,                    -- for recency weighting
+    firing_threshold FLOAT NOT NULL DEFAULT 0.3,    -- auto-scaled by degree (hub nodes get higher)
+
+    -- Lifecycle
+    archived        BOOLEAN NOT NULL DEFAULT FALSE, -- faded but reachable via deep traversal
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    -- Metadata (extensible)
+    metadata        JSONB NOT NULL DEFAULT '{}'     -- domain-specific attributes, aliases, SNOMED codes, etc.
+);
+
+-- Indexes
+CREATE INDEX IF NOT EXISTS idx_symbol_nodes_label ON symbol_nodes (normalized_label);
+CREATE INDEX IF NOT EXISTS idx_symbol_nodes_type ON symbol_nodes (node_type);
+CREATE INDEX IF NOT EXISTS idx_symbol_nodes_salience ON symbol_nodes (salience DESC) WHERE NOT archived;
+CREATE INDEX IF NOT EXISTS idx_symbol_nodes_embedding ON symbol_nodes USING ivfflat (embedding vector_cosine_ops) WITH (lists = 50);
+
+-- Partial index: active nodes only (most queries)
+CREATE INDEX IF NOT EXISTS idx_symbol_nodes_active ON symbol_nodes (id) WHERE NOT archived;
+
+-- Unique constraint for dedup: same label + type = same node
+CREATE UNIQUE INDEX IF NOT EXISTS idx_symbol_nodes_unique ON symbol_nodes (normalized_label, node_type);
+
+
+-- ============================================================
+-- EDGES: Typed relationships between symbols
+-- ============================================================
+CREATE TABLE IF NOT EXISTS symbol_edges (
+    id              BIGSERIAL PRIMARY KEY,
+
+    -- Relationship
+    source_id       BIGINT NOT NULL REFERENCES symbol_nodes(id) ON DELETE CASCADE,
+    target_id       BIGINT NOT NULL REFERENCES symbol_nodes(id) ON DELETE CASCADE,
+    edge_type       TEXT NOT NULL,                  -- see taxonomy below
+
+    -- Activation dynamics
+    weight          FLOAT NOT NULL DEFAULT 0.5,     -- base activation weight (0.0–1.0)
+    ltp_score       FLOAT NOT NULL DEFAULT 0.0,     -- long-term potentiation: strengthens with use
+    ltd_score       FLOAT NOT NULL DEFAULT 0.0,     -- long-term depression: weakens with disuse
+    myelinated      BOOLEAN NOT NULL DEFAULT FALSE,  -- fast path flag (high LTP)
+
+    -- Provenance
+    confidence      FLOAT NOT NULL DEFAULT 0.5,     -- extraction confidence from LLM
+    source_ids      JSONB NOT NULL DEFAULT '[]',    -- [{tier, id}] nmem entries that support this edge
+    groundedness    INTEGER NOT NULL DEFAULT 0,      -- count of supporting entries
+
+    -- Temporal context (when was this relationship true?)
+    valid_from      TIMESTAMPTZ,                    -- NULL = always true
+    valid_until     TIMESTAMPTZ,                    -- NULL = still true
+
+    -- Lifecycle
+    last_traversed  TIMESTAMPTZ,
+    traversal_count INTEGER NOT NULL DEFAULT 0,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+
+    -- Metadata
+    metadata        JSONB NOT NULL DEFAULT '{}'
+);
+
+-- Indexes for traversal (the hot path)
+CREATE INDEX IF NOT EXISTS idx_symbol_edges_source ON symbol_edges (source_id, edge_type);
+CREATE INDEX IF NOT EXISTS idx_symbol_edges_target ON symbol_edges (target_id, edge_type);
+CREATE INDEX IF NOT EXISTS idx_symbol_edges_weight ON symbol_edges (weight DESC);
+
+-- Myelinated edges first (fast path priority)
+CREATE INDEX IF NOT EXISTS idx_symbol_edges_myelinated ON symbol_edges (source_id) WHERE myelinated;
+
+-- Prevent duplicate edges
+CREATE UNIQUE INDEX IF NOT EXISTS idx_symbol_edges_unique ON symbol_edges (source_id, target_id, edge_type);
+
+
+-- ============================================================
+-- EDGE TYPE TAXONOMY
+-- ============================================================
+-- Edge types are caller-configurable. The library ships generic defaults
+-- (see config.DEFAULT_EDGE_TYPES) covering temporal, structural, causal,
+-- and agent/observation relationships. Domain-specific types (e.g.,
+-- "treats", "prescribed_for" for healthcare) are added by the caller
+-- via SymbolGraph(edge_types={...}).
+
+
+-- ============================================================
+-- HYPOTHESIS LOG: Track generated hypotheses for evaluation
+-- ============================================================
+CREATE TABLE IF NOT EXISTS symbol_hypotheses (
+    id              BIGSERIAL PRIMARY KEY,
+
+    -- The hypothesis
+    description     TEXT NOT NULL,                  -- human-readable hypothesis
+    path_nodes      JSONB NOT NULL DEFAULT '[]',    -- [node_id, ...] the traversal path
+    path_edges      JSONB NOT NULL DEFAULT '[]',    -- [edge_id, ...] edges traversed
+
+    -- Scoring
+    novelty_score   FLOAT NOT NULL DEFAULT 0.0,     -- how surprising (0=obvious, 1=novel)
+    plausibility    FLOAT NOT NULL DEFAULT 0.0,     -- LLM-scored plausibility
+    confidence      FLOAT NOT NULL DEFAULT 0.0,     -- combined score
+
+    -- Lifecycle
+    status          TEXT NOT NULL DEFAULT 'speculative', -- speculative | grounded | disputed | archived
+    grounded_by     JSONB,                          -- nmem entry IDs that confirmed/disputed
+
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    evaluated_at    TIMESTAMPTZ
+);
+
+
+-- ============================================================
+-- CO-ACTIVATIONS: Track node pairs that fire together (Hebbian)
+-- ============================================================
+CREATE TABLE IF NOT EXISTS symbol_coactivations (
+    node_a      BIGINT NOT NULL REFERENCES symbol_nodes(id) ON DELETE CASCADE,
+    node_b      BIGINT NOT NULL REFERENCES symbol_nodes(id) ON DELETE CASCADE,
+    count       INTEGER NOT NULL DEFAULT 1,
+    last_seen   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (node_a, node_b)
+);
+
+
+-- ============================================================
+-- PREDICTIONS: Causal-forward action outcome projections
+-- ============================================================
+-- Optional table, created by PredictionPlugin.setup().
+-- Separate from symbol_hypotheses: hypotheses find hidden connections,
+-- predictions project future outcomes of actions.
+CREATE TABLE IF NOT EXISTS symbol_predictions (
+    id                  BIGSERIAL PRIMARY KEY,
+
+    -- What action was projected
+    action_description  TEXT NOT NULL,
+    action_embedding    vector(384),        -- for finding similar past predictions
+
+    -- What outcome was predicted
+    outcome_node_id     BIGINT REFERENCES symbol_nodes(id),
+    outcome_label       TEXT NOT NULL,
+    outcome_type        TEXT NOT NULL,       -- 'benefit', 'risk', 'effect', 'protective', 'sequela'
+
+    -- The causal path from action to outcome
+    causal_path_nodes   JSONB NOT NULL DEFAULT '[]',   -- [node_id, ...]
+    causal_path_edges   JSONB NOT NULL DEFAULT '[]',   -- [edge_id, ...]
+    causal_chain        JSONB NOT NULL DEFAULT '[]',   -- [edge_type, ...] human-readable
+
+    -- Confidence
+    activation_strength FLOAT NOT NULL,     -- raw activation at outcome node
+    path_reliability    FLOAT NOT NULL,     -- mean LTP score along causal path
+    confidence          FLOAT NOT NULL,     -- activation_strength × path_reliability
+
+    -- Lifecycle
+    status              TEXT NOT NULL DEFAULT 'pending',  -- pending | confirmed | refuted | expired
+    confirmed_by        JSONB,              -- nmem LTM entry IDs that confirmed/refuted
+    source              TEXT NOT NULL DEFAULT 'deliberative',
+    deliberation_id     UUID,
+
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    resolved_at         TIMESTAMPTZ
+);
+
+-- Indexes
+CREATE INDEX IF NOT EXISTS idx_predictions_status ON symbol_predictions (status);
+CREATE INDEX IF NOT EXISTS idx_predictions_outcome ON symbol_predictions (outcome_node_id);
+CREATE INDEX IF NOT EXISTS idx_predictions_created ON symbol_predictions (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_predictions_deliberation
+    ON symbol_predictions (deliberation_id) WHERE deliberation_id IS NOT NULL;
+
+
+-- ============================================================
+-- HNSW index for symbol_nodes embedding (faster ANN search)
+-- ============================================================
+CREATE INDEX IF NOT EXISTS ix_symbol_nodes_embedding_hnsw
+ON symbol_nodes USING hnsw (embedding vector_cosine_ops)
+WITH (m = 16, ef_construction = 64);
+
+
+-- ============================================================
+-- EXTRACTION LOG: Track which LTM entries have been processed
+-- ============================================================
+CREATE TABLE IF NOT EXISTS symbol_extraction_log (
+    ltm_id BIGINT PRIMARY KEY,
+    attempted_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    triples_found INTEGER NOT NULL DEFAULT 0
+);
+
+
+-- ============================================================
+-- SCHEMAS: Abstract edge patterns promoted from recurring instances.
+-- A schema like ["treats", "causes"] with roles ["entity", "condition", "symptom"]
+-- represents the abstract pattern: entity→treats→condition→causes→symptom.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS symbol_schemas (
+    id              BIGSERIAL PRIMARY KEY,
+    name            TEXT NOT NULL,
+    edge_pattern    JSONB NOT NULL,
+    role_types      JSONB NOT NULL DEFAULT '[]',
+    pattern_length  INTEGER NOT NULL,
+    instance_count  INTEGER NOT NULL DEFAULT 0,
+    confidence      FLOAT NOT NULL DEFAULT 0.0,
+    last_matched    TIMESTAMP WITH TIME ZONE,
+    instance_ids    JSONB NOT NULL DEFAULT '[]',
+    status          TEXT NOT NULL DEFAULT 'active',
+    created_at      TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    metadata        JSONB NOT NULL DEFAULT '{}'
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_schemas_pattern
+    ON symbol_schemas (edge_pattern, role_types) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_schemas_confidence
+    ON symbol_schemas (confidence DESC) WHERE status = 'active';
+
+
+-- ============================================================
+-- ANALOGIES: Structural matches across disjoint graph regions.
+-- Each analogy links two subgraphs that share the same schema
+-- (edge pattern) but involve different nodes.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS symbol_analogies (
+    id               BIGSERIAL PRIMARY KEY,
+    schema_id        BIGINT REFERENCES symbol_schemas(id),
+    source_nodes     JSONB NOT NULL DEFAULT '[]',
+    source_edges     JSONB NOT NULL DEFAULT '[]',
+    target_nodes     JSONB NOT NULL DEFAULT '[]',
+    target_edges     JSONB NOT NULL DEFAULT '[]',
+    alignment        JSONB NOT NULL DEFAULT '{}',
+    structural_score FLOAT NOT NULL DEFAULT 0.0,
+    semantic_score   FLOAT NOT NULL DEFAULT 0.0,
+    weight_score     FLOAT NOT NULL DEFAULT 0.0,
+    overall_score    FLOAT NOT NULL DEFAULT 0.0,
+    status           TEXT NOT NULL DEFAULT 'candidate',
+    created_at       TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    confirmed_at     TIMESTAMP WITH TIME ZONE,
+    metadata         JSONB NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_analogies_schema
+    ON symbol_analogies (schema_id) WHERE status != 'rejected';
+CREATE INDEX IF NOT EXISTS idx_analogies_score
+    ON symbol_analogies (overall_score DESC) WHERE status != 'rejected';
+
+
+-- ============================================================
+-- SELF-MODEL SNAPSHOTS: Time-series of self-observation data.
+-- One snapshot per dreamstate cycle captures system metrics for
+-- trend detection and capability derivation.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS self_model_snapshots (
+    id              BIGSERIAL PRIMARY KEY,
+    snapshot_data   JSONB NOT NULL,
+    capabilities    JSONB NOT NULL DEFAULT '[]',
+    limitations     JSONB NOT NULL DEFAULT '[]',
+    observations    JSONB NOT NULL DEFAULT '[]',
+    created_at      TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_self_snapshots_created
+    ON self_model_snapshots (created_at DESC);
+
+
+-- ============================================================
+-- ACTIVATION TRACES: Per-activation reasoning path data.
+-- Captured by the ActivationObserver when path observation is enabled.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS activation_traces (
+    id              BIGSERIAL PRIMARY KEY,
+    query_text      TEXT,
+    trace_data      JSONB NOT NULL,
+    path_diversity  FLOAT NOT NULL DEFAULT 0.0,
+    dead_end_count  INTEGER NOT NULL DEFAULT 0,
+    hops_reached    INTEGER NOT NULL DEFAULT 0,
+    total_nodes     INTEGER NOT NULL DEFAULT 0,
+    created_at      TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_activation_traces_created
+    ON activation_traces (created_at DESC);
+
+
+-- ============================================================
+-- SOMATIC MARKERS: Edge-level outcome tags from past predictions.
+-- Positive markers (past successes) amplify signal during activation.
+-- Negative markers (past failures) dampen signal.
+-- EWMA updated during prediction grounding.
+-- ============================================================
+-- Idempotent column addition (IF NOT EXISTS is native since PostgreSQL 9.6):
+ALTER TABLE symbol_edges ADD COLUMN IF NOT EXISTS somatic_marker FLOAT NOT NULL DEFAULT 0.0;
+
+
+-- ============================================================
+-- DRIVE HISTORY: Time-series of drive pressures for attention
+-- pattern analysis. Logged every 10th tick (~20s intervals).
+-- ============================================================
+CREATE TABLE IF NOT EXISTS drive_history (
+    id          BIGSERIAL PRIMARY KEY,
+    drive_name  TEXT NOT NULL,
+    pressure    FLOAT NOT NULL,
+    fired       BOOLEAN NOT NULL DEFAULT FALSE,
+    competing   JSONB NOT NULL DEFAULT '{}',
+    created_at  TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_drive_history_created
+    ON drive_history (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_drive_history_drive
+    ON drive_history (drive_name, created_at DESC);
+
+
+-- ============================================================
+-- COUNTERFACTUAL SUPPORT: Store activation params used for each
+-- prediction so counterfactual replay can modify them.
+-- ============================================================
+ALTER TABLE symbol_predictions ADD COLUMN IF NOT EXISTS activation_params JSONB;
+
+
+-- ============================================================
+-- PROCEDURAL MEMORY: Compiled reasoning patterns from
+-- successful activation traces. Reusable "how to" knowledge.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS symbol_procedures (
+    id                    BIGSERIAL PRIMARY KEY,
+    name                  TEXT NOT NULL,
+    description           TEXT NOT NULL DEFAULT '',
+    trigger_embedding     vector(384),
+    trigger_description   TEXT NOT NULL DEFAULT '',
+    edge_type_sequence    JSONB NOT NULL DEFAULT '[]',
+    node_type_sequence    JSONB NOT NULL DEFAULT '[]',
+    preconditions         JSONB NOT NULL DEFAULT '{}',
+    expected_outcome      TEXT NOT NULL DEFAULT '',
+    success_count         INTEGER NOT NULL DEFAULT 0,
+    trial_count           INTEGER NOT NULL DEFAULT 0,
+    avg_confidence        FLOAT NOT NULL DEFAULT 0.0,
+    ltp_score             FLOAT NOT NULL DEFAULT 0.0,
+    ltd_score             FLOAT NOT NULL DEFAULT 0.0,
+    myelinated            BOOLEAN NOT NULL DEFAULT FALSE,
+    source_trace_ids      JSONB NOT NULL DEFAULT '[]',
+    source_prediction_ids JSONB NOT NULL DEFAULT '[]',
+    source_schema_id      BIGINT,
+    status                TEXT NOT NULL DEFAULT 'active',
+    created_at            TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    updated_at            TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    metadata              JSONB NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_procedures_status
+    ON symbol_procedures (status) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_procedures_ltp
+    ON symbol_procedures (ltp_score DESC) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_procedures_trigger_emb
+    ON symbol_procedures USING hnsw (trigger_embedding vector_cosine_ops)
+    WITH (m = 16, ef_construction = 64);
+
+
+-- ============================================================
+-- GOAL-DIRECTED REASONING: Objective decomposition, progress
+-- tracking, and impasse detection/resolution.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS symbol_goals (
+    id                    BIGSERIAL PRIMARY KEY,
+    objective             TEXT NOT NULL,
+    objective_embedding   vector(384),
+    priority              FLOAT NOT NULL DEFAULT 0.5,
+    deadline              TIMESTAMP WITH TIME ZONE,
+    parent_id             BIGINT REFERENCES symbol_goals(id) ON DELETE SET NULL,
+    depth                 INTEGER NOT NULL DEFAULT 0,
+    status                TEXT NOT NULL DEFAULT 'pending',
+    progress              FLOAT NOT NULL DEFAULT 0.0,
+    impasse_cycles        INTEGER NOT NULL DEFAULT 0,
+    impasse_type          TEXT,
+    procedure_ids         JSONB NOT NULL DEFAULT '[]',
+    source_type           TEXT NOT NULL DEFAULT 'external',
+    source_ref            JSONB NOT NULL DEFAULT '{}',
+    created_at            TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    updated_at            TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    resolved_at           TIMESTAMP WITH TIME ZONE,
+    metadata              JSONB NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_goals_status
+    ON symbol_goals (status)
+    WHERE status IN ('pending', 'active', 'decomposed', 'pursuing');
+CREATE INDEX IF NOT EXISTS idx_goals_parent
+    ON symbol_goals (parent_id) WHERE parent_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_goals_priority
+    ON symbol_goals (priority DESC)
+    WHERE status IN ('pending', 'active', 'decomposed', 'pursuing');
+CREATE INDEX IF NOT EXISTS idx_goals_objective_emb
+    ON symbol_goals USING hnsw (objective_embedding vector_cosine_ops)
+    WITH (m = 16, ef_construction = 64);
+
+
+-- ============================================================
+-- EMOTIONAL STATES: Continuous affective state snapshots.
+-- Stored every drive tick (~2s) when emotion system is enabled.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS emotional_states (
+    id              BIGSERIAL PRIMARY KEY,
+    arousal         FLOAT NOT NULL,
+    valence         FLOAT NOT NULL,
+    dominance       FLOAT NOT NULL,
+    energy          FLOAT NOT NULL,
+    stability       FLOAT NOT NULL,
+    category        TEXT NOT NULL,
+    intensity       FLOAT NOT NULL,
+    action_tendency TEXT NOT NULL,
+    appraisal       JSONB NOT NULL DEFAULT '{}',
+    source_signals  JSONB NOT NULL DEFAULT '{}',
+    created_at      TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_emotional_states_created
+    ON emotional_states (created_at DESC);
+
+
+-- ============================================================
+-- REGULATION HISTORY: Strategy effectiveness tracking.
+-- LTP/LTD scores determine which strategies strengthen over time.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS regulation_history (
+    id                  BIGSERIAL PRIMARY KEY,
+    strategy            TEXT NOT NULL,
+    emotion_category    TEXT NOT NULL,
+    state_before        JSONB NOT NULL,
+    state_after         JSONB,
+    effectiveness       FLOAT,
+    ltp_score           FLOAT NOT NULL DEFAULT 0.0,
+    ltd_score           FLOAT NOT NULL DEFAULT 0.0,
+    params_modified     JSONB NOT NULL DEFAULT '{}',
+    created_at          TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_regulation_history_created
+    ON regulation_history (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_regulation_history_strategy
+    ON regulation_history (strategy, emotion_category);

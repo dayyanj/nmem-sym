@@ -71,9 +71,39 @@ class SymbolGraph:
         self._dreamstate: DreamstateScheduler | None = None
 
     async def connect(self):
-        """Initialize connection pool and embedding model."""
+        """Initialize connection pool, run migrations, and load embedding model."""
         self._pool = await asyncpg.create_pool(self.db_dsn)
+
+        # Run database migrations
+        await self._run_migrations()
+
         self._embedder = SentenceTransformer(self.embed_model_name, device="cpu")
+
+    async def _run_migrations(self):
+        """Apply pending database migrations for nmem-sym."""
+        from pathlib import Path
+        try:
+            from nmem.migrate import MigrationRunner
+        except ImportError:
+            # nmem.migrate not available — skip (standalone usage without nmem)
+            return
+
+        migrations_dir = Path(__file__).parent / "migrations"
+        if not migrations_dir.is_dir():
+            return
+
+        runner = MigrationRunner(
+            project="nmem-sym",
+            migrations_dir=migrations_dir,
+            pool=self._pool,
+        )
+
+        # Bootstrap: detect existing tables from pre-migration installs
+        from nmem_sym.migrate_bootstrap import bootstrap_existing
+        await bootstrap_existing(runner)
+
+        # Apply any pending migrations
+        await runner.run()
 
     async def close(self):
         """Close the connection pool and any sensory context connections."""
