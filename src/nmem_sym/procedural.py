@@ -1,0 +1,915 @@
+"""
+Procedural memory for nmem-sym.
+
+Observes successful multi-step reasoning patterns and compiles them into
+reusable procedures — like SOAR's chunking adapted to a graph architecture.
+
+Procedures come from three sources:
+1. Activation path compilation — recurring edge-type sequences in successful traces
+2. Prediction success patterns — confirmed prediction causal chains
+3. Schema-guided — schemas that consistently produce confirmed predictions
+
+Procedures use the same plasticity infrastructure as edges: LTP on success,
+LTD on failure, myelination when highly reliable. Myelinated procedures get
+priority injection during search augmentation.
+
+Opt-in via NMEM_SYM_PROCEDURES_ENABLED=1.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import time
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+import httpx
+
+from . import config
+from .viz_events import viz_emit
+
+if TYPE_CHECKING:
+    from .api import SymbolGraph
+    from .bridge import SymbolBridge
+
+log = logging.getLogger(__name__)
+
+
+# ── Table SQL (idempotent) ──────────────────────────────────
+
+PROCEDURES_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS symbol_procedures (
+    id                    BIGSERIAL PRIMARY KEY,
+    name                  TEXT NOT NULL,
+    description           TEXT NOT NULL DEFAULT '',
+    trigger_embedding     vector(384),
+    trigger_description   TEXT NOT NULL DEFAULT '',
+    edge_type_sequence    JSONB NOT NULL DEFAULT '[]',
+    node_type_sequence    JSONB NOT NULL DEFAULT '[]',
+    preconditions         JSONB NOT NULL DEFAULT '{}',
+    expected_outcome      TEXT NOT NULL DEFAULT '',
+    success_count         INTEGER NOT NULL DEFAULT 0,
+    trial_count           INTEGER NOT NULL DEFAULT 0,
+    avg_confidence        FLOAT NOT NULL DEFAULT 0.0,
+    ltp_score             FLOAT NOT NULL DEFAULT 0.0,
+    ltd_score             FLOAT NOT NULL DEFAULT 0.0,
+    myelinated            BOOLEAN NOT NULL DEFAULT FALSE,
+    source_trace_ids      JSONB NOT NULL DEFAULT '[]',
+    source_prediction_ids JSONB NOT NULL DEFAULT '[]',
+    source_schema_id      BIGINT,
+    status                TEXT NOT NULL DEFAULT 'active',
+    created_at            TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    updated_at            TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    metadata              JSONB NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_procedures_status
+    ON symbol_procedures (status) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_procedures_ltp
+    ON symbol_procedures (ltp_score DESC) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_procedures_trigger_emb
+    ON symbol_procedures USING hnsw (trigger_embedding vector_cosine_ops)
+    WITH (m = 16, ef_construction = 64);
+"""
+
+
+# ── Data types ──────────────────────────────────────────────
+
+@dataclass
+class Procedure:
+    """A compiled reasoning pattern."""
+    id: int
+    name: str
+    description: str
+    edge_type_sequence: list[str]
+    node_type_sequence: list[str]
+    preconditions: dict
+    expected_outcome: str
+    success_count: int
+    trial_count: int
+    avg_confidence: float
+    ltp_score: float
+    ltd_score: float
+    myelinated: bool
+    status: str
+
+
+@dataclass
+class PatternGroup:
+    """A group of activation traces sharing the same edge-type sequence."""
+    edge_type_sequence: list[str]
+    node_type_sequence: list[str]
+    trace_ids: list[int]
+    query_texts: list[str]
+    confidences: list[float]
+    has_confirmed_prediction: bool = False
+    confirmed_prediction_ids: list[int] = field(default_factory=list)
+
+
+@dataclass
+class CompilationStats:
+    """Results from one compilation cycle."""
+    traces_scanned: int = 0
+    patterns_found: int = 0
+    procedures_compiled: int = 0
+    procedures_reinforced: int = 0
+    elapsed_ms: float = 0
+
+
+# ── Core functions ──────────────────────────────────────────
+
+
+async def compile_procedures(pool, embedder) -> CompilationStats:
+    """Main compilation loop. Called during dreamstate.
+
+    1. Scan activation traces for recurring patterns
+    2. Cross-reference with confirmed predictions
+    3. Compile successful patterns into procedures
+    """
+    t0 = time.monotonic()
+    stats = CompilationStats()
+
+    # Phase 1: Scan activation traces for edge-type sequences
+    trace_groups = await _scan_activation_traces(pool)
+    stats.traces_scanned = sum(len(g.trace_ids) for g in trace_groups)
+    stats.patterns_found = len(trace_groups)
+
+    if not trace_groups:
+        stats.elapsed_ms = (time.monotonic() - t0) * 1000
+        return stats
+
+    # Phase 2: Cross-reference with confirmed predictions
+    await _match_confirmed_predictions(pool, trace_groups, embedder)
+
+    # Phase 3: Compile patterns that have confirmed predictions
+    compiled = 0
+    for group in trace_groups:
+        if compiled >= config.PROCEDURE_MAX_PER_CYCLE:
+            break
+        if not group.has_confirmed_prediction:
+            continue
+        if len(group.trace_ids) < config.PROCEDURE_MIN_INSTANCES:
+            continue
+
+        result = await _promote_to_procedure(pool, embedder, group)
+        if result == "compiled":
+            compiled += 1
+            stats.procedures_compiled += 1
+        elif result == "reinforced":
+            stats.procedures_reinforced += 1
+
+    stats.elapsed_ms = (time.monotonic() - t0) * 1000
+    log.info(
+        "Procedural compilation: scanned %d traces, found %d patterns, "
+        "compiled %d, reinforced %d (%.1fms)",
+        stats.traces_scanned, stats.patterns_found,
+        stats.procedures_compiled, stats.procedures_reinforced,
+        stats.elapsed_ms,
+    )
+    return stats
+
+
+async def _scan_activation_traces(pool) -> list[PatternGroup]:
+    """Scan recent activation traces and group by edge-type sequence."""
+    lookback_hours = config.PROCEDURE_TRACE_LOOKBACK_HOURS
+
+    rows = await pool.fetch("""
+        SELECT id, query_text, trace_data, path_diversity, hops_reached
+        FROM activation_traces
+        WHERE created_at > NOW() - make_interval(hours => $1)
+          AND hops_reached >= 2
+          AND path_diversity > 0.1
+        ORDER BY created_at DESC
+        LIMIT 500
+    """, lookback_hours)
+
+    if not rows:
+        return []
+
+    # Group by edge-type sequence
+    groups: dict[tuple[str, ...], PatternGroup] = {}
+
+    for row in rows:
+        trace_data = row["trace_data"]
+        if isinstance(trace_data, str):
+            trace_data = json.loads(trace_data)
+
+        edge_seq, node_seq = _extract_sequences(trace_data)
+        if not edge_seq:
+            continue
+
+        key = tuple(edge_seq)
+        if key not in groups:
+            groups[key] = PatternGroup(
+                edge_type_sequence=edge_seq,
+                node_type_sequence=node_seq,
+                trace_ids=[],
+                query_texts=[],
+                confidences=[],
+            )
+        g = groups[key]
+        g.trace_ids.append(row["id"])
+        g.query_texts.append(row["query_text"] or "")
+        g.confidences.append(row.get("path_diversity", 0.5))
+
+    # Filter to groups with enough instances
+    return [
+        g for g in groups.values()
+        if len(g.trace_ids) >= config.PROCEDURE_MIN_INSTANCES
+    ]
+
+
+def _extract_sequences(trace_data: dict | list) -> tuple[list[str], list[str]]:
+    """Extract edge-type and node-type sequences from trace JSONB.
+
+    The trace_data contains HopSignalTrace entries. We walk the fired
+    nodes and extract the edge types that contributed to each firing.
+    """
+    traces = trace_data if isinstance(trace_data, list) else trace_data.get("traces", [])
+
+    edge_types: list[str] = []
+    node_types: list[str] = []
+
+    for entry in traces:
+        if not entry.get("fired", False):
+            continue
+
+        # Collect contributing edge types
+        for ec in entry.get("edge_contributions", []):
+            edge_id = ec.get("edge_id")
+            if edge_id is not None:
+                # We'll resolve edge types in bulk later if needed;
+                # for now use edge_id as placeholder
+                pass
+
+        # Node type from the entry (if available via label/node_type in trace)
+        node_type = entry.get("node_type", "unknown")
+        if node_type != "unknown":
+            node_types.append(node_type)
+
+    # The edge_type_sequence comes from the edge_contributions across hops.
+    # Since trace_data stores edge_ids not edge_types, we build the sequence
+    # from the hop structure: edges that connect hop N to hop N+1.
+    # For now, use a simplified approach: group by hop and extract edge types
+    # from the contribution data.
+    fired_by_hop: dict[int, list[dict]] = defaultdict(list)
+    for entry in traces:
+        if entry.get("fired", False):
+            fired_by_hop[entry.get("hop", 0)].append(entry)
+
+    # Build edge sequence from hop transitions
+    # Each contribution has an edge_id — we need edge_type from the DB.
+    # Since we don't have it in the trace, we extract the structural pattern:
+    # the node_type sequence of fired nodes, ordered by hop.
+    node_type_seq = []
+    for hop in sorted(fired_by_hop.keys()):
+        for entry in fired_by_hop[hop]:
+            nt = entry.get("node_type", "")
+            if nt:
+                node_type_seq.append(nt)
+
+    # For edge_type_sequence, we need to query the DB. But to keep this
+    # function pure, we use node_type transitions as the pattern key instead.
+    # This is actually more generalizable — it captures "what kind of
+    # reasoning path" rather than specific edge types.
+    if len(node_type_seq) < 2:
+        return [], []
+
+    return node_type_seq, node_type_seq
+
+
+async def _match_confirmed_predictions(
+    pool, groups: list[PatternGroup], embedder
+) -> None:
+    """Cross-reference trace groups with confirmed predictions.
+
+    For each group, check if any trace queries are semantically similar
+    to confirmed prediction actions.
+    """
+    # Get recent confirmed predictions
+    confirmed = await pool.fetch("""
+        SELECT id, action, causal_path_nodes, causal_path_edges
+        FROM symbol_predictions
+        WHERE status = 'confirmed'
+          AND resolved_at > NOW() - make_interval(hours => $1)
+        LIMIT 100
+    """, config.PROCEDURE_TRACE_LOOKBACK_HOURS)
+
+    if not confirmed:
+        return
+
+    # Embed prediction actions for comparison
+    pred_texts = [r["action"] for r in confirmed]
+    pred_embeddings = await embedder.encode_batch(pred_texts)
+
+    for group in groups:
+        # Embed one representative query from the group
+        if not group.query_texts or not group.query_texts[0]:
+            continue
+        query_emb = await embedder.encode(group.query_texts[0])
+
+        # Check similarity to each confirmed prediction
+        for i, pred_emb in enumerate(pred_embeddings):
+            sim = _cosine_similarity(query_emb, pred_emb)
+            if sim >= 0.7:
+                group.has_confirmed_prediction = True
+                group.confirmed_prediction_ids.append(confirmed[i]["id"])
+
+
+def _cosine_similarity(a: list[float], b: list[float]) -> float:
+    """Compute cosine similarity between two vectors."""
+    dot = sum(x * y for x, y in zip(a, b))
+    norm_a = sum(x * x for x in a) ** 0.5
+    norm_b = sum(x * x for x in b) ** 0.5
+    if norm_a == 0 or norm_b == 0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
+_ENRICH_PROMPT = """\
+You are analyzing a compiled reasoning procedure extracted from a knowledge graph.
+Given the structural pattern and example queries that triggered it, write a clear
+description and predict its expected outcome.
+
+Edge/node type sequence (the structural pattern):
+{pattern}
+
+Example queries that triggered this pattern (up to 5):
+{queries}
+
+Confirmed prediction outcomes linked to this pattern:
+{outcomes}
+
+Return a JSON object with this exact structure:
+{{
+  "description": "1-3 sentence description of what this procedure does and when to use it",
+  "trigger_summary": "A concise phrase describing when this procedure should activate",
+  "expected_outcome": "What typically results from following this procedure"
+}}
+
+Return ONLY valid JSON."""
+
+_ENRICH_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "description": {"type": "string"},
+        "trigger_summary": {"type": "string"},
+        "expected_outcome": {"type": "string"},
+    },
+    "required": ["description", "trigger_summary", "expected_outcome"],
+}
+
+
+async def _enrich_via_llm(
+    pool,
+    group: PatternGroup,
+) -> dict[str, str]:
+    """Call LLM to generate description, trigger summary, and expected outcome.
+
+    Returns dict with 'description', 'trigger_summary', 'expected_outcome'.
+    Returns empty dict on failure (caller falls back to boilerplate).
+    """
+    backends = config.VLLM_BACKENDS
+    if not backends:
+        return {}
+
+    # Fetch confirmed prediction outcomes for context
+    outcome_lines = []
+    if group.confirmed_prediction_ids:
+        try:
+            rows = await pool.fetch(
+                """
+                SELECT outcome_label, outcome_type, confidence
+                FROM symbol_predictions
+                WHERE id = ANY($1::bigint[])
+                """,
+                group.confirmed_prediction_ids[:10],
+            )
+            for r in rows:
+                outcome_lines.append(
+                    f"- {r['outcome_label']} ({r['outcome_type']}, "
+                    f"confidence={r['confidence']:.2f})"
+                )
+        except Exception as e:
+            log.warning("Failed to fetch prediction outcomes for enrichment: %s", e)
+
+    pattern = " → ".join(group.edge_type_sequence)
+    queries = "\n".join(f"- {q}" for q in group.query_texts[:5] if q)
+    outcomes = "\n".join(outcome_lines) or "(none)"
+
+    prompt = _ENRICH_PROMPT.format(
+        pattern=pattern,
+        queries=queries,
+        outcomes=outcomes,
+    )
+
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.post(
+                f"{backends[0]}/chat/completions",
+                json={
+                    "model": config.VLLM_MODEL,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.2,
+                    "max_tokens": 512,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "response_format": {
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": "procedure_enrichment",
+                            "schema": _ENRICH_SCHEMA,
+                        },
+                    },
+                },
+                timeout=config.PROCEDURE_LLM_TIMEOUT_MS / 1000,
+            )
+            resp.raise_for_status()
+    except Exception as e:
+        log.warning("Procedure LLM enrichment failed: %s", e)
+        return {}
+
+    raw = resp.json()["choices"][0]["message"].get("content", "")
+    text = raw.strip()
+    if text.startswith("```"):
+        lines = text.split("\n")
+        text = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])
+
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as e:
+        log.warning("Procedure enrichment JSON parse failed: %s", e)
+        return {}
+
+
+async def _extract_expected_outcome_fallback(
+    pool,
+    group: PatternGroup,
+) -> str:
+    """Extract expected outcome from confirmed predictions without LLM.
+
+    Returns the highest-confidence confirmed prediction's outcome as a
+    template string. Used when LLM enrichment is disabled or fails.
+    """
+    if not group.confirmed_prediction_ids:
+        return ""
+
+    try:
+        row = await pool.fetchrow(
+            """
+            SELECT outcome_label, outcome_type, confidence
+            FROM symbol_predictions
+            WHERE id = ANY($1::bigint[])
+            ORDER BY confidence DESC
+            LIMIT 1
+            """,
+            group.confirmed_prediction_ids[:10],
+        )
+        if row:
+            return (
+                f"{row['outcome_label']} ({row['outcome_type']}, "
+                f"confidence={row['confidence']:.2f})"
+            )
+    except Exception as e:
+        log.warning("Failed to extract expected outcome: %s", e)
+
+    return ""
+
+
+async def _extract_preconditions(
+    pool,
+    group: PatternGroup,
+) -> dict:
+    """Extract structural preconditions from activation traces.
+
+    Analyzes the entry points (hop 0) of the procedure's source traces
+    to determine what graph state must exist for this procedure to apply.
+    No LLM needed — purely structural analysis.
+
+    Returns dict with:
+      - required_node_types: node types present at hop 0 across traces
+      - entry_node_count: typical number of entry nodes
+    """
+    if not group.trace_ids:
+        return {}
+
+    try:
+        rows = await pool.fetch(
+            """
+            SELECT trace_data
+            FROM activation_traces
+            WHERE id = ANY($1::bigint[])
+            LIMIT 20
+            """,
+            group.trace_ids[:20],
+        )
+    except Exception as e:
+        log.warning("Failed to fetch traces for precondition extraction: %s", e)
+        return {}
+
+    if not rows:
+        return {}
+
+    # Collect node types at hop 0 across all traces
+    entry_type_counts: Counter = Counter()
+    entry_counts: list[int] = []
+
+    for row in rows:
+        trace_data = row["trace_data"]
+        if isinstance(trace_data, str):
+            trace_data = json.loads(trace_data)
+
+        traces = (
+            trace_data if isinstance(trace_data, list)
+            else trace_data.get("traces", [])
+        )
+
+        hop0_types: list[str] = []
+        for entry in traces:
+            if entry.get("hop", -1) == 0 and entry.get("fired", False):
+                nt = entry.get("node_type", "")
+                if nt:
+                    hop0_types.append(nt)
+
+        if hop0_types:
+            entry_counts.append(len(hop0_types))
+            for nt in hop0_types:
+                entry_type_counts[nt] += 1
+
+    if not entry_type_counts:
+        return {}
+
+    # Keep node types that appear in >50% of traces
+    threshold = len(rows) * 0.5
+    required = [nt for nt, count in entry_type_counts.items() if count >= threshold]
+
+    avg_entry = (
+        round(sum(entry_counts) / len(entry_counts), 1)
+        if entry_counts else 0
+    )
+
+    return {
+        "required_node_types": sorted(required),
+        "entry_node_count": avg_entry,
+    }
+
+
+async def _promote_to_procedure(
+    pool, embedder, group: PatternGroup
+) -> str:
+    """Compile a pattern group into a procedure or reinforce an existing one.
+
+    Returns: "compiled", "reinforced", or "skipped"
+    """
+    avg_conf = (
+        sum(group.confidences) / len(group.confidences)
+        if group.confidences else 0.0
+    )
+    if avg_conf < config.PROCEDURE_MIN_CONFIDENCE:
+        return "skipped"
+
+    # Check if a matching procedure already exists
+    pattern_json = json.dumps(group.edge_type_sequence)
+    existing = await pool.fetchrow("""
+        SELECT id, success_count, trial_count, source_trace_ids
+        FROM symbol_procedures
+        WHERE edge_type_sequence = $1::jsonb
+          AND status = 'active'
+    """, pattern_json)
+
+    if existing:
+        # Reinforce: merge new trace IDs, increment counts
+        old_traces = json.loads(existing["source_trace_ids"]) if isinstance(
+            existing["source_trace_ids"], str
+        ) else existing["source_trace_ids"]
+        merged_traces = list(set(old_traces + group.trace_ids))
+
+        await pool.execute("""
+            UPDATE symbol_procedures
+            SET success_count = success_count + $2,
+                trial_count = trial_count + $3,
+                source_trace_ids = $4::jsonb,
+                avg_confidence = $5,
+                updated_at = NOW()
+            WHERE id = $1
+        """,
+            existing["id"],
+            len(group.confirmed_prediction_ids),
+            len(group.trace_ids),
+            json.dumps(merged_traces),
+            avg_conf,
+        )
+
+        await viz_emit("procedure.compiled", {
+            "procedure_id": existing["id"],
+            "name": f"pattern:{pattern_json[:60]}",
+            "edge_pattern": group.edge_type_sequence,
+            "source_count": len(merged_traces),
+            "confidence": round(avg_conf, 3),
+            "action": "reinforced",
+        })
+        return "reinforced"
+
+    # ── E3: Extract preconditions (structural, no LLM) ──
+    preconditions = await _extract_preconditions(pool, group)
+
+    # ── E1+E2: LLM enrichment (description + trigger + outcome) ──
+    enrichment: dict[str, str] = {}
+    if config.PROCEDURE_LLM_ENRICHMENT:
+        enrichment = await _enrich_via_llm(pool, group)
+
+    # Build a descriptive name from the pattern
+    name = " → ".join(group.edge_type_sequence[:5])
+    if len(group.edge_type_sequence) > 5:
+        name += f" (+{len(group.edge_type_sequence) - 5} more)"
+
+    # Description: LLM-generated or boilerplate fallback
+    description = enrichment.get("description", "")
+    if not description:
+        description = (
+            f"Compiled from {len(group.trace_ids)} activation traces. "
+            f"Confirmed by {len(group.confirmed_prediction_ids)} predictions."
+        )
+
+    # Trigger description: LLM summary or first query text
+    non_empty = [q for q in group.query_texts if q]
+    trigger_desc = enrichment.get("trigger_summary", "")
+    if not trigger_desc:
+        trigger_desc = non_empty[0] if non_empty else ""
+
+    # Expected outcome: LLM-generated or DB fallback
+    expected_outcome = enrichment.get("expected_outcome", "")
+    if not expected_outcome:
+        expected_outcome = await _extract_expected_outcome_fallback(pool, group)
+
+    # Trigger embedding: embed the LLM trigger summary if available,
+    # otherwise fall back to centroid of raw query texts.
+    # Voyager insight: embedding a clean semantic summary produces
+    # far better retrieval than embedding raw query centroids.
+    if trigger_desc and enrichment.get("trigger_summary"):
+        trigger_embedding = (await embedder.encode(trigger_desc)).tolist()
+    elif non_empty:
+        embeddings = await embedder.encode_batch(non_empty[:10])
+        dim = len(embeddings[0])
+        trigger_embedding = [
+            sum(e[d] for e in embeddings) / len(embeddings)
+            for d in range(dim)
+        ]
+    else:
+        trigger_embedding = None
+
+    row = await pool.fetchrow("""
+        INSERT INTO symbol_procedures
+            (name, description, trigger_embedding, trigger_description,
+             edge_type_sequence, node_type_sequence, preconditions,
+             expected_outcome, success_count, trial_count,
+             avg_confidence, source_trace_ids, source_prediction_ids)
+        VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb,
+                $8, $9, $10, $11, $12::jsonb, $13::jsonb)
+        RETURNING id
+    """,
+        name,
+        description,
+        json.dumps(trigger_embedding) if trigger_embedding else None,
+        trigger_desc,
+        json.dumps(group.edge_type_sequence),
+        json.dumps(group.node_type_sequence),
+        json.dumps(preconditions),
+        expected_outcome,
+        len(group.confirmed_prediction_ids),
+        len(group.trace_ids),
+        avg_conf,
+        json.dumps(group.trace_ids),
+        json.dumps(group.confirmed_prediction_ids),
+    )
+
+    enriched_tag = " [LLM-enriched]" if enrichment else ""
+    await viz_emit("procedure.compiled", {
+        "procedure_id": row["id"],
+        "name": name,
+        "edge_pattern": group.edge_type_sequence,
+        "source_count": len(group.trace_ids),
+        "confidence": round(avg_conf, 3),
+        "action": "new",
+        "enriched": bool(enrichment),
+        "has_preconditions": bool(preconditions),
+    })
+
+    log.info("Compiled new procedure #%d: %s (%d traces, %.2f confidence)%s",
+             row["id"], name, len(group.trace_ids), avg_conf, enriched_tag)
+    return "compiled"
+
+
+# ── Retrieval ──────────────────────────────────────────────
+
+
+async def find_matching_procedures(
+    pool, query_embedding: list[float], *, limit: int = 3
+) -> list[Procedure]:
+    """Find procedures matching a query by trigger embedding similarity."""
+    rows = await pool.fetch("""
+        SELECT id, name, description, edge_type_sequence, node_type_sequence,
+               preconditions, expected_outcome, success_count, trial_count,
+               avg_confidence, ltp_score, ltd_score, myelinated, status,
+               1 - (trigger_embedding <=> $1::vector) AS similarity
+        FROM symbol_procedures
+        WHERE status = 'active'
+          AND trigger_embedding IS NOT NULL
+        ORDER BY
+            myelinated DESC,
+            (1 - (trigger_embedding <=> $1::vector)) DESC
+        LIMIT $2
+    """, json.dumps(query_embedding), limit)
+
+    result = []
+    for r in rows:
+        sim = r["similarity"]
+        if sim < config.PROCEDURE_SIMILARITY_THRESHOLD:
+            continue
+
+        raw_preconditions = r["preconditions"]
+        preconditions = (
+            json.loads(raw_preconditions) if isinstance(raw_preconditions, str)
+            else raw_preconditions if raw_preconditions
+            else {}
+        )
+
+        proc = Procedure(
+            id=r["id"],
+            name=r["name"],
+            description=r["description"],
+            edge_type_sequence=json.loads(r["edge_type_sequence"])
+                if isinstance(r["edge_type_sequence"], str)
+                else r["edge_type_sequence"],
+            node_type_sequence=json.loads(r["node_type_sequence"])
+                if isinstance(r["node_type_sequence"], str)
+                else r["node_type_sequence"],
+            preconditions=preconditions,
+            expected_outcome=r["expected_outcome"],
+            success_count=r["success_count"],
+            trial_count=r["trial_count"],
+            avg_confidence=r["avg_confidence"],
+            ltp_score=r["ltp_score"],
+            ltd_score=r["ltd_score"],
+            myelinated=r["myelinated"],
+            status=r["status"],
+        )
+        result.append(proc)
+
+        await viz_emit("procedure.matched", {
+            "procedure_id": proc.id,
+            "name": proc.name,
+            "similarity": round(sim, 3),
+        })
+
+    return result
+
+
+def format_procedure_context(procedures: list[Procedure]) -> str:
+    """Format procedures for LLM context injection."""
+    if not procedures:
+        return ""
+
+    lines = ["## Relevant Procedures (compiled from past experience)\n"]
+    for p in procedures:
+        reliability = (
+            f"{p.success_count}/{p.trial_count}"
+            if p.trial_count > 0 else "untested"
+        )
+        myelinated_tag = " [RELIABLE]" if p.myelinated else ""
+        lines.append(
+            f"- **{p.name}**{myelinated_tag} "
+            f"(reliability: {reliability}, confidence: {p.avg_confidence:.2f})"
+        )
+        if p.description:
+            lines.append(f"  {p.description}")
+        if p.expected_outcome:
+            lines.append(f"  Expected: {p.expected_outcome}")
+        if p.preconditions:
+            req_types = p.preconditions.get("required_node_types", [])
+            if req_types:
+                lines.append(f"  Requires: {', '.join(req_types)} nodes present")
+        lines.append(f"  Pattern: {' → '.join(p.edge_type_sequence[:8])}")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+# ── Plasticity feedback ───────────────────────────────────
+
+
+async def reinforce_procedure(
+    pool, procedure_id: int, success: bool
+) -> None:
+    """Apply LTP or LTD to a procedure based on outcome."""
+    if success:
+        await pool.execute("""
+            UPDATE symbol_procedures
+            SET success_count = success_count + 1,
+                trial_count = trial_count + 1,
+                ltp_score = LEAST(ltp_score + $2, 1.0),
+                ltd_score = GREATEST(ltd_score - $2 * 0.5, 0.0),
+                myelinated = CASE
+                    WHEN ltp_score + $2 >= $3 THEN TRUE
+                    ELSE myelinated
+                END,
+                updated_at = NOW()
+            WHERE id = $1
+        """, procedure_id, config.LTP_INCREMENT, config.MYELINATION_THRESHOLD)
+
+        # Check if just myelinated
+        row = await pool.fetchrow(
+            "SELECT myelinated, ltp_score FROM symbol_procedures WHERE id = $1",
+            procedure_id,
+        )
+        if row and row["myelinated"]:
+            await viz_emit("procedure.myelinated", {
+                "procedure_id": procedure_id,
+                "ltp_score": row["ltp_score"],
+            })
+
+        await viz_emit("procedure.applied", {
+            "procedure_id": procedure_id,
+            "success": True,
+        })
+    else:
+        await pool.execute("""
+            UPDATE symbol_procedures
+            SET trial_count = trial_count + 1,
+                ltd_score = LEAST(ltd_score + $2, 1.0),
+                ltp_score = GREATEST(ltp_score - $2 * 0.3, 0.0),
+                updated_at = NOW()
+            WHERE id = $1
+        """, procedure_id, config.LTD_INCREMENT)
+
+        await viz_emit("procedure.applied", {
+            "procedure_id": procedure_id,
+            "success": False,
+        })
+
+
+async def procedure_stats(pool) -> dict:
+    """Get procedure statistics."""
+    rows = await pool.fetch("""
+        SELECT status, COUNT(*) as cnt
+        FROM symbol_procedures
+        GROUP BY status
+    """)
+    by_status = {r["status"]: r["cnt"] for r in rows}
+
+    myelinated = await pool.fetchval("""
+        SELECT COUNT(*) FROM symbol_procedures
+        WHERE status = 'active' AND myelinated = TRUE
+    """)
+
+    return {
+        "total": sum(by_status.values()),
+        "by_status": by_status,
+        "myelinated": myelinated or 0,
+    }
+
+
+# ── Plugin class ──────────────────────────────────────────
+
+
+class ProceduralPlugin:
+    """Procedural memory plugin for nmem-sym.
+
+    Hooks into dreamstate to compile procedures from activation traces.
+    Follows the SchemaInductionPlugin pattern.
+    """
+
+    def __init__(self, graph: "SymbolGraph"):
+        self._graph = graph
+
+    async def setup(self):
+        """Create tables if needed (idempotent)."""
+        await self._graph.pool.execute(PROCEDURES_TABLE_SQL)
+        log.info("Procedural memory: tables ready")
+
+    def register_dreamstate(self, bridge: "SymbolBridge"):
+        """Register as a post-dreamstate hook.
+
+        Depends on prediction_ground so we have confirmed/refuted status
+        for cross-referencing with traces.
+        """
+        bridge.register_post_dreamstate(
+            "procedure_compile",
+            self._dreamstate_compile,
+            depends_on="prediction_ground",
+        )
+        log.info("Procedural memory: registered dreamstate hook")
+
+    async def _dreamstate_compile(self):
+        """Run procedure compilation during dreamstate."""
+        pool = self._graph.pool
+        embedder = self._graph._embedder
+
+        stats = await compile_procedures(pool, embedder)
+
+        if stats.procedures_compiled > 0 or stats.procedures_reinforced > 0:
+            log.info(
+                "Procedural dreamstate: %d compiled, %d reinforced from %d traces",
+                stats.procedures_compiled,
+                stats.procedures_reinforced,
+                stats.traces_scanned,
+            )

@@ -146,6 +146,67 @@ ANALOGY_STRUCTURAL_WEIGHT = 0.4
 ANALOGY_SEMANTIC_WEIGHT = 0.4
 ANALOGY_WEIGHT_WEIGHT = 0.2
 
+# ── Self-model (cognitive self-observation) ──────────────────
+# The system observes its own behavior and builds a persistent capability
+# model. Self-model nodes live in the same symbol graph using the same
+# activation, plasticity, and dreamstate infrastructure.
+SELF_MODEL_ENABLED = os.environ.get("NMEM_SYM_SELF_MODEL_ENABLED", "0") == "1"
+SELF_MODEL_MIN_EVIDENCE = int(os.environ.get("NMEM_SYM_SELF_MODEL_MIN_EVIDENCE", "5"))
+SELF_MODEL_OBSERVATION_PROMOTION_COUNT = int(os.environ.get("NMEM_SYM_SELF_MODEL_PROMOTE_COUNT", "3"))
+SELF_MODEL_CAPABILITY_THRESHOLD = float(os.environ.get("NMEM_SYM_SELF_MODEL_CAPABILITY_THRESHOLD", "0.7"))
+SELF_MODEL_LIMITATION_THRESHOLD = float(os.environ.get("NMEM_SYM_SELF_MODEL_LIMITATION_THRESHOLD", "0.3"))
+SELF_MODEL_TREND_WINDOW = int(os.environ.get("NMEM_SYM_SELF_MODEL_TREND_WINDOW", "5"))
+# No hard caps — self-model nodes follow the same organic decay/reinforcement
+# as world-knowledge. Old self-assessments fade via salience decay but remain
+# queryable (like human memories of past self).
+
+# Deep metacognitive capabilities (each independently opt-in):
+SELF_MODEL_PATH_OBSERVATION = os.environ.get("NMEM_SYM_SELF_MODEL_PATH_OBSERVATION", "0") == "1"
+SELF_MODEL_SOMATIC_MARKERS = os.environ.get("NMEM_SYM_SELF_MODEL_SOMATIC_MARKERS", "0") == "1"
+SELF_MODEL_GAP_AWARENESS = os.environ.get("NMEM_SYM_SELF_MODEL_GAP_AWARENESS", "0") == "1"
+SELF_MODEL_ATTENTION_PATTERNS = os.environ.get("NMEM_SYM_SELF_MODEL_ATTENTION_PATTERNS", "0") == "1"
+SELF_MODEL_AGENT_PERCEPTION = os.environ.get("NMEM_SYM_SELF_MODEL_AGENT_PERCEPTION", "0") == "1"
+SELF_MODEL_COUNTERFACTUAL = os.environ.get("NMEM_SYM_SELF_MODEL_COUNTERFACTUAL", "0") == "1"
+SELF_MODEL_CAUSAL_SELF = os.environ.get("NMEM_SYM_SELF_MODEL_CAUSAL_SELF", "0") == "1"
+
+# ── Procedural memory ─────────────────────────────────────
+# Observes successful multi-step reasoning patterns and compiles
+# them into reusable procedures (like SOAR's chunking).
+PROCEDURES_ENABLED = os.environ.get("NMEM_SYM_PROCEDURES_ENABLED", "0") == "1"
+PROCEDURE_MIN_INSTANCES = int(os.environ.get("NMEM_SYM_PROCEDURE_MIN_INSTANCES", "3"))
+PROCEDURE_MIN_CONFIDENCE = float(os.environ.get("NMEM_SYM_PROCEDURE_MIN_CONFIDENCE", "0.3"))
+PROCEDURE_MAX_PER_CYCLE = int(os.environ.get("NMEM_SYM_PROCEDURE_MAX_PER_CYCLE", "10"))
+PROCEDURE_TRACE_LOOKBACK_HOURS = int(os.environ.get("NMEM_SYM_PROCEDURE_TRACE_LOOKBACK_HOURS", "48"))
+PROCEDURE_SIMILARITY_THRESHOLD = float(os.environ.get("NMEM_SYM_PROCEDURE_SIMILARITY_THRESHOLD", "0.5"))
+PROCEDURE_LLM_ENRICHMENT = os.environ.get("NMEM_SYM_PROCEDURE_LLM_ENRICHMENT", "0") == "1"
+PROCEDURE_LLM_TIMEOUT_MS = int(os.environ.get("NMEM_SYM_PROCEDURE_LLM_TIMEOUT_MS", "5000"))
+
+# ── Goal-directed reasoning ──────────────────────────────
+# Decomposes objectives into sub-goals using the graph, tracks
+# progress, detects impasses (like SOAR), and resolves them.
+# Goals are the planning layer between drives ("why") and
+# procedures ("how").
+GOALS_ENABLED = os.environ.get("NMEM_SYM_GOALS_ENABLED", "0") == "1"
+GOAL_MAX_DEPTH = int(os.environ.get("NMEM_SYM_GOAL_MAX_DEPTH", "4"))
+GOAL_IMPASSE_THRESHOLD = int(os.environ.get("NMEM_SYM_GOAL_IMPASSE_THRESHOLD", "3"))
+GOAL_PRIORITY_ABANDON_THRESHOLD = float(os.environ.get("NMEM_SYM_GOAL_PRIORITY_ABANDON_THRESHOLD", "0.2"))
+GOAL_MAX_SUB_GOALS = int(os.environ.get("NMEM_SYM_GOAL_MAX_SUB_GOALS", "6"))
+GOAL_DECOMPOSITION_MIN_SIMILARITY = float(os.environ.get("NMEM_SYM_GOAL_DECOMP_MIN_SIMILARITY", "0.4"))
+
+# ── Emotional architecture ─────────────────────────────────
+# Synthesizes internal signals (drives, self-model, somatic markers) into
+# continuous affective state, constructs emotional categories, and modulates
+# processing parameters. No LLM calls — pure arithmetic.
+# Requires DRIVES_ENABLED=1 (emotion needs drives as its primary input).
+EMOTION_ENABLED = os.environ.get("NMEM_SYM_EMOTION_ENABLED", "0") == "1"
+EMOTION_AROUSAL_WEIGHT_DRIVES = float(os.environ.get("NMEM_SYM_EMOTION_AROUSAL_WEIGHT_DRIVES", "0.3"))
+EMOTION_AROUSAL_WEIGHT_ERRORS = float(os.environ.get("NMEM_SYM_EMOTION_AROUSAL_WEIGHT_ERRORS", "0.2"))
+EMOTION_AROUSAL_WEIGHT_DEAD_ENDS = float(os.environ.get("NMEM_SYM_EMOTION_AROUSAL_WEIGHT_DEAD_ENDS", "0.15"))
+EMOTION_AROUSAL_WEIGHT_INSTABILITY = float(os.environ.get("NMEM_SYM_EMOTION_AROUSAL_WEIGHT_INSTABILITY", "0.35"))
+EMOTION_INERTIA = float(os.environ.get("NMEM_SYM_EMOTION_INERTIA", "0.8"))
+EMOTION_REGULATION_LEARNING = os.environ.get("NMEM_SYM_EMOTION_REGULATION_LEARNING", "1") == "1"
+EMOTION_STATE_HISTORY_LIMIT = int(os.environ.get("NMEM_SYM_EMOTION_STATE_HISTORY", "1000"))
+
 # ── Edge types ──────────────────────────────────────────────
 # Generic types that apply to any domain.
 DEFAULT_EDGE_TYPES: frozenset[str] = frozenset({
@@ -160,4 +221,12 @@ DEFAULT_EDGE_TYPES: frozenset[str] = frozenset({
     # Causal
     "causes", "prevents", "increases_risk", "decreases_risk",
     "triggers", "resolves",
+    # Self-model (cognitive self-observation)
+    "self_observes", "self_promoted_to",
+    "self_capable_of", "self_limited_by", "self_learned_from",
+    "self_improves_at", "self_degrades_at",
+    "self_uncertain_of", "self_covers",
+    # Procedural memory / goal-directed reasoning
+    "compiled_from", "applies_to", "achieves",
+    "sub_goal_of", "resolves_goal", "triggers_goal",
 })
