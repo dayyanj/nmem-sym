@@ -288,7 +288,7 @@ async def _match_confirmed_predictions(
     """
     # Get recent confirmed predictions
     confirmed = await pool.fetch("""
-        SELECT id, action, causal_path_nodes, causal_path_edges
+        SELECT id, action_description, causal_path_nodes, causal_path_edges
         FROM symbol_predictions
         WHERE status = 'confirmed'
           AND resolved_at > NOW() - make_interval(hours => $1)
@@ -299,7 +299,7 @@ async def _match_confirmed_predictions(
         return
 
     # Embed prediction actions for comparison
-    pred_texts = [r["action"] for r in confirmed]
+    pred_texts = [r["action_description"] for r in confirmed]
     pred_embeddings = await embedder.encode_batch(pred_texts)
 
     for group in groups:
