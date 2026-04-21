@@ -180,6 +180,8 @@ PROCEDURE_TRACE_LOOKBACK_HOURS = int(os.environ.get("NMEM_SYM_PROCEDURE_TRACE_LO
 PROCEDURE_SIMILARITY_THRESHOLD = float(os.environ.get("NMEM_SYM_PROCEDURE_SIMILARITY_THRESHOLD", "0.5"))
 PROCEDURE_LLM_ENRICHMENT = os.environ.get("NMEM_SYM_PROCEDURE_LLM_ENRICHMENT", "0") == "1"
 PROCEDURE_LLM_TIMEOUT_MS = int(os.environ.get("NMEM_SYM_PROCEDURE_LLM_TIMEOUT_MS", "5000"))
+PROCEDURE_MAX_DEPTH = int(os.environ.get("NMEM_SYM_PROCEDURE_MAX_DEPTH", "3"))
+PROCEDURE_COVERAGE_GAP_MIN_EDGES = int(os.environ.get("NMEM_SYM_PROCEDURE_COVERAGE_GAP_MIN_EDGES", "5"))
 
 # ── Goal-directed reasoning ──────────────────────────────
 # Decomposes objectives into sub-goals using the graph, tracks

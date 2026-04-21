@@ -92,6 +92,8 @@ class Procedure:
     ltd_score: float
     myelinated: bool
     status: str
+    prerequisite_ids: list[int] = field(default_factory=list)
+    depth: int = 0
 
 
 @dataclass
@@ -682,6 +684,9 @@ async def _promote_to_procedure(
         json.dumps(group.confirmed_prediction_ids),
     )
 
+    # ── E4: Detect prerequisites (temporal co-occurrence) ──
+    prereq_ids = await _detect_prerequisites(pool, row["id"], group)
+
     enriched_tag = " [LLM-enriched]" if enrichment else ""
     await viz_emit("procedure.compiled", {
         "procedure_id": row["id"],
@@ -710,6 +715,7 @@ async def find_matching_procedures(
         SELECT id, name, description, edge_type_sequence, node_type_sequence,
                preconditions, expected_outcome, success_count, trial_count,
                avg_confidence, ltp_score, ltd_score, myelinated, status,
+               prerequisite_ids, depth,
                1 - (trigger_embedding <=> $1::vector) AS similarity
         FROM symbol_procedures
         WHERE status = 'active'
@@ -752,6 +758,12 @@ async def find_matching_procedures(
             ltd_score=r["ltd_score"],
             myelinated=r["myelinated"],
             status=r["status"],
+            prerequisite_ids=(
+                json.loads(r["prerequisite_ids"])
+                if isinstance(r["prerequisite_ids"], str)
+                else r["prerequisite_ids"] or []
+            ),
+            depth=r["depth"],
         )
         result.append(proc)
 
@@ -788,6 +800,9 @@ def format_procedure_context(procedures: list[Procedure]) -> str:
             req_types = p.preconditions.get("required_node_types", [])
             if req_types:
                 lines.append(f"  Requires: {', '.join(req_types)} nodes present")
+        if p.prerequisite_ids:
+            lines.append(f"  Prerequisites: {len(p.prerequisite_ids)} procedure(s) "
+                         f"(depth={p.depth})")
         lines.append(f"  Pattern: {' → '.join(p.edge_type_sequence[:8])}")
         lines.append("")
 
@@ -868,6 +883,213 @@ async def procedure_stats(pool) -> dict:
     }
 
 
+# ── E4: Composability ─────────────────────────────────────
+
+COMPOSABILITY_MIGRATION_SQL = """\
+ALTER TABLE symbol_procedures ADD COLUMN IF NOT EXISTS
+    prerequisite_ids JSONB NOT NULL DEFAULT '[]';
+ALTER TABLE symbol_procedures ADD COLUMN IF NOT EXISTS
+    depth INTEGER NOT NULL DEFAULT 0;
+"""
+
+
+async def _detect_prerequisites(
+    pool,
+    procedure_id: int,
+    group: PatternGroup,
+) -> list[int]:
+    """Detect procedures that typically precede this one.
+
+    Looks at activation traces that fired shortly BEFORE this procedure's
+    source traces. If those earlier traces match an existing procedure's
+    pattern, that procedure is a prerequisite.
+
+    Returns list of prerequisite procedure IDs.
+    """
+    if not group.trace_ids:
+        return []
+
+    # Get timestamps of this procedure's source traces
+    try:
+        trace_rows = await pool.fetch(
+            """
+            SELECT id, created_at
+            FROM activation_traces
+            WHERE id = ANY($1::bigint[])
+            """,
+            group.trace_ids[:20],
+        )
+    except Exception as e:
+        log.warning("Failed to fetch trace timestamps for prereq detection: %s", e)
+        return []
+
+    if not trace_rows:
+        return []
+
+    # For each trace, find traces that fired in the 5 minutes before
+    prereq_pattern_counts: Counter = Counter()
+
+    for trace_row in trace_rows:
+        try:
+            preceding = await pool.fetch(
+                """
+                SELECT trace_data
+                FROM activation_traces
+                WHERE created_at BETWEEN $1 - INTERVAL '5 minutes' AND $1
+                  AND id != $2
+                  AND hops_reached >= 2
+                ORDER BY created_at DESC
+                LIMIT 5
+                """,
+                trace_row["created_at"],
+                trace_row["id"],
+            )
+        except Exception:
+            continue
+
+        for pred_row in preceding:
+            trace_data = pred_row["trace_data"]
+            if isinstance(trace_data, str):
+                trace_data = json.loads(trace_data)
+            edge_seq, _ = _extract_sequences(trace_data)
+            if edge_seq:
+                prereq_pattern_counts[tuple(edge_seq)] += 1
+
+    if not prereq_pattern_counts:
+        return []
+
+    # Find existing procedures matching the prerequisite patterns
+    # Only keep patterns appearing in >50% of traces
+    threshold = len(trace_rows) * 0.5
+    prerequisite_ids: list[int] = []
+
+    for pattern_key, count in prereq_pattern_counts.items():
+        if count < threshold:
+            continue
+        try:
+            row = await pool.fetchrow(
+                """
+                SELECT id FROM symbol_procedures
+                WHERE edge_type_sequence = $1::jsonb
+                  AND status = 'active'
+                  AND id != $2
+                """,
+                json.dumps(list(pattern_key)),
+                procedure_id,
+            )
+            if row:
+                prerequisite_ids.append(row["id"])
+        except Exception:
+            continue
+
+    if prerequisite_ids:
+        # Update the procedure with prerequisites and depth
+        max_prereq_depth = 0
+        try:
+            depth_row = await pool.fetchval(
+                """
+                SELECT COALESCE(MAX(depth), 0)
+                FROM symbol_procedures
+                WHERE id = ANY($1::bigint[])
+                """,
+                prerequisite_ids,
+            )
+            max_prereq_depth = depth_row or 0
+        except Exception:
+            pass
+
+        depth = min(max_prereq_depth + 1, config.PROCEDURE_MAX_DEPTH)
+
+        try:
+            await pool.execute(
+                """
+                UPDATE symbol_procedures
+                SET prerequisite_ids = $2::jsonb,
+                    depth = $3,
+                    updated_at = NOW()
+                WHERE id = $1
+                """,
+                procedure_id,
+                json.dumps(prerequisite_ids),
+                depth,
+            )
+            log.info(
+                "Procedure #%d: detected %d prerequisites (depth=%d)",
+                procedure_id, len(prerequisite_ids), depth,
+            )
+        except Exception as e:
+            log.warning("Failed to update prerequisites for procedure #%d: %s",
+                        procedure_id, e)
+
+    return prerequisite_ids
+
+
+# ── E5: Coverage gap detection ────────────────────────────
+
+
+async def detect_coverage_gaps(pool) -> list[dict]:
+    """Find graph regions with causal edges but no compiled procedures.
+
+    Returns list of gap descriptors: {node_type, causal_edge_count, procedure_count}.
+    These are regions where the graph has learned causal relationships but
+    has not yet compiled procedures — the system "knows about" these areas
+    but doesn't "know how to act" in them.
+    """
+    try:
+        rows = await pool.fetch(
+            """
+            WITH causal_density AS (
+                SELECT n.node_type, COUNT(DISTINCT e.id) AS causal_edge_count
+                FROM symbol_nodes n
+                JOIN symbol_edges e ON e.source_id = n.id
+                WHERE e.edge_type IN (
+                    'causes', 'prevents', 'triggers', 'resolves',
+                    'increases_risk', 'decreases_risk', 'temporal_after'
+                )
+                AND NOT n.archived
+                GROUP BY n.node_type
+                HAVING COUNT(DISTINCT e.id) >= $1
+            ),
+            procedure_coverage AS (
+                SELECT DISTINCT jsonb_array_elements_text(node_type_sequence) AS node_type
+                FROM symbol_procedures
+                WHERE status = 'active'
+            )
+            SELECT
+                cd.node_type,
+                cd.causal_edge_count,
+                CASE WHEN pc.node_type IS NOT NULL THEN 1 ELSE 0 END AS procedure_count
+            FROM causal_density cd
+            LEFT JOIN procedure_coverage pc ON pc.node_type = cd.node_type
+            WHERE pc.node_type IS NULL
+            ORDER BY cd.causal_edge_count DESC
+            LIMIT 20
+            """,
+            config.PROCEDURE_COVERAGE_GAP_MIN_EDGES,
+        )
+    except Exception as e:
+        log.warning("Coverage gap detection query failed: %s", e)
+        return []
+
+    gaps = [
+        {
+            "node_type": r["node_type"],
+            "causal_edge_count": r["causal_edge_count"],
+            "procedure_count": r["procedure_count"],
+        }
+        for r in rows
+    ]
+
+    if gaps:
+        log.info(
+            "Coverage gaps: %d node types with causal edges but no procedures "
+            "(top: %s with %d edges)",
+            len(gaps), gaps[0]["node_type"], gaps[0]["causal_edge_count"],
+        )
+
+    return gaps
+
+
 # ── Plugin class ──────────────────────────────────────────
 
 
@@ -880,24 +1102,34 @@ class ProceduralPlugin:
 
     def __init__(self, graph: "SymbolGraph"):
         self._graph = graph
+        self._bridge: SymbolBridge | None = None
 
     async def setup(self):
-        """Create tables if needed (idempotent)."""
+        """Create tables and run migrations if needed (idempotent)."""
         await self._graph.pool.execute(PROCEDURES_TABLE_SQL)
-        log.info("Procedural memory: tables ready")
+        await self._graph.pool.execute(COMPOSABILITY_MIGRATION_SQL)
+        log.info("Procedural memory: tables ready (with composability)")
 
     def register_dreamstate(self, bridge: "SymbolBridge"):
-        """Register as a post-dreamstate hook.
+        """Register as post-dreamstate hooks.
 
-        Depends on prediction_ground so we have confirmed/refuted status
-        for cross-referencing with traces.
+        Two hooks:
+        1. procedure_compile — compile new procedures (depends on prediction_ground)
+        2. procedure_coverage — detect gaps and emit drive events (depends on compile)
         """
+        self._bridge = bridge
         bridge.register_post_dreamstate(
             "procedure_compile",
             self._dreamstate_compile,
             depends_on="prediction_ground",
         )
-        log.info("Procedural memory: registered dreamstate hook")
+        bridge.register_post_dreamstate(
+            "procedure_coverage",
+            self._dreamstate_coverage_gaps,
+            depends_on="procedure_compile",
+        )
+        log.info("Procedural memory: registered dreamstate hooks "
+                 "(compile → coverage)")
 
     async def _dreamstate_compile(self):
         """Run procedure compilation during dreamstate."""
@@ -913,3 +1145,35 @@ class ProceduralPlugin:
                 stats.procedures_reinforced,
                 stats.traces_scanned,
             )
+
+    async def _dreamstate_coverage_gaps(self):
+        """Detect procedure coverage gaps and emit drive events.
+
+        Finds graph regions with causal density but no compiled procedures.
+        Each gap emits a 'procedure.coverage_gap' event that increases
+        novelty + competence drive pressure, directing the system to
+        explore those areas and eventually compile procedures for them.
+        """
+        pool = self._graph.pool
+        gaps = await detect_coverage_gaps(pool)
+
+        if not gaps:
+            return
+
+        # Emit drive events for each gap (bridge feeds them to drives)
+        if self._bridge:
+            for gap in gaps[:5]:  # cap at 5 to avoid pressure flooding
+                self._bridge.feed_event({
+                    "type": "procedure.coverage_gap",
+                    "data": gap,
+                })
+
+        await viz_emit("procedure.coverage_gaps", {
+            "count": len(gaps),
+            "top_gaps": gaps[:5],
+        })
+
+        log.info(
+            "Procedure coverage: %d gaps detected, %d drive events emitted",
+            len(gaps), min(len(gaps), 5),
+        )
