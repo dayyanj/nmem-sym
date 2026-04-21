@@ -16,14 +16,43 @@ nmem-sym pre-computes these connections as a typed graph and injects them into t
 
 ## Features
 
-- **Triple extraction** — LLM reads memory entries and produces typed triples, round-robin across multiple vLLM backends
-- **Spreading activation** — threshold-gated neural traversal with groundedness-weighted seed selection
+### Core graph
+
+- **Triple extraction** — LLM reads memory entries and produces typed triples (with optional causal metadata: conditions, mechanism, causal strength), round-robin across multiple vLLM backends
+- **Spreading activation** — threshold-gated neural traversal with groundedness-weighted seed selection, edge-type filtering, and interventional mode (Pearl's do-operator)
 - **Entity resolution** — embedding-based clustering with merge (>0.90) and alias (>0.80) thresholds
-- **Graph plasticity** — LTP/LTD feedback loops, myelinated fast paths, Hebbian shortcut creation
+- **Graph plasticity** — LTP/LTD feedback loops, myelinated fast paths, Hebbian shortcut creation, somatic markers on edges
+
+### Reasoning
+
 - **Hypothesis generation** — three-stage cascade (novelty → filter → plausibility) for creative inference
-- **Dreamstate cycle** — autonomous O(log N) exploration, structural hole detection, salience decay
-- **nmem bridge** — crash-safe adapter that hooks into nmem's consolidation lifecycle, with curiosity feedback loop
+- **Prediction plugin** — causal-forward activation projects outcomes of proposed actions. Adaptive depth (coarse→deep scan), LTP-weighted confidence scoring, self-improving via dreamstate grounding (confirmed predictions strengthen edges, refuted ones weaken them)
+- **Causal reasoning** — two-phase prediction: graph retrieval (~200ms) + optional LLM-mediated causal analysis (~2-5s). Pearl's do-operator severs confounding paths. Confounder triangle detection during dreamstate. Structured output for adjusted confidence scores
+- **Counterfactual comparison** — `predict_baseline()` + `compare()` to find marginal impact of an action vs. doing nothing
+- **Cross-turn deliberation** — persistent deliberation sessions that span multiple agent turns, linking predictions to a decision lifecycle
+
+### Procedural memory
+
+- **Procedure compilation** — dreamstate scans activation traces for recurring patterns, cross-references with confirmed predictions, and compiles verified patterns into reusable procedures with LTP/LTD plasticity and myelination
+- **LLM-enriched descriptions** — optional vLLM call generates semantic descriptions, trigger summaries, and expected outcomes (dramatically improves retrieval quality over raw query centroids)
+- **Precondition extraction** — structural analysis of trace entry points determines required graph state for procedure applicability
+- **Composability** — prerequisite detection via temporal co-occurrence links procedures into chains (e.g., "diagnose → treat → monitor"). Depth-tracked to prevent infinite chaining
+- **Coverage gap detection** — identifies graph regions with causal density but no compiled procedures, emitting drive events that direct autonomous exploration toward skill gaps
+
+### Autonomous cognition
+
+- **Dreamstate cycle** — autonomous O(log N) exploration, structural hole detection, salience decay, plus plugin hooks for prediction grounding, procedure compilation, confounder detection, coverage analysis, and imagination of unexplored actions
+- **Drive system** — five homeostatic drives (coherence, novelty, uncertainty, competence, integration) that accumulate pressure from events and decay when satisfied. Winner-take-all arbiter triggers actions (dreamstate, explore, verify, extract, ground). External pressure injection for human-directed goals
+- **Emotional architecture** — interoception → appraisal → regulation pipeline modulates processing parameters based on internal state
+- **Schema induction** — discovers recurring structural patterns in the graph
+- **Analogy engine** — finds cross-domain structural parallels
+- **Self-model** — observes own performance, discovers capabilities and limitations
+
+### Infrastructure
+
+- **nmem bridge** — crash-safe adapter that hooks into nmem's consolidation lifecycle, with curiosity feedback loop, search augmentation (hypotheses, schemas, analogies, procedures, goals, self-model context), and post-dreamstate plugin hook system with dependency ordering
 - **Domain-agnostic** — supply your own edge types and domain hint for any domain
+- **Visualization events** — all subsystems emit structured viz events for real-time brain display
 
 ## Quickstart (5 minutes)
 
@@ -86,6 +115,45 @@ bridge.connect(mem)  # registers hooks into nmem's lifecycle
 
 The bridge is crash-safe — failures are logged, never propagated to nmem.
 
+### 5. Predict outcomes before acting (optional)
+
+```python
+from nmem_sym import PredictionPlugin
+
+predictor = PredictionPlugin(graph)
+await predictor.setup()
+
+# What happens if we prescribe metformin?
+result = await predictor.predict("prescribe metformin for Patient Tom")
+for risk in result.risks:
+    print(f"  Risk: {risk.label} (confidence={risk.confidence:.2f})")
+
+# Counterfactual: what happens without intervention?
+baseline = await predictor.predict_baseline("Patient Tom current state")
+delta = predictor.compare(result, baseline)
+for o in delta.caused_by_action:
+    print(f"  Caused by action: {o.label}")
+
+# Interventional mode (Pearl's do-operator, cuts confounding paths)
+causal = await predictor.predict_causal(
+    "prescribe metformin for Patient Tom",
+    mode="do",            # interventional, not observational
+    llm_reasoning=True,   # invoke LLM for confounder analysis
+)
+if causal.causal_reasoning:
+    print(causal.causal_reasoning.reasoning)
+```
+
+### 6. Wire into dreamstate for self-improving predictions
+
+```python
+# Predictions are grounded against observed outcomes during dreamstate.
+# Confirmed predictions strengthen causal paths (LTP).
+# Refuted predictions weaken them (LTD).
+# The system gets better at predicting over time.
+predictor.register_dreamstate(bridge)
+```
+
 ## Configuration
 
 All settings are passed to `SymbolGraph()` or set via environment variables:
@@ -129,34 +197,43 @@ python -m nmem_sym.cluster --dry-run --db-dsn "postgresql://..."
 ## Architecture
 
 ```
-┌─────────────────────────────────────────────────┐
-│                 Agent / Application               │
-└───────────────────────┬─────────────────────────┘
-                        │
-          ┌─────────────┼──────────────┐
-          ▼             ▼              ▼
-    ┌──────────┐  ┌──────────┐  ┌──────────────┐
-    │   LLM    │  │   nmem   │  │   nmem-sym   │
-    │          │  │ (memory) │  │  (reasoning)  │
-    │ pattern  │  │          │  │              │
-    │ matching │  │ storage  │◄─┤ graph        │
-    │ language │  │ retrieval│  │ traversal    │
-    │ gen.     │  │ grounding│──► activation    │
-    └──────────┘  └──────────┘  └──────────────┘
-     Layer 1       Layer 2        Layer 3
+┌─────────────────────────────────────────────────────┐
+│                  Agent / Application                  │
+└─────────────────────────┬───────────────────────────┘
+                          │
+            ┌─────────────┼──────────────┐
+            ▼             ▼              ▼
+      ┌──────────┐  ┌──────────┐  ┌───────────────────────────────┐
+      │   LLM    │  │   nmem   │  │          nmem-sym              │
+      │          │  │ (memory) │  │                                │
+      │ language │  │          │  │  graph ─── activation          │
+      │ proc.    │  │ storage  │◄─┤  extraction  spreading        │
+      │          │  │ retrieval│  │                                │
+      │          │  │ grounding│──► prediction ── procedures       │
+      │          │  │          │  │  causal        composable      │
+      │          │  │          │  │  reasoning     skill library   │
+      │          │  │          │  │                                │
+      │          │  │          │  │  drives ───── dreamstate       │
+      │          │  │          │  │  homeostatic   consolidation   │
+      │          │  │          │  │  motivation    + exploration   │
+      └──────────┘  └──────────┘  └───────────────────────────────┘
+       Layer 1       Layer 2              Layer 3
 ```
 
-nmem-sym enriches nmem search results silently. Agents never interact with it directly — they just get better context when the graph has pre-computed relevant connections.
+nmem-sym enriches nmem search results silently. Agents never interact with it directly — they just get better context when the graph has pre-computed relevant connections. The prediction plugin and procedural memory can also be used directly for deliberative decision-making.
 
 ## How it works
 
-1. **Extract**: An LLM reads nmem memory entries and produces `(subject, edge_type, object)` triples with confidence scores
+1. **Extract**: An LLM reads nmem memory entries and produces `(subject, edge_type, object)` triples with confidence scores and optional causal metadata
 2. **Build graph**: Triples become nodes and typed edges in PostgreSQL (with pgvector embeddings)
 3. **Cluster**: Near-duplicate nodes are merged (>0.90 similarity) or linked (>0.80)
 4. **Activate**: Given a query, find matching nodes via embedding similarity, then traverse edges with threshold-gated spreading activation. Hub nodes require stronger signals to fire (neural gating model)
-5. **Learn**: Edges strengthen when results are used (LTP), weaken when unused (LTD), and get myelinated when frequently useful
-6. **Dream**: Overnight, the dreamstate explores under-visited graph regions, detects structural holes, and generates hypotheses
-7. **Bridge**: Hypotheses flow back to nmem as curiosity signals for belief revision grounding
+5. **Predict**: Before taking action, traverse causal edges forward to project outcomes (benefits, risks, cascades). Optionally apply Pearl's do-operator to cut confounding paths, or invoke LLM for deeper causal reasoning
+6. **Learn**: Edges strengthen when results are used (LTP), weaken when unused (LTD), and get myelinated when frequently useful. Confirmed predictions strengthen causal paths; refuted ones weaken them
+7. **Compile**: Recurring successful activation patterns are compiled into reusable procedures with preconditions, expected outcomes, and composability chains
+8. **Dream**: The dreamstate explores under-visited graph regions, detects structural holes, generates hypotheses, grounds past predictions, detects confounders, compiles procedures, identifies coverage gaps, and imagines outcomes of never-taken actions
+9. **Drive**: Five homeostatic drives accumulate pressure from events. When pressure exceeds threshold, the system acts autonomously — exploring, consolidating, or verifying based on which need is most urgent
+10. **Bridge**: Hypotheses, procedures, schemas, and analogies flow back to nmem as enriched context for agent decisions
 
 ## Benchmark results
 
@@ -175,6 +252,7 @@ Graph: 408 nodes, 1,131 edges. Activation latency: 1-15ms. See [full benchmark r
 - [Quickstart](docs/quickstart.md) — step-by-step setup guide
 - [Configuration](docs/configuration.md) — all settings and tuning parameters
 - [Benchmark Results](docs/benchmark-results.md) — detailed findings with per-question analysis
+- [Prediction Plugin](docs/prediction-plugin.md) — causal-forward activation, do-operator, LLM reasoning, dreamstate integration
 - [Symbolic Cognition Design](docs/symbolic-cognition.md) — three-layer model, neural gating, diagnostician example
 - [Adversarial Critique](docs/symbolic-cognition-critique.md) — 10-point critical analysis of every major claim
 
