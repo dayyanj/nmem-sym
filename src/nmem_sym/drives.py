@@ -263,6 +263,27 @@ EVENT_PRESSURE_MAP: dict[str, list[tuple[str, float]]] = {
         ('competence', 0.1),     # pressured: should know how to act here
     ],
 
+    # --- Temporal awareness events ---
+
+    'temporal.silence': [
+        ('novelty', 0.2),        # unusual quiet — something may have changed
+        ('uncertainty', 0.1),    # lack of information flow
+    ],
+    'temporal.silence_ended': [
+        ('novelty', -0.1),       # events resumed — relief
+    ],
+    'temporal.prediction_overdue': [
+        ('uncertainty', 0.15),   # expected outcome hasn't materialized
+        ('coherence', 0.05),     # prediction/reality mismatch
+    ],
+    'temporal.knowledge_stale': [
+        ('coherence', 0.1),      # well-grounded knowledge not verified recently
+        ('novelty', 0.05),       # should re-explore these regions
+    ],
+    'temporal.processing_backlog': [
+        ('competence', 0.1),     # falling behind on integration
+    ],
+
     # --- Goal-directed reasoning events ---
 
     'goal.created': [

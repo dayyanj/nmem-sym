@@ -89,6 +89,21 @@ async def bootstrap_existing(runner: MigrationRunner) -> int:
                 marked += 1
                 log.info("Bootstrap: marked 004 (composability) as applied")
 
+    # 005: Check if expected_by column exists on symbol_predictions
+    if has_predictions:
+        has_expected_by = await pool.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.columns "
+            "WHERE table_name = 'symbol_predictions' "
+            "AND column_name = 'expected_by')"
+        )
+        if has_expected_by:
+            migration = _find(all_files, 5)
+            if migration:
+                content = migration.read_text(encoding="utf-8")
+                await runner.mark_applied(5, migration.name, content)
+                marked += 1
+                log.info("Bootstrap: marked 005 (prediction expected_by) as applied")
+
     if marked:
         log.info("Bootstrap: marked %d existing migration(s) as applied", marked)
 

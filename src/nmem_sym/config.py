@@ -183,6 +183,19 @@ PROCEDURE_LLM_TIMEOUT_MS = int(os.environ.get("NMEM_SYM_PROCEDURE_LLM_TIMEOUT_MS
 PROCEDURE_MAX_DEPTH = int(os.environ.get("NMEM_SYM_PROCEDURE_MAX_DEPTH", "3"))
 PROCEDURE_COVERAGE_GAP_MIN_EDGES = int(os.environ.get("NMEM_SYM_PROCEDURE_COVERAGE_GAP_MIN_EDGES", "5"))
 
+# ── Temporal awareness ────────────────────────────────────
+# Makes time a first-class pressure source. The system notices
+# silence, overdue predictions, stale knowledge, and processing
+# backlogs — the absence of events over time is itself a signal.
+TEMPORAL_AWARENESS_ENABLED = os.environ.get("NMEM_SYM_TEMPORAL_AWARENESS_ENABLED", "0") == "1"
+TEMPORAL_CHECK_INTERVAL_S = float(os.environ.get("NMEM_SYM_TEMPORAL_CHECK_INTERVAL_S", "30"))
+TEMPORAL_SILENCE_WINDOW_S = float(os.environ.get("NMEM_SYM_TEMPORAL_SILENCE_WINDOW_S", "300"))
+TEMPORAL_SILENCE_THRESHOLD = float(os.environ.get("NMEM_SYM_TEMPORAL_SILENCE_THRESHOLD", "0.5"))
+TEMPORAL_STALENESS_HOURS = int(os.environ.get("NMEM_SYM_TEMPORAL_STALENESS_HOURS", "48"))
+TEMPORAL_STALENESS_MIN_GROUNDEDNESS = int(os.environ.get("NMEM_SYM_TEMPORAL_STALENESS_MIN_GROUNDEDNESS", "3"))
+TEMPORAL_BACKLOG_PRESSURE_PER_ENTRY = float(os.environ.get("NMEM_SYM_TEMPORAL_BACKLOG_PRESSURE", "0.01"))
+TEMPORAL_PREDICTION_DEADLINE_FACTOR = float(os.environ.get("NMEM_SYM_TEMPORAL_PREDICTION_DEADLINE_FACTOR", "2.0"))
+
 # ── Goal-directed reasoning ──────────────────────────────
 # Decomposes objectives into sub-goals using the graph, tracks
 # progress, detects impasses (like SOAR), and resolves them.

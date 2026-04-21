@@ -28,7 +28,7 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 import asyncpg
@@ -835,15 +835,25 @@ Return ONLY valid JSON."""
             if outcome.confidence < threshold:
                 continue
             try:
+                # Estimate expected resolution time from causal chain length.
+                # Short chains (1-2 hops) resolve faster than long ones.
+                # Base: 24h per hop, scaled by PREDICTION_DEADLINE_FACTOR.
+                chain_len = max(len(outcome.causal_chain), 1)
+                hours_per_hop = 24 * config.PREDICTION_DEADLINE_FACTOR
+                expected_by = datetime.utcnow() + timedelta(
+                    hours=chain_len * hours_per_hop,
+                )
+
                 row = await self.pool.fetchrow(
                     """
                     INSERT INTO symbol_predictions
                         (action_description, action_embedding, outcome_node_id,
                          outcome_label, outcome_type, causal_path_nodes,
                          causal_path_edges, causal_chain, activation_strength,
-                         path_reliability, confidence, source, deliberation_id)
+                         path_reliability, confidence, source, deliberation_id,
+                         expected_by)
                     VALUES ($1, $2::vector, $3, $4, $5, $6::jsonb, $7::jsonb,
-                            $8::jsonb, $9, $10, $11, $12, $13)
+                            $8::jsonb, $9, $10, $11, $12, $13, $14)
                     RETURNING id
                     """,
                     result.action,
@@ -859,6 +869,7 @@ Return ONLY valid JSON."""
                     outcome.confidence,
                     source,
                     uuid.UUID(deliberation_id) if deliberation_id else None,
+                    expected_by,
                 )
                 ids.append(row["id"])
             except Exception as e:
@@ -1308,6 +1319,10 @@ Return ONLY valid JSON."""
                         await apply_ltp(self.pool, path_edges)
                         stats.ltp_applied += len(path_edges)
 
+                        # Somatic marker: tag edges with positive outcome signal
+                        if config.SELF_MODEL_SOMATIC_MARKERS:
+                            await _update_somatic_markers(self.pool, path_edges, outcome=1.0)
+
                     # R3: Record coupling signals
                     if pred["outcome_node_id"]:
                         stats.confirmed_outcome_node_ids.append(pred["outcome_node_id"])
@@ -1361,6 +1376,10 @@ Return ONLY valid JSON."""
                             if path_edges:
                                 await apply_ltd(self.pool, path_edges)
                                 stats.ltd_applied += len(path_edges)
+
+                                # Somatic marker: tag edges with negative outcome signal
+                                if config.SELF_MODEL_SOMATIC_MARKERS:
+                                    await _update_somatic_markers(self.pool, path_edges, outcome=-1.0)
 
                             # R3: Record for retrospective re-prediction
                             stats.refuted_action_descriptions.append(
@@ -1494,3 +1513,39 @@ def format_prediction(result: PredictionResult) -> str:
             )
 
     return "\n".join(lines)
+
+
+# ── Somatic markers ──────────────────────────────────────────
+
+
+async def _update_somatic_markers(
+    pool,
+    edge_ids: list[int],
+    outcome: float,
+    alpha: float = 0.2,
+):
+    """EWMA update of somatic markers on edges.
+
+    marker = α * outcome + (1-α) * marker
+
+    Args:
+        pool: Database connection pool.
+        edge_ids: Edges to update.
+        outcome: +1.0 for confirmed prediction, -1.0 for refuted.
+        alpha: Learning rate (default 0.2 — gentle adaptation).
+    """
+    if not edge_ids:
+        return
+
+    await pool.execute(
+        """
+        UPDATE symbol_edges
+        SET somatic_marker = LEAST(1.0, GREATEST(-1.0,
+            $2 * $3 + (1.0 - $2) * somatic_marker
+        ))
+        WHERE id = ANY($1::bigint[])
+        """,
+        edge_ids,
+        alpha,
+        outcome,
+    )

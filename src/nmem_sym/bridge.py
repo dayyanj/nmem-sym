@@ -82,6 +82,9 @@ class SymbolBridge:
         self._stats = BridgeStats()
         self._post_dreamstate_hooks: list[tuple[str, Any, str | None]] = []
         self._drives: DriveAccumulator | None = None
+        self._emotion: Any = None  # _EmotionFacade when EMOTION_ENABLED
+        self._temporal: Any = None  # TemporalAwareness when enabled
+        self._activation_params: dict = {}  # mutable — emotion regulation modifies this
 
     @property
     def stats(self) -> BridgeStats:
@@ -134,13 +137,36 @@ class SymbolBridge:
             self._drives.on_intent(self._handle_drive_intent)
             log.info("Drive system enabled — scheduled triggers will be supplemented by drive pressure")
 
+        # Initialize emotion system if enabled (requires drives)
+        if config.EMOTION_ENABLED and config.DRIVES_ENABLED:
+            from nmem_sym.interoception import Interoceptor
+            from nmem_sym.appraisal import Appraiser
+            from nmem_sym.regulation import Regulator
+            self._emotion = _EmotionFacade(
+                Interoceptor(), Appraiser(), Regulator(),
+                self._graph.pool,
+                self._activation_params,  # shared — regulation modifies this
+            )
+            log.info("Emotion system enabled")
+        elif config.EMOTION_ENABLED and not config.DRIVES_ENABLED:
+            log.warning("Emotion requires drives — set NMEM_SYM_DRIVES_ENABLED=1")
+
+        # Initialize temporal awareness if enabled (requires drives)
+        if config.TEMPORAL_AWARENESS_ENABLED and config.DRIVES_ENABLED:
+            from nmem_sym.temporal import TemporalAwareness
+            self._temporal = TemporalAwareness()
+            log.info("Temporal awareness enabled")
+        elif config.TEMPORAL_AWARENESS_ENABLED and not config.DRIVES_ENABLED:
+            log.warning("Temporal awareness requires drives — set NMEM_SYM_DRIVES_ENABLED=1")
+
         log.info(
-            "SymbolBridge connected (extract=%s, cluster=%s, dreamstate=%s, curiosity=%s, drives=%s)",
+            "SymbolBridge connected (extract=%s, cluster=%s, dreamstate=%s, curiosity=%s, drives=%s, emotion=%s)",
             self._config.extract_on_ltm_saved,
             self._config.cluster_on_full_cycle,
             self._config.dreamstate_on_nightly,
             self._config.emit_curiosity_for_hypotheses,
             config.DRIVES_ENABLED,
+            config.EMOTION_ENABLED and config.DRIVES_ENABLED,
         )
 
     # ── Plugin hooks ─────────────────────────────────────────
@@ -166,22 +192,47 @@ class SymbolBridge:
     # ── Drive system ──────────────────────────────────────────
 
     def feed_event(self, event: dict):
-        """Feed an event to the drive accumulator (if enabled).
+        """Feed an event to the drive accumulator and temporal tracker (if enabled).
 
         Call this for every event flowing through the system.
         The accumulator adjusts internal pressure based on the event type.
+        The temporal tracker records event timestamps for silence detection.
         """
         if self._drives:
             self._drives.on_event(event)
+        if self._temporal:
+            self._temporal.on_event(event)
 
     async def tick_drives(self, dt: float) -> list:
         """Advance drives by dt seconds. Returns any intents that fired.
 
         Call this periodically from your main loop or consolidation cycle.
+        Pipeline: temporal awareness → drives tick → emotion processing.
         """
-        if self._drives:
-            return await self._drives.tick(dt)
-        return []
+        if not self._drives:
+            return []
+
+        # Temporal awareness: check for silence, overdue predictions, staleness
+        if self._temporal:
+            await self._safe("temporal_tick", self._temporal.tick(
+                self._graph.pool, self._drives,
+            ))
+
+        intents = await self._drives.tick(dt)
+
+        # Emotional processing (if enabled)
+        if self._emotion:
+            await self._safe("emotion_tick", self._emotion.tick(
+                self._drives, self._stats, intents,
+            ))
+
+        return intents
+
+    def emotion_state(self) -> dict | None:
+        """Return the current emotional state, or None if emotion is disabled."""
+        if self._emotion and self._emotion.current_emotion is not None:
+            return self._emotion.current_emotion.as_dict()
+        return None
 
     def inject_pressure(self, drive_name: str, amount: float, reason: str = ""):
         """Inject external pressure into a drive (e.g., from a human operator).
@@ -447,10 +498,66 @@ class SymbolBridge:
                 if analogy_context:
                     context = f"{context}\n\n{analogy_context}" if context else analogy_context
 
+            # ── C4: surface self-model context ──
+            if config.SELF_MODEL_ENABLED:
+                self_context = await self._surface_self_model(result.activated_nodes)
+                if self_context:
+                    context = f"{context}\n\n{self_context}" if context else self_context
+
+            # ── C5: surface matching procedures ──
+            if config.PROCEDURES_ENABLED:
+                proc_context = await self._surface_procedures(result, query)
+                if proc_context:
+                    context = f"{context}\n\n{proc_context}" if context else proc_context
+
+            # ── C6: surface active goals ──
+            if config.GOALS_ENABLED:
+                goal_context = await self._surface_goals(result, query)
+                if goal_context:
+                    context = f"{context}\n\n{goal_context}" if context else goal_context
+
             self._stats.search_augmentations += 1
             return context
         except Exception:
             log.warning("Bridge: search augmentation failed", exc_info=True)
+            return ""
+
+    async def _surface_self_model(self, activated_nodes) -> str:
+        """Return self-model assessments relevant to the activated subgraph."""
+        if not activated_nodes:
+            return ""
+        try:
+            from nmem_sym.self_model import format_self_context
+            node_ids = [n.id for n in activated_nodes]
+            return await format_self_context(self._graph.pool, node_ids)
+        except Exception as e:
+            log.warning("Self-model surfacing failed: %s", e)
+            return ""
+
+    async def _surface_procedures(self, result, query: str) -> str:
+        """Return procedures matching the query for context injection."""
+        try:
+            from nmem_sym.procedural import find_matching_procedures, format_procedure_context
+            query_emb = await self._graph._embedder.encode(query)
+            procedures = await find_matching_procedures(
+                self._graph.pool, query_emb, limit=3,
+            )
+            return format_procedure_context(procedures)
+        except Exception as e:
+            log.warning("Procedure surfacing failed: %s", e)
+            return ""
+
+    async def _surface_goals(self, result, query: str) -> str:
+        """Return active goals relevant to the query."""
+        try:
+            from nmem_sym.goals import find_active_goals, format_goal_context
+            query_emb = await self._graph._embedder.encode(query)
+            goals = await find_active_goals(
+                self._graph.pool, query_emb, limit=3,
+            )
+            return format_goal_context(goals)
+        except Exception as e:
+            log.warning("Goal surfacing failed: %s", e)
             return ""
 
     async def _surface_schemas(self, activated_nodes) -> str:
@@ -490,7 +597,7 @@ class SymbolBridge:
             return "\n".join(lines)
 
         except Exception as e:
-            log.debug("Schema surfacing failed: %s", e)
+            log.warning("Schema surfacing failed: %s", e)
             return ""
 
     async def _surface_analogies(self, activated_nodes) -> str:
@@ -527,7 +634,7 @@ class SymbolBridge:
             return "\n".join(lines)
 
         except Exception as e:
-            log.debug("Analogy surfacing failed: %s", e)
+            log.warning("Analogy surfacing failed: %s", e)
             return ""
 
     async def _surface_hypotheses(self, activated_nodes) -> str:
@@ -582,3 +689,127 @@ class SymbolBridge:
                 f"• [{tag}, plausibility={plaus}] {r['description']}"
             )
         return "\n".join(lines)
+
+
+# ── Emotion facade ────────────────────────────────────────
+
+class _EmotionFacade:
+    """Orchestrates interoception → appraisal → regulation per tick.
+
+    Lives in bridge.py to keep the emotional pipeline close to the
+    tick loop. Each module (interoceptor, appraiser, regulator) is
+    independent and testable.
+    """
+
+    def __init__(self, interoceptor, appraiser, regulator, pool, activation_params):
+        self._interoceptor = interoceptor
+        self._appraiser = appraiser
+        self._regulator = regulator
+        self._pool = pool
+        self.current_emotion = None  # latest AppraisalResult
+        self._activation_params = activation_params  # shared with bridge — regulation modifies this
+        self._setup_done = False
+
+    async def setup(self):
+        """Create tables for emotional states + regulation history."""
+        from .interoception import EMOTIONAL_STATES_TABLE_SQL
+        await self._pool.execute(EMOTIONAL_STATES_TABLE_SQL)
+        await self._regulator.setup(self._pool)
+
+    async def _ensure_setup(self):
+        """Lazily create tables on first tick (connect() is not async)."""
+        if not self._setup_done:
+            await self.setup()
+            self._setup_done = True
+
+    async def tick(self, drives, bridge_stats, intents):
+        """Run the full emotional pipeline once.
+
+        1. Interoception: sense internal state
+        2. Appraisal: construct emotional category
+        3. Regulation: modulate processing parameters
+        4. Store for learning + emit viz events
+        """
+        import json
+        from .viz_events import viz_emit
+
+        await self._ensure_setup()
+
+        # 1. Sense
+        state = await self._interoceptor.sense(drives, self._pool, bridge_stats)
+
+        # 2. Appraise
+        emotion = self._appraiser.appraise(state, intents)
+        prev_category = (
+            self.current_emotion.category
+            if self.current_emotion else None
+        )
+        self.current_emotion = emotion
+
+        # 3. Regulate
+        action = await self._regulator.regulate(
+            emotion, drives, self._activation_params, self._pool,
+        )
+
+        # 4. Store snapshot (periodically, not every tick to avoid DB spam)
+        tick = self._regulator._tick_counter
+        category_shifted = prev_category is not None and emotion.category != prev_category
+        if tick % 5 == 0 or category_shifted:
+            try:
+                await self._pool.execute("""
+                    INSERT INTO emotional_states
+                        (arousal, valence, dominance, energy, stability,
+                         category, intensity, action_tendency, appraisal,
+                         source_signals)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb)
+                """,
+                    emotion.arousal, emotion.valence, emotion.dominance,
+                    emotion.energy, emotion.stability,
+                    emotion.category, emotion.intensity, emotion.action_tendency,
+                    json.dumps({
+                        'primary': emotion.primary,
+                        'secondary': emotion.secondary,
+                        'tertiary': emotion.tertiary,
+                    }),
+                    json.dumps(state.source_signals, default=str),
+                )
+            except Exception:
+                pass  # non-critical
+
+        # 4b. Prune old rows periodically (every 100th tick, ~200s)
+        if tick % 100 == 0:
+            try:
+                from . import config as _cfg
+                await self._pool.execute("""
+                    DELETE FROM emotional_states
+                    WHERE id NOT IN (
+                        SELECT id FROM emotional_states
+                        ORDER BY created_at DESC
+                        LIMIT $1
+                    )
+                """, _cfg.EMOTION_STATE_HISTORY_LIMIT)
+                await self._pool.execute("""
+                    DELETE FROM regulation_history
+                    WHERE created_at < NOW() - INTERVAL '14 days'
+                """)
+            except Exception:
+                pass
+
+        # 5. Emit viz events
+        await viz_emit('emotion.state', {
+            'arousal': round(emotion.arousal, 3),
+            'valence': round(emotion.valence, 3),
+            'dominance': round(emotion.dominance, 3),
+            'energy': round(emotion.energy, 3),
+            'stability': round(emotion.stability, 3),
+            'category': emotion.category,
+            'intensity': round(emotion.intensity, 3),
+            'action_tendency': emotion.action_tendency,
+        })
+
+        if category_shifted:
+            await viz_emit('emotion.shift', {
+                'from_category': prev_category,
+                'to_category': emotion.category,
+                'trigger': action.strategy if action.strategy != 'none' else 'natural',
+            })
