@@ -35,7 +35,30 @@ Given a memory entry, extract structured triples: (subject, edge_type, object).
 Rules:
 1. Each triple must be factual — only extract what the text states or directly implies.
 2. Use canonical entity names (e.g., prefer short, standard names over verbose descriptions).
-3. Assign a node_type to each entity: entity | concept | event | property | agent | temporal
+3. Assign a node_type to each entity. The SAME label must always receive
+   the SAME type — graph deduplication and groundedness accumulation
+   depend on (label, type) being stable across extractions. Definitions:
+
+   - entity:   concrete nameable things, including specific instances
+               (e.g. "Skyrme field", "Hubble telescope", "exp_abc123",
+               the general noun "experiment", "patient", "transaction")
+   - concept:  abstract ideas, theoretical constructs, properties of
+               nature (e.g. "gravity", "phase symmetry", "renormalisation",
+               "stability", "diabetes")
+   - event:    a happening at a specific time
+               (e.g. "the 2017 LIGO detection", "the merger event")
+   - property: a measurable attribute or numeric parameter
+               (e.g. "mass = 1.04", "omega_fraction", "fitness score",
+               "blood pressure")
+   - agent:    humans, organisations, AI systems
+               (e.g. "Einstein", "phase8-orchestrator", "FDA")
+   - temporal: dates, time intervals, ordered sequences
+               (e.g. "2026-06-03", "phase 5", "Q1 2024")
+
+   When a label could fit several types, pick the one it most naturally
+   IS as a standalone noun. General nouns ("experiment", "particle") are
+   entity, not event/concept. Numeric facts ("m=1.04") are property,
+   not concept.
 4. Assign a confidence score (0.0-1.0) to each triple.
 5. Use ONLY these edge types: {edge_types}
 
