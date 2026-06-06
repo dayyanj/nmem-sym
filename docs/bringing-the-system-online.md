@@ -9,7 +9,12 @@ self-model, etc.) has its own design doc. What none of those tell you is the
 flag is an env var vs a Python constant, and what happens silently if a step
 is missing.
 
-Applies to `nmem-sym >= 0.4.1`.
+Applies to `nmem-sym >= 0.4.2`.
+
+> **Diagnostic:** `python -m nmem_sym.status` is the recommended first
+> command to run after wiring. It checks every footgun on this page
+> against your live DB and reports which subsystems are actually
+> producing output. See item 5 below.
 
 ## TL;DR
 
@@ -97,14 +102,21 @@ async def main():
     await graph.connect()  # runs migrations 001-006, loads canonical types
 
     # 3. Bridge. Every flag here gates a specific hook — see the table below.
+    #    (extract_on_ltm_saved default flipped to True in 0.4.2.)
     bridge = SymbolBridge(graph, config=BridgeConfig(
-        extract_on_ltm_saved   = True,   # fires on mem.ltm.save()
         cluster_on_full_cycle  = True,   # NEEDS mem.start_consolidation()
         dreamstate_on_nightly  = True,   # NEEDS mem.start_consolidation()
         search_augmentation    = True,   # opt-in symbol context for searches
         emit_curiosity_for_hypotheses = True,
     ))
     bridge.connect(mem)
+
+    # 3a. Auto-instantiate env-gated plugins (analogy / schemas / self_model
+    #     / procedural / goals). Added in 0.4.2 — before this, the env vars
+    #     above only flipped internal flags inside plugin classes that
+    #     nothing in the package ever instantiated. Now this single call
+    #     wires them all. Idempotent.
+    await bridge.initialize_plugins()
 
     # 4. CRITICAL — without this, hooks (3) registered above never fire.
     consolidation_task = mem.start_consolidation()
@@ -319,12 +331,94 @@ does; read this one for **when it fires**:
 - [configuration.md](configuration.md) — full env var table
 - [mental-model.md](mental-model.md) — high-level cognitive architecture
 
+## Closing the prediction loop (0.4.2+)
+
+The PredictionPlugin generates predictions about future outcomes and stores
+them as `'pending'` in `symbol_predictions`. Every dreamstate cycle, its
+`_dreamstate_ground` hook scans pending predictions older than 24h and
+searches the nmem LTM for entries semantically similar (cosine >
+`NMEM_SYM_PREDICTION_GROUNDING_SIMILARITY`, default 0.7) to the predicted
+outcome label. Matches transition the prediction to `'confirmed'`
+(LTP applied to causal edges); absence of matches eventually expires it.
+
+**The implicit contract**: the host application must write LTM entries
+describing observed outcomes for grounding to find them. Without that
+substrate, predictions stay pending forever, `total_resolved=0` after
+hundreds of dreamstate cycles, the self-model's domain accuracy stays
+empty, and emotion sees `prediction_accuracy=0.5` (chance) as a default.
+
+Three helpers on `SymbolGraph` close this contract:
+
+```python
+# Easiest path — host writes the outcome via nmem.ltm.save()
+await graph.observe_outcome(
+    prediction_id=42,
+    outcome_description="The gravity test showed no energy dependence at 1eV",
+    mem=mem,  # optional: writes via nmem.ltm.save if provided
+)
+# Next dreamstate cycle grounds it automatically.
+
+# Or explicit transitions when the host already knows the answer:
+await graph.confirm_prediction(prediction_id=42, evidence=[ltm_id_a, ltm_id_b])
+await graph.refute_prediction(prediction_id=42, evidence=[ltm_id_c])
+```
+
+If grounding rates are too low in your domain (outcomes phrased
+differently from the predicted label), lower the threshold:
+
+```bash
+export NMEM_SYM_PREDICTION_GROUNDING_SIMILARITY=0.6
+```
+
+## Substrate health and `python -m nmem_sym.status`
+
+Five "feedback channels" carry success signals from the substrate up
+to the appraiser and self-model:
+
+| Channel | Powered by |
+|---|---|
+| `symbol_predictions.status='confirmed'` | host calling `observe_outcome` / `confirm_prediction` |
+| `symbol_hypotheses.status='grounded'` | hypothesis grounding feedback loop (deferred to 0.5.0) |
+| `symbol_edges.myelinated` | `MYELINATION_THRESHOLD` reached via LTP (path activity) |
+| `symbol_analogies` row count | analogy plugin firing during dreamstate |
+| `activation_traces` row count | `NMEM_SYM_TRACE_PERSIST=1` (default) + `graph.activate()` calls |
+
+When any channel is empty despite activity elsewhere, the appraiser
+sees the system as "doing no productive work" → high competence
+pressure → eventually anxiety mode. The `multi-deployment-synthesis.md`
+doc names this as the root cause of most "system seems alive but
+produces nothing" reports.
+
+The diagnostic CLI runs every check:
+
+```bash
+python -m nmem_sym.status --db-dsn postgresql://... --domain healthcare
+```
+
+Sample output flags `predictions: 200 pending, 0 resolved` with a
+pointer to the prediction grounding contract, `analogies: 0 despite
+37 schemas` with a pointer to the synthesis doc, `drive_extract: 9
+errors, 0 completions` for the bridge-stats accounting bug, and
+`emotion: anxiety/avoid` for the feedback-loop doc — every issue D2
+hit on first deployment.
+
+Run with `--json` for programmatic consumption (CI gates, monitoring).
+
 ## Common foot-guns checklist
 
-After enabling features, verify each line:
+After enabling features, **run `python -m nmem_sym.status` first** —
+it catches most of these automatically. Then verify each remaining line:
 
 - [ ] Did you call `mem.start_consolidation()`? Bridge connect logs claim
       `cluster=True dreamstate=True` even if you didn't.
+- [ ] Did you call `await bridge.initialize_plugins()` after
+      `bridge.connect(mem)`? Without this, env-gated plugins (analogy,
+      schemas, self_model, procedural, goals) are silently never
+      instantiated — `python -m nmem_sym.status` flags this in red.
+- [ ] If predictions stay pending forever, are you writing outcome
+      descriptions back via `graph.observe_outcome` /
+      `confirm_prediction` / `refute_prediction`? See the prediction
+      grounding section above.
 - [ ] Did you wire a `tick_drives` loop? `drives=True` in the bridge log
       means the accumulator was instantiated, not that it's advancing.
 - [ ] Did you set `domain=` on `SymbolGraph`? Promoted edge types under
