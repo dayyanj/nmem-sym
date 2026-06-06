@@ -84,19 +84,124 @@ Memory entry:
 
 Extract all triples from this entry. Return ONLY valid JSON, no other text."""
 
-CAUSAL_EDGE_TYPES = frozenset({
-    "causes", "prevents", "increases_risk", "decreases_risk",
-    "triggers", "resolves",
-})
+# 0.5.0 substrate fix: causal-biased prompt. Used in place of EXTRACTION_PROMPT
+# when config.EXTRACTION_BIAS_CAUSAL is true (default). The structural rules
+# match the base prompt verbatim; only the edge-type guidance differs.
+#
+# Rationale (docs/0.5.0-implementation-plan.md): the flat list in the base
+# prompt biases the LLM toward `related_to` as the safe default, producing
+# graphs that are >98% topological. Both hypothesis generation and prediction
+# consume that starved substrate. This prompt makes the preference order
+# explicit and demotes `related_to` to last-resort.
+EXTRACTION_PROMPT_CAUSAL_BIAS = """\
+You are a knowledge graph triple extractor.{domain_line}
+
+Given a memory entry, extract structured triples: (subject, edge_type, object).
+
+Rules:
+1. Each triple must be factual — only extract what the text states or directly implies.
+2. Use canonical entity names (e.g., prefer short, standard names over verbose descriptions).
+3. Assign a node_type to each entity. The SAME label must always receive
+   the SAME type — graph deduplication and groundedness accumulation
+   depend on (label, type) being stable across extractions. Definitions:
+
+   - entity:   concrete nameable things, including specific instances
+               (e.g. "Skyrme field", "Hubble telescope", "exp_abc123",
+               the general noun "experiment", "patient", "transaction")
+   - concept:  abstract ideas, theoretical constructs, properties of
+               nature (e.g. "gravity", "phase symmetry", "renormalisation",
+               "stability", "diabetes")
+   - event:    a happening at a specific time
+               (e.g. "the 2017 LIGO detection", "the merger event")
+   - property: a measurable attribute or numeric parameter
+               (e.g. "mass = 1.04", "omega_fraction", "fitness score",
+               "blood pressure")
+   - agent:    humans, organisations, AI systems
+               (e.g. "Einstein", "phase8-orchestrator", "FDA")
+   - temporal: dates, time intervals, ordered sequences
+               (e.g. "2026-06-03", "phase 5", "Q1 2024")
+
+   When a label could fit several types, pick the one it most naturally
+   IS as a standalone noun. General nouns ("experiment", "particle") are
+   entity, not event/concept. Numeric facts ("m=1.04") are property,
+   not concept.
+4. Assign a confidence score (0.0-1.0) to each triple.
+
+5. Edge type selection (in order of preference). When a triple could fit
+   multiple categories, prefer the HIGHER category. "A causes B (because
+   mechanism)" beats "A is related_to B".
+
+   (1) CAUSAL edges — use when the text states or directly implies a
+       mechanism, causal influence, or condition-dependent outcome:
+         {causal_types}
+       You MUST supply a "mechanism" field for any causal edge — see the
+       causal addendum below. If you cannot supply a mechanism drawn from
+       the text, do NOT use a causal edge type; fall back to
+       "correlates_with" instead.
+
+   (2) MECHANISM / THEORETICAL edges — use when the text describes
+       structural correlation, theoretical relationship, or evidential
+       contradiction:
+         {mechanism_types}
+
+   (3) STRUCTURAL edges — use for taxonomic, compositional, or
+       observational facts the text explicitly states:
+         {structural_types}
+
+   (4) TEMPORAL edges — use only when the text provides temporal ordering:
+         {temporal_types}
+
+   (5) ASSOCIATIVE edges — LAST RESORT. Use ONLY when none of the above
+       fit and the text genuinely supports nothing more specific:
+         {associative_types}
+       If you find yourself using `related_to` for more than a small
+       minority of triples, re-read the text and look for the underlying
+       mechanism or specific relationship.
+
+   Other edges (self-model, procedural) are available but normally only
+   apply when the text is itself about reasoning or planning.
+
+Return a JSON object with this exact structure:
+{{
+  "triples": [
+    {{
+      "subject": {{"label": "...", "type": "entity"}},
+      "edge_type": "causes",
+      "object": {{"label": "...", "type": "concept"}},
+      "confidence": 0.9
+    }}
+  ]
+}}
+
+If the text contains no extractable triples, return {{"triples": []}}.
+
+Memory entry:
+---
+{content}
+---
+
+Extract all triples from this entry. Return ONLY valid JSON, no other text."""
+
+# CAUSAL_EDGE_TYPES moved to config.py in 0.5.0 so all subsystems share one
+# source of truth (hypothesis path-sampler edge weighting in 0.5.1, drives
+# pressure map, healthcheck warnings). Re-exported here for backwards
+# compatibility — any consumer importing this from extract.py still works.
+from nmem_sym.config import CAUSAL_EDGE_TYPES  # noqa: E402
 
 CAUSAL_EXTRACTION_ADDENDUM = """
 
-IMPORTANT — For CAUSAL edge types ({causal_types}), add these optional fields to each triple:
-- "conditions": list of circumstances under which this causal relationship holds (empty list [] if always true)
-- "mechanism": brief description of the causal mechanism if stated in the text (null if not stated)
-- "causal_strength": "strong" if well-established, "moderate" if likely, "weak" if speculative
+IMPORTANT — For CAUSAL edge types ({causal_types}), you MUST include these
+fields on every triple:
+- "mechanism": REQUIRED. Brief description of HOW the cause produces the
+  effect, drawn from or paraphrasing the source text. If the text does NOT
+  support a mechanism, you cannot use a causal edge type — fall back to
+  "correlates_with" or another mechanism/structural edge type.
+- "conditions": list of circumstances under which this causal relationship
+  holds (empty list [] if always true)
+- "causal_strength": "strong" if well-established, "moderate" if likely,
+  "weak" if speculative
 
-Example causal triple:
+Example causal triple (notice the mechanism is grounded in observable text):
 {{
   "subject": {{"label": "Metformin", "type": "entity"}},
   "edge_type": "causes",
@@ -148,11 +253,27 @@ async def extract_triples_llm(
     """
     types = edge_types or config.DEFAULT_EDGE_TYPES
     domain_line = f"\nDomain context: {domain}" if domain else ""
-    prompt = EXTRACTION_PROMPT.format(
-        edge_types=", ".join(sorted(types)),
-        content=content,
-        domain_line=domain_line,
-    )
+
+    # 0.5.0: when EXTRACTION_BIAS_CAUSAL is set (default), use the
+    # category-aware prompt that puts causal/mechanism types ahead of
+    # `related_to`. Falls back to the flat-list prompt when set to 0 for
+    # benchmark reproducibility.
+    if config.EXTRACTION_BIAS_CAUSAL:
+        prompt = EXTRACTION_PROMPT_CAUSAL_BIAS.format(
+            domain_line=domain_line,
+            content=content,
+            causal_types=", ".join(sorted(types & config.CAUSAL_EDGE_TYPES)) or "(none active)",
+            mechanism_types=", ".join(sorted(types & config.MECHANISM_EDGE_TYPES)) or "(none active)",
+            structural_types=", ".join(sorted(types & config.STRUCTURAL_EDGE_TYPES)) or "(none active)",
+            temporal_types=", ".join(sorted(types & config.TEMPORAL_EDGE_TYPES)) or "(none active)",
+            associative_types=", ".join(sorted(types & config.ASSOCIATIVE_EDGE_TYPES)) or "(none active)",
+        )
+    else:
+        prompt = EXTRACTION_PROMPT.format(
+            edge_types=", ".join(sorted(types)),
+            content=content,
+            domain_line=domain_line,
+        )
 
     # Append causal metadata instructions when causal edge types are present
     if types & CAUSAL_EDGE_TYPES:
@@ -177,7 +298,10 @@ async def extract_triples_llm(
         resp.raise_for_status()
     except Exception as e:
         log.error(f"  LLM call failed for entry {ltm_id}: {e}")
-        return []
+        # Bug fix (caught during 0.5.0 work): the function signature is
+        # tuple[list, list] but this return path returned a bare list,
+        # causing tuple-unpacking errors in _extract_one on any LLM failure.
+        return [], []
 
     elapsed = time.monotonic() - t0
     msg = resp.json()["choices"][0]["message"]
@@ -228,6 +352,28 @@ async def extract_triples_llm(
                 except (KeyError, TypeError) as inner:
                     log.warning(f"  Rejected triple was malformed in entry {ltm_id}: {inner}")
                 continue
+            # 0.5.0 substrate fix: a causal edge type without a mechanism
+            # contradicts the prompt's contract — the LLM was told it MUST
+            # supply mechanism from the source text for any causal triple.
+            # When EXTRACTION_REQUIRE_MECHANISM is set (default), downgrade
+            # such triples to `correlates_with` rather than reject outright,
+            # so the relationship still appears in the graph but doesn't
+            # masquerade as a grounded causal claim.
+            mechanism = t.get("mechanism")
+            if (
+                config.EXTRACTION_REQUIRE_MECHANISM
+                and edge_type in config.CAUSAL_EDGE_TYPES
+                and (not mechanism or not str(mechanism).strip())
+            ):
+                log.info(
+                    "  Downgrading causal triple %s --%s--> %s — no mechanism supplied",
+                    t["subject"].get("label"), edge_type, t["object"].get("label"),
+                )
+                edge_type = "correlates_with"
+                # Don't store causal_strength / conditions on the downgraded
+                # triple — they belong to the (now removed) causal claim.
+                t["conditions"] = None
+                t["causal_strength"] = None
             triples.append(Triple(
                 subject_label=t["subject"]["label"],
                 subject_type=t["subject"].get("type", "entity"),
@@ -237,7 +383,7 @@ async def extract_triples_llm(
                 confidence=float(t.get("confidence", 0.5)),
                 source_ltm_id=ltm_id,
                 conditions=t.get("conditions"),
-                mechanism=t.get("mechanism"),
+                mechanism=mechanism,
                 causal_strength=t.get("causal_strength"),
             ))
         except (KeyError, TypeError) as e:

@@ -246,24 +246,89 @@ EMOTION_STATE_HISTORY_LIMIT = int(os.environ.get("NMEM_SYM_EMOTION_STATE_HISTORY
 
 # ── Edge types ──────────────────────────────────────────────
 # Generic types that apply to any domain.
-DEFAULT_EDGE_TYPES: frozenset[str] = frozenset({
-    # Temporal
-    "temporal_before", "temporal_after", "concurrent_with",
-    "supersedes", "preceded_by",
-    # Structural
-    "instance_of", "part_of", "subtype_of", "related_to",
-    "correlates_with", "contradicts",
-    # Agent / observation
-    "observed_by", "reported_by", "confirmed_by", "disputed_by",
-    # Causal
+#
+# 0.5.0 reorganisation: the flat DEFAULT_EDGE_TYPES was a single
+# frozenset with comment markers ("Temporal", "Causal", etc.) the code
+# ignored. The extraction prompt listed all types in one block, which
+# biased the LLM toward `related_to` (always defensible). The 0.5.0
+# substrate fix surfaces the categories as actual sets the prompt
+# uses to enforce a preference order: CAUSAL > MECHANISM > STRUCTURAL
+# > TEMPORAL > ASSOCIATIVE. See docs/0.5.0-implementation-plan.md.
+#
+# These groups are also re-used by:
+#   - 0.5.1 hypothesis path-sampler edge-type weighting
+#   - bridge.healthcheck() distribution warnings
+#
+# All groups are frozensets so callers can union / intersect freely
+# (e.g. set domain-specific extensions to a single category).
+
+CAUSAL_EDGE_TYPES: frozenset[str] = frozenset({
     "causes", "prevents", "increases_risk", "decreases_risk",
     "triggers", "resolves",
-    # Self-model (cognitive self-observation)
+})
+
+# Theoretical / evidential relationships that bear *some* mechanism
+# but stop short of direct causation. These are the LLM's fallback
+# when text supports a relationship but not a strict cause.
+MECHANISM_EDGE_TYPES: frozenset[str] = frozenset({
+    "correlates_with", "contradicts", "supersedes",
+})
+
+STRUCTURAL_EDGE_TYPES: frozenset[str] = frozenset({
+    "instance_of", "part_of", "subtype_of",
+    "observed_by", "reported_by", "confirmed_by", "disputed_by",
+})
+
+TEMPORAL_EDGE_TYPES: frozenset[str] = frozenset({
+    "temporal_before", "temporal_after", "concurrent_with", "preceded_by",
+})
+
+# Last-resort fallback. The 0.5.0 prompt rewrites `related_to` as a
+# last-resort fallback rather than the default. If an extraction
+# corpus shows >30% of edges in this category, the substrate is being
+# starved — surface in healthcheck.
+ASSOCIATIVE_EDGE_TYPES: frozenset[str] = frozenset({
+    "related_to",
+})
+
+# Internal self-observation edges — used by the self-model plugin.
+SELF_MODEL_EDGE_TYPES: frozenset[str] = frozenset({
     "self_observes", "self_promoted_to",
     "self_capable_of", "self_limited_by", "self_learned_from",
     "self_improves_at", "self_degrades_at",
     "self_uncertain_of", "self_covers",
-    # Procedural memory / goal-directed reasoning
+})
+
+# Procedural memory / goal-directed reasoning edges.
+PROCEDURAL_EDGE_TYPES: frozenset[str] = frozenset({
     "compiled_from", "applies_to", "achieves",
     "sub_goal_of", "resolves_goal", "triggers_goal",
 })
+
+DEFAULT_EDGE_TYPES: frozenset[str] = (
+    CAUSAL_EDGE_TYPES
+    | MECHANISM_EDGE_TYPES
+    | STRUCTURAL_EDGE_TYPES
+    | TEMPORAL_EDGE_TYPES
+    | ASSOCIATIVE_EDGE_TYPES
+    | SELF_MODEL_EDGE_TYPES
+    | PROCEDURAL_EDGE_TYPES
+)
+
+# Extraction-time prompt biasing (0.5.0)
+# When EXTRACTION_BIAS_CAUSAL is true, the LLM is given a preference
+# order putting causal/mechanism types ahead of associative ones, and
+# `related_to` is documented as a last resort. When false, the prompt
+# reverts to the pre-0.5.0 flat list — for benchmark reproducibility.
+EXTRACTION_BIAS_CAUSAL = os.environ.get("NMEM_SYM_EXTRACTION_BIAS_CAUSAL", "1") == "1"
+
+# When true, a triple proposing a causal edge type without a non-empty
+# `mechanism` field is downgraded to `correlates_with` at parse time.
+# Protects against LLMs satisfying the causal-bias prompt with
+# unsupported claims. Default on.
+EXTRACTION_REQUIRE_MECHANISM = os.environ.get("NMEM_SYM_EXTRACTION_REQUIRE_MECHANISM", "1") == "1"
+
+# Optional pass-2 enrichment that revisits `related_to` triples and
+# tries to upgrade them to causal/mechanism types via a focused LLM
+# call. Doubles extraction cost, default off. Opt-in per deployment.
+EXTRACTION_PASS2_ENRICH = os.environ.get("NMEM_SYM_EXTRACTION_PASS2_ENRICH", "0") == "1"
