@@ -509,6 +509,16 @@ class SymbolBridge:
             # Trigger sensory cluster grounding
             await self._safe("drive_ground", self._do_sensory_grounding())
 
+        elif action == 'communicate':
+            # Communication drive fires (NMEM_SYM_COMMUNICATION_DRIVE=1).
+            # Actual speech production lives in the host application —
+            # subscribe via drives.on_intent() to receive these intents and
+            # call your TTS / chat pipeline. The bridge logs the event so
+            # the pressure isn't consumed silently when no host handler exists.
+            log.info("Drive communicate: no built-in handler — "
+                     "host application should subscribe via drives.on_intent")
+            await self._safe("drive_communicate", self._do_communicate(intent))
+
         else:
             log.warning("Unknown drive action: %s", action)
 
@@ -556,6 +566,20 @@ class SymbolBridge:
         """Drive-triggered sensory cluster grounding."""
         # This is a no-op if sensory DB isn't configured
         log.info("Drive ground_sensory: would trigger sensory grounding (external system)")
+
+    async def _do_communicate(self, intent) -> None:
+        """Drive-triggered communication intent.
+
+        The bridge has no built-in speech producer — actual speech is the
+        host application's responsibility. We emit a viz event so observers
+        can see the intent fired, but the pressure-driven action (calling
+        a TTS pipeline, posting to a chat channel, etc.) is up to whoever
+        registered a host-side handler via `drives.on_intent(...)`.
+        """
+        await viz_emit('bridge.communicate', {
+            'pressure': round(intent.pressure, 3) if intent else None,
+            'drive': intent.drive_name if intent else None,
+        })
 
     # ── Error isolation ─────────────────────────────────────
 

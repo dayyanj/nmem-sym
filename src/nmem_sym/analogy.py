@@ -254,6 +254,11 @@ async def get_analogies_for_nodes(pool: asyncpg.Pool, node_ids: list[int]) -> li
     # JSONB @> checks if the array contains any of the given IDs as numbers.
     node_ids_jsonb = json.dumps(node_ids[:20])  # cap to prevent query explosion
 
+    # The prior version used `jsonb_array_elements(...) AS needle` and then
+    # `needle::bigint`, which fails at runtime because `needle` was the table
+    # alias, not a column. jsonb_array_elements_text() returns SETOF text;
+    # aliased as `AS t(needle)` gives a text column named `needle` that casts
+    # directly to bigint. Caught by codex peer review.
     rows = await pool.fetch("""
         SELECT a.id, a.schema_id, s.name AS schema_name,
                a.source_nodes, a.target_nodes, a.alignment,
@@ -262,7 +267,7 @@ async def get_analogies_for_nodes(pool: asyncpg.Pool, node_ids: list[int]) -> li
         JOIN symbol_schemas s ON s.id = a.schema_id
         WHERE a.status != 'rejected'
           AND EXISTS (
-              SELECT 1 FROM jsonb_array_elements($1::jsonb) AS needle
+              SELECT 1 FROM jsonb_array_elements_text($1::jsonb) AS t(needle)
               WHERE a.source_nodes @> jsonb_build_array(needle::bigint)
                  OR a.target_nodes @> jsonb_build_array(needle::bigint)
           )

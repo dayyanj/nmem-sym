@@ -3,6 +3,32 @@
 All notable changes to nmem-sym are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.3] — 2026-06-07
+
+**Theme: Codex peer-review patch.** Two correctness fixes found by the
+0.4.2 peer review against `f4acf45`. Both bugs existed prior to 0.4.2
+but were now first visible because plugin auto-instantiation
+(`bridge.initialize_plugins()`) makes the analogy + communication
+paths actually reachable from default configurations.
+
+### Fixed
+
+- **`analogy.get_analogies_for_nodes` SQL** ([analogy.py:265](src/nmem_sym/analogy.py))
+  — the prior query used `jsonb_array_elements($1::jsonb) AS needle` and
+  then `needle::bigint`. `needle` was the table alias, not a column, so
+  the cast raised at runtime and analogy surfacing during
+  `augment_search()` silently produced no results even when matching
+  analogies existed. Switched to `jsonb_array_elements_text($1) AS t(needle)`
+  giving a text column castable to bigint.
+- **Communication drive action** ([bridge.py:508](src/nmem_sym/bridge.py)) —
+  with `NMEM_SYM_COMMUNICATION_DRIVE=1`, the `communication` drive could
+  win arbitration and emit the mapped `communicate` action, but the
+  bridge's `_handle_drive_intent` dispatch had no branch for it. Result:
+  drive pressure consumed via `winner_drive.satisfy()` but only a
+  "Unknown drive action" warning logged. Added explicit handler with
+  `_do_communicate(intent)` no-op + viz event; documents that the host
+  is expected to register a real handler via `drives.on_intent(...)`.
+
 ## [0.4.2] — 2026-06-07
 
 **Theme: Substrate health and driver ergonomics.** Ships the seven items
