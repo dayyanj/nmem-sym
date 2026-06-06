@@ -69,9 +69,11 @@ class FakePool:
         if "count(*) from symbol_nodes" in sql_lower:
             return self._hub_node_count
         if "percentile_cont" in sql_lower:
-            # Return any non-zero number — the _compute_hub_node_ids
-            # logic only checks for truthiness before fetching IDs.
-            return 1 if self._hub_node_ids else 0
+            # Return a non-degenerate cutoff. 0.5.1 codex P1 fix added
+            # a safety guard that bails out when cutoff <= 1 (every
+            # connected node would be a hub), so this stub returns a
+            # higher value to let the filter actually fire.
+            return 5 if self._hub_node_ids else 0
         return None
 
     async def fetch(self, sql: str, *args):
@@ -469,3 +471,122 @@ class TestDeadToggleRemoval:
         for two releases. 0.5.1 deletes it. Callers that referenced it
         should now AttributeError loudly rather than silently no-op."""
         assert not hasattr(config, "HYPOTHESIS_AUTO_GENERATE")
+
+
+# ──────────────────────────────────────────────────────────────
+# Codex 0.5.1 P1 regression — hub-cutoff SQL shape
+# ──────────────────────────────────────────────────────────────
+
+
+class TestHubCutoffSqlShape:
+    """Regression for the codex 0.5.1 P1 finding.
+
+    The pre-fix `_compute_hub_node_ids` had `GROUP BY id` on
+    `symbol_edges` (the row PK), so the percentile cutoff query
+    aggregated over rows-of-degree-1 and produced cutoff=1. Every
+    connected node then matched the second query's `degree >= cutoff`
+    check and got marked as a hub, which made `find_novel_paths`
+    reject essentially every multi-hop path.
+
+    The unit-level hub test passes the broken code because its
+    FakePool returns a stubbed cutoff. These tests inspect the actual
+    SQL strings sent to the pool, so the regression can't be masked
+    by a fake.
+    """
+
+    @pytest.mark.asyncio
+    async def test_cutoff_query_aggregates_over_node_degrees(self, monkeypatch):
+        monkeypatch.setattr(config, "HYPOTHESIS_HUB_DEGREE_PERCENTILE", 99)
+        monkeypatch.setattr(config, "HYPOTHESIS_HUB_MIN_GRAPH_SIZE", 5)
+
+        captured: list[str] = []
+
+        class CapturingPool:
+            async def fetchval(self, sql, *args):
+                captured.append(sql)
+                if "COUNT(*) FROM symbol_nodes" in sql:
+                    return 1000  # > min graph size
+                if "percentile_cont" in sql:
+                    return 4.2  # any positive number > 1
+                return 0
+
+            async def fetch(self, sql, *args):
+                captured.append(sql)
+                return []
+
+        await hypothesis._compute_hub_node_ids(CapturingPool())
+        cutoff_sql = next((s for s in captured if "percentile_cont" in s), "")
+        # The fix: must aggregate per-node degree, not per-edge-row.
+        # The bug shape was `FROM symbol_edges GROUP BY id`.
+        assert "FROM symbol_edges GROUP BY id" not in cutoff_sql, (
+            "regression: hub cutoff query still groups per-edge-row "
+            "instead of per-node — every node will be marked as a hub. "
+            "See codex review of 0.5.1."
+        )
+        # Positive shape check: cutoff query must compute per-endpoint
+        # counts (matching the second query) so the percentile applies
+        # to the same population it's filtering.
+        assert "UNION ALL" in cutoff_sql, (
+            "cutoff query should use the per-endpoint UNION ALL shape "
+            "so source and target contribute to each node's total degree"
+        )
+        assert "GROUP BY source_id" in cutoff_sql
+        assert "GROUP BY target_id" in cutoff_sql
+
+    @pytest.mark.asyncio
+    async def test_degenerate_cutoff_bails_out(self, monkeypatch):
+        """Even with the SQL fix, near-degenerate graphs (mostly leaf
+        nodes) can produce cutoff <= 1. That would mark every connected
+        node as a hub and starve find_novel_paths. Belt-and-braces: the
+        helper bails out when cutoff <= 1."""
+        monkeypatch.setattr(config, "HYPOTHESIS_HUB_DEGREE_PERCENTILE", 99)
+        monkeypatch.setattr(config, "HYPOTHESIS_HUB_MIN_GRAPH_SIZE", 5)
+
+        class LowCutoffPool:
+            async def fetchval(self, sql, *args):
+                if "COUNT(*) FROM symbol_nodes" in sql:
+                    return 1000
+                if "percentile_cont" in sql:
+                    return 1  # degenerate: leaf-dominated graph
+                return 0
+
+            async def fetch(self, sql, *args):
+                return [{"node_id": 99}]
+
+        hubs = await hypothesis._compute_hub_node_ids(LowCutoffPool())
+        assert hubs == set(), (
+            "cutoff=1 means every connected node is a hub; the helper "
+            "must bail out rather than starve hypothesis generation"
+        )
+
+
+# ──────────────────────────────────────────────────────────────
+# Codex 0.5.1 P2 regression — schema.sql in sync with the writer
+# ──────────────────────────────────────────────────────────────
+
+
+class TestSchemaInSyncWithInsert:
+    """Regression for codex 0.5.1 P2: the canonical schema.sql is the
+    fresh-manual-install path. Migration 008 adds columns to existing
+    DBs, but a brand-new install that runs schema.sql and skips
+    nmem.migrate would hit `column "seed_query" does not exist` on the
+    first hypothesis store. Verify the canonical schema contains the
+    columns the writer needs."""
+
+    def test_schema_contains_0_5_1_columns(self):
+        import os
+        schema_path = os.path.join(
+            os.path.dirname(hypothesis.__file__), "schema.sql"
+        )
+        schema = open(schema_path).read()
+        # Inside the symbol_hypotheses CREATE TABLE, all six 0.5.1
+        # columns must be declared.
+        for col in (
+            "seed_query", "seed_node_ids", "domain_context",
+            "mechanism", "test_description", "surprise_level",
+        ):
+            assert col in schema, (
+                f"schema.sql is missing '{col}' — fresh manual installs "
+                f"will fail on the post-0.5.1 INSERT in "
+                f"hypothesis.store_hypotheses. See codex review of 0.5.1."
+            )

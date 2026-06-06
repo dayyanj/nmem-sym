@@ -131,9 +131,24 @@ CREATE TABLE IF NOT EXISTS symbol_hypotheses (
     status          TEXT NOT NULL DEFAULT 'speculative', -- speculative | grounded | disputed | archived
     grounded_by     JSONB,                          -- nmem entry IDs that confirmed/disputed
 
+    -- 0.5.1 context fields (also in migrations/008_hypothesis_context.sql).
+    -- Kept in this canonical schema so fresh manual installs without the
+    -- migration runner don't break on the post-0.5.1 INSERT in
+    -- hypothesis.store_hypotheses. All nullable.
+    seed_query       TEXT,
+    seed_node_ids    JSONB,
+    domain_context   TEXT,
+    mechanism        TEXT,
+    test_description TEXT,
+    surprise_level   TEXT,
+
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     evaluated_at    TIMESTAMPTZ
 );
+
+CREATE INDEX IF NOT EXISTS idx_hypotheses_surprise
+    ON symbol_hypotheses (surprise_level)
+    WHERE surprise_level IN ('moderate', 'high');
 
 
 -- ============================================================
@@ -266,3 +281,198 @@ CREATE INDEX IF NOT EXISTS idx_analogies_schema
     ON symbol_analogies (schema_id) WHERE status != 'rejected';
 CREATE INDEX IF NOT EXISTS idx_analogies_score
     ON symbol_analogies (overall_score DESC) WHERE status != 'rejected';
+
+
+-- ============================================================
+-- SELF-MODEL SNAPSHOTS: Time-series of self-observation data.
+-- One snapshot per dreamstate cycle captures system metrics for
+-- trend detection and capability derivation.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS self_model_snapshots (
+    id              BIGSERIAL PRIMARY KEY,
+    snapshot_data   JSONB NOT NULL,
+    capabilities    JSONB NOT NULL DEFAULT '[]',
+    limitations     JSONB NOT NULL DEFAULT '[]',
+    observations    JSONB NOT NULL DEFAULT '[]',
+    created_at      TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_self_snapshots_created
+    ON self_model_snapshots (created_at DESC);
+
+
+-- ============================================================
+-- ACTIVATION TRACES: Per-activation reasoning path data.
+-- Captured by the ActivationObserver when path observation is enabled.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS activation_traces (
+    id              BIGSERIAL PRIMARY KEY,
+    query_text      TEXT,
+    trace_data      JSONB NOT NULL,
+    path_diversity  FLOAT NOT NULL DEFAULT 0.0,
+    dead_end_count  INTEGER NOT NULL DEFAULT 0,
+    hops_reached    INTEGER NOT NULL DEFAULT 0,
+    total_nodes     INTEGER NOT NULL DEFAULT 0,
+    created_at      TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_activation_traces_created
+    ON activation_traces (created_at DESC);
+
+
+-- ============================================================
+-- SOMATIC MARKERS: Edge-level outcome tags from past predictions.
+-- Positive markers (past successes) amplify signal during activation.
+-- Negative markers (past failures) dampen signal.
+-- EWMA updated during prediction grounding.
+-- ============================================================
+-- Idempotent column addition (IF NOT EXISTS is native since PostgreSQL 9.6):
+ALTER TABLE symbol_edges ADD COLUMN IF NOT EXISTS somatic_marker FLOAT NOT NULL DEFAULT 0.0;
+
+
+-- ============================================================
+-- DRIVE HISTORY: Time-series of drive pressures for attention
+-- pattern analysis. Logged every 10th tick (~20s intervals).
+-- ============================================================
+CREATE TABLE IF NOT EXISTS drive_history (
+    id          BIGSERIAL PRIMARY KEY,
+    drive_name  TEXT NOT NULL,
+    pressure    FLOAT NOT NULL,
+    fired       BOOLEAN NOT NULL DEFAULT FALSE,
+    competing   JSONB NOT NULL DEFAULT '{}',
+    created_at  TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_drive_history_created
+    ON drive_history (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_drive_history_drive
+    ON drive_history (drive_name, created_at DESC);
+
+
+-- ============================================================
+-- COUNTERFACTUAL SUPPORT: Store activation params used for each
+-- prediction so counterfactual replay can modify them.
+-- ============================================================
+ALTER TABLE symbol_predictions ADD COLUMN IF NOT EXISTS activation_params JSONB;
+
+
+-- ============================================================
+-- PROCEDURAL MEMORY: Compiled reasoning patterns from
+-- successful activation traces. Reusable "how to" knowledge.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS symbol_procedures (
+    id                    BIGSERIAL PRIMARY KEY,
+    name                  TEXT NOT NULL,
+    description           TEXT NOT NULL DEFAULT '',
+    trigger_embedding     vector(384),
+    trigger_description   TEXT NOT NULL DEFAULT '',
+    edge_type_sequence    JSONB NOT NULL DEFAULT '[]',
+    node_type_sequence    JSONB NOT NULL DEFAULT '[]',
+    preconditions         JSONB NOT NULL DEFAULT '{}',
+    expected_outcome      TEXT NOT NULL DEFAULT '',
+    success_count         INTEGER NOT NULL DEFAULT 0,
+    trial_count           INTEGER NOT NULL DEFAULT 0,
+    avg_confidence        FLOAT NOT NULL DEFAULT 0.0,
+    ltp_score             FLOAT NOT NULL DEFAULT 0.0,
+    ltd_score             FLOAT NOT NULL DEFAULT 0.0,
+    myelinated            BOOLEAN NOT NULL DEFAULT FALSE,
+    source_trace_ids      JSONB NOT NULL DEFAULT '[]',
+    source_prediction_ids JSONB NOT NULL DEFAULT '[]',
+    source_schema_id      BIGINT,
+    status                TEXT NOT NULL DEFAULT 'active',
+    created_at            TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    updated_at            TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    metadata              JSONB NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_procedures_status
+    ON symbol_procedures (status) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_procedures_ltp
+    ON symbol_procedures (ltp_score DESC) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_procedures_trigger_emb
+    ON symbol_procedures USING hnsw (trigger_embedding vector_cosine_ops)
+    WITH (m = 16, ef_construction = 64);
+
+
+-- ============================================================
+-- GOAL-DIRECTED REASONING: Objective decomposition, progress
+-- tracking, and impasse detection/resolution.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS symbol_goals (
+    id                    BIGSERIAL PRIMARY KEY,
+    objective             TEXT NOT NULL,
+    objective_embedding   vector(384),
+    priority              FLOAT NOT NULL DEFAULT 0.5,
+    deadline              TIMESTAMP WITH TIME ZONE,
+    parent_id             BIGINT REFERENCES symbol_goals(id) ON DELETE SET NULL,
+    depth                 INTEGER NOT NULL DEFAULT 0,
+    status                TEXT NOT NULL DEFAULT 'pending',
+    progress              FLOAT NOT NULL DEFAULT 0.0,
+    impasse_cycles        INTEGER NOT NULL DEFAULT 0,
+    impasse_type          TEXT,
+    procedure_ids         JSONB NOT NULL DEFAULT '[]',
+    source_type           TEXT NOT NULL DEFAULT 'external',
+    source_ref            JSONB NOT NULL DEFAULT '{}',
+    created_at            TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    updated_at            TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    resolved_at           TIMESTAMP WITH TIME ZONE,
+    metadata              JSONB NOT NULL DEFAULT '{}'
+);
+
+CREATE INDEX IF NOT EXISTS idx_goals_status
+    ON symbol_goals (status)
+    WHERE status IN ('pending', 'active', 'decomposed', 'pursuing');
+CREATE INDEX IF NOT EXISTS idx_goals_parent
+    ON symbol_goals (parent_id) WHERE parent_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_goals_priority
+    ON symbol_goals (priority DESC)
+    WHERE status IN ('pending', 'active', 'decomposed', 'pursuing');
+CREATE INDEX IF NOT EXISTS idx_goals_objective_emb
+    ON symbol_goals USING hnsw (objective_embedding vector_cosine_ops)
+    WITH (m = 16, ef_construction = 64);
+
+
+-- ============================================================
+-- EMOTIONAL STATES: Continuous affective state snapshots.
+-- Stored every drive tick (~2s) when emotion system is enabled.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS emotional_states (
+    id              BIGSERIAL PRIMARY KEY,
+    arousal         FLOAT NOT NULL,
+    valence         FLOAT NOT NULL,
+    dominance       FLOAT NOT NULL,
+    energy          FLOAT NOT NULL,
+    stability       FLOAT NOT NULL,
+    category        TEXT NOT NULL,
+    intensity       FLOAT NOT NULL,
+    action_tendency TEXT NOT NULL,
+    appraisal       JSONB NOT NULL DEFAULT '{}',
+    source_signals  JSONB NOT NULL DEFAULT '{}',
+    created_at      TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_emotional_states_created
+    ON emotional_states (created_at DESC);
+
+
+-- ============================================================
+-- REGULATION HISTORY: Strategy effectiveness tracking.
+-- LTP/LTD scores determine which strategies strengthen over time.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS regulation_history (
+    id                  BIGSERIAL PRIMARY KEY,
+    strategy            TEXT NOT NULL,
+    emotion_category    TEXT NOT NULL,
+    state_before        JSONB NOT NULL,
+    state_after         JSONB,
+    effectiveness       FLOAT,
+    ltp_score           FLOAT NOT NULL DEFAULT 0.0,
+    ltd_score           FLOAT NOT NULL DEFAULT 0.0,
+    params_modified     JSONB NOT NULL DEFAULT '{}',
+    created_at          TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_regulation_history_created
+    ON regulation_history (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_regulation_history_strategy
+    ON regulation_history (strategy, emotion_category);

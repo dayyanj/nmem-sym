@@ -3,6 +3,147 @@
 All notable changes to nmem-sym are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.1] — 2026-06-07
+
+**Theme: Hypothesis-layer rework.** Builds on the 0.5.0 substrate fix.
+The hypothesis generator becomes a path-conditioned speculator that
+produces testable claims with mechanism + test + surprise_level, rather
+than a path validator that narrates the graph. Per
+`docs/0.5.1-implementation-plan.md`, deliberately sequenced after 0.5.0
+because hypothesis-layer fixes only matter once the substrate has
+mechanism-bearing content to traverse.
+
+### Why this comes after 0.5.0
+
+The pre-0.5.1 pipeline asked the LLM "is there a plausible direct
+relationship between A and B?" given a path through the graph. The
+LLM ratified the path, novelty was scored by graph underexploration,
+and the LLM's own ratification doubled as plausibility — a
+self-confirmation loop. D2 + D3 + D4 + the code-level audit all
+identified this as the single most user-visible behaviour problem,
+with D3 framing it most clearly: "path validator, not physics
+speculator."
+
+D4's distribution data made it clear that fixing only the
+path-sampler (the originally-planned 0.5.0) would just starve
+output — the substrate was 98.5% topological. 0.5.0 reshaped the
+substrate; 0.5.1 reshapes the consumer.
+
+### Added
+
+- **`migrations/008_hypothesis_context.sql`**: six new nullable
+  columns on `symbol_hypotheses` — `seed_query`, `seed_node_ids`
+  (JSONB), `domain_context`, `mechanism`, `test_description`,
+  `surprise_level`. Partial index on `surprise_level` IN
+  ('moderate','high') for the dreamstate filter. Idempotent ADD
+  COLUMN IF NOT EXISTS; existing rows keep their NULLs.
+- **`HYPOTHESIS_EDGE_TYPE_WEIGHTS`** ([config.py](src/nmem_sym/config.py))
+  — per-edge-type weights used by the rewritten novelty score and
+  by the all-associative path rejection. Causal/mechanism = 1.0,
+  structural/temporal = 0.5, associative = 0.2, others = 0.7. The
+  weights table is constructed at module load from the 0.5.0
+  category frozensets.
+- **`NMEM_SYM_HYPOTHESIS_MIN_HOPS`** env var (default `3`). The
+  pre-0.5.1 constant existed but was ignored — the floor was
+  hardcoded `< 2`. Now the constant is read; the default bump
+  rejects 2-hop "A and B share a common neighbour" paths that are
+  trivially true in dense graphs.
+- **`NMEM_SYM_HYPOTHESIS_HUB_DEGREE_PERCENTILE`** env var
+  (default `99`). Top 1% of nodes by degree are excluded as path
+  intermediates. Endpoints can still be hubs (we want hypotheses
+  about them); only intermediates are filtered. Set to `100` to
+  disable. Closes D2's `experiment`-node-at-29%-of-edges pathology.
+- **`NMEM_SYM_HYPOTHESIS_HUB_MIN_GRAPH_SIZE`** env var (default
+  `200`). The hub filter is skipped on graphs smaller than this —
+  every node looks like a hub when there aren't many of them.
+- **New fields on `HypothesisCandidate`** — `seed_query`,
+  `seed_node_ids`, `domain`, `mechanism`, `test_description`,
+  `surprise_level`. Threaded from the `ActivationResult` and from
+  `SymbolGraph.domain` through every API entry point.
+- **`min_surprise` parameter on `generate_hypotheses`**. Accepts
+  `"low"` (no filter), `"moderate"` (drop low), or `"high"` (drop
+  low + moderate). The Dreamstate scheduler passes `"moderate"`
+  by default — see Changed.
+- **14 new unit tests** in `tests/test_hypothesis_rework.py`. Cover
+  prompt template, hop floor, hub filter, edge-type weighting,
+  all-associative rejection, storage of context columns, and the
+  surprise filter end-to-end with a stubbed LLM.
+
+### Changed
+
+- **`PLAUSIBILITY_PROMPT` ([hypothesis.py](src/nmem_sym/hypothesis.py))**
+  rewritten from "rate this path's plausibility" to "propose a
+  testable claim with mechanism + test + surprise level given this
+  path as evidence." The five-field structured response is parsed
+  and stored. The legacy `description` field is synthesised from
+  `hypothesis + mechanism` so existing search-augment / viz readers
+  keep working without schema awareness.
+- **`find_novel_paths`** now applies the hub-degree filter, reads
+  `config.HYPOTHESIS_MIN_HOPS`, and rejects paths composed entirely
+  of associative edges before they reach LLM scoring.
+- **`_score_novelty`** folds path-quality (mean edge-type weight)
+  into the novelty score as a 25% component. A path through
+  `causes` outscores a path through `related_to` even when LTP and
+  traversal counts are comparable.
+- **`DreamstateScheduler.__init__`** accepts `domain=` and threads
+  it into `generate_hypotheses`. `SymbolGraph.start_dreamstate` /
+  `dreamstate_once` / `dreamstate_session` pass `self.domain`.
+- **Dreamstate's `min_plausibility=0.0` override removed.** The
+  pre-0.5.1 override (at `dreamstate.py:425-436`) made the 0.5
+  plausibility default decorative. Replaced with
+  `min_surprise="moderate"` — the rewritten prompt's surprise_level
+  field is self-rated by the LLM, so "low" outputs (the LLM
+  acknowledging it just narrated the path) are dropped at storage
+  time. Plausibility threshold falls back to its default 0.5.
+
+### Removed
+
+- **`HYPOTHESIS_AUTO_GENERATE`** config constant. Dead toggle since
+  0.3.0 — defined but never read. The rewritten prompt makes
+  per-`activate()` generation expensive enough that "always on" is
+  the wrong default anyway. Callers that referenced it will now
+  `AttributeError` loudly rather than silently no-op.
+
+### Fixed (codex review against 0.5.0.2 base)
+
+- **Hub cutoff query was off-by-design**
+  ([hypothesis.py:_compute_hub_node_ids](src/nmem_sym/hypothesis.py)).
+  The pre-fix query was `SELECT COUNT(*) AS degree FROM symbol_edges
+  GROUP BY id`, where `id` is the `symbol_edges` row PK — so every row
+  had degree=1, the `percentile_cont` over a column of 1s was 1, and
+  the next query marked every node with any edge as a hub.
+  `find_novel_paths` then rejected essentially every multi-hop path
+  because every intermediate had at least one edge — the default
+  configuration would produce zero hypotheses on any non-trivial
+  graph. Now both queries share the same UNION-ALL per-node-degree
+  shape so the cutoff matches the population it filters. Added a
+  belt-and-braces bail-out when cutoff ≤ 1 (leaf-dominated graph).
+  Caught by codex peer review (P1).
+- **`schema.sql` out of sync with migration 008**. The canonical
+  fresh-install path didn't include the new `seed_query` /
+  `seed_node_ids` / `domain_context` / `mechanism` /
+  `test_description` / `surprise_level` columns — manual installs
+  would hit `column "seed_query" does not exist` on the first
+  `store_hypotheses` call. Now the canonical schema declares them
+  alongside the same partial index migration 008 creates.
+  Caught by codex peer review (P2).
+- **Three regression tests** added in
+  `tests/test_hypothesis_rework.py::TestHubCutoffSqlShape` and
+  `::TestSchemaInSyncWithInsert`. They inspect SQL string shape and
+  file contents — they can't be silenced by FakePool stubs (which is
+  how the original tests passed despite the bugs).
+
+### Out of scope (deferred)
+
+- **Hypothesis grounding feedback loop** (nmem-side observation
+  triggers `update_hypothesis_status`) → 0.6.0; needs nmem-side work.
+- **Separate critic LLM for plausibility scoring** → re-evaluate
+  after 0.5.1's surprise_level field has produced some data; the
+  new prompt may have made it unnecessary.
+- **Emotion / self-model / analogy items** from the v0.5.x roadmap
+  — assess after 0.5.0 + 0.5.1 have propagated through downstream
+  deployments and the substrate-health signals have updated.
+
 ## [0.5.0.2] — 2026-06-07
 
 **Theme: Codex peer-review patch on 0.5.0.1.** One P2 finding on the

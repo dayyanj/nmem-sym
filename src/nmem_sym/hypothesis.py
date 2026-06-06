@@ -113,37 +113,58 @@ async def _compute_hub_node_ids(pool: asyncpg.Pool) -> set[int]:
         return set()
 
     # Compute the degree at the configured percentile cutoff. Anything
-    # at or above that cutoff is treated as a hub. Single indexed
-    # aggregation — cheap even on large graphs.
+    # at or above that cutoff is treated as a hub.
+    #
+    # Bug history (codex 0.5.1 P1): the pre-fix query was
+    #   SELECT COUNT(*) AS degree FROM symbol_edges GROUP BY id
+    # where `id` is symbol_edges' PK — so every row had degree=1, the
+    # percentile was 1, and the next query marked every connected node
+    # as a hub. find_novel_paths then rejected almost every path because
+    # every intermediate node had at least one edge. Now both queries
+    # share the same UNION-ALL per-node-degree shape so the cutoff
+    # matches the population it's filtering.
     cutoff_fraction = config.HYPOTHESIS_HUB_DEGREE_PERCENTILE / 100.0
     try:
         cutoff = await pool.fetchval(
             """
-            SELECT percentile_cont($1) WITHIN GROUP (ORDER BY degree) FROM (
-                SELECT COUNT(*) AS degree
-                FROM symbol_edges
-                GROUP BY id
-            ) AS sub
+            SELECT percentile_cont($1) WITHIN GROUP (ORDER BY degree)
+            FROM (
+                SELECT node_id, SUM(c) AS degree FROM (
+                    SELECT source_id AS node_id, COUNT(*) AS c
+                        FROM symbol_edges GROUP BY source_id
+                    UNION ALL
+                    SELECT target_id AS node_id, COUNT(*) AS c
+                        FROM symbol_edges GROUP BY target_id
+                ) per_endpoint
+                GROUP BY node_id
+            ) node_degrees
             """,
             cutoff_fraction,
         )
     except Exception:
         return set()
-    if not cutoff:
+    if not cutoff or cutoff <= 1:
+        # Even after the percentile fix, a near-degenerate graph (mostly
+        # leaf nodes) can produce a cutoff of 0 or 1 — treating those as
+        # "hub" would reject every path. Bail out gracefully.
         return set()
 
-    # Find the actual node IDs whose total degree >= cutoff. Using a
-    # UNION ALL avoids double-counting self-loops.
+    # Find the actual node IDs whose total degree >= cutoff. Same
+    # UNION-ALL shape as the cutoff query so the population matches.
     try:
         rows = await pool.fetch(
             """
             SELECT node_id FROM (
                 SELECT node_id, SUM(c) AS degree FROM (
-                    SELECT source_id AS node_id, COUNT(*) AS c FROM symbol_edges GROUP BY source_id
+                    SELECT source_id AS node_id, COUNT(*) AS c
+                        FROM symbol_edges GROUP BY source_id
                     UNION ALL
-                    SELECT target_id AS node_id, COUNT(*) AS c FROM symbol_edges GROUP BY target_id
-                ) e GROUP BY node_id
-            ) d WHERE degree >= $1
+                    SELECT target_id AS node_id, COUNT(*) AS c
+                        FROM symbol_edges GROUP BY target_id
+                ) per_endpoint
+                GROUP BY node_id
+            ) node_degrees
+            WHERE degree >= $1
             """,
             cutoff,
         )
