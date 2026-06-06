@@ -79,6 +79,21 @@ def _evaluate_warnings(health: dict) -> list[str]:
             "see prediction grounding contract in bringing-the-system-online.md "
             "(use graph.observe_outcome / confirm_prediction / refute_prediction)"
         ))
+    # Added 0.4.4: the pattern "PredictionPlugin exploring but pending=0" is
+    # exactly the silent-write-failure shape that the PREDICTION_DEADLINE_FACTOR
+    # bug produced. If predictions_explored > 0 but pending = resolved = 0, the
+    # plugin is generating outcomes that never persist — usually an exception
+    # being swallowed inside store_predictions.
+    stats = health.get("stats", {})
+    if (stats.get("predictions_explored") or 0) > 0 and (
+        (preds.get("pending") or 0) + (preds.get("resolved") or 0) == 0
+    ):
+        warnings.append(red(
+            f"predictions: explored={stats['predictions_explored']} but "
+            "nothing in symbol_predictions — PredictionPlugin.store_predictions "
+            "is silently failing. Check Bridge log for 'Failed to store prediction' "
+            "warnings and verify no AttributeError on missing config constants."
+        ))
 
     hyps = fc.get("hypotheses", {})
     if (hyps.get("total") or 0) > 100 and (hyps.get("grounded") or 0) == 0:

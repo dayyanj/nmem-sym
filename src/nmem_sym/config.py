@@ -216,7 +216,26 @@ TEMPORAL_SILENCE_THRESHOLD = float(os.environ.get("NMEM_SYM_TEMPORAL_SILENCE_THR
 TEMPORAL_STALENESS_HOURS = int(os.environ.get("NMEM_SYM_TEMPORAL_STALENESS_HOURS", "48"))
 TEMPORAL_STALENESS_MIN_GROUNDEDNESS = int(os.environ.get("NMEM_SYM_TEMPORAL_STALENESS_MIN_GROUNDEDNESS", "3"))
 TEMPORAL_BACKLOG_PRESSURE_PER_ENTRY = float(os.environ.get("NMEM_SYM_TEMPORAL_BACKLOG_PRESSURE", "0.01"))
-TEMPORAL_PREDICTION_DEADLINE_FACTOR = float(os.environ.get("NMEM_SYM_TEMPORAL_PREDICTION_DEADLINE_FACTOR", "2.0"))
+# Prediction expected_by deadline factor. Used by PredictionPlugin.store_predictions
+# to compute when a pending prediction should be marked expired if not grounded.
+# Formula: expected_by = now + (chain_len * 24h * PREDICTION_DEADLINE_FACTOR).
+#
+# Bug history (0.4.4): prediction.py:842 has read `config.PREDICTION_DEADLINE_FACTOR`
+# since the `46f98da` "temporal awareness" commit, but config.py only defined this
+# under the `TEMPORAL_` prefix until 0.4.4. Result: every store_predictions() call
+# hit AttributeError inside its try/except, zero predictions persisted on every
+# deployment, and `total_resolved=0` reports across the substrate-health channel
+# turned out to be downstream of a one-letter typo. Renamed to the canonical name
+# the call site uses; the old env var (NMEM_SYM_TEMPORAL_PREDICTION_DEADLINE_FACTOR)
+# is still honoured as a fallback so deployments setting the old name keep working.
+PREDICTION_DEADLINE_FACTOR = float(
+    os.environ.get(
+        "NMEM_SYM_PREDICTION_DEADLINE_FACTOR",
+        os.environ.get("NMEM_SYM_TEMPORAL_PREDICTION_DEADLINE_FACTOR", "2.0"),
+    )
+)
+# Backwards-compatible alias for any external code that imported the old name.
+TEMPORAL_PREDICTION_DEADLINE_FACTOR = PREDICTION_DEADLINE_FACTOR
 
 # ── Goal-directed reasoning ──────────────────────────────
 # Decomposes objectives into sub-goals using the graph, tracks

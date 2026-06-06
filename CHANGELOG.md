@@ -3,6 +3,46 @@
 All notable changes to nmem-sym are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.4.4] — 2026-06-07
+
+**Theme: Critical prediction-write bug fix.** A long-standing
+silently-failing path that turns out to explain `total_resolved=0`
+across every deployment running 0.4.0+. Ship before 0.5.0.
+
+### Fixed
+
+- **`config.PREDICTION_DEADLINE_FACTOR` AttributeError on every
+  `store_predictions` call**
+  ([prediction.py:842](src/nmem_sym/prediction.py),
+  [config.py:219](src/nmem_sym/config.py)).
+  Since commit `46f98da` ("Add temporal awareness"), prediction.py has
+  read `config.PREDICTION_DEADLINE_FACTOR` but config.py only defined
+  the constant as `TEMPORAL_PREDICTION_DEADLINE_FACTOR`. The
+  AttributeError was swallowed inside `store_predictions`' try/except
+  with a `log.warning("Failed to store prediction: %s", e)` — so
+  `symbol_predictions` received zero rows on every deployment, and
+  D2's reported `total_resolved=0 after 507 dreamstate cycles` was
+  downstream of a typo rather than an architectural issue. The 0.4.2
+  `observe_outcome` helpers were necessary infrastructure but had
+  nothing to operate on. Fix: rename the constant in config.py to
+  match the call site. The old name remains as an alias and the old
+  env var (`NMEM_SYM_TEMPORAL_PREDICTION_DEADLINE_FACTOR`) still
+  takes effect via fallback so deployments setting it keep working.
+- **`extract_triples_llm` returned bare `[]` on LLM call failure**
+  ([extract.py:301](src/nmem_sym/extract.py)) but the function
+  signature is `tuple[list, list]`, so callers' tuple-unpacking
+  blew up on every LLM error. Now returns `([], [])`. Caught
+  incidentally during 0.5.0 work.
+
+### Added
+
+- **Healthcheck warning rule** ([status.py](src/nmem_sym/status.py)):
+  flag the "predictions explored but nothing in `symbol_predictions`"
+  pattern in red. The next time a regression silently breaks
+  `store_predictions`, `python -m nmem_sym.status` catches it
+  immediately instead of letting it propagate to multi-month
+  deployment audits.
+
 ## [0.4.3] — 2026-06-07
 
 **Theme: Codex peer-review patch.** Two correctness fixes found by the
