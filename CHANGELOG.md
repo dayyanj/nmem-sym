@@ -3,6 +3,29 @@
 All notable changes to nmem-sym are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.0.2] — 2026-06-07
+
+**Theme: Codex peer-review patch on 0.5.0.1.** One P2 finding on the
+concurrency guard, fixed before 0.5.0.1 was published.
+
+### Fixed
+
+- **Per-event-loop semaphore in `extract.py`.** 0.5.0.1's
+  `_extract_semaphore` was a single module-level `asyncio.Semaphore`,
+  which Python binds to the first event loop it's awaited under.
+  Subsequent extraction calls from a different loop in the same
+  process (test runners that create fresh per-case loops, repeated
+  `asyncio.run()` jobs, daemons that restart their main loop) would
+  raise `RuntimeError: Semaphore is bound to a different event loop`
+  before any work happened — silently breaking the very burst-burden
+  scenarios 0.5.0.1 was meant to protect. Replaced with a
+  `WeakKeyDictionary[loop → Semaphore]` so each loop gets its own
+  semaphore; entries drop when the loop is garbage-collected.
+  Caught by codex review against 0.5.0 base. Regression test
+  (`test_semaphore_is_per_event_loop`) calls `asyncio.run` twice and
+  asserts each invocation gets a distinct Semaphore object — the
+  pre-fix code raised here.
+
 ## [0.5.0.1] — 2026-06-07
 
 **Theme: Production polish from first-deployment feedback.** Three small

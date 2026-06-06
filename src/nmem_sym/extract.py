@@ -13,6 +13,7 @@ import itertools
 import json
 import logging
 import time
+import weakref
 
 from nmem_sym.viz_events import viz_emit
 from nmem_sym.drive_events import drive_emit
@@ -29,21 +30,31 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger(__name__)
 
 
-# Module-level semaphore guarding LLM concurrency across all extract_triples_llm
-# callers. Lazy-init because asyncio.Semaphore needs a running event loop, and
-# `config.EXTRACT_MAX_PARALLEL` is read once at module-load. When set to 0,
-# the semaphore is skipped entirely. Added 0.5.0.1 to address production
-# reports of "All connection attempts failed" under bursty parallel extraction.
-_extract_semaphore: asyncio.Semaphore | None = None
+# Per-event-loop semaphores guarding LLM concurrency across all
+# extract_triples_llm callers. Lazy-init because asyncio.Semaphore is bound
+# to the loop it's first awaited under — a single module-level semaphore
+# breaks when called from multiple loops in the same process (test runners
+# that create fresh loops per case, repeated asyncio.run() jobs, daemons
+# that restart their loop). WeakKeyDictionary lets the entry drop when the
+# loop is garbage-collected. Caught by codex peer review.
+#
+# When EXTRACT_MAX_PARALLEL <= 0 the guard is skipped entirely. Added 0.5.0.1
+# to address production reports of "All connection attempts failed" under
+# bursty parallel extraction.
+_extract_semaphores: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _get_extract_semaphore() -> asyncio.Semaphore | None:
-    global _extract_semaphore
     if config.EXTRACT_MAX_PARALLEL <= 0:
         return None
-    if _extract_semaphore is None:
-        _extract_semaphore = asyncio.Semaphore(config.EXTRACT_MAX_PARALLEL)
-    return _extract_semaphore
+    loop = asyncio.get_running_loop()
+    sem = _extract_semaphores.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(config.EXTRACT_MAX_PARALLEL)
+        _extract_semaphores[loop] = sem
+    return sem
 
 EXTRACTION_PROMPT = """\
 You are a knowledge graph triple extractor.{domain_line}

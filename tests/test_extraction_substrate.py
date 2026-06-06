@@ -238,9 +238,11 @@ class TestConcurrencyGuard:
         """When EXTRACT_MAX_PARALLEL=2, at most 2 LLM calls overlap even
         when many extract_triples_llm coroutines run concurrently."""
         monkeypatch.setattr(config, "EXTRACT_MAX_PARALLEL", 2)
-        # Reset module-level semaphore so the new limit takes effect
+        # Clear cached per-loop semaphores so the new limit takes effect
+        # in this test's event loop.
         from nmem_sym import extract
-        monkeypatch.setattr(extract, "_extract_semaphore", None)
+        import weakref
+        monkeypatch.setattr(extract, "_extract_semaphores", weakref.WeakKeyDictionary())
 
         import asyncio as aio
         in_flight = 0
@@ -277,6 +279,38 @@ class TestConcurrencyGuard:
         from nmem_sym import extract
         sem = extract._get_extract_semaphore()
         assert sem is None
+
+    def test_semaphore_is_per_event_loop(self, monkeypatch):
+        """Regression for codex 0.5.0.1 P2: the semaphore must be bound
+        per running loop, not globally. Otherwise a process that runs
+        `asyncio.run()` more than once (test runners, batch jobs, daemons
+        that restart their loop) will hit
+        'Semaphore is bound to a different event loop' on the second call.
+        """
+        monkeypatch.setattr(config, "EXTRACT_MAX_PARALLEL", 4)
+        from nmem_sym import extract
+        import weakref
+        monkeypatch.setattr(extract, "_extract_semaphores", weakref.WeakKeyDictionary())
+
+        seen_ids: list[int] = []
+
+        async def grab():
+            sem = extract._get_extract_semaphore()
+            assert sem is not None
+            async with sem:
+                seen_ids.append(id(sem))
+
+        # Two separate asyncio.run() calls = two distinct loops.
+        # Pre-codex-fix: the second call would hit the global semaphore
+        # bound to the first loop and raise RuntimeError on `async with`.
+        asyncio.run(grab())
+        asyncio.run(grab())
+
+        assert len(seen_ids) == 2
+        assert seen_ids[0] != seen_ids[1], (
+            "the same Semaphore object was reused across event loops — "
+            "the per-loop cache isn't working"
+        )
 
 
 class TestPromptObservedByGuidance:
