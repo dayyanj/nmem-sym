@@ -4,6 +4,10 @@ Public API for nmem-sym.
 SymbolGraph is the single entry point for library consumers.
 """
 import asyncio
+import json
+import logging
+import random
+from dataclasses import asdict
 from datetime import datetime
 
 import asyncpg
@@ -17,6 +21,9 @@ from nmem_sym.activation import (
     format_symbol_context,
     spread_activation,
 )
+from nmem_sym.self_model_types import TraceCollector
+
+log = logging.getLogger(__name__)
 from nmem_sym.cluster import run_clustering
 from nmem_sym.dreamstate import DreamstateScheduler, DreamstateStats
 from nmem_sym.extract import run_extraction
@@ -180,9 +187,54 @@ class SymbolGraph:
         )
 
     async def activate(self, query: str) -> ActivationResult:
-        """Run spreading activation for a query."""
+        """Run spreading activation for a query.
+
+        When `config.TRACE_PERSIST_ENABLED` is true and the call is sampled
+        in via `config.TRACE_SAMPLE_RATE`, attaches a TraceCollector observer
+        and fire-and-forget inserts the resulting trace into
+        activation_traces. Procedural memory, interoception, and the
+        self-model all read from that table; without persistence they
+        silently produce no output.
+        """
         emb = self.embedder.encode(query).tolist()
-        return await spread_activation(self.pool, emb, query)
+        collector: TraceCollector | None = None
+        if config.TRACE_PERSIST_ENABLED and random.random() < config.TRACE_SAMPLE_RATE:
+            collector = TraceCollector(query=query)
+        result = await spread_activation(self.pool, emb, query, observer=collector)
+        if collector is not None:
+            asyncio.create_task(self._persist_activation_trace(collector, result))
+        return result
+
+    async def _persist_activation_trace(
+        self,
+        collector: TraceCollector,
+        result: ActivationResult,
+    ) -> None:
+        """Serialize a TraceCollector's trace and insert into activation_traces.
+
+        Fire-and-forget. Failures are logged at debug level and swallowed —
+        a trace insert is observability, not load-bearing for the query.
+        """
+        try:
+            collector.compute_path_diversity()
+            trace = collector.trace
+            trace_json = json.dumps(asdict(trace), default=str)
+            await self.pool.execute(
+                """
+                INSERT INTO activation_traces
+                    (query_text, trace_data, path_diversity, dead_end_count,
+                     hops_reached, total_nodes)
+                VALUES ($1, $2::jsonb, $3, $4, $5, $6)
+                """,
+                trace.query,
+                trace_json,
+                float(trace.path_diversity),
+                len(trace.dead_ends),
+                int(result.hops_reached),
+                int(result.total_nodes),
+            )
+        except Exception as e:
+            log.debug("activation_traces insert failed: %s", e)
 
     def format_context(
         self,

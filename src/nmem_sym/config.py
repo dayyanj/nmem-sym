@@ -40,6 +40,16 @@ DECAY_FACTOR = 0.6
 SEED_TOP_K = 10
 MIN_SEED_SIMILARITY = 0.05
 
+# Activation trace persistence
+# When enabled, graph.activate() attaches a TraceCollector observer to the
+# spreading-activation run, then writes the full trace (path diversity, dead
+# ends, edge contributions, per-node margins) into activation_traces. Inserts
+# are fire-and-forget so activate() latency is unaffected. Procedural memory,
+# interoception, and the self-model all read from this table — without
+# persistence they silently produce no output. See docs/activation-traces-not-persisted.md.
+TRACE_PERSIST_ENABLED = os.environ.get("NMEM_SYM_TRACE_PERSIST", "1") == "1"
+TRACE_SAMPLE_RATE = float(os.environ.get("NMEM_SYM_TRACE_SAMPLE_RATE", "1.0"))
+
 # Entity resolution
 MERGE_THRESHOLD = 0.90
 ALIAS_THRESHOLD = 0.80
@@ -128,6 +138,11 @@ SENSORY_CONTEXT_ENABLED = os.environ.get("NMEM_SYM_SENSORY_CONTEXT", "0") == "1"
 # When enabled, dreamstate/exploration/consolidation run based on
 # internal state rather than timers.
 DRIVES_ENABLED = os.environ.get("NMEM_SYM_DRIVES_ENABLED", "0") == "1"
+
+# Communication drive: intrinsic motivation to express grounded concepts
+# Only meaningful when nmem-sym-sensor is connected and has learned sound units.
+# Disabled by default — enable when sensory system has enough grounded vocabulary.
+COMMUNICATION_DRIVE_ENABLED = os.environ.get("NMEM_SYM_COMMUNICATION_DRIVE", "0") == "1"
 
 # ── Schema induction ─────────────────────────────────────────
 # Discovers recurring edge patterns and promotes them to abstract templates.
