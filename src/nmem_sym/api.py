@@ -436,3 +436,133 @@ class SymbolGraph:
         return await plugin.predict_causal(
             action, mode=mode, llm_reasoning=llm_reasoning,
         )
+
+    # ── Prediction grounding helpers (0.4.2) ────────────────
+    #
+    # Background: PredictionPlugin._dreamstate_ground (prediction.py:1236)
+    # already runs every dreamstate cycle and scans pending predictions
+    # for matching LTM evidence. The implicit contract — that the host
+    # application must write LTM entries describing observed outcomes —
+    # was undocumented prior to 0.4.2 and caused total_resolved=0 in
+    # several deployments. These helpers make the contract explicit.
+
+    async def observe_outcome(
+        self,
+        prediction_id: int,
+        outcome_description: str,
+        mem=None,
+    ) -> int:
+        """Write an LTM entry describing an observed outcome.
+
+        After the host application takes an action it previously
+        predicted, call this with the actual observed outcome. The
+        next dreamstate grounding cycle will pick it up and transition
+        the prediction's status to 'confirmed' if the description
+        matches semantically (cosine > NMEM_SYM_PREDICTION_GROUNDING_SIMILARITY,
+        default 0.7).
+
+        Args:
+            prediction_id: The symbol_predictions.id to ground.
+            outcome_description: Natural-language description of what
+                actually happened. Will be embedded and matched against
+                the predicted outcome_label.
+            mem: Optional nmem MemorySystem. If provided, uses
+                mem.ltm.save() so the entry participates in normal nmem
+                consolidation. If None, writes directly into
+                nmem_long_term_memory with minimal fields.
+
+        Returns:
+            The LTM entry id.
+        """
+        if mem is not None:
+            entry = await mem.ltm.save(
+                content=outcome_description,
+                key=f"prediction_{prediction_id}_outcome",
+                category="prediction_outcome",
+                metadata={"prediction_id": prediction_id},
+            )
+            return entry["id"] if isinstance(entry, dict) else entry.id
+
+        # Fallback: write straight into the LTM table. Requires the
+        # nmem schema to be present in the same DB as nmem-sym.
+        embedding = self.embedder.encode(outcome_description).tolist()
+        row = await self.pool.fetchrow(
+            """
+            INSERT INTO nmem_long_term_memory
+                (content, key, category, embedding, metadata)
+            VALUES ($1, $2, $3, $4::vector, $5::jsonb)
+            RETURNING id
+            """,
+            outcome_description,
+            f"prediction_{prediction_id}_outcome",
+            "prediction_outcome",
+            json.dumps(embedding),
+            json.dumps({"prediction_id": prediction_id}),
+        )
+        return row["id"]
+
+    async def confirm_prediction(
+        self,
+        prediction_id: int,
+        evidence: list[int] | None = None,
+    ) -> None:
+        """Explicitly mark a prediction as confirmed without the embedding scan.
+
+        Use when the host already knows the outcome and doesn't want to
+        wait for the next dreamstate cycle. Applies LTP to the
+        prediction's causal path edges, same as automatic grounding.
+
+        Args:
+            prediction_id: The symbol_predictions.id to confirm.
+            evidence: Optional list of LTM entry ids supporting the
+                confirmation. Stored in confirmed_by.
+        """
+        from nmem_sym.plasticity import apply_ltp
+        row = await self.pool.fetchrow(
+            """
+            UPDATE symbol_predictions
+            SET status = 'confirmed',
+                confirmed_by = $2::jsonb,
+                resolved_at = NOW()
+            WHERE id = $1
+            RETURNING causal_path_edges
+            """,
+            prediction_id,
+            json.dumps(evidence or []),
+        )
+        if row and row["causal_path_edges"]:
+            raw = row["causal_path_edges"]
+            path_edges = raw if isinstance(raw, list) else json.loads(raw)
+            if path_edges:
+                await apply_ltp(self.pool, path_edges)
+
+    async def refute_prediction(
+        self,
+        prediction_id: int,
+        evidence: list[int] | None = None,
+    ) -> None:
+        """Explicitly mark a prediction as refuted without the embedding scan.
+
+        Use when the host knows the predicted outcome did not occur.
+        Applies LTD to the prediction's causal path edges.
+
+        Args:
+            prediction_id: The symbol_predictions.id to refute.
+            evidence: Optional list of LTM entry ids supporting the
+                refutation.
+        """
+        from nmem_sym.plasticity import apply_ltd
+        row = await self.pool.fetchrow(
+            """
+            UPDATE symbol_predictions
+            SET status = 'refuted', resolved_at = NOW()
+            WHERE id = $1
+            RETURNING causal_path_edges
+            """,
+            prediction_id,
+        )
+        if row and row["causal_path_edges"]:
+            raw = row["causal_path_edges"]
+            path_edges = raw if isinstance(raw, list) else json.loads(raw)
+            if path_edges:
+                await apply_ltd(self.pool, path_edges)

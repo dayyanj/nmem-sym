@@ -111,10 +111,130 @@ class SymbolBridge:
         self._emotion: Any = None  # _EmotionFacade when EMOTION_ENABLED
         self._temporal: Any = None  # TemporalAwareness when enabled
         self._activation_params: dict = {}  # mutable — emotion regulation modifies this
+        self._plugins: dict[str, Any] = {}  # auto-instantiated env-gated plugins (0.4.2)
 
     @property
     def stats(self) -> BridgeStats:
         return self._stats
+
+    async def healthcheck(self) -> dict:
+        """Snapshot of bridge + subsystem state + feedback-channel health.
+
+        Drives the `python -m nmem_sym.status` CLI and is the recommended
+        diagnostic for "is the cognitive layer actually working?" from a
+        downstream consumer. Cheap to call — runs a handful of indexed
+        COUNT queries against the graph DB.
+
+        Returns a structured dict with three top-level keys:
+          - subsystems: per-subsystem enabled/wired/last_*_at state
+          - plugins: per-plugin wired status
+          - feedback_channels: substrate-health signal counts (predictions
+              grounded, hypotheses grounded, plasticity, analogies, traces).
+              Empty feedback channels here are the root cause of most
+              "system seems alive but produces nothing" reports —
+              see docs/cognitive-behavior-audit.md.
+        """
+        from dataclasses import asdict
+        pool = self._graph.pool
+
+        health = {
+            "connected": self._connected,
+            "bridge_config": asdict(self._config),
+            "subsystems": {
+                "drives": {
+                    "enabled": config.DRIVES_ENABLED,
+                    "wired": self._drives is not None,
+                },
+                "emotion": {
+                    "enabled": config.EMOTION_ENABLED,
+                    "wired": self._emotion is not None,
+                    "requires_drives": True,
+                },
+                "temporal_awareness": {
+                    "enabled": config.TEMPORAL_AWARENESS_ENABLED,
+                    "wired": self._temporal is not None,
+                    "requires_drives": True,
+                },
+            },
+            "plugins": {
+                name: {"wired": True, "type": type(p).__name__}
+                for name, p in self._plugins.items()
+            },
+            "plugins_pending": [
+                cls_name
+                for flag_name, _mod, cls_name in self._PLUGIN_REGISTRY
+                if getattr(config, flag_name, False) and cls_name not in self._plugins
+            ],
+            "stats": asdict(self._stats),
+        }
+
+        # Emotion snapshot (cheap, no DB hit)
+        if self._emotion and getattr(self._emotion, "current_emotion", None):
+            try:
+                health["subsystems"]["emotion"]["current"] = (
+                    self._emotion.current_emotion.as_dict()
+                )
+            except Exception:
+                pass
+
+        # Feedback channel counts — the substrate health table from D2
+        health["feedback_channels"] = await self._healthcheck_feedback_channels(pool)
+
+        return health
+
+    async def _healthcheck_feedback_channels(self, pool) -> dict:
+        """The substrate-health table — predictions / hypotheses / plasticity /
+        analogies / activation_traces. Each query is range-bounded so it stays
+        cheap even on large tables.
+        """
+        async def _safe_count(sql: str, *params) -> int | None:
+            try:
+                return await pool.fetchval(sql, *params)
+            except Exception:
+                return None
+
+        return {
+            "predictions": {
+                "resolved": await _safe_count(
+                    "SELECT COUNT(*) FROM symbol_predictions "
+                    "WHERE status IN ('confirmed','refuted','expired')"
+                ),
+                "pending": await _safe_count(
+                    "SELECT COUNT(*) FROM symbol_predictions WHERE status = 'pending'"
+                ),
+            },
+            "hypotheses": {
+                "total": await _safe_count("SELECT COUNT(*) FROM symbol_hypotheses"),
+                "grounded": await _safe_count(
+                    "SELECT COUNT(*) FROM symbol_hypotheses WHERE status = 'grounded'"
+                ),
+                "speculative": await _safe_count(
+                    "SELECT COUNT(*) FROM symbol_hypotheses WHERE status = 'speculative'"
+                ),
+            },
+            "plasticity": {
+                "myelinated": await _safe_count(
+                    "SELECT COUNT(*) FROM symbol_edges WHERE myelinated = TRUE"
+                ),
+                "hebbian_shortcuts": await _safe_count(
+                    "SELECT COUNT(*) FROM symbol_edges WHERE ltp_score >= $1",
+                    config.HEBBIAN_MIN_COACTIVATIONS / 10.0,
+                ),
+            },
+            "analogies": {
+                "total": await _safe_count("SELECT COUNT(*) FROM symbol_analogies"),
+            },
+            "activation_traces": {
+                "total": await _safe_count("SELECT COUNT(*) FROM activation_traces"),
+                "last_hour": await _safe_count(
+                    "SELECT COUNT(*) FROM activation_traces "
+                    "WHERE created_at > NOW() - INTERVAL '1 hour'"
+                ),
+            },
+            "schemas": {
+                "total": await _safe_count("SELECT COUNT(*) FROM symbol_schemas"),
+            },
+        }
 
     def connect(self, memory: Any) -> None:
         """Wire event handlers and consolidation hooks into nmem.
@@ -200,6 +320,64 @@ class SymbolBridge:
             config.DRIVES_ENABLED,
             config.EMOTION_ENABLED and config.DRIVES_ENABLED,
         )
+
+    # ── Plugin auto-wiring (0.4.2) ──────────────────────────
+
+    # Maps env-var-gated plugins to their (module, class) for lazy import.
+    # SymbolBridge.initialize_plugins() instantiates whichever ones are enabled.
+    _PLUGIN_REGISTRY = (
+        # (config_flag_name, module_path, class_name)
+        ("SCHEMAS_ENABLED",     "nmem_sym.schema_induction", "SchemaInductionPlugin"),
+        ("ANALOGY_ENABLED",     "nmem_sym.analogy",          "AnalogyPlugin"),
+        ("SELF_MODEL_ENABLED",  "nmem_sym.self_model",       "SelfModelPlugin"),
+        ("PROCEDURES_ENABLED",  "nmem_sym.procedural",       "ProceduralPlugin"),
+        ("GOALS_ENABLED",       "nmem_sym.goals",            "GoalPlugin"),
+    )
+
+    async def initialize_plugins(self) -> dict[str, str]:
+        """Auto-instantiate plugins whose env-var flags are set. Idempotent.
+
+        Before 0.4.2, setting NMEM_SYM_ANALOGY_ENABLED=1 (etc.) only flipped
+        an internal flag inside a plugin class that nothing in the package
+        ever instantiated. Drivers had to know they also needed to manually
+        construct + setup + register_dreamstate every plugin, or get silent
+        no-output. This method closes the gap.
+
+        Call once, after bridge.connect(mem). Idempotent — calling twice
+        does not double-instantiate.
+
+        Returns:
+            dict of {class_name: status} where status is "wired", "skipped"
+            (flag off), "error" (instantiation failed), or "already" (was
+            already wired).
+        """
+        import importlib
+        report: dict[str, str] = {}
+        for flag_name, mod_path, cls_name in self._PLUGIN_REGISTRY:
+            if cls_name in self._plugins:
+                report[cls_name] = "already"
+                continue
+            if not getattr(config, flag_name, False):
+                report[cls_name] = "skipped"
+                continue
+            try:
+                module = importlib.import_module(mod_path)
+                plugin_cls = getattr(module, cls_name)
+                plugin = plugin_cls(self._graph)
+                if hasattr(plugin, "setup"):
+                    await plugin.setup()
+                plugin.register_dreamstate(self)
+                self._plugins[cls_name] = plugin
+                report[cls_name] = "wired"
+                log.info("Bridge: auto-instantiated %s", cls_name)
+            except Exception as e:
+                report[cls_name] = "error"
+                self._stats.errors_by_subsystem[f"plugin_init_{cls_name}"] = (
+                    self._stats.errors_by_subsystem.get(f"plugin_init_{cls_name}", 0) + 1
+                )
+                log.error("Bridge: failed to wire %s (%s): %s",
+                          cls_name, mod_path, e, exc_info=True)
+        return report
 
     # ── Plugin hooks ─────────────────────────────────────────
 

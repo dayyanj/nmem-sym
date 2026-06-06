@@ -1,0 +1,254 @@
+"""
+Diagnostic CLI: `python -m nmem_sym.status`
+
+Prints a human-readable health report by calling bridge.healthcheck()
+against an in-process or DB-connected SymbolGraph. Highlights subsystems
+that are enabled but not wired, and feedback channels that are empty
+despite activity elsewhere — the failure modes named in
+docs/cognitive-behavior-audit.md and docs/multi-deployment-synthesis.md.
+
+This is the single command that would have caught the issues reported
+in D2/D3/D4 on the first deployment, including:
+
+  - "extract drive fires 9x/hr but extractions_completed=0"
+  - "total_resolved=0 after 507 self-model snapshots"
+  - "uncertainty/integration drives stuck at 0.0"
+  - "AnalogyPlugin never instantiated"
+  - "stuck in anxiety/avoid mode"
+
+Usage:
+    python -m nmem_sym.status                       # connect from env
+    python -m nmem_sym.status --db-dsn postgresql://...
+    python -m nmem_sym.status --domain physics-advisor
+    python -m nmem_sym.status --json                # raw structured output
+
+See docs/0.4.2-implementation-plan.md item 5 for the warning rule list.
+"""
+import argparse
+import asyncio
+import json
+import sys
+
+from nmem_sym import config
+
+
+# ANSI colour helpers — no external dep so the CLI works in minimal envs.
+_USE_COLOR = sys.stdout.isatty()
+
+def _c(text: str, code: str) -> str:
+    return f"\033[{code}m{text}\033[0m" if _USE_COLOR else text
+
+def green(s):  return _c(s, "32")
+def yellow(s): return _c(s, "33")
+def red(s):    return _c(s, "31")
+def bold(s):   return _c(s, "1")
+def dim(s):    return _c(s, "2")
+
+
+def _check(ok: bool) -> str:
+    return green("✓") if ok else red("✗")
+
+
+def _evaluate_warnings(health: dict) -> list[str]:
+    """Produce a list of warning strings based on the same rules in
+    docs/0.4.2-implementation-plan.md item 5.
+    """
+    warnings: list[str] = []
+
+    # 1. Subsystem enabled but not wired
+    for name, sub in health.get("subsystems", {}).items():
+        if sub.get("enabled") and not sub.get("wired"):
+            reason = ""
+            if sub.get("requires_drives") and not health["subsystems"].get("drives", {}).get("wired"):
+                reason = " — requires drives (set NMEM_SYM_DRIVES_ENABLED=1)"
+            warnings.append(red(f"{name}: enabled but NOT wired{reason}"))
+
+    # 2. Plugin enabled but not auto-instantiated
+    for cls_name in health.get("plugins_pending", []):
+        warnings.append(red(
+            f"plugin {cls_name}: env flag set but not instantiated — "
+            "call `await bridge.initialize_plugins()` after `bridge.connect(mem)`"
+        ))
+
+    # 3. Feedback channels empty despite activity
+    fc = health.get("feedback_channels", {})
+    preds = fc.get("predictions", {})
+    if (preds.get("pending") or 0) > 50 and (preds.get("resolved") or 0) == 0:
+        warnings.append(yellow(
+            f"predictions: {preds['pending']} pending, 0 resolved — "
+            "see prediction grounding contract in bringing-the-system-online.md "
+            "(use graph.observe_outcome / confirm_prediction / refute_prediction)"
+        ))
+
+    hyps = fc.get("hypotheses", {})
+    if (hyps.get("total") or 0) > 100 and (hyps.get("grounded") or 0) == 0:
+        warnings.append(yellow(
+            f"hypotheses: {hyps['total']} total, 0 grounded — "
+            "hypothesis grounding feedback loop not implemented (deferred to 0.5.0)"
+        ))
+
+    plast = fc.get("plasticity", {})
+    if (plast.get("hebbian_shortcuts") or 0) > 100 and (plast.get("myelinated") or 0) == 0:
+        warnings.append(yellow(
+            f"plasticity: {plast['hebbian_shortcuts']} Hebbian shortcuts, 0 myelinated — "
+            f"MYELINATION_THRESHOLD={config.MYELINATION_THRESHOLD} may never be reached "
+            "in this corpus"
+        ))
+
+    if (fc.get("analogies", {}).get("total") or 0) == 0:
+        schemas = fc.get("schemas", {}).get("total") or 0
+        if schemas < 30:
+            warnings.append(dim(
+                f"analogies: 0 — but only {schemas} schemas exist; first collisions "
+                "expected around 30-50 schemas (corpus-bound, not broken)"
+            ))
+        elif schemas >= 30:
+            warnings.append(yellow(
+                f"analogies: 0 despite {schemas} schemas — schemas may be too "
+                "generic (pure edge-type sequences); see "
+                "docs/multi-deployment-synthesis.md analogies section"
+            ))
+
+    traces = fc.get("activation_traces", {})
+    if (traces.get("total") or 0) == 0:
+        warnings.append(yellow(
+            "activation_traces: 0 — no observations persisted. Check "
+            "NMEM_SYM_TRACE_PERSIST=1 (default) and that graph.activate() is "
+            "being called. Procedural memory + self-model gap awareness depend on this."
+        ))
+
+    # 4. Stats accounting gap (D2-style)
+    stats = health.get("stats", {})
+    errs_by = stats.get("errors_by_subsystem", {})
+    if errs_by.get("drive_extract", 0) > 5 and stats.get("extractions_completed", 0) == 0:
+        warnings.append(red(
+            f"drive_extract: {errs_by['drive_extract']} errors, 0 completions — "
+            "extraction is failing silently; check vLLM backends + LTM availability"
+        ))
+
+    # 5. Stuck-in-anxiety check
+    emotion = health["subsystems"].get("emotion", {})
+    cur = emotion.get("current", {})
+    if cur.get("name") == "anxiety":
+        warnings.append(yellow(
+            "emotion: currently 'anxiety/avoid' — if this persists across many "
+            "ticks, see docs/cognitive-behavior-audit.md §1 (feedback loop)"
+        ))
+
+    return warnings
+
+
+def _format_human(health: dict) -> str:
+    lines: list[str] = []
+    lines.append(bold("nmem-sym status"))
+    lines.append("=" * 60)
+    lines.append(f"connected: {_check(health.get('connected'))}")
+
+    cfg = health.get("bridge_config", {})
+    lines.append(f"bridge config: extract={cfg.get('extract_on_ltm_saved')} "
+                 f"cluster={cfg.get('cluster_on_full_cycle')} "
+                 f"dreamstate={cfg.get('dreamstate_on_nightly')}")
+
+    lines.append("")
+    lines.append(bold("Subsystems"))
+    lines.append("-" * 60)
+    for name, sub in health.get("subsystems", {}).items():
+        e = "yes" if sub.get("enabled") else "no"
+        w = _check(sub.get("wired"))
+        extras = ""
+        if name == "emotion" and sub.get("current"):
+            cur = sub["current"]
+            extras = f"  current={cur.get('name')} ({cur.get('action_tendency','')})"
+        lines.append(f"  {name:22} enabled={e:3} wired={w}{extras}")
+
+    lines.append("")
+    lines.append(bold("Plugins"))
+    lines.append("-" * 60)
+    plugins = health.get("plugins", {})
+    pending = health.get("plugins_pending", [])
+    if not plugins and not pending:
+        lines.append(dim("  (none configured)"))
+    for name, info in plugins.items():
+        lines.append(f"  {name:30} {green('wired')}")
+    for cls_name in pending:
+        lines.append(f"  {cls_name:30} {red('PENDING')}  (env enabled, not instantiated)")
+
+    lines.append("")
+    lines.append(bold("Feedback channels"))
+    lines.append("-" * 60)
+    fc = health.get("feedback_channels", {})
+    for chan, values in fc.items():
+        parts = ", ".join(f"{k}={v}" for k, v in values.items())
+        lines.append(f"  {chan:22} {parts}")
+
+    lines.append("")
+    lines.append(bold("Bridge stats"))
+    lines.append("-" * 60)
+    stats = health.get("stats", {})
+    counters = {
+        k: v for k, v in stats.items()
+        if not k.startswith("last_") and k != "errors_by_subsystem"
+    }
+    for k, v in counters.items():
+        lines.append(f"  {k:30} {v}")
+    if stats.get("errors_by_subsystem"):
+        lines.append(f"  {'errors_by_subsystem':30}")
+        for sub_name, count in stats["errors_by_subsystem"].items():
+            lines.append(f"    {sub_name:30} {count}")
+
+    warnings = _evaluate_warnings(health)
+    lines.append("")
+    if warnings:
+        lines.append(bold("Warnings"))
+        lines.append("-" * 60)
+        for w in warnings:
+            lines.append(f"  • {w}")
+    else:
+        lines.append(green("No warnings."))
+
+    return "\n".join(lines)
+
+
+async def _build_and_check(db_dsn: str | None, domain: str | None) -> dict:
+    """Open a SymbolGraph + Bridge against the configured DB, run healthcheck, close."""
+    from nmem_sym import SymbolGraph
+    from nmem_sym.bridge import SymbolBridge
+
+    async with SymbolGraph(db_dsn=db_dsn, domain=domain) as g:
+        bridge = SymbolBridge(g)
+        # We don't .connect(mem) here — no nmem MemorySystem on this side.
+        # initialize_plugins still works because it only needs the graph.
+        await bridge.initialize_plugins()
+        return await bridge.healthcheck()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Diagnostic status report for nmem-sym.",
+    )
+    parser.add_argument("--db-dsn", type=str, help="Database DSN")
+    parser.add_argument("--domain", type=str, help="Domain hint (loads per-domain canonical edge types)")
+    parser.add_argument("--json", action="store_true", help="Emit raw JSON instead of human-readable text")
+    parser.add_argument("--no-color", action="store_true", help="Disable ANSI colour")
+    args = parser.parse_args()
+
+    if args.no_color:
+        global _USE_COLOR
+        _USE_COLOR = False
+
+    health = asyncio.run(_build_and_check(args.db_dsn, args.domain))
+
+    if args.json:
+        # Stringify any datetime values for JSON output
+        def _enc(o):
+            try:
+                return o.isoformat()
+            except AttributeError:
+                return str(o)
+        print(json.dumps(health, indent=2, default=_enc))
+    else:
+        print(_format_human(health))
+
+
+if __name__ == "__main__":
+    main()

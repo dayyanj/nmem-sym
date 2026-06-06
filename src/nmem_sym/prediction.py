@@ -1278,13 +1278,13 @@ Return ONLY valid JSON."""
 
                 # Search for confirming LTM entries
                 confirming = await self.pool.fetch(
-                    """
+                    f"""
                     SELECT id, content,
                            1 - (embedding <=> $1::vector) AS similarity
                     FROM nmem_long_term_memory
                     WHERE created_at > $2
                       AND embedding IS NOT NULL
-                      AND 1 - (embedding <=> $1::vector) > 0.7
+                      AND 1 - (embedding <=> $1::vector) > {config.PREDICTION_GROUNDING_SIMILARITY}
                     ORDER BY similarity DESC
                     LIMIT 3
                     """,
