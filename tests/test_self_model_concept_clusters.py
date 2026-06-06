@@ -304,6 +304,143 @@ class TestDeriveAssessmentsConceptPath:
 # ──────────────────────────────────────────────────────────────
 
 
+class TestCentralNodeEdgeWiring:
+    """0.5.2 codex P2 regression. Concept-cluster assessments must be
+    linked back to their cluster's central node via the
+    self_capable_of / self_limited_by edge, NOT via a `WHERE node_type
+    = $1` lookup that uses the cluster label as if it were a node_type
+    (which it isn't — cluster labels are node labels).
+    """
+
+    @pytest.mark.asyncio
+    async def test_cluster_path_links_via_central_node_id(self, monkeypatch):
+        monkeypatch.setattr(config, "SELF_MODEL_MIN_EVIDENCE", 5)
+        monkeypatch.setattr(config, "SELF_MODEL_CAPABILITY_THRESHOLD", 0.7)
+
+        stats = {
+            "domain_accuracy": {},
+            "node_types": {},
+            "concept_clusters": [
+                {
+                    "label": "black hole thermodynamics",
+                    "node_ids": [101, 102, 103, 104],
+                    "central_node_id": 101,
+                    "size": 4, "avg_groundedness": 5.0,
+                    "confirmed": 8, "refuted": 0, "expired": 1, "total": 9,
+                    "accuracy": 0.889,
+                },
+            ],
+        }
+
+        # Capture every fetchrow call so we can see which lookups
+        # actually fired. The cluster path should look up by id; the
+        # legacy node_type lookup must NOT be the one that finds the
+        # central node.
+        fetchrow_calls: list[tuple[str, tuple]] = []
+        execute_calls: list[tuple[str, tuple]] = []
+        upserted_self_node_id = 999
+
+        async def fetchrow(sql, *args):
+            fetchrow_calls.append((sql, args))
+            # First call: the self-node upsert (RETURNING id)
+            if "INSERT INTO symbol_nodes" in sql:
+                return {"id": upserted_self_node_id}
+            # The id-based lookup (new path) returns a row
+            if "WHERE id = $1 AND NOT archived" in sql:
+                return {"id": args[0]}
+            # The legacy node_type lookup (old path). If the cluster
+            # path falls back here it would return NOTHING because
+            # cluster labels aren't node_types.
+            if "WHERE node_type = $1" in sql:
+                return None
+            return None
+
+        async def execute(sql, *args):
+            execute_calls.append((sql, args))
+
+        pool = MagicMock()
+        pool.fetchrow = fetchrow
+        pool.execute = execute
+        embedder = MagicMock()
+        embedder.encode = MagicMock(return_value=np.zeros(16, dtype=np.float32))
+
+        caps, lims = await self_model.derive_assessments(pool, stats, embedder)
+        assert len(caps) == 1, "concept-cluster capability should have been emitted"
+
+        # 1. The id-based lookup MUST have been called with the
+        #    cluster's central_node_id.
+        id_lookups = [args for (sql, args) in fetchrow_calls
+                      if "WHERE id = $1 AND NOT archived" in sql]
+        assert id_lookups, (
+            "central_node_id lookup never ran — cluster path will fall "
+            "back to the node_type lookup that codex P2 flagged"
+        )
+        assert (101,) in id_lookups, (
+            f"expected lookup by central_node_id=101, saw {id_lookups}"
+        )
+
+        # 2. A self_capable_of edge INSERT must have been issued linking
+        #    the new self-node to the cluster's central node.
+        edge_inserts = [
+            args for (sql, args) in execute_calls
+            if "INSERT INTO symbol_edges" in sql
+        ]
+        assert edge_inserts, (
+            "no edge was inserted — the concept-cluster assessment is "
+            "floating in the graph with no link back to its cluster. "
+            "See codex 0.5.2 P2."
+        )
+        # The args layout is (source_self_node_id, target_central_node_id, edge_type, ...)
+        first_insert = edge_inserts[0]
+        assert first_insert[0] == upserted_self_node_id
+        assert first_insert[1] == 101  # central_node_id
+        assert first_insert[2] in ("self_capable_of", "self_limited_by")
+
+    @pytest.mark.asyncio
+    async def test_legacy_node_type_path_still_works(self, monkeypatch):
+        """Belt-and-braces: the legacy node-type aggregation path must
+        keep using the WHERE node_type lookup so existing behaviour is
+        unaffected."""
+        monkeypatch.setattr(config, "SELF_MODEL_MIN_EVIDENCE", 5)
+        monkeypatch.setattr(config, "SELF_MODEL_CAPABILITY_THRESHOLD", 0.7)
+
+        stats = {
+            "domain_accuracy": {
+                "concept": {
+                    "confirmed": 9, "refuted": 1, "expired": 0, "total": 10,
+                    "accuracy": 0.9,
+                },
+            },
+            "node_types": {},
+            "concept_clusters": [],
+        }
+
+        fetchrow_calls: list[tuple[str, tuple]] = []
+
+        async def fetchrow(sql, *args):
+            fetchrow_calls.append((sql, args))
+            if "INSERT INTO symbol_nodes" in sql:
+                return {"id": 999}
+            if "WHERE node_type = $1" in sql:
+                return {"id": 42}  # the "concept" central node
+            return None
+
+        pool = MagicMock()
+        pool.fetchrow = fetchrow
+        pool.execute = AsyncMock(return_value=None)
+        embedder = MagicMock()
+        embedder.encode = MagicMock(return_value=np.zeros(16, dtype=np.float32))
+
+        await self_model.derive_assessments(pool, stats, embedder)
+
+        type_lookups = [args for (sql, args) in fetchrow_calls
+                        if "WHERE node_type = $1" in sql]
+        assert ("concept",) in type_lookups, (
+            "legacy node-type assessment should still resolve its central "
+            "node via the node_type lookup"
+        )
+
+
 class TestEnvGating:
 
     @pytest.mark.asyncio

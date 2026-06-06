@@ -217,12 +217,19 @@ async def cluster_concept_nodes(
     for members in groups.values():
         if len(members) < min_size:
             continue
-        # Cluster label = the most-grounded node's label.
+        # Cluster label = the most-grounded node's label. We also carry
+        # its node id as `central_node_id` so derive_assessments can
+        # link self-assessment nodes back to the actual concept node
+        # without having to re-resolve by label (which would fail when
+        # the cluster label collides with another node_type's central
+        # node, and which is in any case more fragile than an id).
+        # Caught by codex peer review (0.5.2 P2).
         members_sorted = sorted(members, key=lambda m: m[2], reverse=True)
-        cluster_label = members_sorted[0][1]
+        central_node_id, cluster_label, _ = members_sorted[0]
         clusters.append({
             "node_ids": [m[0] for m in members],
             "label": cluster_label,
+            "central_node_id": int(central_node_id),
             "size": len(members),
             "avg_groundedness": round(sum(m[2] for m in members) / len(members), 2),
         })
@@ -639,6 +646,11 @@ async def derive_assessments(
 
         # `evidence` captures both the prediction stats and the cluster
         # membership so a reviewer can audit which nodes fed the assessment.
+        # `central_node_id` is the link the downstream upsert uses to
+        # connect this self-assessment back to the actual concept node —
+        # without it, the existing `WHERE node_type = $1` lookup at the
+        # upsert site would miss because cluster labels are node labels,
+        # not node_types (codex 0.5.2 P2).
         evidence = {
             **{k: v for k, v in cluster.items() if k != 'node_ids'},
             'aggregation': 'concept_cluster',
@@ -713,12 +725,32 @@ async def derive_assessments(
         )
 
         if row:
-            # Create self_capable_of or self_limited_by edge to domain's central node
-            central = await pool.fetchrow("""
-                SELECT id FROM symbol_nodes
-                WHERE node_type = $1 AND NOT archived
-                ORDER BY groundedness DESC LIMIT 1
-            """, assessment.domain)
+            # Create self_capable_of or self_limited_by edge to domain's
+            # central node. 0.5.2 / codex P2: the concept-cluster path
+            # sets `domain` to a node label like "black hole thermodynamics"
+            # rather than a node_type, so the original `WHERE node_type = $1`
+            # lookup misses entirely on cluster-derived assessments and the
+            # edge would never be created. Check evidence['central_node_id']
+            # first (populated by the concept-cluster path); fall back to
+            # the legacy node_type lookup for node-type-aggregated
+            # assessments.
+            central = None
+            central_id_hint = None
+            try:
+                central_id_hint = assessment.evidence.get('central_node_id')
+            except AttributeError:
+                pass
+            if central_id_hint is not None:
+                central = await pool.fetchrow(
+                    "SELECT id FROM symbol_nodes WHERE id = $1 AND NOT archived",
+                    central_id_hint,
+                )
+            if central is None:
+                central = await pool.fetchrow("""
+                    SELECT id FROM symbol_nodes
+                    WHERE node_type = $1 AND NOT archived
+                    ORDER BY groundedness DESC LIMIT 1
+                """, assessment.domain)
 
             if central:
                 edge_type = 'self_capable_of' if assessment.node_type == 'self_capability' else 'self_limited_by'

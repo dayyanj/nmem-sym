@@ -3,6 +3,101 @@
 All notable changes to nmem-sym are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.2] — 2026-06-07
+
+**Theme: Self-model concept-cluster aggregation.** Adds a domain-
+meaningful self-assessment path alongside the existing node-type
+aggregation. Builds on the 0.5.0+0.5.1 substrate — better embedding
+distribution makes clusters meaningful in ways they wouldn't have
+been on the pre-0.5.0 topological substrate.
+
+### Why this is 0.5.2 (and not emotion / analogy)
+
+The v0.5.x roadmap had three candidates. Deployment feedback under
+0.5.0+0.4.4 showed emotion coming up in **approach mode** on first
+boot, suggesting the substrate cascade was already healing the
+appraiser without code changes — touching emotion now risks
+breaking the recovery. Analogy=0 remains corpus-bound (the
+30-50-schemas collision floor from session B). That left self-model
+concept-cluster aggregation, which sessions B + C both flagged as
+the remaining user-visible gap: the existing aggregation by
+`node_type` produces "dense knowledge about concept" — true of every
+working graph, useless for operators.
+
+### Added
+
+- **`cluster_concept_nodes(pool, node_ids, cutoff, min_cluster_size)`**
+  ([self_model.py](src/nmem_sym/self_model.py)). Hierarchical
+  agglomerative clustering (scipy, cosine distance, average linkage)
+  over the embeddings of nodes referenced in resolved predictions.
+  Returns clusters of at least `min_cluster_size` (default 3),
+  labelled by the most-grounded member node. Hard ceiling of 2000
+  nodes guards against O(n²) memory on runaway prediction sets;
+  scipy is lazy-imported so plain extraction paths don't pull it in.
+- **`_concept_cluster_accuracy(pool, clusters)`**. Aggregates
+  `symbol_predictions` outcomes (confirmed / refuted / expired /
+  total / accuracy) per cluster.
+- **`stats['concept_clusters']`** section in `collect_stats`. Bucket
+  the same resolved-prediction outcome nodes by embedding cluster
+  instead of `node_type`. Computed once per snapshot, skipped
+  entirely when `NMEM_SYM_SELF_MODEL_CONCEPT_CLUSTERS=0`.
+- **Concept-cluster path in `derive_assessments`** producing
+  capability/limitation `SelfAssessment`s with domain-meaningful
+  labels like "I'm good at predicting black hole thermodynamics
+  outcomes" rather than "I'm good at predicting concept outcomes".
+  Same threshold logic as the existing node-type path. Self-prefixed
+  cluster labels (the self-model talking about itself) are skipped.
+- **Three new env vars** (defaults):
+  - `NMEM_SYM_SELF_MODEL_CONCEPT_CLUSTERS=1` — enable the feature
+  - `NMEM_SYM_SELF_MODEL_CLUSTER_CUTOFF=0.3` — cosine-distance cutoff
+  - `NMEM_SYM_SELF_MODEL_CLUSTER_MIN_SIZE=3` — singleton filter
+- **10 unit tests** in `tests/test_self_model_concept_clusters.py`.
+  Cover clustering correctness on a 3-separated-groups fixture,
+  singleton dropping, most-grounded-label selection, accuracy
+  aggregation per cluster, both `derive_assessments` paths firing
+  together, low-total skip, self-prefixed skip, and the env-var
+  disable bypass.
+
+### Changed
+
+- `derive_assessments` runs the existing node-type path **and** the
+  new concept-cluster path. The two paths are additive — node-type
+  remains a coarse safety net for early-stage graphs where embedding
+  clustering is unstable.
+- `collect_stats` returns the same shape as 0.5.1 plus a new
+  `concept_clusters` key. Existing consumers that don't read
+  `concept_clusters` are unaffected.
+
+### Fixed (codex review against 0.5.1 base)
+
+- **Concept-cluster self-assessments are now actually linked back into
+  the graph.** Concept-cluster assessments set `domain` to a cluster
+  label like "black hole thermodynamics" (a node *label*), but the
+  existing edge-creation upsert at
+  [self_model.py:728-733](src/nmem_sym/self_model.py) looked the
+  central node up via `WHERE node_type = $1` — which misses entirely
+  for cluster labels, since they're not node_types. The new
+  self-assessment node would be inserted without its
+  `self_capable_of`/`self_limited_by` edge to the concept cluster,
+  making the new behaviour essentially invisible in queries.
+  `cluster_concept_nodes` now records the most-grounded member's id
+  as `central_node_id`, the cluster path puts it in the
+  assessment's evidence, and the upsert path looks the central node
+  up by id first (falling back to the legacy node_type lookup for
+  the existing path). Two regression tests
+  (`TestCentralNodeEdgeWiring::test_cluster_path_links_via_central_node_id`,
+  `::test_legacy_node_type_path_still_works`) inspect the actual
+  SQL the upsert issues — they can't be silenced by FakePool stubs.
+  Caught by codex peer review (P2).
+
+### Out of scope (deferred)
+
+- **Emotion behaviour fixes** → 0.5.3 if deployment data still shows
+  lock-in after 0.5.0+0.5.1+0.5.2 propagate.
+- **Analogy corpus-aware threshold / schema enrichment** → 0.5.3 or
+  later, once schemas accumulate past the 30–50 collision floor.
+- **Hypothesis grounding feedback loop** → 0.6.0; needs nmem-side work.
+
 ## [0.5.1] — 2026-06-07
 
 **Theme: Hypothesis-layer rework.** Builds on the 0.5.0 substrate fix.
