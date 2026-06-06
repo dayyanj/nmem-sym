@@ -28,6 +28,23 @@ from nmem_sym.graph import normalize_label, upsert_edge, upsert_node, update_fir
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 
+
+# Module-level semaphore guarding LLM concurrency across all extract_triples_llm
+# callers. Lazy-init because asyncio.Semaphore needs a running event loop, and
+# `config.EXTRACT_MAX_PARALLEL` is read once at module-load. When set to 0,
+# the semaphore is skipped entirely. Added 0.5.0.1 to address production
+# reports of "All connection attempts failed" under bursty parallel extraction.
+_extract_semaphore: asyncio.Semaphore | None = None
+
+
+def _get_extract_semaphore() -> asyncio.Semaphore | None:
+    global _extract_semaphore
+    if config.EXTRACT_MAX_PARALLEL <= 0:
+        return None
+    if _extract_semaphore is None:
+        _extract_semaphore = asyncio.Semaphore(config.EXTRACT_MAX_PARALLEL)
+    return _extract_semaphore
+
 EXTRACTION_PROMPT = """\
 You are a knowledge graph triple extractor.{domain_line}
 
@@ -147,6 +164,18 @@ Rules:
    (3) STRUCTURAL edges — use for taxonomic, compositional, or
        observational facts the text explicitly states:
          {structural_types}
+       Special case for observation/event records: when the text says
+       "outcome X happened in run/experiment/event Y", use observed_by
+       with X as subject and Y as object — meaning "X was observed by Y".
+       This is preferred over correlates_with when one side is the
+       observer/recording context rather than a parallel outcome.
+       Examples:
+         - "qm_exp_42 produced fitness=0.99" →
+              (fitness=0.99, observed_by, qm_exp_42)
+         - "patient improved on metformin" →
+              (improvement, observed_by, patient_case)
+       Reserve correlates_with for the case where two outcomes are
+       being compared, neither of which is the observer.
 
    (4) TEMPORAL edges — use only when the text provides temporal ordering:
          {temporal_types}
@@ -283,18 +312,37 @@ async def extract_triples_llm(
         )
 
     t0 = time.monotonic()
+    semaphore = _get_extract_semaphore()
     try:
-        resp = await client.post(
-            f"{backend_url}/chat/completions",
-            json={
-                "model": model or config.VLLM_MODEL,
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.3,
-                "max_tokens": 2048,
-                "chat_template_kwargs": {"enable_thinking": False},
-            },
-            timeout=120.0,
-        )
+        # The semaphore bounds simultaneous in-flight LLM calls across all
+        # callers (drive intent, ltm.saved handler, manual triggers). Without
+        # it, a bursty workload at 25+ concurrent posts to a single vLLM
+        # endpoint reliably returns "All connection attempts failed".
+        if semaphore is not None:
+            async with semaphore:
+                resp = await client.post(
+                    f"{backend_url}/chat/completions",
+                    json={
+                        "model": model or config.VLLM_MODEL,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0.3,
+                        "max_tokens": 2048,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    },
+                    timeout=120.0,
+                )
+        else:
+            resp = await client.post(
+                f"{backend_url}/chat/completions",
+                json={
+                    "model": model or config.VLLM_MODEL,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.3,
+                    "max_tokens": 2048,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                },
+                timeout=120.0,
+            )
         resp.raise_for_status()
     except Exception as e:
         log.error(f"  LLM call failed for entry {ltm_id}: {e}")

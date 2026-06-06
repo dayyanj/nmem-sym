@@ -351,3 +351,13 @@ EXTRACTION_REQUIRE_MECHANISM = os.environ.get("NMEM_SYM_EXTRACTION_REQUIRE_MECHA
 # tries to upgrade them to causal/mechanism types via a focused LLM
 # call. Doubles extraction cost, default off. Opt-in per deployment.
 EXTRACTION_PASS2_ENRICH = os.environ.get("NMEM_SYM_EXTRACTION_PASS2_ENRICH", "0") == "1"
+
+# Cap on concurrent LLM calls inside extract_triples_llm. The default
+# extraction loop fan-outs one request per backend in each batch, but
+# downstream code paths can call graph.extract() concurrently from
+# multiple places (drive intent + ltm.saved hook + manual triggers),
+# and a heavy prompt (post-0.5.0 causal-bias addendum) combined with
+# many concurrent requests reliably blows up the backend's connection
+# pool. Default 8 = generous for typical 1-3 backend setups; set to 0
+# to disable the semaphore entirely.
+EXTRACT_MAX_PARALLEL = int(os.environ.get("NMEM_SYM_EXTRACT_MAX_PARALLEL", "8"))

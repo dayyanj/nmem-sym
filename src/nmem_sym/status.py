@@ -110,6 +110,33 @@ def _evaluate_warnings(health: dict) -> list[str]:
             "in this corpus"
         ))
 
+    # 0.5.0.1: surface the related_to-flood pattern. ASSOCIATIVE_EDGE_TYPES
+    # is documented as last-resort; if more than 30% of the graph is
+    # associative, the extraction substrate is being starved (pre-0.5.0
+    # behaviour, or NMEM_SYM_EXTRACTION_BIAS_CAUSAL=0 set on a deployment
+    # where it shouldn't be).
+    dist = fc.get("edge_distribution") or {}
+    total_edges = dist.get("total") or 0
+    if total_edges >= 200:
+        assoc_share = (dist.get("associative") or 0) / total_edges
+        causal_share = (dist.get("causal") or 0) / total_edges
+        if assoc_share > 0.30:
+            warnings.append(yellow(
+                f"edge distribution: {assoc_share:.0%} associative "
+                f"({dist['associative']}/{total_edges}) — substrate is being "
+                "starved by `related_to`. Check NMEM_SYM_EXTRACTION_BIAS_CAUSAL=1 "
+                "and verify the extraction prompt is the 0.5.0+ causal-bias variant. "
+                "See docs/0.5.0-implementation-plan.md."
+            ))
+        if total_edges >= 1000 and causal_share < 0.05:
+            warnings.append(yellow(
+                f"edge distribution: {causal_share:.1%} causal "
+                f"({dist['causal']}/{total_edges}) — below 5%. Either the corpus "
+                "is genuinely observational (in which case the prompt is "
+                "working as designed) or extraction is missing mechanism "
+                "content. Check a sample LTM entry against the source text."
+            ))
+
     if (fc.get("analogies", {}).get("total") or 0) == 0:
         schemas = fc.get("schemas", {}).get("total") or 0
         if schemas < 30:

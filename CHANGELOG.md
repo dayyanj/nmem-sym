@@ -3,6 +3,50 @@
 All notable changes to nmem-sym are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.0.1] — 2026-06-07
+
+**Theme: Production polish from first-deployment feedback.** Three small
+items driven by a downstream deployment report on the 0.5.0 release —
+no behaviour changes beyond the requested concurrency knob, the
+observed_by prompt tweak, and the related_to-flood warning.
+
+### Added
+
+- **`NMEM_SYM_EXTRACT_MAX_PARALLEL`** env var (default `8`).
+  Module-level asyncio.Semaphore in extract.py bounds the number of
+  in-flight LLM requests across all `extract_triples_llm` callers
+  (drive intent, ltm.saved hook, manual triggers). The post-0.5.0
+  prompt is heavier (5-tier taxonomy + causal addendum), so bursty
+  parallel workloads were reliably blowing up backend connection
+  pools with "All connection attempts failed". Set to `0` to disable
+  the cap entirely.
+- **`observed_by` guidance in `EXTRACTION_PROMPT_CAUSAL_BIAS`.**
+  Deployment report flagged that observation-style content like
+  "qm_exp_42 produced fitness=0.99" was being extracted as
+  `correlates_with` when `observed_by` is the better fit. Prompt now
+  has an explicit Special case for observation/event records with
+  two examples, plus a reservation note for when correlates_with is
+  preferred.
+- **`bridge.healthcheck()` edge-type distribution** by category
+  (causal / mechanism / structural / temporal / associative /
+  self_model / procedural / other / total). Computed from a single
+  `SELECT edge_type, COUNT(*) GROUP BY edge_type` query — cheap on
+  any reasonable graph.
+- **`python -m nmem_sym.status` warnings for substrate starvation**:
+  - Fires when associative share > 30% on a graph of ≥200 edges.
+    Points at `NMEM_SYM_EXTRACTION_BIAS_CAUSAL=1` and the 0.5.0 plan.
+  - Fires when causal share < 5% on a graph of ≥1000 edges. The
+    warning explicitly notes this may be the corpus being observational
+    by nature (and the prompt working as designed), not a bug.
+
+### Tests
+
+- Six new unit tests covering: semaphore concurrency cap, semaphore
+  disabled at 0, observed_by guidance in rendered prompt, related_to
+  warning fires on starved substrate, low-causal warning, and the
+  "small graph" suppression case. Total 15 unit tests + 2 integration
+  tests skipped without `NMEM_SYM_VLLM_0`.
+
 ## [0.5.0] — 2026-06-07
 
 **Theme: Extraction substrate fix.** Reframes the cognitive-behaviour

@@ -17,6 +17,7 @@ Two tiers:
 
 See docs/0.5.0-implementation-plan.md for the rationale.
 """
+import asyncio
 import json
 import os
 
@@ -229,6 +230,78 @@ class TestMechanismDowngrade:
         assert triples[0].edge_type == "correlates_with"
 
 
+class TestConcurrencyGuard:
+    """0.5.0.1: NMEM_SYM_EXTRACT_MAX_PARALLEL bounds in-flight LLM calls."""
+
+    @pytest.mark.asyncio
+    async def test_semaphore_caps_concurrent_requests(self, monkeypatch):
+        """When EXTRACT_MAX_PARALLEL=2, at most 2 LLM calls overlap even
+        when many extract_triples_llm coroutines run concurrently."""
+        monkeypatch.setattr(config, "EXTRACT_MAX_PARALLEL", 2)
+        # Reset module-level semaphore so the new limit takes effect
+        from nmem_sym import extract
+        monkeypatch.setattr(extract, "_extract_semaphore", None)
+
+        import asyncio as aio
+        in_flight = 0
+        max_in_flight = 0
+
+        async def fake_post(*args, **kwargs):
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            await aio.sleep(0.05)
+            in_flight -= 1
+            fake_resp = MagicMock()
+            fake_resp.raise_for_status = MagicMock()
+            fake_resp.json.return_value = {
+                "choices": [{"message": {"content": '{"triples": []}'}}]
+            }
+            return fake_resp
+
+        client = MagicMock()
+        client.post = fake_post
+        await asyncio.gather(*[
+            extract.extract_triples_llm(client, "x", i, "http://fake/v1",
+                                        edge_types=config.DEFAULT_EDGE_TYPES)
+            for i in range(8)
+        ])
+        assert max_in_flight <= 2, (
+            f"semaphore breached: {max_in_flight} concurrent calls when cap=2"
+        )
+
+    @pytest.mark.asyncio
+    async def test_semaphore_disabled_when_zero(self, monkeypatch):
+        """EXTRACT_MAX_PARALLEL=0 disables the semaphore entirely."""
+        monkeypatch.setattr(config, "EXTRACT_MAX_PARALLEL", 0)
+        from nmem_sym import extract
+        sem = extract._get_extract_semaphore()
+        assert sem is None
+
+
+class TestPromptObservedByGuidance:
+    """0.5.0.1: prompt must guide observed_by usage for event records."""
+
+    def test_prompt_contains_observed_by_example(self):
+        from nmem_sym.extract import EXTRACTION_PROMPT_CAUSAL_BIAS
+        rendered = EXTRACTION_PROMPT_CAUSAL_BIAS.format(
+            domain_line="",
+            content="x",
+            causal_types="causes",
+            mechanism_types="correlates_with",
+            structural_types="observed_by, instance_of",
+            temporal_types="temporal_before",
+            associative_types="related_to",
+        )
+        # The deployment report flagged correlates_with being chosen for
+        # "X happened in run Y" cases where observed_by would fit better.
+        # Verify the prompt now has explicit guidance.
+        assert "observed_by" in rendered
+        assert "happened in run" in rendered or "happened in" in rendered
+        # And explicit reservation note for correlates_with
+        assert "Reserve correlates_with" in rendered
+
+
 class TestLLMFailurePath:
     """The function signature is tuple[list, list] — must always return
     a tuple, even on LLM failure."""
@@ -326,6 +399,101 @@ class TestSubstrateDistribution:
 # ──────────────────────────────────────────────────────────────
 # Helpers
 # ──────────────────────────────────────────────────────────────
+
+class TestStatusEdgeDistributionWarnings:
+    """0.5.0.1: status CLI warns when the substrate is being starved."""
+
+    def test_high_related_to_share_fires_warning(self):
+        from nmem_sym.status import _evaluate_warnings
+        health = {
+            "subsystems": {},
+            "plugins_pending": [],
+            "feedback_channels": {
+                "predictions": {"pending": 0, "resolved": 0},
+                "hypotheses": {"total": 0, "grounded": 0, "speculative": 0},
+                "plasticity": {"myelinated": 0, "hebbian_shortcuts": 0},
+                "analogies": {"total": 0},
+                "activation_traces": {"total": 100, "last_hour": 5},
+                "schemas": {"total": 50},
+                "edge_distribution": {
+                    "causal": 5,
+                    "mechanism": 10,
+                    "structural": 30,
+                    "temporal": 5,
+                    "associative": 400,  # 80% of 500
+                    "self_model": 25,
+                    "procedural": 25,
+                    "other": 0,
+                    "total": 500,
+                },
+            },
+            "stats": {},
+        }
+        warnings = _evaluate_warnings(health)
+        flat = "\n".join(warnings)
+        assert "associative" in flat
+        assert "substrate is being" in flat
+        assert "NMEM_SYM_EXTRACTION_BIAS_CAUSAL" in flat
+
+    def test_low_causal_share_fires_warning_when_corpus_large(self):
+        from nmem_sym.status import _evaluate_warnings
+        health = {
+            "subsystems": {},
+            "plugins_pending": [],
+            "feedback_channels": {
+                "predictions": {"pending": 0, "resolved": 0},
+                "hypotheses": {"total": 0, "grounded": 0, "speculative": 0},
+                "plasticity": {"myelinated": 0, "hebbian_shortcuts": 0},
+                "analogies": {"total": 0},
+                "activation_traces": {"total": 100, "last_hour": 5},
+                "schemas": {"total": 50},
+                "edge_distribution": {
+                    "causal": 5,  # 0.5% causal
+                    "mechanism": 150,
+                    "structural": 600,
+                    "temporal": 50,
+                    "associative": 150,  # 15% associative — doesn't trip the assoc rule
+                    "self_model": 25,
+                    "procedural": 20,
+                    "other": 0,
+                    "total": 1000,
+                },
+            },
+            "stats": {},
+        }
+        warnings = _evaluate_warnings(health)
+        flat = "\n".join(warnings)
+        assert "causal" in flat
+        assert "below 5%" in flat or "0.5%" in flat
+
+    def test_small_graph_skips_distribution_warnings(self):
+        """No noise when the graph has <200 edges — distribution is too sparse."""
+        from nmem_sym.status import _evaluate_warnings
+        health = {
+            "subsystems": {},
+            "plugins_pending": [],
+            "feedback_channels": {
+                "predictions": {"pending": 0, "resolved": 0},
+                "hypotheses": {"total": 0, "grounded": 0, "speculative": 0},
+                "plasticity": {"myelinated": 0, "hebbian_shortcuts": 0},
+                "analogies": {"total": 0},
+                "activation_traces": {"total": 0, "last_hour": 0},
+                "schemas": {"total": 0},
+                "edge_distribution": {
+                    "causal": 1, "mechanism": 2, "structural": 5,
+                    "temporal": 1, "associative": 80,  # 80% associative
+                    "self_model": 1, "procedural": 0, "other": 0,
+                    "total": 90,
+                },
+            },
+            "stats": {},
+        }
+        warnings = _evaluate_warnings(health)
+        flat = "\n".join(warnings)
+        assert "substrate is being starved" not in flat, (
+            "should not warn on tiny graphs even when distribution is skewed"
+        )
+
 
 def _fake_client_returning(payload: dict):
     """Build an httpx-shaped mock that returns `payload` as JSON."""

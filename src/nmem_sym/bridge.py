@@ -234,7 +234,53 @@ class SymbolBridge:
             "schemas": {
                 "total": await _safe_count("SELECT COUNT(*) FROM symbol_schemas"),
             },
+            # 0.5.0.1: edge-type distribution by category. Drives the
+            # related_to-flood warning in `python -m nmem_sym.status`,
+            # which surfaces the substrate-starvation pattern D4 reported
+            # before the 0.5.0 prompt rewrite. Computed once per call from
+            # an indexed COUNT — cheap even on large graphs.
+            "edge_distribution": await self._healthcheck_edge_distribution(pool),
         }
+
+    async def _healthcheck_edge_distribution(self, pool) -> dict:
+        """Edge-type counts grouped by 0.5.0 category. Empty dict on error."""
+        try:
+            rows = await pool.fetch(
+                "SELECT edge_type, COUNT(*) AS n FROM symbol_edges GROUP BY edge_type"
+            )
+        except Exception:
+            return {}
+        by_category = {
+            "causal": 0,
+            "mechanism": 0,
+            "structural": 0,
+            "temporal": 0,
+            "associative": 0,
+            "self_model": 0,
+            "procedural": 0,
+            "other": 0,
+            "total": 0,
+        }
+        for row in rows:
+            et, n = row["edge_type"], int(row["n"])
+            by_category["total"] += n
+            if et in config.CAUSAL_EDGE_TYPES:
+                by_category["causal"] += n
+            elif et in config.MECHANISM_EDGE_TYPES:
+                by_category["mechanism"] += n
+            elif et in config.STRUCTURAL_EDGE_TYPES:
+                by_category["structural"] += n
+            elif et in config.TEMPORAL_EDGE_TYPES:
+                by_category["temporal"] += n
+            elif et in config.ASSOCIATIVE_EDGE_TYPES:
+                by_category["associative"] += n
+            elif et in config.SELF_MODEL_EDGE_TYPES:
+                by_category["self_model"] += n
+            elif et in config.PROCEDURAL_EDGE_TYPES:
+                by_category["procedural"] += n
+            else:
+                by_category["other"] += n
+        return by_category
 
     def connect(self, memory: Any) -> None:
         """Wire event handlers and consolidation hooks into nmem.
