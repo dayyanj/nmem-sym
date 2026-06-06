@@ -206,6 +206,23 @@ SELF_MODEL_OBSERVATION_PROMOTION_COUNT = int(os.environ.get("NMEM_SYM_SELF_MODEL
 SELF_MODEL_CAPABILITY_THRESHOLD = float(os.environ.get("NMEM_SYM_SELF_MODEL_CAPABILITY_THRESHOLD", "0.7"))
 SELF_MODEL_LIMITATION_THRESHOLD = float(os.environ.get("NMEM_SYM_SELF_MODEL_LIMITATION_THRESHOLD", "0.3"))
 SELF_MODEL_TREND_WINDOW = int(os.environ.get("NMEM_SYM_SELF_MODEL_TREND_WINDOW", "5"))
+
+# 0.5.2 — Concept-cluster aggregation path in derive_assessments. When
+# enabled (default), the self-model produces a second set of capability /
+# limitation assessments keyed by domain-meaningful concept clusters
+# instead of just `node_type`. See docs/0.5.2-implementation-plan.md.
+SELF_MODEL_CONCEPT_CLUSTERS = os.environ.get(
+    "NMEM_SYM_SELF_MODEL_CONCEPT_CLUSTERS", "1") == "1"
+# Cosine-distance cutoff for scipy hierarchical agglomerative clustering.
+# Lower = more, tighter clusters; higher = fewer, looser clusters. 0.3 is
+# a sensible default for sentence-transformers embeddings.
+SELF_MODEL_CLUSTER_CUTOFF = float(
+    os.environ.get("NMEM_SYM_SELF_MODEL_CLUSTER_CUTOFF", "0.3"))
+# Minimum nodes per cluster — singleton or near-singleton clusters
+# defeat the point (you get per-node assessments which is what the
+# node-type path already produced). Raised to 3 to filter noise.
+SELF_MODEL_CLUSTER_MIN_SIZE = int(
+    os.environ.get("NMEM_SYM_SELF_MODEL_CLUSTER_MIN_SIZE", "3"))
 # No hard caps — self-model nodes follow the same organic decay/reinforcement
 # as world-knowledge. Old self-assessments fade via salience decay but remain
 # queryable (like human memories of past self).

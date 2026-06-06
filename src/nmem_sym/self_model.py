@@ -97,6 +97,186 @@ class SelfObservationStats:
     elapsed_ms: float = 0
 
 
+# ── 0.5.2: Concept-cluster aggregation ─────────────────────────
+
+
+async def cluster_concept_nodes(
+    pool: asyncpg.Pool,
+    node_ids: list[int],
+    cutoff: float | None = None,
+    min_cluster_size: int | None = None,
+) -> list[dict]:
+    """Group nodes by embedding via scipy hierarchical agglomerative clustering.
+
+    Returns one dict per cluster whose size is at least
+    `min_cluster_size`. Each dict shape:
+
+        {
+            "node_ids": [int, ...],
+            "label":    "<most-grounded node label>",
+            "size":     N,
+            "avg_groundedness": F,
+        }
+
+    Singleton (or near-singleton) clusters are dropped — they reproduce
+    the per-node self-assessments the node-type aggregation path already
+    covers. Empty input returns []. Failures (missing embeddings,
+    degenerate similarity matrix) return [].
+
+    Cost: O(n²) memory and time from the linkage matrix. We bound input
+    by HARD_CEILING below; typical resolved-prediction sets are <1000
+    nodes which is well under any practical limit.
+    """
+    # Bounded for safety. scipy's hierarchical clustering allocates an
+    # n×n distance matrix; this is plenty of headroom for self-model
+    # workloads but stops a runaway prediction set from OOM-ing the host.
+    HARD_CEILING = 2000
+
+    cutoff = cutoff if cutoff is not None else config.SELF_MODEL_CLUSTER_CUTOFF
+    min_size = (
+        min_cluster_size if min_cluster_size is not None
+        else config.SELF_MODEL_CLUSTER_MIN_SIZE
+    )
+
+    if not node_ids:
+        return []
+    if len(node_ids) > HARD_CEILING:
+        # Take the most-grounded nodes; they tend to be the
+        # corpus-anchoring concepts we most want to cluster.
+        rows = await pool.fetch(
+            """
+            SELECT id, label, embedding, groundedness FROM symbol_nodes
+            WHERE id = ANY($1) AND embedding IS NOT NULL AND NOT archived
+            ORDER BY groundedness DESC
+            LIMIT $2
+            """,
+            node_ids, HARD_CEILING,
+        )
+    else:
+        rows = await pool.fetch(
+            """
+            SELECT id, label, embedding, groundedness FROM symbol_nodes
+            WHERE id = ANY($1) AND embedding IS NOT NULL AND NOT archived
+            """,
+            node_ids,
+        )
+
+    if len(rows) < min_size:
+        return []
+
+    # Lazy-import the science stack so plain extract/healthcheck paths
+    # don't pull in numpy + scipy.
+    try:
+        import numpy as np
+        from scipy.cluster.hierarchy import linkage, fcluster
+        from scipy.spatial.distance import pdist
+    except ImportError:
+        log.warning(
+            "cluster_concept_nodes: scipy / numpy not installed — "
+            "skipping concept-cluster aggregation"
+        )
+        return []
+
+    # asyncpg returns pgvector embeddings as strings like "[0.1,0.2,...]".
+    # Parse defensively so a single bad row doesn't take the batch down.
+    parsed = []
+    for row in rows:
+        raw = row["embedding"]
+        try:
+            if isinstance(raw, str):
+                vec = json.loads(raw)
+            elif hasattr(raw, "tolist"):
+                vec = raw.tolist()
+            else:
+                vec = list(raw)
+            parsed.append((row["id"], row["label"], int(row["groundedness"]),
+                           np.asarray(vec, dtype=np.float32)))
+        except Exception:
+            continue
+
+    if len(parsed) < min_size:
+        return []
+
+    matrix = np.vstack([p[3] for p in parsed])
+    # Cosine distance via pdist matches the rest of the codebase's
+    # similarity model (sentence-transformers + pgvector cosine).
+    try:
+        dist = pdist(matrix, metric="cosine")
+        link = linkage(dist, method="average")
+        labels = fcluster(link, t=cutoff, criterion="distance")
+    except Exception as e:
+        log.warning("cluster_concept_nodes: clustering failed (%s) — skipping", e)
+        return []
+
+    # Group nodes by cluster label
+    groups: dict[int, list[tuple[int, str, int]]] = {}
+    for cluster_id, (nid, label, grounded, _) in zip(labels, parsed):
+        groups.setdefault(int(cluster_id), []).append((nid, label, grounded))
+
+    clusters: list[dict] = []
+    for members in groups.values():
+        if len(members) < min_size:
+            continue
+        # Cluster label = the most-grounded node's label.
+        members_sorted = sorted(members, key=lambda m: m[2], reverse=True)
+        cluster_label = members_sorted[0][1]
+        clusters.append({
+            "node_ids": [m[0] for m in members],
+            "label": cluster_label,
+            "size": len(members),
+            "avg_groundedness": round(sum(m[2] for m in members) / len(members), 2),
+        })
+
+    # Sort largest cluster first so consumers prioritise the heavy concepts.
+    clusters.sort(key=lambda c: c["size"], reverse=True)
+    return clusters
+
+
+async def _concept_cluster_accuracy(
+    pool: asyncpg.Pool, clusters: list[dict],
+) -> list[dict]:
+    """Aggregate resolved-prediction outcomes per concept cluster.
+
+    For each cluster, returns the cluster dict augmented with
+    confirmed / refuted / expired / total / accuracy fields. Clusters
+    with no resolved predictions are still returned (total=0) so the
+    self-model can surface them as coverage data.
+    """
+    enriched: list[dict] = []
+    for cluster in clusters:
+        try:
+            row = await pool.fetchrow(
+                """
+                SELECT
+                    COUNT(*) FILTER (WHERE status = 'confirmed') AS confirmed,
+                    COUNT(*) FILTER (WHERE status = 'refuted')   AS refuted,
+                    COUNT(*) FILTER (WHERE status = 'expired')   AS expired,
+                    COUNT(*) FILTER (WHERE status IN ('confirmed','refuted','expired')) AS total
+                FROM symbol_predictions
+                WHERE outcome_node_id = ANY($1)
+                """,
+                cluster["node_ids"],
+            )
+        except Exception:
+            row = None
+
+        confirmed = (row["confirmed"] if row else 0) or 0
+        refuted = (row["refuted"] if row else 0) or 0
+        expired = (row["expired"] if row else 0) or 0
+        total = (row["total"] if row else 0) or 0
+        accuracy = round(confirmed / max(total, 1), 3)
+
+        enriched.append({
+            **cluster,
+            "confirmed": confirmed,
+            "refuted": refuted,
+            "expired": expired,
+            "total": total,
+            "accuracy": accuracy,
+        })
+    return enriched
+
+
 # ── Stats collection ──────────────────────────────────────────
 
 
@@ -192,6 +372,31 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
     except Exception:
         stats['predictions'] = {'by_status': {}, 'total_resolved': 0, 'accuracy': 0}
         stats['domain_accuracy'] = {}
+
+    # 0.5.2: concept-cluster aggregation alongside the existing
+    # node_type-keyed `domain_accuracy`. Bucket the same set of
+    # resolved-prediction outcome nodes by embedding cluster instead
+    # of by node_type, then compute per-cluster accuracy. The result
+    # is what feeds derive_assessments' second loop and ultimately
+    # produces the domain-meaningful capability labels.
+    stats['concept_clusters'] = []
+    if config.SELF_MODEL_CONCEPT_CLUSTERS:
+        try:
+            outcome_rows = await pool.fetch(
+                """
+                SELECT DISTINCT outcome_node_id AS id
+                FROM symbol_predictions
+                WHERE status IN ('confirmed', 'refuted', 'expired')
+                  AND outcome_node_id IS NOT NULL
+                """,
+            )
+            outcome_ids = [r['id'] for r in outcome_rows]
+            if outcome_ids:
+                clusters = await cluster_concept_nodes(pool, outcome_ids)
+                stats['concept_clusters'] = await _concept_cluster_accuracy(pool, clusters)
+        except Exception as e:
+            log.debug("concept-cluster aggregation skipped: %s", e)
+            stats['concept_clusters'] = []
 
     # Bridge stats (if provided)
     if bridge_stats:
@@ -389,7 +594,7 @@ async def derive_assessments(
     capabilities: list[SelfAssessment] = []
     limitations: list[SelfAssessment] = []
 
-    # Per-domain prediction accuracy
+    # Per-domain prediction accuracy (existing node_type path)
     for domain, acc_data in stats.get('domain_accuracy', {}).items():
         if domain.startswith('self_'):
             continue
@@ -416,6 +621,46 @@ async def derive_assessments(
                 evidence=acc_data,
             )
             limitations.append(lim)
+
+    # 0.5.2: per-concept-cluster prediction accuracy. Same threshold
+    # logic as the node_type path, but the labels are domain-meaningful
+    # ("I'm good at predicting black hole outcomes") rather than
+    # node_type-level ("I'm good at predicting concept outcomes").
+    # Both paths run — they're additive.
+    for cluster in stats.get('concept_clusters', []):
+        total = cluster.get('total', 0)
+        if total < config.SELF_MODEL_MIN_EVIDENCE:
+            continue
+
+        accuracy = cluster.get('accuracy', 0)
+        label_text = cluster.get('label', '')
+        if not label_text or label_text.startswith('self_'):
+            continue
+
+        # `evidence` captures both the prediction stats and the cluster
+        # membership so a reviewer can audit which nodes fed the assessment.
+        evidence = {
+            **{k: v for k, v in cluster.items() if k != 'node_ids'},
+            'aggregation': 'concept_cluster',
+            'sample_node_ids': cluster.get('node_ids', [])[:8],
+        }
+
+        if accuracy >= config.SELF_MODEL_CAPABILITY_THRESHOLD:
+            capabilities.append(SelfAssessment(
+                label=f"I'm good at predicting {label_text} outcomes",
+                node_type='self_capability',
+                domain=label_text,
+                confidence=accuracy,
+                evidence=evidence,
+            ))
+        elif accuracy <= config.SELF_MODEL_LIMITATION_THRESHOLD:
+            limitations.append(SelfAssessment(
+                label=f"I struggle with {label_text} predictions",
+                node_type='self_limitation',
+                domain=label_text,
+                confidence=1.0 - accuracy,
+                evidence=evidence,
+            ))
 
     # Coverage density
     for domain, count in stats.get('node_types', {}).items():
