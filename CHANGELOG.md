@@ -3,6 +3,108 @@
 All notable changes to nmem-sym are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.0] — 2026-06-07
+
+**Theme: Extraction substrate fix.** Reframes the cognitive-behaviour
+work to fix the root cause rather than the symptom. The originally-
+planned 0.5.0 (hypothesis generator rework) is now
+[0.5.1](docs/0.5.1-implementation-plan.md), sequenced after this lands
+and downstream consumers verify the edge-type distribution actually
+shifted.
+
+### Why this comes first
+
+D4's measurement was the keystone: 98.5% of edges in their gravity-
+search graph were topological (`related_to`, `co_activates`,
+`instance_of`, `part_of`), <1% causal. This is not a property of the
+corpus — it's the output of an extraction prompt that lists all edge
+types in a flat block and lets the LLM pick whichever is easiest
+(invariably `related_to` as the catch-all fallback). Both hypothesis
+generation and prediction read this same substrate; fixing the
+hypothesis path-sampler without first fixing the edge-type
+distribution would just reject 98%+ of paths and produce nothing.
+The substrate has to be fixed at extraction time.
+
+See `docs/0.5.0-implementation-plan.md` for the full rationale and
+plan.
+
+### Added
+
+- **Structured edge-type taxonomy in `config.py`**
+  ([config.py:247–321](src/nmem_sym/config.py)). The flat
+  `DEFAULT_EDGE_TYPES` frozenset became seven categorised frozensets
+  — `CAUSAL_EDGE_TYPES`, `MECHANISM_EDGE_TYPES`,
+  `STRUCTURAL_EDGE_TYPES`, `TEMPORAL_EDGE_TYPES`,
+  `ASSOCIATIVE_EDGE_TYPES`, `SELF_MODEL_EDGE_TYPES`,
+  `PROCEDURAL_EDGE_TYPES`. `DEFAULT_EDGE_TYPES` is now the union of
+  all seven, so the available edges are unchanged; the categorisation
+  is additive. The existing `CAUSAL_EDGE_TYPES` at
+  `extract.py:87` moved to config so all subsystems share one source
+  of truth (used by 0.5.1's hypothesis edge weighting,
+  `bridge.healthcheck()` warnings, drives pressure map).
+- **`EXTRACTION_PROMPT_CAUSAL_BIAS`** ([extract.py](src/nmem_sym/extract.py))
+  — new prompt with explicit preference order: CAUSAL > MECHANISM >
+  STRUCTURAL > TEMPORAL > ASSOCIATIVE. `related_to` is documented as
+  LAST RESORT, with the LLM instructed to re-read the text if it
+  finds itself using `related_to` for more than a small minority of
+  triples.
+- **`NMEM_SYM_EXTRACTION_BIAS_CAUSAL`** env var (default `1`).
+  Selects the new prompt; set to `0` to reproduce pre-0.5.0
+  behaviour bit-for-bit (for benchmark continuity).
+- **`NMEM_SYM_EXTRACTION_REQUIRE_MECHANISM`** env var (default `1`).
+  When set, a causal triple returned without a mechanism field (or
+  with an empty/whitespace mechanism) is downgraded to
+  `correlates_with` at parse time. Protects against the LLM
+  satisfying the causal-bias prompt with unsupported claims.
+- **`NMEM_SYM_EXTRACTION_PASS2_ENRICH`** env var (default `0`).
+  Reserved for the optional pass-2 enrichment that revisits
+  `related_to` triples and tries to upgrade them; the implementation
+  is deferred to a follow-up release. The flag is reserved so
+  deployments can prepare.
+- **`tests/test_extraction_substrate.py`** — 11-test acceptance
+  module: 9 unit-level tests (prompt rendering, taxonomy disjointness,
+  mechanism downgrade behaviour, LLM-failure tuple return) that
+  always run, plus 2 integration tests (skipped without
+  `NMEM_SYM_VLLM_0`) that assert causal share ≥ 15% and 100%
+  mechanism coverage on a fixed mechanism-rich text excerpt. The
+  integration tests are the gate that proves the prompt rewrite
+  actually moves the substrate distribution on real content.
+
+### Changed
+
+- `CAUSAL_EXTRACTION_ADDENDUM` ([extract.py](src/nmem_sym/extract.py))
+  no longer treats `mechanism` as optional. The addendum now states
+  it is REQUIRED and instructs the LLM to fall back to
+  `correlates_with` or other mechanism/structural edges when the
+  text doesn't support a mechanism. Backed by the parse-side
+  downgrade for cases where the LLM ignores the instruction.
+
+### Fixed
+
+- **Migration 007: guarantee `symbol_edges.somatic_marker` exists on every deployment.**
+  The column was added during an earlier somatic-marker feature, but as an
+  in-place `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` inside
+  `001_initial_schema.sql` rather than as a separate numbered migration.
+  Bootstrap mode marks 001 as applied if the tables it creates already
+  exist, so databases bootstrapped before that ALTER landed never received
+  the column. `activation.py` selects `e.somatic_marker` unconditionally
+  ([activation.py:135, 153](src/nmem_sym/activation.py)), so affected
+  deployments would fail every `graph.activate()` call with
+  `UndefinedColumn`. Migration 007 ships the ALTER as its own file so the
+  runner applies it on every existing DB regardless of bootstrap state.
+  Idempotent (`ADD COLUMN IF NOT EXISTS`); safe on DBs that already have
+  the column. Caught by codex peer review against 0.4.4.
+
+### Out of scope (deferred)
+
+- Pass-2 enrichment for `related_to` upgrades — env var reserved but
+  implementation deferred to follow-up.
+- Hypothesis-layer rework (originally 0.5.0) — now
+  [0.5.1](docs/0.5.1-implementation-plan.md); sequenced after this
+  release lands and downstream verifies the substrate shift.
+- Emotion, self-model, analogy, hypothesis grounding loop — see
+  `docs/multi-deployment-synthesis.md` and the v0.5.x roadmap.
+
 ## [0.4.4] — 2026-06-07
 
 **Theme: Critical prediction-write bug fix.** A long-standing
