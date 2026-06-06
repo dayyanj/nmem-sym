@@ -24,9 +24,10 @@ Usage:
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 from nmem_sym import config
 from nmem_sym.viz_events import viz_emit
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -39,7 +40,10 @@ log = logging.getLogger(__name__)
 @dataclass
 class BridgeConfig:
     """All bridge behaviors individually toggleable."""
-    extract_on_ltm_saved: bool = False
+    # 0.4.2: default flipped to True — every documented usage example sets
+    # it that way, and a freshly-wired bridge with this off does no work
+    # despite logging "connected". Set explicitly to False to disable.
+    extract_on_ltm_saved: bool = True
     cluster_on_full_cycle: bool = True
     dreamstate_on_nightly: bool = True
     emit_curiosity_for_hypotheses: bool = True
@@ -51,16 +55,38 @@ class BridgeConfig:
 
 @dataclass
 class BridgeStats:
-    """Observability counters for bridge operations."""
+    """Observability counters for bridge operations.
+
+    0.4.2 additions:
+      - explorations / verifications counters for drive-triggered actions
+        that previously did work without bookkeeping
+      - errors_by_subsystem dict so we can see which _safe() wrapper bumped
+        the aggregate errors counter
+      - last_*_at timestamps so a silent subsystem looks different from a
+        freshly-started one (cumulative counters alone are recency-blind)
+    """
     extractions_triggered: int = 0
     extractions_completed: int = 0
     clusters_run: int = 0
     dreamstate_runs: int = 0
+    explorations_run: int = 0
+    verifications_run: int = 0
     curiosity_signals_emitted: int = 0
     search_augmentations: int = 0
     predictions_explored: int = 0
     predictions_grounded: int = 0
     errors: int = 0
+    errors_by_subsystem: dict = field(default_factory=dict)
+
+    # Recency timestamps — None until first event of that kind
+    last_extraction_at: datetime | None = None
+    last_cluster_at: datetime | None = None
+    last_dreamstate_at: datetime | None = None
+    last_exploration_at: datetime | None = None
+    last_verification_at: datetime | None = None
+    last_curiosity_emit_at: datetime | None = None
+    last_search_augment_at: datetime | None = None
+    last_error_at: datetime | None = None
 
 
 class SymbolBridge:
@@ -302,6 +328,8 @@ class SymbolBridge:
         for row in rows:
             log.debug("Drive explore: activating underexplored '%s'", row['label'])
             await self._graph.activate(row['label'])
+        self._stats.explorations_run += 1
+        self._stats.last_exploration_at = datetime.now(timezone.utc)
         log.info("Drive exploration: activated %d underexplored nodes", len(rows))
 
     async def _do_verification(self) -> None:
@@ -312,6 +340,8 @@ class SymbolBridge:
             WHERE status = 'speculative'
               AND confidence < 0.5
         """)
+        self._stats.verifications_run += 1
+        self._stats.last_verification_at = datetime.now(timezone.utc)
         if count > 0:
             log.info("Drive verify: %d low-confidence hypotheses need attention", count)
             # Run dreamstate which includes hypothesis evaluation
@@ -319,7 +349,10 @@ class SymbolBridge:
 
     async def _do_extraction(self) -> None:
         """Drive-triggered extraction from unprocessed LTM entries."""
+        self._stats.extractions_triggered += 1
         await self._graph.extract(limit=20)
+        self._stats.extractions_completed += 1
+        self._stats.last_extraction_at = datetime.now(timezone.utc)
         log.info("Drive extract: processed up to 20 LTM entries")
 
     async def _do_sensory_grounding(self) -> None:
@@ -330,11 +363,20 @@ class SymbolBridge:
     # ── Error isolation ─────────────────────────────────────
 
     async def _safe(self, name: str, coro) -> None:
-        """Run a coroutine with crash isolation. Never raises."""
+        """Run a coroutine with crash isolation. Never raises.
+
+        On failure, increments both the aggregate `errors` counter (for
+        backwards compatibility) and the per-subsystem `errors_by_subsystem`
+        bucket so callers can see which wrapper bumped it.
+        """
         try:
             await coro
         except Exception:
             self._stats.errors += 1
+            self._stats.errors_by_subsystem[name] = (
+                self._stats.errors_by_subsystem.get(name, 0) + 1
+            )
+            self._stats.last_error_at = datetime.now(timezone.utc)
             log.warning("SymbolBridge.%s failed", name, exc_info=True)
 
     # ── Event handlers ──────────────────────────────────────
@@ -350,6 +392,7 @@ class SymbolBridge:
         self._stats.extractions_triggered += 1
         await self._graph.extract(entry_ids=[entry_id])
         self._stats.extractions_completed += 1
+        self._stats.last_extraction_at = datetime.now(timezone.utc)
         await viz_emit('extraction.triple', {
             'source_id': entry_id, 'target_id': 0, 'edge_id': 0,
             'source_label': f'LTM#{entry_id}', 'edge_type': 'extracted_from',
@@ -371,6 +414,7 @@ class SymbolBridge:
         if self._memory is not None:
             since = getattr(self._memory.consolidation, '_last_full_cycle', None)
         await self._graph.cluster(since=since)
+        self._stats.last_cluster_at = datetime.now(timezone.utc)
         log.debug("Bridge: clustering completed")
 
     async def _handle_nightly(self) -> None:
@@ -379,6 +423,7 @@ class SymbolBridge:
 
     async def _do_dreamstate(self) -> None:
         self._stats.dreamstate_runs += 1
+        self._stats.last_dreamstate_at = datetime.now(timezone.utc)
         stats = await self._graph.dreamstate_once()
         log.info(
             "Bridge dreamstate: %d hypotheses, %d holes bridged, %d hebbian, %.1fs",
@@ -444,6 +489,7 @@ class SymbolBridge:
                     business_impact=0.5,
                 )
                 self._stats.curiosity_signals_emitted += 1
+                self._stats.last_curiosity_emit_at = datetime.now(timezone.utc)
                 await viz_emit('bridge.curiosity', {
                     'hypothesis_id': row['id'],
                     'description': row['description'],
@@ -517,6 +563,7 @@ class SymbolBridge:
                     context = f"{context}\n\n{goal_context}" if context else goal_context
 
             self._stats.search_augmentations += 1
+            self._stats.last_search_augment_at = datetime.now(timezone.utc)
             return context
         except Exception:
             log.warning("Bridge: search augmentation failed", exc_info=True)
