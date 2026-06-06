@@ -22,16 +22,45 @@ from nmem_sym import config
 
 log = logging.getLogger(__name__)
 
+# 0.5.1: rewritten from path-validator to path-conditioned speculator.
+# The pre-0.5.1 prompt asked "is there a plausible direct relationship
+# between A and B?" given a path — the LLM rated graph structure rather
+# than reaching beyond it. Output was uniformly topological narration of
+# the form "X and Y are related because the graph says so". The rewritten
+# prompt takes the path as evidence and asks the LLM to propose a
+# *testable claim* about the direct relationship, plus a mechanism, plus
+# what observation would distinguish it, plus a self-rated surprise level.
+# See docs/0.5.1-implementation-plan.md item A.
 PLAUSIBILITY_PROMPT = """\
-You are evaluating whether a multi-hop connection in a knowledge graph suggests a plausible direct relationship.
+You are reasoning about a knowledge graph in the domain of {domain}.
+The system is exploring this question: {seed_query}
 
-Path through the graph:
+It has traversed this path through the graph as evidence:
 {path_description}
 
-Question: Is there a plausible direct relationship between [{start_label}] and [{end_label}]?
+Based on this path AND your knowledge of {domain}:
 
-Score the plausibility from 0.0 (no connection) to 1.0 (clearly connected).
-Respond with ONLY a JSON object: {{"score": 0.7, "explanation": "one sentence"}}"""
+1. Propose a direct relationship between [{start_label}] and [{end_label}]
+   that would be worth testing — not merely the indirect connection the
+   graph already shows.
+2. Articulate the mechanism — WHY might this direct relationship hold,
+   referring to the evidence the path provides?
+3. Identify what observation or experiment would confirm or refute it.
+4. Rate how surprising the proposed claim would be to a domain expert:
+     "low"      — already-known; the path just makes it explicit
+     "moderate" — plausible but not obvious; worth running a test
+     "high"     — would meaningfully extend what's known if confirmed
+5. Rate plausibility 0.0–1.0 — how likely is this to be true given the
+   evidence?
+
+Respond with ONLY a JSON object (no other text):
+{{
+  "hypothesis": "<one-sentence statement of the proposed direct relationship>",
+  "mechanism": "<one-sentence explanation grounded in the path>",
+  "test": "<what observation would distinguish it>",
+  "surprise_level": "low" | "moderate" | "high",
+  "plausibility": <0.0-1.0>
+}}"""
 
 
 @dataclass
@@ -45,9 +74,108 @@ class HypothesisCandidate:
     plausibility: float = 0.0
     confidence: float = 0.0
     description: str = ""
+    # 0.5.1: context for storage. seed_query/seed_node_ids/domain are
+    # carried in from the activation result so reviewers can judge
+    # "surprising relative to what?"; mechanism/test/surprise_level are
+    # populated by the LLM in score_plausibility.
+    seed_query: str = ""
+    seed_node_ids: list[int] = field(default_factory=list)
+    domain: str | None = None
+    mechanism: str = ""
+    test_description: str = ""
+    surprise_level: str = ""
 
 
 # ── Stage 1: Find novel paths ──────────────────────────────
+
+
+async def _compute_hub_node_ids(pool: asyncpg.Pool) -> set[int]:
+    """Identify high-degree hub nodes to exclude as path intermediates.
+
+    D2's smoking gun: a single `experiment` node held ~29% of all edges;
+    every top hypothesis routed `X → exp_xxx → experiment → Y`,
+    structurally valid but content-vacuous.
+
+    Returns an empty set when the graph is below
+    HYPOTHESIS_HUB_MIN_GRAPH_SIZE (every node looks like a hub on tiny
+    graphs) or when HYPOTHESIS_HUB_DEGREE_PERCENTILE >= 100 (filter
+    disabled).
+    """
+    if config.HYPOTHESIS_HUB_DEGREE_PERCENTILE >= 100:
+        return set()
+    try:
+        node_count = await pool.fetchval(
+            "SELECT COUNT(*) FROM symbol_nodes WHERE NOT archived"
+        ) or 0
+    except Exception:
+        return set()
+    if node_count < config.HYPOTHESIS_HUB_MIN_GRAPH_SIZE:
+        return set()
+
+    # Compute the degree at the configured percentile cutoff. Anything
+    # at or above that cutoff is treated as a hub. Single indexed
+    # aggregation — cheap even on large graphs.
+    cutoff_fraction = config.HYPOTHESIS_HUB_DEGREE_PERCENTILE / 100.0
+    try:
+        cutoff = await pool.fetchval(
+            """
+            SELECT percentile_cont($1) WITHIN GROUP (ORDER BY degree) FROM (
+                SELECT COUNT(*) AS degree
+                FROM symbol_edges
+                GROUP BY id
+            ) AS sub
+            """,
+            cutoff_fraction,
+        )
+    except Exception:
+        return set()
+    if not cutoff:
+        return set()
+
+    # Find the actual node IDs whose total degree >= cutoff. Using a
+    # UNION ALL avoids double-counting self-loops.
+    try:
+        rows = await pool.fetch(
+            """
+            SELECT node_id FROM (
+                SELECT node_id, SUM(c) AS degree FROM (
+                    SELECT source_id AS node_id, COUNT(*) AS c FROM symbol_edges GROUP BY source_id
+                    UNION ALL
+                    SELECT target_id AS node_id, COUNT(*) AS c FROM symbol_edges GROUP BY target_id
+                ) e GROUP BY node_id
+            ) d WHERE degree >= $1
+            """,
+            cutoff,
+        )
+    except Exception:
+        return set()
+    return {row["node_id"] for row in rows}
+
+
+def _path_quality(edge_types: list[str]) -> float:
+    """Average edge-type weight across the path.
+
+    Returns 0.0 for the empty list. Defaults to 0.5 (mid-weight) for any
+    edge type not present in HYPOTHESIS_EDGE_TYPE_WEIGHTS so domain-
+    extended edges don't get silently zero-weighted.
+    """
+    if not edge_types:
+        return 0.0
+    weights = [config.HYPOTHESIS_EDGE_TYPE_WEIGHTS.get(et, 0.5) for et in edge_types]
+    return sum(weights) / len(weights)
+
+
+def _all_associative(edge_types: list[str]) -> bool:
+    """True if every edge in the path is from the ASSOCIATIVE category.
+
+    Rejected at the path-extraction stage so they don't get LLM-scored.
+    Paths composed entirely of `related_to` / `co_activates` produce
+    topological narration — exactly the D4 failure mode.
+    """
+    if not edge_types:
+        return False
+    return all(et in config.ASSOCIATIVE_EDGE_TYPES for et in edge_types)
+
 
 async def find_novel_paths(
     pool: asyncpg.Pool,
@@ -57,19 +185,45 @@ async def find_novel_paths(
 
     Novelty score: f(hop_count, inverse ltp_scores, inverse traversal_counts).
     Paths through myelinated edges are LESS novel (well-established).
+
+    0.5.1 changes:
+      - Hop floor now reads config.HYPOTHESIS_MIN_HOPS (default 3) instead
+        of the hardcoded < 2 it had used since 0.3.0.
+      - Hub-degree filter excludes paths routed through degree-percentile
+        hubs as intermediates (D2's experiment-node case).
+      - Edge-type weighting penalises associative-heavy paths and rejects
+        paths composed entirely of associative edges (D4's substrate
+        complaint).
     """
     # Build paths from activated nodes (hop > 0 have paths)
     candidates = []
     nodes_by_id = {n.id: n for n in activated_nodes}
 
+    # Snapshot of high-degree hub IDs for this generation pass. Single
+    # query, reused for every path's intermediate check below.
+    hub_node_ids = await _compute_hub_node_ids(pool)
+
+    min_hops = config.HYPOTHESIS_MIN_HOPS
+
     for node in activated_nodes:
-        if node.hop < 2 or len(node.path) < 3:
+        # 0.5.1 Item C — the floor now reads config; bumping the constant
+        # from 2 → 3 in config.py makes "trivial common-neighbour" paths
+        # vanish from the candidate pool.
+        if node.hop < min_hops or len(node.path) < (min_hops + 1):
             continue
 
         start_id = node.path[0]
         end_id = node.path[-1]
         if start_id == end_id:
             continue
+
+        # 0.5.1 Item D — reject paths routed through a hub. Endpoints
+        # are allowed to be hubs (we'd still want hypotheses about hub
+        # nodes themselves); only intermediates are filtered.
+        if hub_node_ids:
+            intermediates = node.path[1:-1]
+            if any(nid in hub_node_ids for nid in intermediates):
+                continue
 
         start = nodes_by_id.get(start_id)
         end = nodes_by_id.get(end_id)
@@ -90,6 +244,15 @@ async def find_novel_paths(
                     if e.get("edge_id") and e["edge_id"] not in edge_ids:
                         edge_ids.append(e["edge_id"])
                         edge_types.append(e["edge_type"])
+
+        # 0.5.1 Item E — reject paths composed entirely of associative
+        # edges. These are structurally guaranteed to produce
+        # topological narration ("X is related_to Y via Z, also
+        # related_to"). With the 0.5.0 substrate fix in place, real
+        # mechanism content is available; this filter is what stops
+        # the hypothesis generator from defaulting to it.
+        if _all_associative(edge_types):
+            continue
 
         candidates.append(HypothesisCandidate(
             path_node_ids=node.path,
@@ -137,9 +300,17 @@ async def find_novel_paths(
 
 
 async def _score_novelty(pool: asyncpg.Pool, candidate: HypothesisCandidate):
-    """Score novelty based on edge LTP scores and traversal counts.
+    """Score novelty based on edge LTP, traversal counts, and edge-type
+    quality.
 
-    Higher novelty = lower LTP (less established), lower traversal count (less explored).
+    Higher novelty = lower LTP (less established) + lower traversal count
+    (less explored) + higher edge-type weight (causal-heavy path).
+
+    0.5.1 Item E: added path quality (average edge-type weight) as a
+    component. Pre-0.5.1 a path through all `related_to` could match a
+    path through all `causes` if their LTP and traversal counts were
+    comparable, even though the causal path is structurally more
+    informative.
     """
     if not candidate.path_edge_ids:
         candidate.novelty_score = 0.5  # unknown edges, moderate novelty
@@ -157,14 +328,17 @@ async def _score_novelty(pool: asyncpg.Pool, candidate: HypothesisCandidate):
     avg_traversals = sum(r["traversal_count"] for r in rows) / len(rows)
     any_myelinated = any(r["myelinated"] for r in rows)
 
-    # Novelty: inverse of establishment
-    # Low LTP + low traversal = high novelty
+    # Novelty: inverse of establishment + path quality
     ltp_novelty = 1.0 - avg_ltp
     traversal_novelty = 1.0 / (1.0 + avg_traversals * 0.1)
     myelination_penalty = 0.5 if any_myelinated else 1.0
+    path_quality = _path_quality(candidate.path_edge_types)
 
     candidate.novelty_score = round(
-        ltp_novelty * 0.4 + traversal_novelty * 0.4 + (candidate.hop_count / 5.0) * 0.2,
+        ltp_novelty * 0.3
+        + traversal_novelty * 0.3
+        + (candidate.hop_count / 5.0) * 0.15
+        + path_quality * 0.25,
         3,
     ) * myelination_penalty
 
@@ -203,6 +377,9 @@ async def score_plausibility(
     backend_url: str,
     model: str,
     min_plausibility: float | None = None,
+    *,
+    domain: str | None = None,
+    seed_query: str = "",
 ) -> list[HypothesisCandidate]:
     """LLM scores plausibility of surviving candidates.
 
@@ -210,6 +387,16 @@ async def score_plausibility(
     ranked by novelty_score descending before the MAX_PER_ACTIVATION
     budget is applied, so the most novel paths are preferred over
     arbitrary ordering from the search.
+
+    0.5.1 changes:
+      - Accepts `domain` and `seed_query` and threads them into the
+        rewritten PLAUSIBILITY_PROMPT so the LLM has context about what
+        the system was asked to explore.
+      - Parses the new prompt's structured output (hypothesis,
+        mechanism, test, surprise_level, plausibility) and populates the
+        candidate's new fields. The legacy `description` field is
+        synthesized from `hypothesis` + `mechanism` for backwards
+        compatibility with existing readers.
     """
     # Use `is not None` — `0.0 or X` would short-circuit to X (0.0 is falsy)
     threshold = (
@@ -218,10 +405,10 @@ async def score_plausibility(
     )
     scored = []
 
-    # Pick the top-N most novel candidates for LLM scoring. Without this
-    # sort, the slice takes whichever candidates happen to be first in
-    # the search order, potentially discarding more interesting paths.
+    # Pick the top-N most novel candidates for LLM scoring.
     ranked = sorted(candidates, key=lambda c: c.novelty_score, reverse=True)
+    domain_str = domain or "general"
+    seed_str = seed_query or "(no seed query)"
     for c in ranked[:config.HYPOTHESIS_MAX_PER_ACTIVATION]:
         # Build path description
         parts = []
@@ -235,6 +422,8 @@ async def score_plausibility(
             path_description=path_desc,
             start_label=c.path_labels[0],
             end_label=c.path_labels[-1],
+            domain=domain_str,
+            seed_query=seed_str,
         )
 
         try:
@@ -244,7 +433,7 @@ async def score_plausibility(
                     "model": model,
                     "messages": [{"role": "user", "content": prompt}],
                     "temperature": 0.2,
-                    "max_tokens": 256,
+                    "max_tokens": 512,
                     "chat_template_kwargs": {"enable_thinking": False},
                 },
                 timeout=60.0,
@@ -259,16 +448,35 @@ async def score_plausibility(
                 text = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])
 
             data = json.loads(text)
-            c.plausibility = float(data.get("score", 0))
-            c.description = data.get("explanation", "")
+            # New prompt: 'plausibility' field. Tolerate the legacy
+            # 'score' name so partial rollouts don't blow up.
+            c.plausibility = float(data.get("plausibility", data.get("score", 0)))
+            c.mechanism = (data.get("mechanism") or "").strip()
+            c.test_description = (data.get("test") or "").strip()
+            surprise = (data.get("surprise_level") or "").strip().lower()
+            if surprise not in ("low", "moderate", "high"):
+                surprise = ""
+            c.surprise_level = surprise
+            hypothesis = (data.get("hypothesis") or data.get("explanation") or "").strip()
+            # Synthesize the legacy description field from the new fields
+            # so existing readers (search augmentation, viz, etc.) keep
+            # working without schema awareness.
+            if hypothesis and c.mechanism:
+                c.description = f"{hypothesis} — {c.mechanism}"
+            else:
+                c.description = hypothesis or c.mechanism
             c.confidence = round(c.novelty_score * c.plausibility, 3)
+            # Carry the activation context through onto each scored
+            # candidate so store_hypotheses persists it.
+            c.seed_query = seed_str
+            c.domain = domain
 
             if c.plausibility >= threshold:
                 scored.append(c)
                 log.info(
                     f"  Hypothesis: [{c.path_labels[0]}] ... [{c.path_labels[-1]}] "
                     f"novelty={c.novelty_score:.2f} plausibility={c.plausibility:.2f} "
-                    f"— {c.description}"
+                    f"surprise={c.surprise_level or '-'} — {c.description}"
                 )
         except Exception as e:
             log.warning(f"  Plausibility scoring failed: {e}")
@@ -283,14 +491,26 @@ async def store_hypotheses(
     pool: asyncpg.Pool,
     candidates: list[HypothesisCandidate],
 ) -> list[int]:
-    """Insert hypotheses into symbol_hypotheses table. Returns IDs."""
+    """Insert hypotheses into symbol_hypotheses table. Returns IDs.
+
+    0.5.1: persists seed_query, seed_node_ids, domain_context, mechanism,
+    test_description, surprise_level (migration 008). Existing columns
+    keep their pre-0.5.1 shape so legacy readers continue to work; the
+    new fields fall back to NULL when not populated.
+    """
     ids = []
     for c in candidates:
         row = await pool.fetchrow(
             """
             INSERT INTO symbol_hypotheses
-                (description, path_nodes, path_edges, novelty_score, plausibility, confidence, status)
-            VALUES ($1, $2::jsonb, $3::jsonb, $4, $5, $6, 'speculative')
+                (description, path_nodes, path_edges,
+                 novelty_score, plausibility, confidence, status,
+                 seed_query, seed_node_ids, domain_context,
+                 mechanism, test_description, surprise_level)
+            VALUES ($1, $2::jsonb, $3::jsonb,
+                    $4, $5, $6, 'speculative',
+                    $7, $8::jsonb, $9,
+                    $10, $11, $12)
             RETURNING id
             """,
             c.description or f"[{c.path_labels[0]}] may relate to [{c.path_labels[-1]}]",
@@ -299,6 +519,12 @@ async def store_hypotheses(
             c.novelty_score,
             c.plausibility,
             c.confidence,
+            c.seed_query or None,
+            json.dumps(c.seed_node_ids) if c.seed_node_ids else None,
+            c.domain,
+            c.mechanism or None,
+            c.test_description or None,
+            c.surprise_level or None,
         )
         ids.append(row["id"])
         log.info(f"  Stored hypothesis #{row['id']}: confidence={c.confidence:.2f}")
@@ -348,6 +574,9 @@ async def generate_hypotheses(
     backend_url: str | None = None,
     model: str | None = None,
     min_plausibility: float | None = None,
+    *,
+    domain: str | None = None,
+    min_surprise: str | None = None,
 ) -> list[HypothesisCandidate]:
     """Full pipeline: find novel paths → filter → score → store.
 
@@ -357,8 +586,15 @@ async def generate_hypotheses(
     Args:
         min_plausibility: Override the global threshold for storing
             LLM-scored hypotheses. Pass 0.0 to keep all scored
-            candidates (retains speculative hypotheses an LLM would
-            discount but a human diagnostician might value).
+            candidates.
+        domain: Optional domain hint (e.g. "physics", "pharmacology")
+            threaded into the LLM prompt so the surprise rating and
+            mechanism are calibrated to the field. Pulled from
+            SymbolGraph.domain by upstream callers.
+        min_surprise: If set, drop scored candidates whose surprise_level
+            is below the threshold. Accepts "low" (no filter), "moderate"
+            (drop low), or "high" (drop low + moderate). Used by
+            dreamstate's Item G filter — see docs/0.5.1-implementation-plan.md.
     """
     t0 = time.monotonic()
 
@@ -374,18 +610,60 @@ async def generate_hypotheses(
         log.info(f"Hypothesis cascade: {stage1_count} paths → {stage2_count} after filter → 0 stored")
         return []
 
+    # Seed metadata for this activation, carried onto every stored
+    # candidate so reviewers can judge "surprising relative to what?"
+    seed_query = getattr(activation_result, "query", "") or ""
+    seed_node_ids = [
+        s.id for s in getattr(activation_result, "seed_nodes", []) if hasattr(s, "id")
+    ]
+    for c in filtered:
+        c.seed_query = seed_query
+        c.seed_node_ids = seed_node_ids
+        c.domain = domain
+
     # Stage 3 (if LLM available)
     if client and backend_url and model:
         scored = await score_plausibility(
             client, filtered, backend_url, model,
             min_plausibility=min_plausibility,
+            domain=domain,
+            seed_query=seed_query,
         )
     else:
-        # No LLM: store based on novelty alone (for testing)
+        # No LLM: store based on novelty alone (for testing). Keep the
+        # legacy templated description so callers without an LLM still
+        # get readable output, but persist the new context fields too.
         scored = [c for c in filtered if c.novelty_score >= config.HYPOTHESIS_MIN_NOVELTY]
         for c in scored:
             c.confidence = c.novelty_score
-            c.description = f"[{c.path_labels[0]}] may relate to [{c.path_labels[-1]}] via {' → '.join(c.path_edge_types)}"
+            c.description = (
+                f"[{c.path_labels[0]}] may relate to [{c.path_labels[-1]}] "
+                f"via {' → '.join(c.path_edge_types)}"
+            )
+
+    # Optional Item G filter: drop candidates below the requested
+    # surprise level. Applied AFTER scoring so the LLM has a chance
+    # to rate each path; the prompt asks for surprise_level explicitly
+    # so this filter rejects "I traced an obvious path" outputs.
+    if min_surprise:
+        allowed = {"low": {"low", "moderate", "high"},
+                   "moderate": {"moderate", "high"},
+                   "high": {"high"}}.get(min_surprise.lower())
+        if allowed is not None:
+            kept = []
+            for c in scored:
+                # Empty surprise_level (e.g. LLM-skipped path or non-LLM
+                # mode) survives the filter — Item G is about LLM
+                # opinions, not silent rejections.
+                if not c.surprise_level or c.surprise_level in allowed:
+                    kept.append(c)
+            dropped = len(scored) - len(kept)
+            if dropped:
+                log.info(
+                    "  surprise_level filter (min=%s) dropped %d/%d candidates",
+                    min_surprise, dropped, len(scored),
+                )
+            scored = kept
 
     # Store
     if scored:

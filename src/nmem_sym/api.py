@@ -368,6 +368,7 @@ class SymbolGraph:
         self._dreamstate = DreamstateScheduler(
             self.pool, self.embedder,
             vllm_backends=self.vllm_backends, vllm_model=self.vllm_model,
+            domain=self.domain,
         )
         return self._dreamstate.start()
 
@@ -382,6 +383,7 @@ class SymbolGraph:
         scheduler = DreamstateScheduler(
             self.pool, self.embedder,
             vllm_backends=self.vllm_backends, vllm_model=self.vllm_model,
+            domain=self.domain,
         )
         return await scheduler.run_once()
 
@@ -390,6 +392,7 @@ class SymbolGraph:
         scheduler = DreamstateScheduler(
             self.pool, self.embedder,
             vllm_backends=self.vllm_backends, vllm_model=self.vllm_model,
+            domain=self.domain,
         )
         return await scheduler.run_session(max_cycles=max_cycles)
 

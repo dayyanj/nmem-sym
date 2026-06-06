@@ -82,11 +82,39 @@ DREAMSTATE_HOLE_MIN_SIMILARITY = 0.5
 DREAMSTATE_HOLE_SAMPLE_MULTIPLIER = 3
 
 # Hypothesis generation
-HYPOTHESIS_MIN_HOPS = 2           # minimum path length to consider
+# Hypothesis generator (rewritten in 0.5.1)
+# Raised the hop floor from 2 → 3 because 2 hops mathematically guarantees
+# "A and B share a common neighbour" which is trivially true in dense graphs.
+# The constant is now actually consulted by hypothesis.find_novel_paths()
+# (pre-0.5.1 the floor was hardcoded `< 2` and ignored this value).
+HYPOTHESIS_MIN_HOPS = int(os.environ.get("NMEM_SYM_HYPOTHESIS_MIN_HOPS", "3"))
 HYPOTHESIS_MIN_NOVELTY = 0.3      # stage 2 filter threshold
 HYPOTHESIS_MIN_PLAUSIBILITY = 0.5 # stage 3 minimum to store
 HYPOTHESIS_MAX_PER_ACTIVATION = 10 # cap hypotheses per activate() call
-HYPOTHESIS_AUTO_GENERATE = False  # opt-in: generate on every activate()
+
+# Hub-degree filter for hypothesis path generation (D2's experiment-node
+# case). Nodes whose degree puts them in the top N percentile of the graph
+# are excluded as path intermediates — they connect to everything and produce
+# vacuous "X → hub → Y" hypotheses. Defaults to top 1% blacklisted (=99th
+# percentile cutoff). Set 100 to disable the filter entirely.
+HYPOTHESIS_HUB_DEGREE_PERCENTILE = int(
+    os.environ.get("NMEM_SYM_HYPOTHESIS_HUB_DEGREE_PERCENTILE", "99")
+)
+# Below this node count the hub filter is skipped — on tiny graphs every
+# node looks like a hub. Sized to match the analogy-corpus-volume note in
+# multi-deployment-synthesis.md.
+HYPOTHESIS_HUB_MIN_GRAPH_SIZE = int(
+    os.environ.get("NMEM_SYM_HYPOTHESIS_HUB_MIN_GRAPH_SIZE", "200")
+)
+
+# Edge-type weights for hypothesis path quality scoring (D4's 98.5%
+# topological vs <1% causal data). A path's quality is the sum of its
+# edges' weights divided by length; paths composed entirely of associative
+# edges are rejected before scoring. Defaults to: causal/mechanism = 1.0,
+# structural = 0.5, temporal = 0.5, associative = 0.2, others = 0.7.
+HYPOTHESIS_EDGE_TYPE_WEIGHTS: dict[str, float] = {
+    # Filled at module load below (after edge-type groups are defined).
+}
 
 # Prediction plugin
 PREDICTION_MAX_HOPS = 4
@@ -333,6 +361,19 @@ DEFAULT_EDGE_TYPES: frozenset[str] = (
     | SELF_MODEL_EDGE_TYPES
     | PROCEDURAL_EDGE_TYPES
 )
+
+# Populate HYPOTHESIS_EDGE_TYPE_WEIGHTS now that the category sets exist.
+# Used by hypothesis.find_novel_paths (0.5.1) to weight paths during
+# extraction and to reject paths composed entirely of associative edges.
+HYPOTHESIS_EDGE_TYPE_WEIGHTS = {
+    **{t: 1.0 for t in CAUSAL_EDGE_TYPES},
+    **{t: 1.0 for t in MECHANISM_EDGE_TYPES},
+    **{t: 0.5 for t in STRUCTURAL_EDGE_TYPES},
+    **{t: 0.5 for t in TEMPORAL_EDGE_TYPES},
+    **{t: 0.2 for t in ASSOCIATIVE_EDGE_TYPES},
+    **{t: 0.7 for t in SELF_MODEL_EDGE_TYPES},
+    **{t: 0.7 for t in PROCEDURAL_EDGE_TYPES},
+}
 
 # Extraction-time prompt biasing (0.5.0)
 # When EXTRACTION_BIAS_CAUSAL is true, the LLM is given a preference

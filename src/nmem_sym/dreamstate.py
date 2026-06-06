@@ -234,11 +234,18 @@ class DreamstateScheduler:
         *,
         vllm_backends: list[str] | None = None,
         vllm_model: str | None = None,
+        domain: str | None = None,
     ):
         self._pool = pool
         self._embedder = embedder
         self._vllm_backends = vllm_backends or config.VLLM_BACKENDS
         self._vllm_model = vllm_model or config.VLLM_MODEL
+        # 0.5.1: domain hint threaded into hypothesis generation. The
+        # rewritten LLM prompt uses this to calibrate surprise level
+        # and mechanism phrasing to the field. None falls back to
+        # "general" in the prompt; existing callers pass it through
+        # SymbolGraph.start_dreamstate / dreamstate_once / dreamstate_session.
+        self._domain = domain
 
         self._running = False
         self._task: asyncio.Task | None = None
@@ -423,17 +430,23 @@ class DreamstateScheduler:
         try:
             for result in all_results:
                 try:
-                    # min_plausibility=0.0: store ALL LLM-scored hypotheses
-                    # regardless of score. Plausibility becomes a ranking
-                    # signal during search augmentation rather than a hard
-                    # filter — preserves speculative hypotheses that an LLM
-                    # might discount but a diagnostician could value.
+                    # 0.5.1 Item G: replace the pre-0.5.1 min_plausibility=0.0
+                    # override (which made the 0.5 default decorative) with
+                    # a surprise_level filter. The rewritten prompt asks the
+                    # LLM to self-rate surprise; "low" means "I just narrated
+                    # the path", which is exactly the topological output we
+                    # were getting before. Drop those at storage time so
+                    # symbol_hypotheses only collects moderately-or-highly
+                    # surprising claims. Falls back to default plausibility
+                    # threshold (HYPOTHESIS_MIN_PLAUSIBILITY=0.5) — no more
+                    # "everything is stored" behaviour.
                     hypotheses = await generate_hypotheses(
                         self._pool, result,
                         client=llm_client,
                         backend_url=llm_backend,
                         model=self._vllm_model if llm_backend else None,
-                        min_plausibility=0.0 if llm_backend else None,
+                        domain=self._domain,
+                        min_surprise="moderate" if llm_backend else None,
                     )
                     stats.hypotheses_generated += len(hypotheses)
                     stats.hypotheses_stored += len(hypotheses)
