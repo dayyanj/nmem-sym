@@ -16,6 +16,7 @@ import asyncpg
 
 from nmem_sym import config
 from nmem_sym.viz_events import viz_emit
+from nmem_sym.drive_events import drive_emit
 
 log = logging.getLogger(__name__)
 
@@ -97,6 +98,10 @@ async def apply_ltp(pool: asyncpg.Pool, edge_ids: list[int], strength: float | N
             'newly_myelinated': [{'id': m['id'], 'source_id': m['source_id'],
                 'target_id': m['target_id']} for m in myelinated],
         })
+        await drive_emit('plasticity.ltp', {
+            'count': len(edge_ids),
+            'newly_myelinated': len(myelinated),
+        })
     except Exception as e:
         log.warning(f"Failed to apply LTP: {e}")
 
@@ -124,6 +129,7 @@ async def apply_ltd(pool: asyncpg.Pool, edge_ids: list[int], strength: float | N
         )
         log.info(f"LTD applied: {len(edge_ids)} edges (+{incr})")
         await viz_emit('plasticity.ltd', {'edge_ids': edge_ids, 'strength': incr})
+        await drive_emit('plasticity.ltd', {'count': len(edge_ids)})
     except Exception as e:
         log.warning(f"Failed to apply LTD: {e}")
 

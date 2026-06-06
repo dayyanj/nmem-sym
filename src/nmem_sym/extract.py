@@ -15,6 +15,7 @@ import logging
 import time
 
 from nmem_sym.viz_events import viz_emit
+from nmem_sym.drive_events import drive_emit
 from dataclasses import dataclass
 
 import asyncpg
@@ -367,7 +368,10 @@ async def run_extraction(
                                       metadata=edge_meta)
                     total_edges += 1
 
-                    # Semantic encoding — raw memory → structured knowledge
+                    # Semantic encoding — raw memory → structured knowledge.
+                    # viz_emit feeds visualisation; drive_emit feeds the
+                    # DriveAccumulator's EVENT_PRESSURE_MAP (novelty / coherence).
+                    await drive_emit('extraction.triple', {'ltm_id': entry["id"]})
                     await viz_emit('extraction.triple', {
                         'source_id': src_id,
                         'target_id': tgt_id,

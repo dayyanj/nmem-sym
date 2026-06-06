@@ -1,0 +1,1455 @@
+"""
+Cognitive self-model — the system observes its own behavior and builds
+a persistent capability model.
+
+Like Lipson's robot arm observing its own movements to build a kinematic
+self-model, this module observes cognitive behavior (activation patterns,
+prediction outcomes, knowledge coverage) and builds self-knowledge that
+lives in the same symbol graph alongside world-knowledge.
+
+Self-model nodes use the same activation, plasticity, and dreamstate
+infrastructure as everything else. Old self-assessments fade naturally
+via salience decay but remain queryable — like human memories of past
+selves. "I used to struggle with writing" persists alongside "I'm good
+at writing now."
+
+One fixed level of meta-cognition: the observer observes the system,
+but nothing observes the observer.
+
+Opt-in: NMEM_SYM_SELF_MODEL_ENABLED=1 (default off).
+"""
+import json
+import logging
+import time
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+import asyncpg
+
+from nmem_sym import config
+from nmem_sym.graph import upsert_node, normalize_label
+from nmem_sym.viz_events import viz_emit
+from nmem_sym.drive_events import drive_emit
+
+if TYPE_CHECKING:
+    from nmem_sym.api import SymbolGraph
+    from nmem_sym.bridge import SymbolBridge
+    from nmem_sym.drives import DriveAccumulator
+
+log = logging.getLogger(__name__)
+
+SNAPSHOTS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS self_model_snapshots (
+    id              BIGSERIAL PRIMARY KEY,
+    snapshot_data   JSONB NOT NULL,
+    capabilities    JSONB NOT NULL DEFAULT '[]',
+    limitations     JSONB NOT NULL DEFAULT '[]',
+    observations    JSONB NOT NULL DEFAULT '[]',
+    created_at      TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_self_snapshots_created
+    ON self_model_snapshots (created_at DESC);
+"""
+
+# Self-model node type prefixes (all live in symbol_nodes)
+SELF_NODE_TYPES = frozenset({
+    'self_observation',   # freeform, unclassified introspection
+    'self_capability',    # domain-level strength assessment
+    'self_limitation',    # domain-level weakness assessment
+    'self_state',         # aggregate counter (e.g., "I've processed 1000+ cases")
+    'self_trend',         # directional change over time
+    'self_coverage',      # knowledge density assessment
+})
+
+
+@dataclass
+class SelfAssessment:
+    """A derived self-assessment (capability, limitation, coverage, etc.)."""
+    label: str
+    node_type: str       # self_capability | self_limitation | self_coverage
+    domain: str          # the node_type from world-knowledge this relates to
+    confidence: float    # evidence strength (0-1)
+    evidence: dict = field(default_factory=dict)  # supporting data
+    is_new: bool = False
+
+
+@dataclass
+class SelfObservation:
+    """A freeform thing the system noticed about itself."""
+    label: str
+    related_node_ids: list[int] = field(default_factory=list)  # world-knowledge nodes this relates to
+    trigger: str = ''    # what caused this observation
+    data: dict = field(default_factory=dict)
+
+
+@dataclass
+class SelfObservationStats:
+    """Statistics from one self-observation cycle."""
+    observations_recorded: int = 0
+    observations_promoted: int = 0
+    capabilities_derived: int = 0
+    limitations_derived: int = 0
+    trends_detected: int = 0
+    ltp_applied: int = 0
+    ltd_applied: int = 0
+    snapshot_id: int = 0
+    elapsed_ms: float = 0
+
+
+# ── Stats collection ──────────────────────────────────────────
+
+
+async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
+    """Gather all observation data from the system.
+
+    This is the input to self-observation — raw metrics from every subsystem.
+    """
+    stats: dict[str, Any] = {}
+
+    # Graph stats
+    node_count = await pool.fetchval("SELECT count(*) FROM symbol_nodes WHERE NOT archived")
+    edge_count = await pool.fetchval("SELECT count(*) FROM symbol_edges")
+    archived = await pool.fetchval("SELECT count(*) FROM symbol_nodes WHERE archived")
+    stats['graph'] = {'nodes': node_count, 'edges': edge_count, 'archived': archived}
+
+    # Node type distribution
+    type_rows = await pool.fetch("""
+        SELECT node_type, count(*) AS cnt
+        FROM symbol_nodes WHERE NOT archived
+        GROUP BY node_type
+        ORDER BY cnt DESC
+    """)
+    stats['node_types'] = {r['node_type']: r['cnt'] for r in type_rows}
+
+    # Plasticity stats
+    myelinated = await pool.fetchval("SELECT count(*) FROM symbol_edges WHERE myelinated")
+    avg_ltp = await pool.fetchval("SELECT COALESCE(avg(ltp_score), 0) FROM symbol_edges")
+    avg_ltd = await pool.fetchval("SELECT COALESCE(avg(ltd_score), 0) FROM symbol_edges")
+    hebbian = await pool.fetchval("SELECT count(*) FROM symbol_edges WHERE edge_type = 'co_activates'")
+    stats['plasticity'] = {
+        'myelinated': myelinated,
+        'avg_ltp': round(float(avg_ltp), 4),
+        'avg_ltd': round(float(avg_ltd), 4),
+        'hebbian_shortcuts': hebbian,
+    }
+
+    # Hypothesis stats
+    hyp_rows = await pool.fetch("""
+        SELECT status, count(*) AS cnt
+        FROM symbol_hypotheses
+        GROUP BY status
+    """)
+    hyp_by_status = {r['status']: r['cnt'] for r in hyp_rows}
+    total_hyp = sum(hyp_by_status.values())
+    grounded = hyp_by_status.get('grounded', 0)
+    stats['hypotheses'] = {
+        'by_status': hyp_by_status,
+        'total': total_hyp,
+        'hit_rate': round(grounded / max(total_hyp, 1), 3),
+    }
+
+    # Prediction stats (if table exists)
+    try:
+        pred_rows = await pool.fetch("""
+            SELECT status, count(*) AS cnt
+            FROM symbol_predictions
+            GROUP BY status
+        """)
+        pred_by_status = {r['status']: r['cnt'] for r in pred_rows}
+        confirmed = pred_by_status.get('confirmed', 0)
+        refuted = pred_by_status.get('refuted', 0)
+        total_resolved = confirmed + refuted
+        stats['predictions'] = {
+            'by_status': pred_by_status,
+            'total_resolved': total_resolved,
+            'accuracy': round(confirmed / max(total_resolved, 1), 3),
+        }
+
+        # Per-domain prediction accuracy
+        domain_rows = await pool.fetch("""
+            SELECT n.node_type AS domain,
+                   COUNT(*) FILTER (WHERE p.status = 'confirmed') AS confirmed,
+                   COUNT(*) FILTER (WHERE p.status = 'refuted') AS refuted,
+                   COUNT(*) FILTER (WHERE p.status = 'expired') AS expired,
+                   COUNT(*) AS total
+            FROM symbol_predictions p
+            JOIN symbol_nodes n ON n.id = p.outcome_node_id
+            WHERE p.status IN ('confirmed', 'refuted', 'expired')
+            GROUP BY n.node_type
+            HAVING COUNT(*) >= $1
+        """, config.SELF_MODEL_MIN_EVIDENCE)
+        stats['domain_accuracy'] = {
+            r['domain']: {
+                'confirmed': r['confirmed'],
+                'refuted': r['refuted'],
+                'expired': r['expired'],
+                'total': r['total'],
+                'accuracy': round(r['confirmed'] / max(r['total'], 1), 3),
+            }
+            for r in domain_rows
+        }
+    except Exception:
+        stats['predictions'] = {'by_status': {}, 'total_resolved': 0, 'accuracy': 0}
+        stats['domain_accuracy'] = {}
+
+    # Bridge stats (if provided)
+    if bridge_stats:
+        stats['bridge'] = {
+            'extractions_triggered': getattr(bridge_stats, 'extractions_triggered', 0),
+            'extractions_completed': getattr(bridge_stats, 'extractions_completed', 0),
+            'errors': getattr(bridge_stats, 'errors', 0),
+            'search_augmentations': getattr(bridge_stats, 'search_augmentations', 0),
+        }
+
+    return stats
+
+
+# ── Freeform observations ─────────────────────────────────────
+
+
+async def record_observations(
+    pool: asyncpg.Pool,
+    stats: dict,
+    embedder: Any,
+    previous_snapshot: dict | None = None,
+) -> list[SelfObservation]:
+    """Record freeform self-observations based on anomalous metrics.
+
+    Scans current stats for anything noteworthy — unusual values,
+    degraded performance, coverage gaps, etc. Each observation becomes
+    a self_observation node in the graph.
+    """
+    observations: list[SelfObservation] = []
+
+    # Coverage gaps — domains with few nodes but some presence
+    for domain, count in stats.get('node_types', {}).items():
+        if domain.startswith('self_'):
+            continue  # don't self-observe self-observations
+        if 0 < count < 10:  # exclude 0-node domains (no signal) and self_ types
+            observations.append(SelfObservation(
+                label=f"I have very few nodes about {domain} ({count} total)",
+                trigger='coverage_gap',
+                data={'domain': domain, 'count': count},
+            ))
+
+    # Prediction failures by domain
+    for domain, acc_data in stats.get('domain_accuracy', {}).items():
+        if domain.startswith('self_'):
+            continue
+        accuracy = acc_data['accuracy']
+        if accuracy < config.SELF_MODEL_LIMITATION_THRESHOLD:
+            observations.append(SelfObservation(
+                label=f"My predictions about {domain} are often wrong (accuracy: {accuracy:.0%})",
+                trigger='prediction_failure',
+                data={'domain': domain, 'accuracy': accuracy, **acc_data},
+            ))
+        elif accuracy >= config.SELF_MODEL_CAPABILITY_THRESHOLD:
+            observations.append(SelfObservation(
+                label=f"My predictions about {domain} are reliable (accuracy: {accuracy:.0%})",
+                trigger='prediction_success',
+                data={'domain': domain, 'accuracy': accuracy, **acc_data},
+            ))
+
+    # High error rate in bridge
+    bridge = stats.get('bridge', {})
+    if bridge.get('errors', 0) > 5:
+        observations.append(SelfObservation(
+            label=f"My integration bridge has {bridge['errors']} errors",
+            trigger='bridge_errors',
+            data=bridge,
+        ))
+
+    # Hypothesis hit rate change (if previous snapshot exists)
+    if previous_snapshot:
+        prev_hit = previous_snapshot.get('hypotheses', {}).get('hit_rate', 0)
+        curr_hit = stats.get('hypotheses', {}).get('hit_rate', 0)
+        if prev_hit > 0 and curr_hit < prev_hit * 0.7:
+            observations.append(SelfObservation(
+                label=f"My hypothesis hit rate dropped from {prev_hit:.0%} to {curr_hit:.0%}",
+                trigger='hypothesis_degradation',
+                data={'previous': prev_hit, 'current': curr_hit},
+            ))
+
+    # Store each observation as a self_observation node
+    for obs in observations:
+        embedding = embedder.encode(obs.label).tolist()
+        source_ref = json.dumps([{"tier": "self_model", "trigger": obs.trigger}])
+
+        await pool.execute("""
+            INSERT INTO symbol_nodes (label, node_type, normalized_label, embedding,
+                                      groundedness, source_ids, salience)
+            VALUES ($1, 'self_observation', $2, $3::vector, 1, $4::jsonb, 0.7)
+            ON CONFLICT (normalized_label, node_type) DO UPDATE SET
+                groundedness = symbol_nodes.groundedness + 1,
+                salience = LEAST(1.0, symbol_nodes.salience + 0.1),
+                updated_at = NOW()
+        """,
+            obs.label,
+            normalize_label(obs.label),
+            json.dumps(embedding),
+            source_ref,
+        )
+
+        # Create self_observes edges to related world-knowledge nodes if any
+        if obs.data.get('domain'):
+            # Find the most central node of this domain type
+            central = await pool.fetchrow("""
+                SELECT id FROM symbol_nodes
+                WHERE node_type = $1 AND NOT archived
+                ORDER BY groundedness DESC
+                LIMIT 1
+            """, obs.data['domain'])
+            if central:
+                obs.related_node_ids.append(central['id'])
+
+    return observations
+
+
+# ── Observation promotion ─────────────────────────────────────
+
+
+async def promote_observations(pool: asyncpg.Pool) -> list[dict]:
+    """Promote clustered observations to typed self-nodes.
+
+    Scans recent self_observation nodes. When 3+ observations share
+    a trigger type + domain, they're promoted to a typed self-node
+    (self_capability, self_limitation, etc.).
+    """
+    promoted = []
+
+    # Find observation clusters by trigger + domain
+    obs_rows = await pool.fetch("""
+        SELECT id, label, source_ids, salience
+        FROM symbol_nodes
+        WHERE node_type = 'self_observation'
+          AND NOT archived
+          AND salience > 0.3
+        ORDER BY created_at DESC
+        LIMIT 200
+    """)
+
+    # Group by trigger type extracted from source_ids
+    trigger_groups: dict[str, list[dict]] = defaultdict(list)
+    for row in obs_rows:
+        source_ids = row['source_ids'] if isinstance(row['source_ids'], list) else json.loads(row['source_ids'] or '[]')
+        trigger = source_ids[0].get('trigger', 'unknown') if source_ids else 'unknown'
+        trigger_groups[trigger].append(dict(row))
+
+    promotion_count = config.SELF_MODEL_OBSERVATION_PROMOTION_COUNT
+
+    # Promote prediction failures → self_limitation
+    failure_obs = trigger_groups.get('prediction_failure', [])
+    if len(failure_obs) >= promotion_count:
+        for obs in failure_obs[:5]:
+            promoted.append({
+                'source_observation_id': obs['id'],
+                'label': obs['label'].replace("My predictions about", "I struggle with"),
+                'node_type': 'self_limitation',
+                'trigger': 'prediction_failure',
+            })
+
+    # Promote prediction successes → self_capability
+    success_obs = trigger_groups.get('prediction_success', [])
+    if len(success_obs) >= promotion_count:
+        for obs in success_obs[:5]:
+            promoted.append({
+                'source_observation_id': obs['id'],
+                'label': obs['label'].replace("My predictions about", "I'm good at"),
+                'node_type': 'self_capability',
+                'trigger': 'prediction_success',
+            })
+
+    # Promote coverage gaps → self_coverage
+    gap_obs = trigger_groups.get('coverage_gap', [])
+    if len(gap_obs) >= promotion_count:
+        for obs in gap_obs[:5]:
+            promoted.append({
+                'source_observation_id': obs['id'],
+                'label': obs['label'],
+                'node_type': 'self_coverage',
+                'trigger': 'coverage_gap',
+            })
+
+    return promoted
+
+
+# ── Capability/limitation derivation ──────────────────────────
+
+
+async def derive_assessments(
+    pool: asyncpg.Pool,
+    stats: dict,
+    embedder: Any,
+) -> tuple[list[SelfAssessment], list[SelfAssessment]]:
+    """Derive capability and limitation assessments from aggregate stats.
+
+    No LLM call — pure SQL aggregation + template labels.
+    """
+    capabilities: list[SelfAssessment] = []
+    limitations: list[SelfAssessment] = []
+
+    # Per-domain prediction accuracy
+    for domain, acc_data in stats.get('domain_accuracy', {}).items():
+        if domain.startswith('self_'):
+            continue
+
+        accuracy = acc_data['accuracy']
+        total = acc_data['total']
+
+        if accuracy >= config.SELF_MODEL_CAPABILITY_THRESHOLD:
+            cap = SelfAssessment(
+                label=f"I'm good at predicting {domain} outcomes",
+                node_type='self_capability',
+                domain=domain,
+                confidence=accuracy,
+                evidence=acc_data,
+            )
+            capabilities.append(cap)
+
+        elif accuracy <= config.SELF_MODEL_LIMITATION_THRESHOLD:
+            lim = SelfAssessment(
+                label=f"I struggle with {domain} predictions",
+                node_type='self_limitation',
+                domain=domain,
+                confidence=1.0 - accuracy,  # high confidence in limitation
+                evidence=acc_data,
+            )
+            limitations.append(lim)
+
+    # Coverage density
+    for domain, count in stats.get('node_types', {}).items():
+        if domain.startswith('self_'):
+            continue
+
+        if count >= 50:
+            capabilities.append(SelfAssessment(
+                label=f"I have dense knowledge about {domain}",
+                node_type='self_coverage',
+                domain=domain,
+                confidence=min(1.0, count / 200),
+                evidence={'node_count': count},
+            ))
+        elif count < 10 and count > 0:
+            limitations.append(SelfAssessment(
+                label=f"I have sparse coverage of {domain}",
+                node_type='self_coverage',
+                domain=domain,
+                confidence=0.5,
+                evidence={'node_count': count},
+            ))
+
+    # Upsert assessment nodes
+    for assessment in capabilities + limitations:
+        embedding = embedder.encode(assessment.label).tolist()
+        source_ref = json.dumps([{
+            "tier": "self_model",
+            "domain": assessment.domain,
+            "confidence": assessment.confidence,
+        }])
+
+        row = await pool.fetchrow("""
+            INSERT INTO symbol_nodes (label, node_type, normalized_label, embedding,
+                                      groundedness, source_ids, salience)
+            VALUES ($1, $2, $3, $4::vector, 1, $5::jsonb, $6)
+            ON CONFLICT (normalized_label, node_type) DO UPDATE SET
+                groundedness = symbol_nodes.groundedness + 1,
+                source_ids = symbol_nodes.source_ids || $5::jsonb,
+                salience = GREATEST(symbol_nodes.salience, $6),
+                updated_at = NOW()
+            RETURNING id
+        """,
+            assessment.label,
+            assessment.node_type,
+            normalize_label(assessment.label),
+            json.dumps(embedding),
+            source_ref,
+            assessment.confidence,
+        )
+
+        if row:
+            # Create self_capable_of or self_limited_by edge to domain's central node
+            central = await pool.fetchrow("""
+                SELECT id FROM symbol_nodes
+                WHERE node_type = $1 AND NOT archived
+                ORDER BY groundedness DESC LIMIT 1
+            """, assessment.domain)
+
+            if central:
+                edge_type = 'self_capable_of' if assessment.node_type == 'self_capability' else 'self_limited_by'
+                if assessment.node_type == 'self_coverage':
+                    edge_type = 'self_covers'
+
+                await pool.execute("""
+                    INSERT INTO symbol_edges (source_id, target_id, edge_type, weight, confidence, groundedness, source_ids)
+                    VALUES ($1, $2, $3, $4, $5, 1, '[]'::jsonb)
+                    ON CONFLICT (source_id, target_id, edge_type) DO UPDATE SET
+                        weight = GREATEST(symbol_edges.weight, $4),
+                        confidence = GREATEST(symbol_edges.confidence, $5),
+                        groundedness = symbol_edges.groundedness + 1,
+                        updated_at = NOW()
+                """,
+                    row['id'],
+                    central['id'],
+                    edge_type,
+                    assessment.confidence,
+                    assessment.confidence,
+                )
+
+    return capabilities, limitations
+
+
+# ── Trend detection ───────────────────────────────────────────
+
+
+async def detect_trends(pool: asyncpg.Pool, embedder: Any) -> list[dict]:
+    """Compare recent snapshots to detect improving/degrading trends.
+
+    Creates self_trend nodes when a metric consistently changes direction
+    over TREND_WINDOW consecutive snapshots.
+    """
+    window = config.SELF_MODEL_TREND_WINDOW
+    snapshots = await pool.fetch("""
+        SELECT id, snapshot_data, created_at
+        FROM self_model_snapshots
+        ORDER BY created_at DESC
+        LIMIT $1
+    """, window)
+
+    if len(snapshots) < 3:
+        return []  # not enough data for trend detection
+
+    trends = []
+    snapshots = list(reversed(snapshots))  # chronological order
+
+    # Track domain accuracy over time
+    domain_accuracy_series: dict[str, list[float]] = defaultdict(list)
+    for snap in snapshots:
+        data = snap['snapshot_data'] if isinstance(snap['snapshot_data'], dict) else json.loads(snap['snapshot_data'])
+        for domain, acc_data in data.get('domain_accuracy', {}).items():
+            if domain.startswith('self_'):
+                continue
+            domain_accuracy_series[domain].append(acc_data.get('accuracy', 0))
+
+    for domain, series in domain_accuracy_series.items():
+        if len(series) < 3:
+            continue
+
+        # Check if consistently improving (each value > previous)
+        improving = all(series[i] > series[i-1] for i in range(1, len(series)))
+        degrading = all(series[i] < series[i-1] for i in range(1, len(series)))
+
+        if improving:
+            delta = series[-1] - series[0]
+            label = f"My accuracy on {domain} is improving (+{delta:.0%} over last {len(series)} cycles)"
+            node_type = 'self_trend'
+            edge_type = 'self_improves_at'
+            trends.append({'label': label, 'domain': domain, 'direction': 'improving', 'delta': delta})
+        elif degrading:
+            delta = series[0] - series[-1]
+            label = f"My accuracy on {domain} is degrading (-{delta:.0%} over last {len(series)} cycles)"
+            node_type = 'self_trend'
+            edge_type = 'self_degrades_at'
+            trends.append({'label': label, 'domain': domain, 'direction': 'degrading', 'delta': delta})
+        else:
+            continue
+
+        # Create/update trend node
+        embedding = embedder.encode(label).tolist()
+        source_ref = json.dumps([{"tier": "self_model", "trend": trends[-1]['direction'], "domain": domain}])
+
+        row = await pool.fetchrow("""
+            INSERT INTO symbol_nodes (label, node_type, normalized_label, embedding,
+                                      groundedness, source_ids, salience)
+            VALUES ($1, $2, $3, $4::vector, 1, $5::jsonb, 0.8)
+            ON CONFLICT (normalized_label, node_type) DO UPDATE SET
+                groundedness = symbol_nodes.groundedness + 1,
+                salience = LEAST(1.0, symbol_nodes.salience + 0.1),
+                source_ids = $5::jsonb,
+                updated_at = NOW()
+            RETURNING id
+        """, label, node_type, normalize_label(label), json.dumps(embedding), source_ref)
+
+        if row:
+            central = await pool.fetchrow("""
+                SELECT id FROM symbol_nodes
+                WHERE node_type = $1 AND NOT archived
+                ORDER BY groundedness DESC LIMIT 1
+            """, domain)
+
+            if central:
+                await pool.execute("""
+                    INSERT INTO symbol_edges (source_id, target_id, edge_type, weight, confidence, groundedness, source_ids)
+                    VALUES ($1, $2, $3, 0.5, 0.5, 1, '[]'::jsonb)
+                    ON CONFLICT (source_id, target_id, edge_type) DO UPDATE SET
+                        groundedness = symbol_edges.groundedness + 1,
+                        updated_at = NOW()
+                """, row['id'], central['id'], edge_type)
+
+    return trends
+
+
+# ── Self-plasticity ───────────────────────────────────────────
+
+
+async def apply_self_plasticity(pool: asyncpg.Pool, stats: dict):
+    """Apply LTP/LTD to self-model edges based on recent evidence.
+
+    - Predictions confirmed in domain X → LTP on self_capable_of edges for X
+    - Predictions refuted in domain X → LTD on self_capable_of edges for X
+    """
+    for domain, acc_data in stats.get('domain_accuracy', {}).items():
+        if domain.startswith('self_'):
+            continue
+
+        # Find self_capable_of or self_limited_by edges for this domain
+        self_edges = await pool.fetch("""
+            SELECT e.id, e.edge_type, e.ltp_score, e.ltd_score
+            FROM symbol_edges e
+            JOIN symbol_nodes n ON n.id = e.source_id
+            WHERE n.node_type IN ('self_capability', 'self_limitation', 'self_coverage')
+              AND e.edge_type IN ('self_capable_of', 'self_limited_by', 'self_covers')
+            AND EXISTS (
+                SELECT 1 FROM symbol_nodes t
+                WHERE t.id = e.target_id AND t.node_type = $1
+            )
+        """, domain)
+
+        if not self_edges:
+            continue
+
+        accuracy = acc_data['accuracy']
+        edge_ids = [e['id'] for e in self_edges]
+
+        if accuracy >= config.SELF_MODEL_CAPABILITY_THRESHOLD:
+            # Good accuracy → strengthen capability edges
+            from nmem_sym.plasticity import apply_ltp
+            await apply_ltp(pool, edge_ids, strength=0.05)
+
+        elif accuracy <= config.SELF_MODEL_LIMITATION_THRESHOLD:
+            # Poor accuracy → weaken capability edges, strengthen limitation edges
+            cap_edges = [e['id'] for e in self_edges if e['edge_type'] == 'self_capable_of']
+            lim_edges = [e['id'] for e in self_edges if e['edge_type'] == 'self_limited_by']
+
+            if cap_edges:
+                from nmem_sym.plasticity import apply_ltd
+                await apply_ltd(pool, cap_edges, strength=0.05)
+            if lim_edges:
+                from nmem_sym.plasticity import apply_ltp
+                await apply_ltp(pool, lim_edges, strength=0.05)
+
+
+# ── Attention pattern analysis ─────────────────────────────
+
+
+async def analyze_attention_patterns(pool: asyncpg.Pool) -> list[SelfObservation]:
+    """Detect fixation, neglect, and skew in drive firing patterns.
+
+    Scans drive_history for:
+    - Fixation: same drive fires 5+ times consecutively
+    - Neglect: drive pressure > 0.5 for 10+ entries without firing
+    - Skew: one drive fires > 60% of total firings
+    """
+    observations: list[SelfObservation] = []
+
+    # Get recent drive history (last 200 entries)
+    history = await pool.fetch("""
+        SELECT drive_name, pressure, fired, created_at
+        FROM drive_history
+        ORDER BY created_at DESC
+        LIMIT 200
+    """)
+
+    if len(history) < 20:
+        return observations  # not enough data
+
+    history = list(reversed(history))  # chronological order
+
+    # Detect fixation: consecutive firings of same drive
+    fired_sequence = [h['drive_name'] for h in history if h['fired']]
+    if fired_sequence:
+        max_consecutive = 1
+        current_run = 1
+        fixated_drive = fired_sequence[0]
+        for i in range(1, len(fired_sequence)):
+            if fired_sequence[i] == fired_sequence[i - 1]:
+                current_run += 1
+                if current_run > max_consecutive:
+                    max_consecutive = current_run
+                    fixated_drive = fired_sequence[i]
+            else:
+                current_run = 1
+
+        if max_consecutive >= 5:
+            observations.append(SelfObservation(
+                label=f"I'm fixated on the {fixated_drive} drive — it fired {max_consecutive} times consecutively",
+                trigger='attention_fixation',
+                data={'drive': fixated_drive, 'consecutive': max_consecutive},
+            ))
+
+    # Detect neglect: high pressure but never fires
+    drive_entries: dict[str, list[dict]] = defaultdict(list)
+    for h in history:
+        drive_entries[h['drive_name']].append(h)
+
+    for drive_name, entries in drive_entries.items():
+        high_pressure_count = sum(1 for e in entries if e['pressure'] > 0.5)
+        fire_count = sum(1 for e in entries if e['fired'])
+
+        if high_pressure_count >= 10 and fire_count == 0:
+            observations.append(SelfObservation(
+                label=f"I'm neglecting the {drive_name} drive — pressure was high {high_pressure_count} times but it never fired",
+                trigger='attention_neglect',
+                data={'drive': drive_name, 'high_pressure_count': high_pressure_count},
+            ))
+
+    # Detect skew: one drive dominates firings
+    if fired_sequence:
+        fire_counts = Counter(fired_sequence)
+        total_fires = len(fired_sequence)
+        for drive, count in fire_counts.most_common(1):
+            ratio = count / total_fires
+            if ratio > 0.6 and total_fires >= 10:
+                observations.append(SelfObservation(
+                    label=f"My attention is skewed toward {drive} — it accounts for {ratio:.0%} of all drive firings",
+                    trigger='attention_skew',
+                    data={'drive': drive, 'ratio': round(ratio, 3), 'count': count, 'total': total_fires},
+                ))
+
+    return observations
+
+
+# ── Agent perception profiling ────────────────────────────
+
+
+async def analyze_agent_profiles(
+    pool: asyncpg.Pool,
+    embedder: Any,
+) -> list[SelfObservation]:
+    """Build per-agent capability profiles from symbol graph attribution.
+
+    Aggregates source_ids[agent] from symbol_nodes to determine which agents
+    contributed which knowledge domains, and how often their knowledge is
+    accessed by other agents.
+    """
+    observations: list[SelfObservation] = []
+
+    # Per-agent symbol contributions by domain
+    try:
+        agent_rows = await pool.fetch("""
+            SELECT
+                elem->>'agent' AS agent_id,
+                n.node_type AS domain,
+                COUNT(*) AS cnt
+            FROM symbol_nodes n,
+                 jsonb_array_elements(n.source_ids) AS elem
+            WHERE NOT n.archived
+              AND elem->>'agent' IS NOT NULL
+              AND n.node_type NOT LIKE 'self_%'
+            GROUP BY elem->>'agent', n.node_type
+            ORDER BY cnt DESC
+        """)
+    except Exception:
+        return observations  # source_ids may not contain agent keys
+
+    if not agent_rows:
+        return observations
+
+    # Build profiles
+    profiles: dict[str, dict] = {}
+    for r in agent_rows:
+        agent = r['agent_id']
+        if agent not in profiles:
+            profiles[agent] = {'symbol_count': 0, 'domains': {}}
+        profiles[agent]['symbol_count'] += r['cnt']
+        profiles[agent]['domains'][r['domain']] = r['cnt']
+
+    # Generate observations per agent
+    for agent_id, profile in profiles.items():
+        # Strong domains (>= 20 symbols)
+        strong = [d for d, c in profile['domains'].items() if c >= 20]
+        # Weak domains (< 5 symbols)
+        weak = [d for d, c in profile['domains'].items() if c < 5 and c > 0]
+
+        if strong:
+            observations.append(SelfObservation(
+                label=f"Agent '{agent_id}' is strong in {', '.join(strong[:5])} ({profile['symbol_count']} total symbols)",
+                trigger='agent_strength',
+                data={'agent_id': agent_id, 'strong_domains': strong, 'symbol_count': profile['symbol_count']},
+            ))
+
+        if weak and len(weak) > len(strong):
+            observations.append(SelfObservation(
+                label=f"Agent '{agent_id}' has sparse coverage in {', '.join(weak[:5])}",
+                trigger='agent_weakness',
+                data={'agent_id': agent_id, 'weak_domains': weak},
+            ))
+
+    # Overall: which agent contributes the most?
+    if len(profiles) >= 2:
+        sorted_agents = sorted(profiles.items(), key=lambda x: x[1]['symbol_count'], reverse=True)
+        top = sorted_agents[0]
+        bottom = sorted_agents[-1]
+        if top[1]['symbol_count'] > bottom[1]['symbol_count'] * 5:
+            observations.append(SelfObservation(
+                label=f"Knowledge is heavily concentrated in agent '{top[0]}' ({top[1]['symbol_count']} symbols) vs '{bottom[0]}' ({bottom[1]['symbol_count']} symbols)",
+                trigger='agent_imbalance',
+                data={'top_agent': top[0], 'top_count': top[1]['symbol_count'],
+                      'bottom_agent': bottom[0], 'bottom_count': bottom[1]['symbol_count']},
+            ))
+
+    return observations
+
+
+# ── Somatic marker analysis ───────────────────────────────
+
+
+async def analyze_somatic_markers(pool: asyncpg.Pool) -> list[SelfObservation]:
+    """Observe edges with extreme somatic markers.
+
+    Edges with strong negative markers indicate paths where past predictions
+    repeatedly failed. Edges with strong positive markers indicate reliable paths.
+    """
+    observations: list[SelfObservation] = []
+
+    # Find edges with strong negative markers (past failures)
+    negative_rows = await pool.fetch("""
+        SELECT e.id, e.edge_type, e.somatic_marker,
+               sn.label AS source_label, sn.node_type AS source_type,
+               tn.label AS target_label, tn.node_type AS target_type
+        FROM symbol_edges e
+        JOIN symbol_nodes sn ON sn.id = e.source_id
+        JOIN symbol_nodes tn ON tn.id = e.target_id
+        WHERE e.somatic_marker < -0.3
+        ORDER BY e.somatic_marker ASC
+        LIMIT 10
+    """)
+
+    for r in negative_rows:
+        observations.append(SelfObservation(
+            label=(
+                f"Edge [{r['source_label']}]→{r['edge_type']}→[{r['target_label']}] "
+                f"has a strong negative somatic marker ({r['somatic_marker']:.2f}) — "
+                f"past predictions through it have often failed"
+            ),
+            trigger='somatic_negative',
+            data={
+                'edge_id': r['id'],
+                'edge_type': r['edge_type'],
+                'marker': float(r['somatic_marker']),
+                'source_type': r['source_type'],
+                'target_type': r['target_type'],
+            },
+        ))
+
+    # Summary: count of negative vs positive markers by domain
+    domain_markers = await pool.fetch("""
+        SELECT sn.node_type AS domain,
+               COUNT(*) FILTER (WHERE e.somatic_marker < -0.3) AS negative_count,
+               COUNT(*) FILTER (WHERE e.somatic_marker > 0.3) AS positive_count,
+               AVG(e.somatic_marker) AS avg_marker
+        FROM symbol_edges e
+        JOIN symbol_nodes sn ON sn.id = e.source_id
+        WHERE ABS(e.somatic_marker) > 0.1
+        GROUP BY sn.node_type
+        HAVING COUNT(*) >= 3
+    """)
+
+    for r in domain_markers:
+        if r['negative_count'] > r['positive_count'] * 2:
+            observations.append(SelfObservation(
+                label=(
+                    f"Domain '{r['domain']}' has predominantly negative somatic markers "
+                    f"({r['negative_count']} negative vs {r['positive_count']} positive, "
+                    f"avg marker {r['avg_marker']:.2f}) — paths in this domain are unreliable"
+                ),
+                trigger='somatic_domain_negative',
+                data={
+                    'domain': r['domain'],
+                    'negative_count': r['negative_count'],
+                    'positive_count': r['positive_count'],
+                    'avg_marker': float(r['avg_marker']),
+                },
+            ))
+
+    return observations
+
+
+# ── Counterfactual self-reflection ─────────────────────────
+
+
+async def run_counterfactual_analysis(
+    pool: asyncpg.Pool,
+    graph: "SymbolGraph",
+    max_predictions: int = 3,
+) -> list[SelfObservation]:
+    """Replay refuted predictions with altered parameters.
+
+    For each recently refuted prediction, re-runs activation with:
+    a) Stricter threshold (1.5x)
+    b) Fewer hops (max_hops - 1)
+
+    If the refuted outcome disappears under the altered parameters,
+    the system observes: "I would have avoided this mistake with stricter thresholds."
+    """
+    observations: list[SelfObservation] = []
+
+    # Find recently refuted predictions with causal paths
+    refuted = await pool.fetch("""
+        SELECT id, action_description, outcome_label, outcome_node_id,
+               causal_path_nodes, causal_path_edges
+        FROM symbol_predictions
+        WHERE status = 'refuted'
+          AND resolved_at > NOW() - INTERVAL '48 hours'
+          AND jsonb_array_length(COALESCE(causal_path_edges, '[]'::jsonb)) >= 2
+        ORDER BY resolved_at DESC
+        LIMIT $1
+    """, max_predictions)
+
+    if not refuted:
+        return observations
+
+    from nmem_sym.activation import spread_activation, ActivationParams, QUERY_PARAMS
+
+    for pred in refuted:
+        outcome_id = pred['outcome_node_id']
+        if outcome_id is None:
+            continue
+
+        action = pred['action_description'] or ''
+        outcome_label = pred['outcome_label'] or ''
+
+        # Skip degenerate predictions with empty action/outcome
+        if not action.strip() or not outcome_label.strip():
+            continue
+
+        try:
+            action_emb = graph.embedder.encode(action).tolist()
+        except Exception:
+            continue
+
+        # Counterfactual A: Stricter threshold (1.5x)
+        strict_params = ActivationParams(
+            max_hops=QUERY_PARAMS.max_hops,
+            decay_factor=QUERY_PARAMS.decay_factor,
+            max_activated_nodes=QUERY_PARAMS.max_activated_nodes,
+            timeout_ms=QUERY_PARAMS.timeout_ms,
+            seed_top_k=QUERY_PARAMS.seed_top_k,
+            min_seed_similarity=QUERY_PARAMS.min_seed_similarity,
+            threshold_scale=QUERY_PARAMS.threshold_scale * 1.5,
+        )
+
+        try:
+            strict_result = await spread_activation(
+                pool, action_emb, action,
+                params=strict_params,
+                skip_plasticity=True,  # don't pollute real plasticity
+            )
+            strict_ids = {n.id for n in strict_result.activated_nodes}
+            if outcome_id not in strict_ids:
+                observations.append(SelfObservation(
+                    label=(
+                        f"I would not have predicted '{outcome_label}' with stricter thresholds — "
+                        f"the refuted prediction could have been avoided"
+                    ),
+                    trigger='counterfactual_threshold',
+                    data={
+                        'prediction_id': pred['id'],
+                        'outcome': outcome_label,
+                        'counterfactual': 'stricter_threshold',
+                        'would_have_avoided': True,
+                    },
+                ))
+        except Exception:
+            pass  # counterfactual replay is non-critical
+
+        # Counterfactual B: Fewer hops
+        if QUERY_PARAMS.max_hops > 2:
+            shallow_params = ActivationParams(
+                max_hops=QUERY_PARAMS.max_hops - 1,
+                decay_factor=QUERY_PARAMS.decay_factor,
+                max_activated_nodes=QUERY_PARAMS.max_activated_nodes,
+                timeout_ms=QUERY_PARAMS.timeout_ms,
+                seed_top_k=QUERY_PARAMS.seed_top_k,
+                min_seed_similarity=QUERY_PARAMS.min_seed_similarity,
+                threshold_scale=QUERY_PARAMS.threshold_scale,
+            )
+
+            try:
+                shallow_result = await spread_activation(
+                    pool, action_emb, action,
+                    params=shallow_params,
+                    skip_plasticity=True,
+                )
+                shallow_ids = {n.id for n in shallow_result.activated_nodes}
+                if outcome_id not in shallow_ids:
+                    observations.append(SelfObservation(
+                        label=(
+                            f"The refuted prediction '{outcome_label}' only appeared at deep hops — "
+                            f"shallower reasoning would have avoided it"
+                        ),
+                        trigger='counterfactual_depth',
+                        data={
+                            'prediction_id': pred['id'],
+                            'outcome': outcome_label,
+                            'counterfactual': 'fewer_hops',
+                            'would_have_avoided': True,
+                        },
+                    ))
+            except Exception:
+                pass
+
+    if observations:
+        await viz_emit('self_model.counterfactual', {
+            'predictions_analyzed': len(refuted),
+            'avoidable_mistakes': len(observations),
+        })
+
+    return observations
+
+
+# ── Causal self-understanding ─────────────────────────────
+
+
+async def synthesize_causal_self_understanding(
+    pool: asyncpg.Pool,
+    embedder: Any,
+) -> list[dict]:
+    """For each self_limitation, trace WHY it exists using structural causes.
+
+    Enriches "I struggle with X" to "I struggle with X BECAUSE:
+    - only 12 edges in domain (sparse)
+    - avg LTP 0.15 (weak connections)
+    - 3 negative somatic markers (past failures)
+    - 5 dead ends in recent traces (gaps)"
+
+    This is the synthesis layer — it combines data from all other capabilities.
+    """
+    results = []
+
+    # Find active limitations
+    limitations = await pool.fetch("""
+        SELECT id, label, source_ids
+        FROM symbol_nodes
+        WHERE node_type = 'self_limitation'
+          AND NOT archived
+          AND salience > 0.2
+        ORDER BY salience DESC
+        LIMIT 10
+    """)
+
+    for lim in limitations:
+        source_ids = lim['source_ids'] if isinstance(lim['source_ids'], list) else json.loads(lim['source_ids'] or '[]')
+
+        # Extract domain from source metadata
+        domain = None
+        for src in source_ids:
+            if isinstance(src, dict) and 'domain' in src:
+                domain = src['domain']
+                break
+
+        if not domain:
+            continue
+
+        causal_factors = []
+
+        # Factor 1: Edge sparsity
+        edge_count = await pool.fetchval("""
+            SELECT COUNT(*) FROM symbol_edges e
+            JOIN symbol_nodes n ON n.id = e.source_id
+            WHERE n.node_type = $1 AND NOT n.archived
+        """, domain)
+        if edge_count is not None and edge_count < 20:
+            causal_factors.append(f"only {edge_count} edges in {domain} (sparse connectivity)")
+
+        # Factor 2: Weak connections (low avg LTP)
+        avg_ltp = await pool.fetchval("""
+            SELECT AVG(e.ltp_score) FROM symbol_edges e
+            JOIN symbol_nodes n ON n.id = e.source_id
+            WHERE n.node_type = $1 AND NOT n.archived
+        """, domain)
+        if avg_ltp is not None and float(avg_ltp) < 0.2:
+            causal_factors.append(f"avg LTP {float(avg_ltp):.2f} (weak connections)")
+
+        # Factor 3: Negative somatic markers (if enabled)
+        if config.SELF_MODEL_SOMATIC_MARKERS:
+            neg_markers = await pool.fetchval("""
+                SELECT COUNT(*) FROM symbol_edges e
+                JOIN symbol_nodes n ON n.id = e.source_id
+                WHERE n.node_type = $1 AND e.somatic_marker < -0.3
+            """, domain)
+            if neg_markers is not None and neg_markers > 2:
+                causal_factors.append(f"{neg_markers} edges with negative somatic markers (past failures)")
+
+        # Factor 4: Dead ends in recent traces (if enabled)
+        if config.SELF_MODEL_GAP_AWARENESS:
+            try:
+                dead_end_count = await pool.fetchval("""
+                    SELECT COUNT(*) FROM activation_traces
+                    WHERE dead_end_count > 0
+                      AND created_at > NOW() - INTERVAL '7 days'
+                """)
+                if dead_end_count is not None and dead_end_count > 5:
+                    causal_factors.append(f"{dead_end_count} activation dead ends in last 7 days")
+            except Exception:
+                pass  # table may not exist
+
+        # Factor 5: Low node count (coverage gap)
+        node_count = await pool.fetchval("""
+            SELECT COUNT(*) FROM symbol_nodes
+            WHERE node_type = $1 AND NOT archived
+        """, domain)
+        if node_count is not None and node_count < 15:
+            causal_factors.append(f"only {node_count} nodes of type {domain} (thin coverage)")
+
+        if not causal_factors:
+            continue
+
+        # Enrich the limitation label with causal explanation
+        because_clause = "; ".join(causal_factors)
+        enriched_label = f"{lim['label']} BECAUSE: {because_clause}"
+
+        # Update the existing limitation node
+        enriched_source = json.dumps([{
+            "tier": "self_model",
+            "causal_factors": causal_factors,
+            "domain": domain,
+        }])
+
+        embedding = embedder.encode(enriched_label).tolist()
+
+        await pool.execute("""
+            UPDATE symbol_nodes
+            SET label = $2,
+                normalized_label = $3,
+                source_ids = source_ids || $4::jsonb,
+                salience = LEAST(1.0, salience + 0.05),
+                embedding = $5::vector,
+                updated_at = NOW()
+            WHERE id = $1
+        """,
+            lim['id'],
+            enriched_label,
+            normalize_label(enriched_label),
+            enriched_source,
+            json.dumps(embedding),
+        )
+
+        results.append({
+            'limitation_id': lim['id'],
+            'domain': domain,
+            'causal_factors': causal_factors,
+            'enriched_label': enriched_label,
+        })
+
+        log.info("Causal self-understanding: '%s' → %d factors",
+                domain, len(causal_factors))
+
+    if results:
+        await viz_emit('self_model.causal_understanding', {
+            'limitations_analyzed': len(limitations),
+            'enriched': len(results),
+            'total_factors': sum(len(r['causal_factors']) for r in results),
+        })
+
+    return results
+
+
+# ── LLM context formatting ───────────────────────────────────
+
+
+async def format_self_context(
+    pool: asyncpg.Pool,
+    activated_node_ids: list[int],
+) -> str:
+    """Format self-model context for LLM injection.
+
+    Only surfaces self-assessments relevant to the activated subgraph
+    (domain overlap check).
+    """
+    if not activated_node_ids:
+        return ""
+
+    # Find domains of activated nodes
+    domain_rows = await pool.fetch("""
+        SELECT DISTINCT node_type FROM symbol_nodes
+        WHERE id = ANY($1::bigint[]) AND NOT archived
+    """, activated_node_ids)
+    domains = {r['node_type'] for r in domain_rows}
+
+    if not domains:
+        return ""
+
+    # Find self-model nodes with edges to these domains
+    self_nodes = await pool.fetch("""
+        SELECT n.label, n.node_type, n.salience, n.groundedness
+        FROM symbol_nodes n
+        JOIN symbol_edges e ON e.source_id = n.id
+        JOIN symbol_nodes t ON t.id = e.target_id
+        WHERE n.node_type IN ('self_capability', 'self_limitation', 'self_coverage', 'self_trend')
+          AND NOT n.archived
+          AND n.salience > 0.2
+          AND t.node_type = ANY($1::text[])
+          AND e.edge_type IN ('self_capable_of', 'self_limited_by', 'self_covers',
+                               'self_improves_at', 'self_degrades_at')
+        ORDER BY n.salience DESC
+        LIMIT 8
+    """, list(domains))
+
+    if not self_nodes:
+        return ""
+
+    lines = ["=== Self-Assessment ===", "Based on my self-observation:"]
+    for n in self_nodes:
+        confidence_note = f" (confidence: {n['salience']:.0%})" if n['salience'] < 0.8 else ""
+        lines.append(f"- {n['label']}{confidence_note}")
+
+    return "\n".join(lines)
+
+
+# ── Plugin class ──────────────────────────────────────────────
+
+
+class SelfModelPlugin:
+    """Cognitive self-model plugin for nmem-sym.
+
+    Observes system behavior, builds persistent capability assessments,
+    and surfaces self-knowledge during reasoning.
+    """
+
+    def __init__(self, graph: "SymbolGraph"):
+        self._graph = graph
+        self._drives: DriveAccumulator | None = None
+        self._bridge_stats: Any = None
+
+    async def setup(self):
+        """Create tables if needed (idempotent)."""
+        await self._graph.pool.execute(SNAPSHOTS_TABLE_SQL)
+        log.info("Self-model: tables ready")
+
+    def register_dreamstate(self, bridge: "SymbolBridge"):
+        """Register as a post-dreamstate hook."""
+        bridge.register_post_dreamstate(
+            "self_model_observe",
+            self._observe,
+            depends_on="prediction_ground",
+        )
+        self._bridge_stats = bridge.stats
+        if hasattr(bridge, '_drives') and bridge._drives:
+            self._drives = bridge._drives
+            # Register tick handler for attention pattern logging
+            if config.SELF_MODEL_ATTENTION_PATTERNS:
+                self._drives.on_tick(self._log_drive_tick)
+        log.info("Self-model: registered dreamstate hook (depends_on prediction_ground)")
+
+    def _log_drive_tick(self, drive_state: dict, fired_drive: str | None):
+        """Log drive state to drive_history table (called synchronously from tick).
+
+        Since this is called from a sync context, we fire-and-forget the DB write.
+        """
+        import asyncio
+        pool = self._graph.pool
+
+        async def _write():
+            try:
+                # Log each drive's state
+                for name, state in drive_state.items():
+                    await pool.execute("""
+                        INSERT INTO drive_history (drive_name, pressure, fired, competing)
+                        VALUES ($1, $2, $3, $4::jsonb)
+                    """,
+                        name,
+                        state.get('pressure', 0.0),
+                        name == fired_drive if fired_drive else False,
+                        json.dumps({k: v.get('pressure', 0) for k, v in drive_state.items() if k != name}),
+                    )
+            except Exception as e:
+                log.debug("Drive history write failed: %s", e)
+
+        try:
+            loop = asyncio.get_running_loop()
+            loop.create_task(_write())
+        except RuntimeError:
+            log.debug("Drive history: no event loop available (tick from non-async context)")
+
+    async def _observe(self) -> SelfObservationStats:
+        """Run one self-observation cycle."""
+        start = time.monotonic()
+        pool = self._graph.pool
+        result = SelfObservationStats()
+
+        # Step 1: Collect stats
+        stats = await collect_stats(pool, self._bridge_stats)
+
+        # Step 2: Store snapshot
+        previous = await pool.fetchrow("""
+            SELECT snapshot_data FROM self_model_snapshots
+            ORDER BY created_at DESC LIMIT 1
+        """)
+        previous_data = None
+        if previous:
+            previous_data = previous['snapshot_data'] if isinstance(previous['snapshot_data'], dict) else json.loads(previous['snapshot_data'])
+
+        snapshot_row = await pool.fetchrow("""
+            INSERT INTO self_model_snapshots (snapshot_data)
+            VALUES ($1::jsonb)
+            RETURNING id
+        """, json.dumps(stats))
+        result.snapshot_id = snapshot_row['id']
+
+        # Step 3: Record freeform observations
+        observations = await record_observations(
+            pool, stats, self._graph.embedder, previous_data,
+        )
+        result.observations_recorded = len(observations)
+
+        # Step 4: Promote observation clusters to typed nodes
+        promotions = await promote_observations(pool)
+        result.observations_promoted = len(promotions)
+
+        # Step 5: Derive capabilities and limitations
+        capabilities, limitations = await derive_assessments(pool, stats, self._graph.embedder)
+        result.capabilities_derived = len(capabilities)
+        result.limitations_derived = len(limitations)
+
+        # Step 6: Detect trends
+        trends = await detect_trends(pool, self._graph.embedder)
+        result.trends_detected = len(trends)
+
+        # Step 6b: Analyze somatic markers (if enabled)
+        if config.SELF_MODEL_SOMATIC_MARKERS:
+            somatic_obs = await analyze_somatic_markers(pool)
+            result.observations_recorded += len(somatic_obs)
+
+        # Step 6c: Analyze attention patterns (if enabled)
+        if config.SELF_MODEL_ATTENTION_PATTERNS:
+            attention_obs = await analyze_attention_patterns(pool)
+            result.observations_recorded += len(attention_obs)
+
+            # Self-correcting feedback: inject pressure into neglected drives
+            if self._drives:
+                for obs in attention_obs:
+                    if obs.trigger == 'attention_neglect':
+                        neglected = obs.data.get('drive', '')
+                        if neglected:
+                            self._drives.inject_pressure(
+                                neglected, 0.15,
+                                f"self-model: {neglected} neglected despite pressure",
+                            )
+
+        # Step 6d: Analyze agent perception (if enabled)
+        if config.SELF_MODEL_AGENT_PERCEPTION:
+            agent_obs = await analyze_agent_profiles(pool, self._graph.embedder)
+            result.observations_recorded += len(agent_obs)
+
+        # Step 7: Apply plasticity to self-edges
+        await apply_self_plasticity(pool, stats)
+
+        # Step 8: Drive modulation
+        if self._drives:
+            for lim in limitations:
+                if lim.is_new:
+                    self._drives.inject_pressure(
+                        'competence', 0.2,
+                        f"self-model: discovered limitation in {lim.domain}",
+                    )
+            for cap in capabilities:
+                if cap.is_new:
+                    self._drives.inject_pressure(
+                        'competence', -0.05,
+                        f"self-model: confirmed capability in {cap.domain}",
+                    )
+
+        # Step 8b: Counterfactual self-reflection (if enabled)
+        counterfactual_obs = []
+        if config.SELF_MODEL_COUNTERFACTUAL:
+            counterfactual_obs = await run_counterfactual_analysis(pool, self._graph)
+            result.observations_recorded += len(counterfactual_obs)
+
+        # Step 8c: Causal self-understanding (if enabled — synthesis layer)
+        causal_results = []
+        if config.SELF_MODEL_CAUSAL_SELF:
+            causal_results = await synthesize_causal_self_understanding(pool, self._graph.embedder)
+
+        # Step 9: Update snapshot with derived data
+        await pool.execute("""
+            UPDATE self_model_snapshots
+            SET capabilities = $1::jsonb,
+                limitations = $2::jsonb,
+                observations = $3::jsonb
+            WHERE id = $4
+        """,
+            json.dumps([{'label': c.label, 'domain': c.domain, 'confidence': c.confidence} for c in capabilities]),
+            json.dumps([{'label': l.label, 'domain': l.domain, 'confidence': l.confidence} for l in limitations]),
+            json.dumps([{'label': o.label, 'trigger': o.trigger} for o in observations]),
+            result.snapshot_id,
+        )
+
+        # Step 10: Emit viz events
+        result.elapsed_ms = (time.monotonic() - start) * 1000
+        await viz_emit('self_model.observed', {
+            'snapshot_id': result.snapshot_id,
+            'observations': result.observations_recorded,
+            'promotions': result.observations_promoted,
+            'capabilities': result.capabilities_derived,
+            'limitations': result.limitations_derived,
+            'trends': result.trends_detected,
+            'elapsed_ms': round(result.elapsed_ms, 1),
+        })
+        # Emit drive-system events per category (one per cycle, not per
+        # capability — same batching rationale as dreamstate.hypothesis).
+        # EVENT_PRESSURE_MAP entries fire once each, so a cycle that
+        # discovered 5 capabilities reduces competence pressure once,
+        # not five times.
+        if result.capabilities_derived > 0:
+            await drive_emit('self_model.capability_discovered', {
+                'count': result.capabilities_derived,
+            })
+        if result.limitations_derived > 0:
+            await drive_emit('self_model.limitation_discovered', {
+                'count': result.limitations_derived,
+            })
+
+        log.info(
+            "Self-model: %d observations, %d promoted, %d capabilities, "
+            "%d limitations, %d trends (%.0fms)",
+            result.observations_recorded, result.observations_promoted,
+            result.capabilities_derived, result.limitations_derived,
+            result.trends_detected, result.elapsed_ms,
+        )
+
+        return result
+
+    async def get_self_context(self, activated_node_ids: list[int]) -> str:
+        """Get self-model context for LLM injection."""
+        return await format_self_context(self._graph.pool, activated_node_ids)
+
+
+async def self_model_stats(pool: asyncpg.Pool) -> dict:
+    """Return self-model statistics."""
+    obs_count = await pool.fetchval(
+        "SELECT count(*) FROM symbol_nodes WHERE node_type = 'self_observation' AND NOT archived"
+    )
+    cap_count = await pool.fetchval(
+        "SELECT count(*) FROM symbol_nodes WHERE node_type = 'self_capability' AND NOT archived"
+    )
+    lim_count = await pool.fetchval(
+        "SELECT count(*) FROM symbol_nodes WHERE node_type = 'self_limitation' AND NOT archived"
+    )
+    trend_count = await pool.fetchval(
+        "SELECT count(*) FROM symbol_nodes WHERE node_type = 'self_trend' AND NOT archived"
+    )
+    cov_count = await pool.fetchval(
+        "SELECT count(*) FROM symbol_nodes WHERE node_type = 'self_coverage' AND NOT archived"
+    )
+    snapshots = await pool.fetchval("SELECT count(*) FROM self_model_snapshots")
+
+    return {
+        'observations': obs_count,
+        'capabilities': cap_count,
+        'limitations': lim_count,
+        'trends': trend_count,
+        'coverage': cov_count,
+        'total_self_nodes': obs_count + cap_count + lim_count + trend_count + cov_count,
+        'snapshots': snapshots,
+    }

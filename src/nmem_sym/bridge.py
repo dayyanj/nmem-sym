@@ -159,8 +159,14 @@ class SymbolBridge:
         # Initialize drive system if enabled
         if config.DRIVES_ENABLED:
             from nmem_sym.drives import DriveAccumulator
+            from nmem_sym.drive_events import drive_on
             self._drives = DriveAccumulator()
             self._drives.on_intent(self._handle_drive_intent)
+            # Register as the drive_emit sink so events from extract.py,
+            # dreamstate.py, plasticity, self_model, schema_induction, and
+            # analogy reach the accumulator. Without this, EVENT_PRESSURE_MAP
+            # was decorative for everything except ltm.saved.
+            drive_on(self._on_drive_event)
             log.info("Drive system enabled — scheduled triggers will be supplemented by drive pressure")
 
         # Initialize emotion system if enabled (requires drives)
@@ -228,6 +234,19 @@ class SymbolBridge:
             self._drives.on_event(event)
         if self._temporal:
             self._temporal.on_event(event)
+
+    def _on_drive_event(self, event_type: str, data: dict) -> None:
+        """Adapter wiring drive_emit() into feed_event().
+
+        Registered via drive_events.drive_on() when drives are enabled.
+        Lets subsystems emit pressure-bearing events without needing a
+        bridge reference: they call drive_emit('extraction.triple', ...)
+        and the bridge routes it into the DriveAccumulator.
+        """
+        # data already has 'type' set by drive_emit, but be defensive
+        event = dict(data) if data else {}
+        event.setdefault('type', event_type)
+        self.feed_event(event)
 
     async def tick_drives(self, dt: float) -> list:
         """Advance drives by dt seconds. Returns any intents that fired.

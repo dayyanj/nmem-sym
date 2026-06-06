@@ -32,6 +32,7 @@ from nmem_sym.activation import spread_activation, EXPLORATION_PARAMS
 from nmem_sym.hypothesis import generate_hypotheses
 from nmem_sym.plasticity import run_hebbian_pass
 from nmem_sym.viz_events import viz_emit
+from nmem_sym.drive_events import drive_emit
 
 log = logging.getLogger(__name__)
 
@@ -474,6 +475,27 @@ class DreamstateScheduler:
 
         stats.duration_seconds = time.monotonic() - t0
         self._update_diminishing_returns(stats)
+
+        # Emit drive-system events once per cycle. Batched rather than
+        # per-hypothesis to avoid saturating uncertainty pressure (a typical
+        # cycle stores 40-60 hypotheses; per-event +0.08 would pin pressure
+        # at max after one cycle). Drivers wanting finer-grained pressure can
+        # adjust EVENT_PRESSURE_MAP.
+        if stats.hypotheses_stored > 0:
+            await drive_emit('dreamstate.hypothesis', {
+                'count': stats.hypotheses_stored,
+            })
+        if stats.hebbian_shortcuts_created > 0:
+            await drive_emit('plasticity.hebbian', {
+                'count': stats.hebbian_shortcuts_created,
+            })
+        await drive_emit('dreamstate.complete', {
+            'cycle': cycle_number,
+            'hypotheses': stats.hypotheses_stored,
+            'holes_bridged': stats.holes_bridged,
+            'hebbian': stats.hebbian_shortcuts_created,
+            'duration_s': stats.duration_seconds,
+        })
 
         log.info(
             "Dreamstate cycle %d complete: %d targets, %d nodes reached, "
