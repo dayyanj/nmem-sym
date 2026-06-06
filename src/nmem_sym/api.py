@@ -77,7 +77,33 @@ class SymbolGraph:
         # Run database migrations
         await self._run_migrations()
 
+        # Merge any per-domain promoted edge types from the canonical table.
+        # Snapshot at connect time — long-running processes need to reconnect
+        # to see newly-promoted labels. See docs/triple-extractor-findings.md
+        # and migration 006_edge_type_proposals.sql.
+        await self._load_canonical_edge_types()
+
         self._embedder = SentenceTransformer(self.embed_model_name, device="cpu")
+
+    async def _load_canonical_edge_types(self):
+        """Merge promoted edge labels for self.domain into self.edge_types.
+
+        No-op when self.domain is None — callers without a domain don't get
+        DB-driven augmentation (avoids surprising existing standalone users).
+        Also tolerates the canonical-types table not existing yet (older DBs
+        that haven't applied migration 006).
+        """
+        if self.domain is None:
+            return
+        try:
+            rows = await self._pool.fetch(
+                "SELECT label FROM symbol_canonical_edge_types WHERE domain = $1",
+                self.domain,
+            )
+        except Exception:
+            return
+        for row in rows:
+            self.edge_types.add(row["label"])
 
     async def _run_migrations(self):
         """Apply pending database migrations for nmem-sym."""

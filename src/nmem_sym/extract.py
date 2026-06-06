@@ -132,13 +132,18 @@ async def extract_triples_llm(
     edge_types: set[str] | None = None,
     domain: str | None = None,
     model: str | None = None,
-) -> list[Triple]:
+) -> tuple[list[Triple], list[dict]]:
     """Call LLM to extract triples from a memory entry.
 
     Args:
         edge_types: Allowed edge types. Defaults to config.DEFAULT_EDGE_TYPES.
         domain: Optional domain hint injected into the prompt (e.g., "healthcare", "e-commerce").
         model: Model name for the vLLM backend.
+
+    Returns:
+        (accepted_triples, rejected_proposals). Rejected proposals are raw dicts
+        carrying the full triple payload so the caller can persist them for later
+        promotion without losing the subject/object/confidence context.
     """
     types = edge_types or config.DEFAULT_EDGE_TYPES
     domain_line = f"\nDomain context: {domain}" if domain else ""
@@ -189,14 +194,38 @@ async def extract_triples_llm(
     except json.JSONDecodeError as e:
         log.error(f"  JSON parse failed for entry {ltm_id}: {e}")
         log.error(f"  Raw response: {raw[:500]}")
-        return []
+        return [], []
 
     triples = []
+    rejected: list[dict] = []
     for t in data.get("triples", []):
         try:
             edge_type = t["edge_type"]
             if edge_type not in types:
-                log.warning(f"  Invalid edge_type '{edge_type}' — skipping")
+                log.warning(f"  Invalid edge_type '{edge_type}' — recording proposal")
+                # Hold onto the whole triple so promotion can replay it later
+                # without re-running the LLM. extract.py guarantees subject/object/
+                # confidence shape above; we only pass what we've validated reads.
+                try:
+                    rejected.append({
+                        "proposed_label": edge_type,
+                        "triple_data": {
+                            "subject": {
+                                "label": t["subject"]["label"],
+                                "type": t["subject"].get("type", "entity"),
+                            },
+                            "object": {
+                                "label": t["object"]["label"],
+                                "type": t["object"].get("type", "concept"),
+                            },
+                            "confidence": float(t.get("confidence", 0.5)),
+                            "conditions": t.get("conditions"),
+                            "mechanism": t.get("mechanism"),
+                            "causal_strength": t.get("causal_strength"),
+                        },
+                    })
+                except (KeyError, TypeError) as inner:
+                    log.warning(f"  Rejected triple was malformed in entry {ltm_id}: {inner}")
                 continue
             triples.append(Triple(
                 subject_label=t["subject"]["label"],
@@ -214,7 +243,7 @@ async def extract_triples_llm(
             log.warning(f"  Malformed triple in entry {ltm_id}: {e}")
             continue
 
-    return triples
+    return triples, rejected
 
 
 async def run_extraction(
@@ -298,8 +327,12 @@ async def run_extraction(
                     log.error(f"  Failed for entry {entry['id']}: {result}")
                     continue
 
+                triples_result, rejected_result = result
+                if rejected_result:
+                    await _record_proposals(pool, entry["id"], domain, rejected_result)
+
                 agent = entry.get("agent_id")
-                for t in result:
+                for t in triples_result:
                     cache_key_s = f"{normalize_label(t.subject_label)}:{t.subject_type}"
                     cache_key_o = f"{normalize_label(t.object_label)}:{t.object_type}"
 
@@ -344,7 +377,7 @@ async def run_extraction(
                         'confidence': t.confidence,
                         'ltm_id': entry["id"],
                     })
-                total_triples += len(result)
+                total_triples += len(triples_result)
 
                 # Record extraction attempt so this entry is skipped in future runs
                 await pool.execute(
@@ -352,7 +385,7 @@ async def run_extraction(
                        VALUES ($1, $2)
                        ON CONFLICT (ltm_id) DO UPDATE
                        SET attempted_at = NOW(), triples_found = $2""",
-                    entry["id"], len(result),
+                    entry["id"], len(triples_result),
                 )
 
     await update_firing_thresholds(pool)
@@ -366,20 +399,52 @@ async def run_extraction(
     await pool.close()
 
 
+async def _record_proposals(
+    pool: asyncpg.Pool,
+    ltm_id: int,
+    domain: str | None,
+    rejected: list[dict],
+) -> None:
+    """Persist rejected edge-type proposals for later review/promotion.
+
+    Idempotent via UNIQUE (domain, proposed_label, source_ltm_id) — re-extracting
+    the same LTM entry will not double-record.
+    """
+    # asyncpg treats NULL and '' differently in UNIQUE constraints; '' lets us
+    # use the constraint as a true dedup key when domain is None.
+    domain_key = domain or ""
+    for r in rejected:
+        try:
+            await pool.execute(
+                """
+                INSERT INTO symbol_edge_type_proposals
+                    (proposed_label, domain, source_ltm_id, triple_data)
+                VALUES ($1, $2, $3, $4::jsonb)
+                ON CONFLICT (domain, proposed_label, source_ltm_id) DO NOTHING
+                """,
+                r["proposed_label"],
+                domain_key,
+                ltm_id,
+                json.dumps(r["triple_data"]),
+            )
+        except Exception as e:
+            log.warning(f"  Failed to record proposal '{r.get('proposed_label')}' for entry {ltm_id}: {e}")
+
+
 async def _extract_one(client, entry, backend_url, index, total, *, edge_types, domain, model):
-    """Extract triples from one entry."""
+    """Extract triples from one entry. Returns (triples, rejected_proposals)."""
     host = backend_url.split("//")[1].split("/")[0]
     log.info(f"\n--- Entry {index}/{total}: #{entry['id']} ({entry.get('agent_id', '?')}) → {host} ---")
     log.info(f"  Key: {entry.get('key', '?')}")
 
-    triples = await extract_triples_llm(
+    triples, rejected = await extract_triples_llm(
         client, entry["content"], entry["id"], backend_url,
         edge_types=edge_types, domain=domain, model=model,
     )
-    log.info(f"  Extracted {len(triples)} triples")
+    log.info(f"  Extracted {len(triples)} triples, {len(rejected)} proposals")
     for t in triples:
         log.info(f"    [{t.subject_label}] --{t.edge_type}--> [{t.object_label}] (conf={t.confidence:.2f})")
-    return triples
+    return triples, rejected
 
 
 def main():
