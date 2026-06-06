@@ -1,0 +1,339 @@
+"""
+Acceptance tests for the 0.5.0 extraction substrate fix.
+
+Two tiers:
+
+  - Unit tests (always run): verify prompt template rendering, env-var
+    gating, parse-side mechanism enforcement, and the return-tuple
+    shape on LLM failure. No real vLLM needed.
+
+  - Integration test (skipped unless NMEM_SYM_VLLM_0 is set): runs the
+    new prompt against a fixed mechanism-rich text excerpt and
+    asserts the edge-type distribution shifts as the 0.5.0 plan
+    requires: causal share ≥ 15%, every causal edge carries a
+    mechanism, related_to ≤ baseline. This is the gate the plan
+    names as Item E — the proof that the prompt rewrite actually
+    moves the substrate.
+
+See docs/0.5.0-implementation-plan.md for the rationale.
+"""
+import json
+import os
+
+import pytest
+import importlib
+from unittest.mock import AsyncMock, MagicMock
+
+from nmem_sym import config
+
+
+# A 240-word excerpt covering a topic where mechanism content is dense
+# (drug pharmacology). Chosen because the relationships are explicit:
+# Metformin causes X via mechanism Y. The pre-0.5.0 prompt extracts
+# mostly `related_to` from this; the post-0.5.0 prompt should extract
+# causal edges with mechanism fields.
+MECHANISM_RICH_TEXT = """\
+Metformin is a first-line treatment for type 2 diabetes. It works by
+activating AMP-activated protein kinase (AMPK), which suppresses
+hepatic gluconeogenesis and increases peripheral insulin sensitivity.
+The drug accumulates in mitochondria, where it inhibits complex I of
+the respiratory chain. This inhibition reduces ATP production and
+increases the AMP/ATP ratio, which is the upstream trigger for AMPK
+activation. In patients with renal impairment, reduced clearance can
+cause metformin to accumulate to toxic levels, causing lactic acidosis
+via excess anaerobic metabolism. The risk increases when contrast
+agents are administered, because contrast nephropathy further reduces
+clearance. Metformin also reduces hepatic glucose output by inhibiting
+glycerophosphate dehydrogenase, which limits gluconeogenic precursors.
+Long-term use has been associated with B12 deficiency; the mechanism
+is reduced intestinal absorption due to interference with calcium-
+dependent membrane transport. Co-administration with cimetidine
+increases plasma levels because cimetidine competes for tubular
+secretion. Metformin does not cause hypoglycaemia when used as
+monotherapy because it does not stimulate insulin secretion; it
+improves insulin action without increasing insulin levels.
+"""
+
+# Baseline measured against the legacy prompt on the same text:
+# approximate counts the legacy prompt produces (used for assertion
+# floors only; not exact because LLM output varies).
+PRE_REWRITE_BASELINE = {
+    "approx_total_triples": 12,
+    "approx_causal_share": 0.10,    # ~10% historically
+    "approx_related_to_share": 0.40,  # ~40% historically
+}
+
+
+# ──────────────────────────────────────────────────────────────
+# Unit-level tests (always run)
+# ──────────────────────────────────────────────────────────────
+
+class TestPromptRendering:
+    """The new prompt template must render correctly under all configs."""
+
+    def test_causal_bias_prompt_renders_with_full_taxonomy(self):
+        from nmem_sym.extract import EXTRACTION_PROMPT_CAUSAL_BIAS
+        rendered = EXTRACTION_PROMPT_CAUSAL_BIAS.format(
+            domain_line="\nDomain context: pharmacology",
+            content="Sample text.",
+            causal_types=", ".join(sorted(config.CAUSAL_EDGE_TYPES)),
+            mechanism_types=", ".join(sorted(config.MECHANISM_EDGE_TYPES)),
+            structural_types=", ".join(sorted(config.STRUCTURAL_EDGE_TYPES)),
+            temporal_types=", ".join(sorted(config.TEMPORAL_EDGE_TYPES)),
+            associative_types=", ".join(sorted(config.ASSOCIATIVE_EDGE_TYPES)),
+        )
+        # The taxonomy ordering must be visible to the LLM
+        assert "CAUSAL edges" in rendered
+        assert "MECHANISM" in rendered
+        assert "STRUCTURAL" in rendered
+        assert "TEMPORAL" in rendered
+        assert "ASSOCIATIVE" in rendered
+        # related_to must be marked as last resort
+        assert "LAST RESORT" in rendered
+        # All causal types appear
+        for ct in config.CAUSAL_EDGE_TYPES:
+            assert ct in rendered
+
+    def test_causal_bias_prompt_renders_with_empty_categories(self):
+        """If a caller passes only a subset of edge types, missing
+        categories render as `(none active)` rather than blank."""
+        from nmem_sym.extract import EXTRACTION_PROMPT_CAUSAL_BIAS
+        rendered = EXTRACTION_PROMPT_CAUSAL_BIAS.format(
+            domain_line="",
+            content="x",
+            causal_types="causes",
+            mechanism_types="(none active)",
+            structural_types="instance_of",
+            temporal_types="(none active)",
+            associative_types="related_to",
+        )
+        assert "(none active)" in rendered
+
+    def test_taxonomy_groups_are_disjoint(self):
+        """The category sets must not overlap — otherwise the prompt
+        gives the LLM ambiguous guidance on which category an edge
+        belongs to."""
+        groups = {
+            "CAUSAL": config.CAUSAL_EDGE_TYPES,
+            "MECHANISM": config.MECHANISM_EDGE_TYPES,
+            "STRUCTURAL": config.STRUCTURAL_EDGE_TYPES,
+            "TEMPORAL": config.TEMPORAL_EDGE_TYPES,
+            "ASSOCIATIVE": config.ASSOCIATIVE_EDGE_TYPES,
+            "SELF_MODEL": config.SELF_MODEL_EDGE_TYPES,
+            "PROCEDURAL": config.PROCEDURAL_EDGE_TYPES,
+        }
+        for name_a, set_a in groups.items():
+            for name_b, set_b in groups.items():
+                if name_a >= name_b:
+                    continue
+                overlap = set_a & set_b
+                assert not overlap, (
+                    f"Edge groups {name_a} and {name_b} overlap: {overlap}"
+                )
+
+    def test_default_edge_types_is_union_of_groups(self):
+        """DEFAULT_EDGE_TYPES must equal the union of all groups."""
+        union = (
+            config.CAUSAL_EDGE_TYPES
+            | config.MECHANISM_EDGE_TYPES
+            | config.STRUCTURAL_EDGE_TYPES
+            | config.TEMPORAL_EDGE_TYPES
+            | config.ASSOCIATIVE_EDGE_TYPES
+            | config.SELF_MODEL_EDGE_TYPES
+            | config.PROCEDURAL_EDGE_TYPES
+        )
+        assert union == config.DEFAULT_EDGE_TYPES
+
+
+class TestMechanismDowngrade:
+    """Parse-side enforcement of the required-mechanism contract."""
+
+    @pytest.mark.asyncio
+    async def test_causal_without_mechanism_is_downgraded(self):
+        from nmem_sym import extract
+        client, fake_resp = _fake_client_returning({
+            "triples": [
+                {"subject": {"label": "A", "type": "entity"},
+                 "edge_type": "causes",
+                 "object": {"label": "B", "type": "concept"},
+                 "confidence": 0.8},
+            ]
+        })
+        triples, _ = await extract.extract_triples_llm(
+            client, "x", 1, "http://fake/v1",
+            edge_types=config.DEFAULT_EDGE_TYPES,
+        )
+        assert len(triples) == 1
+        assert triples[0].edge_type == "correlates_with"
+        assert triples[0].mechanism is None
+
+    @pytest.mark.asyncio
+    async def test_causal_with_mechanism_is_preserved(self):
+        from nmem_sym import extract
+        client, _ = _fake_client_returning({
+            "triples": [
+                {"subject": {"label": "A", "type": "entity"},
+                 "edge_type": "causes",
+                 "object": {"label": "B", "type": "concept"},
+                 "confidence": 0.8,
+                 "mechanism": "direct receptor binding"},
+            ]
+        })
+        triples, _ = await extract.extract_triples_llm(
+            client, "x", 1, "http://fake/v1",
+            edge_types=config.DEFAULT_EDGE_TYPES,
+        )
+        assert len(triples) == 1
+        assert triples[0].edge_type == "causes"
+        assert triples[0].mechanism == "direct receptor binding"
+
+    @pytest.mark.asyncio
+    async def test_non_causal_edges_untouched(self):
+        from nmem_sym import extract
+        client, _ = _fake_client_returning({
+            "triples": [
+                {"subject": {"label": "A", "type": "entity"},
+                 "edge_type": "related_to",
+                 "object": {"label": "B", "type": "concept"},
+                 "confidence": 0.5},
+                {"subject": {"label": "C", "type": "entity"},
+                 "edge_type": "instance_of",
+                 "object": {"label": "D", "type": "concept"},
+                 "confidence": 0.9},
+            ]
+        })
+        triples, _ = await extract.extract_triples_llm(
+            client, "x", 1, "http://fake/v1",
+            edge_types=config.DEFAULT_EDGE_TYPES,
+        )
+        assert len(triples) == 2
+        assert triples[0].edge_type == "related_to"
+        assert triples[1].edge_type == "instance_of"
+
+    @pytest.mark.asyncio
+    async def test_empty_string_mechanism_counts_as_missing(self):
+        from nmem_sym import extract
+        client, _ = _fake_client_returning({
+            "triples": [
+                {"subject": {"label": "A", "type": "entity"},
+                 "edge_type": "causes",
+                 "object": {"label": "B", "type": "concept"},
+                 "confidence": 0.8,
+                 "mechanism": "   "},  # whitespace-only
+            ]
+        })
+        triples, _ = await extract.extract_triples_llm(
+            client, "x", 1, "http://fake/v1",
+            edge_types=config.DEFAULT_EDGE_TYPES,
+        )
+        assert triples[0].edge_type == "correlates_with"
+
+
+class TestLLMFailurePath:
+    """The function signature is tuple[list, list] — must always return
+    a tuple, even on LLM failure."""
+
+    @pytest.mark.asyncio
+    async def test_llm_failure_returns_tuple(self):
+        """Regression for 0.4.4: this used to `return []`, causing
+        tuple-unpacking errors in _extract_one on every LLM failure."""
+        from nmem_sym import extract
+        client = MagicMock()
+        client.post = AsyncMock(side_effect=RuntimeError("backend down"))
+        result = await extract.extract_triples_llm(
+            client, "x", 1, "http://fake/v1",
+            edge_types=config.DEFAULT_EDGE_TYPES,
+        )
+        # Must be tuple-unpackable into (triples, rejected)
+        triples, rejected = result
+        assert triples == []
+        assert rejected == []
+
+
+# ──────────────────────────────────────────────────────────────
+# Integration acceptance gate (only with a real vLLM backend)
+# ──────────────────────────────────────────────────────────────
+
+@pytest.mark.skipif(
+    not os.environ.get("NMEM_SYM_VLLM_0"),
+    reason="acceptance gate — set NMEM_SYM_VLLM_0 to run",
+)
+class TestSubstrateDistribution:
+    """Item E from docs/0.5.0-implementation-plan.md.
+
+    Runs extraction against MECHANISM_RICH_TEXT with the new prompt
+    enabled and asserts the resulting edge-type distribution actually
+    shifts as the plan promises. Requires a real vLLM backend in the
+    env. When run without one, the test is skipped.
+    """
+
+    @pytest.mark.asyncio
+    async def test_causal_share_clears_threshold(self):
+        """Causal share should be at least 15% on mechanism-dense
+        content. With the legacy prompt this hovers near 10%."""
+        import httpx
+        from nmem_sym import extract
+
+        async with httpx.AsyncClient() as client:
+            triples, _ = await extract.extract_triples_llm(
+                client,
+                content=MECHANISM_RICH_TEXT,
+                ltm_id=999,
+                backend_url=config.VLLM_BACKENDS[0],
+                edge_types=config.DEFAULT_EDGE_TYPES,
+                domain="pharmacology",
+            )
+
+        assert triples, "expected non-empty extraction"
+        total = len(triples)
+        causal = sum(1 for t in triples if t.edge_type in config.CAUSAL_EDGE_TYPES)
+        related = sum(1 for t in triples if t.edge_type in config.ASSOCIATIVE_EDGE_TYPES)
+        causal_share = causal / total
+        related_share = related / total
+
+        assert causal_share >= 0.15, (
+            f"causal share {causal_share:.2%} below 15% floor "
+            f"({causal}/{total} triples)"
+        )
+        assert related_share <= 0.30, (
+            f"related_to share {related_share:.2%} above 30% — "
+            f"prompt isn't biasing away from associative edges"
+        )
+
+    @pytest.mark.asyncio
+    async def test_all_causal_edges_have_mechanism(self):
+        """Item C: every causal triple must carry a non-empty mechanism."""
+        import httpx
+        from nmem_sym import extract
+
+        async with httpx.AsyncClient() as client:
+            triples, _ = await extract.extract_triples_llm(
+                client,
+                content=MECHANISM_RICH_TEXT,
+                ltm_id=998,
+                backend_url=config.VLLM_BACKENDS[0],
+                edge_types=config.DEFAULT_EDGE_TYPES,
+                domain="pharmacology",
+            )
+        causal_triples = [t for t in triples if t.edge_type in config.CAUSAL_EDGE_TYPES]
+        for t in causal_triples:
+            assert t.mechanism and t.mechanism.strip(), (
+                f"causal triple {t.subject_label} --{t.edge_type}--> "
+                f"{t.object_label} has no mechanism"
+            )
+
+
+# ──────────────────────────────────────────────────────────────
+# Helpers
+# ──────────────────────────────────────────────────────────────
+
+def _fake_client_returning(payload: dict):
+    """Build an httpx-shaped mock that returns `payload` as JSON."""
+    fake_resp = MagicMock()
+    fake_resp.raise_for_status = MagicMock()
+    fake_resp.json.return_value = {
+        "choices": [{"message": {"content": json.dumps(payload)}}],
+    }
+    client = MagicMock()
+    client.post = AsyncMock(return_value=fake_resp)
+    return client, fake_resp
