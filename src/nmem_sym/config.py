@@ -168,6 +168,26 @@ HYPOTHESIS_EVIDENCE_THRESHOLD = int(
 HYPOTHESIS_REFUTATION_THRESHOLD = int(
     os.environ.get("NMEM_SYM_HYPOTHESIS_REFUTATION_THRESHOLD", "3"))
 
+# 0.6.0 Stage C — surprise triggers + abductive shape. When enabled,
+# events like prediction.failed and hypothesis.disputed trigger an
+# abductive generator that proposes candidate causes for the surprise.
+# Default on — this is the headline "hypothesise like a human" change.
+HYPOTHESIS_ABDUCTIVE_ENABLED = os.environ.get(
+    "NMEM_SYM_HYPOTHESIS_ABDUCTIVE_ENABLED", "1") == "1"
+
+# Per-event-source rate limit to prevent a storm of failed predictions
+# from spawning thousands of abductive hypotheses. After this many
+# abductive hypotheses have been generated for one surprise_source.kind
+# in one hour, further triggers are dropped (logged at info).
+HYPOTHESIS_ABDUCTIVE_MAX_PER_HOUR = int(
+    os.environ.get("NMEM_SYM_HYPOTHESIS_ABDUCTIVE_MAX_PER_HOUR", "20"))
+
+# Max candidate causes returned by one abductive pass. The generator
+# activates from the observation, finds candidate causes, ranks them,
+# and asks the LLM about the top-N. Bigger N = more LLM cost.
+HYPOTHESIS_ABDUCTIVE_MAX_HYPOTHESES = int(
+    os.environ.get("NMEM_SYM_HYPOTHESIS_ABDUCTIVE_MAX_HYPOTHESES", "5"))
+
 # Prediction plugin
 PREDICTION_MAX_HOPS = 4
 PREDICTION_DECAY_FACTOR = 0.7
@@ -406,6 +426,20 @@ EMOTION_STATE_HISTORY_LIMIT = int(os.environ.get("NMEM_SYM_EMOTION_STATE_HISTORY
 CAUSAL_EDGE_TYPES: frozenset[str] = frozenset({
     "causes", "prevents", "increases_risk", "decreases_risk",
     "triggers", "resolves",
+})
+
+# 0.6.0 Stage C — extraction contradiction detection. When the extractor
+# proposes an edge between (A, B) and the graph already has the opposing
+# polarity edge between the same pair, fire extraction.contradiction.
+# The bridge listens for this event and may trigger a mechanistic
+# hypothesis ("under what conditions does each hold?"). The set is
+# extensible — add domain-specific pairs as deployments encounter them.
+CONTRADICTING_EDGE_PAIRS: frozenset[tuple[str, str]] = frozenset({
+    ("causes", "prevents"),
+    ("triggers", "resolves"),
+    ("increases_risk", "decreases_risk"),
+    ("confirms", "contradicts"),
+    ("temporal_before", "temporal_after"),
 })
 
 # Theoretical / evidential relationships that bear *some* mechanism

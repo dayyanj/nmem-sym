@@ -105,6 +105,72 @@ Respond with ONLY a JSON object (no other text):
 }}"""
 
 
+# 0.6.0 Stage C — Abductive generator prompt.
+#
+# Humans hypothesise most when something surprises them. The path_bridge
+# generator runs autonomously on a periodic schedule from underexplored
+# graph regions; the abductive generator runs reactively from a specific
+# surprise event (a failed prediction, a refuted hypothesis, a triple
+# that contradicts the graph). The seed is a single observation, not an
+# endpoint pair; the LLM is asked to propose CAUSES, not to validate a
+# path.
+#
+# Structure:
+#   - {observation_description}: the surprising thing
+#   - {observation_kind}: prediction_failed | hypothesis_disputed |
+#                         extraction_contradiction
+#   - {graph_evidence}: candidate causes drawn from causal-filtered
+#                       activation, formatted as a numbered list
+#                       (one per candidate, with each candidate's
+#                       relevant outgoing causal edges)
+#   - {domain}, {max_hypotheses}: same role as in PLAUSIBILITY_PROMPT
+ABDUCTIVE_PROMPT = """\
+You are reasoning about a knowledge graph in the domain of {domain}.
+
+The system observed something that surprised it. The observation:
+
+  {observation_description}
+  ({observation_kind})
+
+The system activated its causal graph from this observation and
+identified the following candidate concepts that have outgoing causal
+edges and could plausibly have produced the observation:
+
+{graph_evidence}
+
+Your task is abductive inference — given the observation and the graph
+evidence, propose the {max_hypotheses} most likely causes. Each cause
+must be:
+  - A specific concept from the candidate list (not a free-form
+    invention; the graph is what the system can act on)
+  - Accompanied by a mechanism explaining HOW it would produce the
+    observation
+  - Accompanied by a test predicate the system can use to confirm
+    or refute the cause via future observations
+  - Rated for plausibility (0.0–1.0) and surprise level
+
+Respond with ONLY a JSON object (no other text):
+{{
+  "candidates": [
+    {{
+      "hypothesis": "<one-sentence statement of the candidate cause>",
+      "anchor_concept": "<the exact label of the candidate from the list above>",
+      "mechanism": "<how this cause would produce the observed effect>",
+      "test": "<what observation would confirm or refute this cause>",
+      "surprise_level": "low" | "moderate" | "high",
+      "plausibility": <0.0-1.0>,
+      "test_predicate": {{
+        "kind": "ltm_observation" | "edge_appearance" | "prediction_outcome",
+        "anchors": ["<cause_concept>", "<observation_concept>"],
+        "watch_for": "<concrete observation that would confirm>",
+        "polarity": "confirms" | "refutes",
+        "ltm_query_hint": "<short phrase for similarity search>"
+      }}
+    }}
+  ]
+}}"""
+
+
 @dataclass
 class HypothesisCandidate:
     path_node_ids: list[int]
@@ -1415,3 +1481,254 @@ async def generate_hypotheses(
         f"→ {len(scored)} stored ({elapsed:.1f}s)"
     )
     return scored
+
+
+# ── 0.6.0 Stage C: Abductive generator ──────────────────────
+
+
+async def generate_abductive_hypotheses(
+    pool: asyncpg.Pool,
+    activation_result,  # ActivationResult — from spread_activation on the observation
+    observation: dict,
+    client: httpx.AsyncClient | None = None,
+    backend_url: str | None = None,
+    model: str | None = None,
+    *,
+    domain: str | None = None,
+    max_hypotheses: int | None = None,
+) -> list[HypothesisCandidate]:
+    """Propose candidate causes for an unexpected observation.
+
+    This is the abductive shape — the system's reactive hypothesis path.
+    Unlike generate_hypotheses (path_bridge), the seed is a single
+    observation rather than an endpoint pair. The LLM is asked to pick
+    among activated candidate causes drawn from the causal graph.
+
+    Args:
+        pool: asyncpg pool — used to read candidate-cause metadata.
+        activation_result: A pre-computed ActivationResult from calling
+            spread_activation(pool, observation_embedding, ...,
+            params=ActivationParams(edge_type_filter=CAUSAL_EDGE_TYPES,
+                                    interventional=True)).
+            The caller is responsible for running the activation so the
+            generator stays purely synthesis-side.
+        observation: One of:
+            {'kind': 'prediction_failed', 'prediction_id': N,
+             'description': "..."}
+            {'kind': 'hypothesis_disputed', 'hypothesis_id': N,
+             'description': "..."}
+            {'kind': 'extraction_contradiction', 'description': "..."}
+        client / backend_url / model: LLM access. If None, returns []
+            (no fallback to novelty-only — abductive requires LLM
+            reasoning, no useful output without it).
+        domain: Optional domain hint (e.g. "physics", "pharmacology")
+            threaded into the prompt.
+        max_hypotheses: Override config.HYPOTHESIS_ABDUCTIVE_MAX_HYPOTHESES.
+
+    Returns the stored HypothesisCandidate list. surprise_source is
+    populated from the observation so the lineage is traceable.
+    """
+    if client is None or backend_url is None or model is None:
+        log.debug("Abductive: LLM unavailable, skipping (no novelty fallback)")
+        return []
+
+    activated = getattr(activation_result, "activated_nodes", [])
+    if not activated:
+        log.debug("Abductive: empty activation result, skipping")
+        return []
+
+    max_n = max_hypotheses or config.HYPOTHESIS_ABDUCTIVE_MAX_HYPOTHESES
+    candidates = await _build_abductive_candidates(pool, activated, max_n * 3)
+    if not candidates:
+        log.debug("Abductive: no candidate causes with outgoing causal edges")
+        return []
+
+    obs_desc = (observation.get("description") or "").strip()
+    obs_kind = (observation.get("kind") or "unknown").strip()
+
+    graph_evidence = "\n".join(
+        f"  {i+1}. [{c['label']}] ({c['node_type']}) — "
+        f"outgoing: {', '.join(c['causal_edge_summary'])}"
+        for i, c in enumerate(candidates[:max_n * 3])
+    )
+
+    prompt = ABDUCTIVE_PROMPT.format(
+        domain=domain or "general",
+        observation_description=obs_desc,
+        observation_kind=obs_kind,
+        graph_evidence=graph_evidence,
+        max_hypotheses=max_n,
+    )
+
+    try:
+        resp = await client.post(
+            f"{backend_url}/chat/completions",
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.3,
+                "max_tokens": 1024,
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+            timeout=90.0,
+        )
+        resp.raise_for_status()
+        raw = resp.json()["choices"][0]["message"].get("content", "")
+    except Exception as e:
+        log.warning("Abductive: LLM call failed: %s", e)
+        return []
+
+    text = raw.strip()
+    if text.startswith("```"):
+        lines = text.split("\n")
+        text = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])
+    try:
+        data = json.loads(text)
+    except Exception as e:
+        log.warning("Abductive: JSON parse failed: %s", e)
+        return []
+
+    raw_candidates = data.get("candidates") or []
+    if not isinstance(raw_candidates, list):
+        return []
+
+    label_to_candidate = {c["label"]: c for c in candidates}
+    scored: list[HypothesisCandidate] = []
+    for raw_c in raw_candidates[:max_n]:
+        if not isinstance(raw_c, dict):
+            continue
+        anchor = (raw_c.get("anchor_concept") or "").strip()
+        cand_meta = label_to_candidate.get(anchor)
+        if cand_meta is None:
+            # LLM picked something not in the candidate list — skip
+            # rather than fabricate node IDs. Log so deployments can
+            # tune the prompt if this happens often.
+            log.debug("Abductive: LLM picked non-candidate '%s'", anchor)
+            continue
+
+        try:
+            plausibility = float(raw_c.get("plausibility", 0))
+        except (TypeError, ValueError):
+            plausibility = 0.0
+        surprise = (raw_c.get("surprise_level") or "").strip().lower()
+        if surprise not in ("low", "moderate", "high"):
+            surprise = "moderate"  # abductive surprise default — these
+                                   # are reactive by nature
+
+        hypothesis_text = (raw_c.get("hypothesis") or "").strip()
+        mechanism = (raw_c.get("mechanism") or "").strip()
+        test_text = (raw_c.get("test") or "").strip()
+
+        # Normalise the structured predicate against the abductive
+        # context — fallback anchors are the cause concept and the
+        # observation description's first word.
+        anchors_fallback = [anchor, obs_desc.split()[0] if obs_desc else "observation"]
+        predicate = _normalise_test_predicate(
+            raw_c.get("test_predicate") or {},
+            fallback_anchors=anchors_fallback,
+            fallback_watch_for=test_text or f"{anchor} relates to observed effect",
+        )
+
+        c = HypothesisCandidate(
+            path_node_ids=[cand_meta["id"]],
+            path_labels=[anchor],
+            path_edge_types=[],
+            path_edge_ids=[],
+            hop_count=1,
+            novelty_score=0.5,  # abductive novelty isn't path-based;
+                                # the surprise event itself is the signal
+            plausibility=plausibility,
+            confidence=round(plausibility, 3),
+            description=(
+                f"{hypothesis_text} — {mechanism}"
+                if hypothesis_text and mechanism
+                else (hypothesis_text or mechanism or anchor)
+            ),
+            mechanism=mechanism,
+            test_description=test_text,
+            surprise_level=surprise,
+            test_predicate=predicate,
+            surprise_source={
+                "kind": obs_kind,
+                "observation": obs_desc[:200],
+                **{k: v for k, v in observation.items()
+                   if k in ("prediction_id", "hypothesis_id", "ltm_id",
+                            "triple_a_id", "triple_b_id")},
+            },
+            hypothesis_type="abductive",
+            domain=domain,
+            seed_query=obs_desc[:200],
+        )
+        scored.append(c)
+
+    if scored:
+        await store_hypotheses(pool, scored)
+
+    log.info("Abductive: stored %d candidate causes for surprise (%s)",
+             len(scored), obs_kind)
+    return scored
+
+
+async def _build_abductive_candidates(
+    pool: asyncpg.Pool,
+    activated_nodes,
+    limit: int,
+) -> list[dict]:
+    """Pick the top-N candidate causes from an activation result.
+
+    A candidate cause is an activated node with outgoing causal edges
+    (the ones that could produce the observation if traversed forward).
+    Ranks by activation strength so the LLM sees the most-activated
+    options first.
+    """
+    causal_set = config.CAUSAL_EDGE_TYPES
+    candidates: list[dict] = []
+    ranked = sorted(activated_nodes,
+                    key=lambda n: getattr(n, "activation", 0.0),
+                    reverse=True)
+    for node in ranked[: limit * 2]:  # over-fetch; some won't have causal out-edges
+        try:
+            rows = await pool.fetch(
+                """
+                SELECT edge_type, target_id
+                FROM symbol_edges
+                WHERE source_id = $1
+                  AND edge_type = ANY($2::text[])
+                LIMIT 10
+                """,
+                node.id, list(causal_set),
+            )
+        except Exception:
+            continue
+        if not rows:
+            continue
+        causal_edges = [r["edge_type"] for r in rows]
+        candidates.append({
+            "id": node.id,
+            "label": getattr(node, "label", f"node_{node.id}"),
+            "node_type": getattr(node, "node_type", "concept"),
+            "activation": float(getattr(node, "activation", 0.0)),
+            "causal_edge_summary": causal_edges[:5],
+        })
+        if len(candidates) >= limit:
+            break
+    return candidates
+
+
+async def count_recent_abductive(pool: asyncpg.Pool, source_kind: str) -> int:
+    """Count abductive hypotheses generated in the last hour for a
+    given surprise_source.kind. Used by the bridge to rate-limit
+    abductive generation against event storms (default 20/hour).
+    """
+    try:
+        return await pool.fetchval(
+            """
+            SELECT COUNT(*) FROM symbol_hypotheses
+            WHERE hypothesis_type = 'abductive'
+              AND surprise_source @> jsonb_build_object('kind', $1::text)
+              AND created_at > NOW() - INTERVAL '1 hour'
+            """,
+            source_kind,
+        ) or 0
+    except Exception:
+        return 0

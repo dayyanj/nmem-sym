@@ -541,6 +541,16 @@ class SymbolBridge:
             drive_on(self._on_drive_event)
             log.info("Drive system enabled — scheduled triggers will be supplemented by drive pressure")
 
+            # 0.6.0 Stage C: register the surprise-event handler so
+            # hypothesis.disputed / prediction.failed / extraction.
+            # contradiction route into the abductive generator.
+            # Independent of drives proper — this is a separate handler
+            # subscribing to the same drive_emit channel because that's
+            # the established event bus.
+            if config.HYPOTHESIS_ABDUCTIVE_ENABLED:
+                drive_on(self._on_surprise_event)
+                log.info("Abductive generator wired to surprise events")
+
         # Initialize emotion system if enabled (requires drives)
         if config.EMOTION_ENABLED and config.DRIVES_ENABLED:
             from nmem_sym.interoception import Interoceptor
@@ -677,6 +687,194 @@ class SymbolBridge:
         event = dict(data) if data else {}
         event.setdefault('type', event_type)
         self.feed_event(event)
+
+    def _on_surprise_event(self, event_type: str, data: dict):
+        """0.6.0 Stage C: route surprise events into abductive generation.
+
+        Returns an awaitable for surprise-event-types (hypothesis.disputed,
+        prediction.failed, extraction.contradiction) so drive_emit's
+        scheduler creates a task. For all other event types, returns None
+        which the scheduler ignores.
+
+        Rate-limited via config.HYPOTHESIS_ABDUCTIVE_MAX_PER_HOUR per
+        source kind to avoid an event storm spawning thousands of
+        abductive hypotheses.
+        """
+        if not config.HYPOTHESIS_ABDUCTIVE_ENABLED:
+            return None
+        # Map surprise event types to their abductive seed kind
+        if event_type == "hypothesis.disputed":
+            return self._safe("abductive_hypothesis_disputed",
+                              self._trigger_abductive_for_disputed(data))
+        if event_type == "prediction.failed":
+            return self._safe("abductive_prediction_failed",
+                              self._trigger_abductive_for_prediction_failed(data))
+        if event_type == "extraction.contradiction":
+            return self._safe("abductive_extraction_contradiction",
+                              self._trigger_abductive_for_contradiction(data))
+        return None
+
+    async def _trigger_abductive_for_disputed(self, data: dict) -> None:
+        """Fetch the disputed hypothesis, run causal activation from it,
+        generate abductive hypotheses about why the disputed claim
+        didn't hold up to observation."""
+        hyp_id = data.get("hypothesis_id")
+        if hyp_id is None:
+            return
+        if not await self._abductive_within_rate_limit("hypothesis_disputed"):
+            return
+        pool = self._graph.pool
+        row = await pool.fetchrow(
+            "SELECT description, domain_context FROM symbol_hypotheses "
+            "WHERE id = $1",
+            hyp_id,
+        )
+        if not row:
+            return
+        description = row["description"] or ""
+        if not description:
+            return
+        observation = {
+            "kind": "hypothesis_disputed",
+            "hypothesis_id": hyp_id,
+            "description": f"The claim '{description}' was disputed by observation",
+        }
+        await self._run_abductive(observation, row["domain_context"])
+
+    async def _trigger_abductive_for_prediction_failed(self, data: dict) -> None:
+        """Fetch the failed prediction, generate abductive causes for
+        why the predicted outcome didn't materialise."""
+        pred_id = data.get("prediction_id")
+        if pred_id is None:
+            return
+        if not await self._abductive_within_rate_limit("prediction_failed"):
+            return
+        pool = self._graph.pool
+        row = await pool.fetchrow(
+            "SELECT action_description, outcome_label "
+            "FROM symbol_predictions WHERE id = $1",
+            pred_id,
+        )
+        if not row:
+            return
+        action = row["action_description"] or ""
+        outcome = row["outcome_label"] or ""
+        if not action and not outcome:
+            return
+        observation = {
+            "kind": "prediction_failed",
+            "prediction_id": pred_id,
+            "description": (
+                f"Predicted '{outcome}' would follow from '{action}', "
+                f"but observation refuted it"
+            ),
+        }
+        await self._run_abductive(observation, None)
+
+    async def _trigger_abductive_for_contradiction(self, data: dict) -> None:
+        """An extraction proposed an edge contradicting an existing one.
+        Generate abductive hypotheses about conditions under which each
+        polarity holds — propose causes that would explain the
+        contradiction."""
+        if not await self._abductive_within_rate_limit("extraction_contradiction"):
+            return
+        a_label = data.get("subject_label", "")
+        b_label = data.get("object_label", "")
+        new_edge = data.get("new_edge_type", "")
+        existing_edge = data.get("existing_edge_type", "")
+        observation = {
+            "kind": "extraction_contradiction",
+            "triple_a_id": data.get("new_edge_id"),
+            "triple_b_id": data.get("existing_edge_id"),
+            "description": (
+                f"Extraction produced '{a_label} {new_edge} {b_label}' but "
+                f"graph already has '{a_label} {existing_edge} {b_label}' "
+                f"— what conditions distinguish the two?"
+            ),
+        }
+        await self._run_abductive(observation, None)
+
+    async def _abductive_within_rate_limit(self, source_kind: str) -> bool:
+        """Return True if we can generate another abductive for this
+        source kind, False if we're over the per-hour rate limit."""
+        from nmem_sym.hypothesis import count_recent_abductive
+        recent = await count_recent_abductive(self._graph.pool, source_kind)
+        if recent >= config.HYPOTHESIS_ABDUCTIVE_MAX_PER_HOUR:
+            log.info(
+                "Abductive rate limit hit for source '%s' (%d >= %d/hour) "
+                "— skipping this trigger",
+                source_kind, recent, config.HYPOTHESIS_ABDUCTIVE_MAX_PER_HOUR,
+            )
+            return False
+        return True
+
+    async def _run_abductive(
+        self, observation: dict, domain_hint: str | None,
+    ) -> None:
+        """Common epilogue: activate from the observation's text, hand
+        off to the abductive generator. LLM access via the bridge's
+        configured vLLM backends (same as dreamstate's hypothesis cascade).
+        """
+        import httpx
+        from nmem_sym.activation import spread_activation, ActivationParams
+        from nmem_sym.hypothesis import generate_abductive_hypotheses
+
+        domain = domain_hint or self._graph.domain
+
+        text = observation.get("description") or ""
+        if not text:
+            return
+
+        try:
+            emb = self._graph._embedder.encode(text).tolist()
+        except Exception:
+            return
+
+        # Causal-filtered, interventional activation: we want candidate
+        # causes, not topological neighbours, and the do-operator cuts
+        # confounded seeds so the LLM sees a cleaner candidate list.
+        params = ActivationParams(
+            max_hops=3,
+            decay_factor=0.7,
+            max_activated_nodes=30,
+            timeout_ms=500,
+            threshold_scale=0.7,
+            edge_type_filter=frozenset(config.CAUSAL_EDGE_TYPES),
+            interventional=True,
+        )
+
+        try:
+            activation_result = await spread_activation(
+                self._graph.pool, emb, text, params=params,
+            )
+        except Exception as e:
+            log.warning("Abductive: activation failed: %s", e)
+            return
+
+        backends = getattr(self._graph, "vllm_backends", None) or []
+        model = getattr(self._graph, "vllm_model", None)
+        if not backends or not model:
+            log.debug(
+                "Abductive: no vLLM backends configured — skipping LLM step"
+            )
+            return
+
+        backend_url = backends[0]  # bridge could round-robin if it
+                                    # gets storm-loaded; ok for now
+        async with httpx.AsyncClient(
+            limits=httpx.Limits(max_connections=2, max_keepalive_connections=2),
+        ) as client:
+            stored = await generate_abductive_hypotheses(
+                self._graph.pool, activation_result, observation,
+                client=client, backend_url=backend_url, model=model,
+                domain=domain,
+            )
+        if stored:
+            self._stats.last_dreamstate_at = datetime.now(timezone.utc)
+            log.info(
+                "Abductive: %d candidate causes stored for surprise '%s'",
+                len(stored), observation.get("kind"),
+            )
 
     async def tick_drives(self, dt: float) -> list:
         """Advance drives by dt seconds. Returns any intents that fired.

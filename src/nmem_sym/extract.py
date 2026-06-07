@@ -748,7 +748,38 @@ async def run_extraction(
                         if t.causal_strength:
                             edge_meta["causal_strength"] = t.causal_strength
 
-                    await upsert_edge(pool, src_id, tgt_id,
+                    # 0.6.0 Stage C: contradiction detection. Before
+                    # upserting, check whether the graph already has an
+                    # opposing-polarity edge between the same pair (e.g.
+                    # new claim 'causes' vs existing 'prevents'). Fire
+                    # extraction.contradiction so the bridge can spawn
+                    # an abductive hypothesis exploring what conditions
+                    # distinguish the two. The upsert itself proceeds
+                    # — contradictions become parallel edges, the
+                    # mechanism for choosing between them is the
+                    # abductive cascade.
+                    try:
+                        opposing = await _find_opposing_edge(
+                            pool, src_id, tgt_id, t.edge_type,
+                        )
+                        if opposing is not None:
+                            await drive_emit('extraction.contradiction', {
+                                'subject_label': t.subject_label,
+                                'object_label': t.object_label,
+                                'new_edge_type': t.edge_type,
+                                'existing_edge_type': opposing["edge_type"],
+                                'existing_edge_id': opposing["id"],
+                                'ltm_id': entry["id"],
+                            })
+                            log.info(
+                                "Contradiction: '%s' %s '%s' vs existing %s",
+                                t.subject_label, t.edge_type,
+                                t.object_label, opposing["edge_type"],
+                            )
+                    except Exception as e:
+                        log.debug("contradiction check failed: %s", e)
+
+                    new_edge_id = await upsert_edge(pool, src_id, tgt_id,
                                       t.edge_type, t.confidence, entry["id"], agent,
                                       metadata=edge_meta)
                     total_edges += 1
@@ -867,3 +898,45 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# ── 0.6.0 Stage C: contradiction detection ──────────────────
+
+
+async def _find_opposing_edge(
+    pool,
+    source_id: int,
+    target_id: int,
+    new_edge_type: str,
+) -> dict | None:
+    """Look up an existing edge between (source, target) with an edge
+    type that contradicts the proposed one.
+
+    Returns {'id': ..., 'edge_type': ...} when found, None otherwise.
+    Uses config.CONTRADICTING_EDGE_PAIRS — symmetric (the pair is in
+    the set regardless of order).
+    """
+    pairs = config.CONTRADICTING_EDGE_PAIRS
+    if not pairs:
+        return None
+    opposites = set()
+    for a, b in pairs:
+        if a == new_edge_type:
+            opposites.add(b)
+        elif b == new_edge_type:
+            opposites.add(a)
+    if not opposites:
+        return None
+
+    row = await pool.fetchrow(
+        """
+        SELECT id, edge_type
+        FROM symbol_edges
+        WHERE source_id = $1
+          AND target_id = $2
+          AND edge_type = ANY($3::text[])
+        LIMIT 1
+        """,
+        source_id, target_id, list(opposites),
+    )
+    return dict(row) if row else None

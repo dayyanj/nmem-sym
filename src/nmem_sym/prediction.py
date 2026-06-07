@@ -1391,6 +1391,20 @@ Return ONLY valid JSON."""
                                 "outcome absent)",
                                 pred["id"], pred["outcome_label"],
                             )
+
+                            # 0.6.0 Stage C: emit prediction.failed so the
+                            # bridge's surprise handler can route this into
+                            # an abductive hypothesis ("why did the
+                            # predicted outcome not occur?"). Fire-and-
+                            # forget — the prediction refutation has
+                            # already succeeded, the abductive trigger is
+                            # decorative if it fails.
+                            from nmem_sym.drive_events import drive_emit
+                            await drive_emit("prediction.failed", {
+                                "prediction_id": pred["id"],
+                                "outcome_label": pred["outcome_label"],
+                                "action_description": pred["action_description"],
+                            })
                         else:
                             # No evidence either way → expire
                             await self.pool.execute(
