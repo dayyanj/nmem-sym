@@ -569,3 +569,122 @@ class SymbolGraph:
             path_edges = raw if isinstance(raw, list) else json.loads(raw)
             if path_edges:
                 await apply_ltd(self.pool, path_edges)
+
+    # ── Hypothesis grounding helpers (0.5.4) ──────────────────
+    #
+    # Mirror the 0.4.2 prediction helpers above. Background: until 0.5.4,
+    # nothing in nmem-sym ever called `update_hypothesis_status` —
+    # hypotheses stayed 'speculative' until 30-day TTL archival, so the
+    # system never learned which hypothesis families turned out true.
+    # These helpers close the gap, same pattern as observe_outcome /
+    # confirm_prediction / refute_prediction. See
+    # docs/0.5.4-implementation-plan.md.
+
+    async def confirm_hypothesis(
+        self,
+        hypothesis_id: int,
+        evidence: list[int] | None = None,
+    ) -> None:
+        """Explicit grading: mark a hypothesis as grounded and apply LTP
+        to its path edges.
+
+        Same contract shape as `confirm_prediction`. Use when the host
+        knows the hypothesis turned out true and doesn't want to wait
+        for the auto-grounding cycle.
+        """
+        from nmem_sym.hypothesis import update_hypothesis_status
+        from nmem_sym.plasticity import apply_ltp
+        await update_hypothesis_status(
+            self.pool, hypothesis_id, "grounded", grounded_by=evidence,
+        )
+        row = await self.pool.fetchrow(
+            "SELECT path_edges FROM symbol_hypotheses WHERE id = $1",
+            hypothesis_id,
+        )
+        if row and row["path_edges"]:
+            raw = row["path_edges"]
+            path_edges = raw if isinstance(raw, list) else json.loads(raw)
+            if path_edges:
+                await apply_ltp(self.pool, path_edges)
+
+    async def refute_hypothesis(
+        self,
+        hypothesis_id: int,
+        evidence: list[int] | None = None,
+    ) -> None:
+        """Explicit grading: mark a hypothesis as disputed and apply LTD
+        to its path edges.
+
+        Same contract shape as `refute_prediction`. Use when the host
+        knows the hypothesis turned out false.
+        """
+        from nmem_sym.hypothesis import update_hypothesis_status
+        from nmem_sym.plasticity import apply_ltd
+        await update_hypothesis_status(
+            self.pool, hypothesis_id, "disputed", grounded_by=evidence,
+        )
+        row = await self.pool.fetchrow(
+            "SELECT path_edges FROM symbol_hypotheses WHERE id = $1",
+            hypothesis_id,
+        )
+        if row and row["path_edges"]:
+            raw = row["path_edges"]
+            path_edges = raw if isinstance(raw, list) else json.loads(raw)
+            if path_edges:
+                await apply_ltd(self.pool, path_edges)
+
+    async def observe_hypothesis_evidence(
+        self,
+        hypothesis_id: int,
+        evidence_description: str,
+        mem=None,
+    ) -> int:
+        """Write an LTM entry tagged with the hypothesis id so the next
+        dreamstate auto-grounding cycle can match it.
+
+        Same shape as `observe_outcome` for predictions. Use after the
+        host application observes content that may confirm or refute a
+        pending hypothesis. The dreamstate auto-grounder (gated by
+        NMEM_SYM_HYPOTHESIS_AUTO_GROUND, default on) will embed this
+        entry and check for hypothesis matches above the configured
+        similarity threshold.
+
+        Args:
+            hypothesis_id: The symbol_hypotheses.id this evidence may
+                ground.
+            evidence_description: Natural-language description of the
+                observation. Will be embedded and matched against the
+                hypothesis description.
+            mem: Optional nmem MemorySystem. When provided, uses
+                mem.ltm.save() so the entry participates in normal nmem
+                consolidation. When None, writes directly into
+                nmem_long_term_memory with minimal fields.
+
+        Returns:
+            The LTM entry id.
+        """
+        if mem is not None:
+            entry = await mem.ltm.save(
+                content=evidence_description,
+                key=f"hypothesis_{hypothesis_id}_evidence",
+                category="hypothesis_evidence",
+                metadata={"hypothesis_id": hypothesis_id},
+            )
+            return entry["id"] if isinstance(entry, dict) else entry.id
+
+        # Fallback: write straight into the LTM table.
+        embedding = self.embedder.encode(evidence_description).tolist()
+        row = await self.pool.fetchrow(
+            """
+            INSERT INTO nmem_long_term_memory
+                (content, key, category, embedding, metadata)
+            VALUES ($1, $2, $3, $4::vector, $5::jsonb)
+            RETURNING id
+            """,
+            evidence_description,
+            f"hypothesis_{hypothesis_id}_evidence",
+            "hypothesis_evidence",
+            json.dumps(embedding),
+            json.dumps({"hypothesis_id": hypothesis_id}),
+        )
+        return row["id"]

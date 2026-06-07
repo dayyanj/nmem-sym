@@ -51,6 +51,7 @@ class DreamstateStats:
     hypotheses_generated: int = 0
     hypotheses_stored: int = 0
     hypotheses_archived: int = 0
+    hypotheses_grounded: int = 0  # 0.5.4: auto-grounded count per cycle
     hebbian_shortcuts_created: int = 0
     salience_decayed: int = 0
     predictions_explored: int = 0
@@ -479,6 +480,22 @@ class DreamstateScheduler:
                 await viz_emit('dreamstate.salience_decay', {'count': stats.salience_decayed})
         except Exception as e:
             log.warning("  Salience decay failed: %s", e)
+
+        # Step 8.5 (0.5.4): Auto-ground pending hypotheses. Runs before
+        # the TTL archival so newly-grounded hypotheses survive the
+        # sweep. Looks for LTM evidence created after each pending
+        # hypothesis and confirms matches above the similarity threshold.
+        # Closes the feedback loop the audit flagged — until 0.5.4,
+        # nothing in nmem-sym ever called update_hypothesis_status.
+        if config.HYPOTHESIS_AUTO_GROUND:
+            try:
+                from nmem_sym.hypothesis import auto_ground_hypotheses
+                ground_stats = await auto_ground_hypotheses(
+                    self._pool, self._embedder,
+                )
+                stats.hypotheses_grounded = ground_stats.confirmed
+            except Exception as e:
+                log.warning("  Hypothesis auto-grounding failed: %s", e)
 
         # Step 9: Archive stale hypotheses (TTL cleanup)
         try:

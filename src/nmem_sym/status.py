@@ -97,10 +97,28 @@ def _evaluate_warnings(health: dict) -> list[str]:
 
     hyps = fc.get("hypotheses", {})
     if (hyps.get("total") or 0) > 100 and (hyps.get("grounded") or 0) == 0:
-        warnings.append(yellow(
-            f"hypotheses: {hyps['total']} total, 0 grounded — "
-            "hypothesis grounding feedback loop not implemented (deferred to 0.5.0)"
-        ))
+        # 0.5.4 made auto-grounding available — refine the warning so
+        # the action item is correct depending on whether the feature
+        # is enabled. If disabled, suggest enabling it; if enabled,
+        # suggest writing observe_hypothesis_evidence calls.
+        if config.HYPOTHESIS_AUTO_GROUND:
+            warnings.append(yellow(
+                f"hypotheses: {hyps['total']} total, 0 grounded — "
+                "auto-grounding is enabled but finds no LTM matches. "
+                "Either no LTM evidence is being written for these "
+                "hypotheses (use `graph.observe_hypothesis_evidence` "
+                "after observing supporting content), or "
+                "NMEM_SYM_HYPOTHESIS_GROUNDING_SIMILARITY is too strict "
+                "(default 0.6)."
+            ))
+        else:
+            warnings.append(yellow(
+                f"hypotheses: {hyps['total']} total, 0 grounded — "
+                "auto-grounding is DISABLED. Set "
+                "NMEM_SYM_HYPOTHESIS_AUTO_GROUND=1 to enable, or use "
+                "`graph.confirm_hypothesis` / `refute_hypothesis` for "
+                "explicit grading."
+            ))
 
     plast = fc.get("plasticity", {})
     if (plast.get("hebbian_shortcuts") or 0) > 100 and (plast.get("myelinated") or 0) == 0:

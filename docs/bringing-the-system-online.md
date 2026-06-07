@@ -370,6 +370,52 @@ differently from the predicted label), lower the threshold:
 export NMEM_SYM_PREDICTION_GROUNDING_SIMILARITY=0.6
 ```
 
+> **Note (0.5.3+)**: the default is now `0.6` — was `0.7` in earlier
+> releases. Deployments that explicitly set the env var are unaffected.
+
+## Closing the hypothesis loop (0.5.4+)
+
+Same shape as the prediction loop above, for hypotheses. Until 0.5.4,
+`update_hypothesis_status` existed but nothing in the package ever
+called it; every hypothesis stayed `'speculative'` until the 30-day
+TTL archival. 0.5.4 closes the gap with both **explicit grading** and
+**auto-grounding** in the dreamstate cycle.
+
+**Auto-grounding (default on)**: at the end of every dreamstate
+cycle, pending hypotheses older than 24 hours are scanned for LTM
+evidence created after the hypothesis. Matches above cosine
+similarity 0.6 transition the hypothesis to `'grounded'` and apply
+LTP to its path edges. Controlled by:
+
+| Env var | Default | Effect |
+|---|---|---|
+| `NMEM_SYM_HYPOTHESIS_AUTO_GROUND` | `1` | Enable the dreamstate auto-grounding step. |
+| `NMEM_SYM_HYPOTHESIS_GROUNDING_SIMILARITY` | `0.6` | Cosine threshold for LTM matches. |
+| `NMEM_SYM_HYPOTHESIS_GROUNDING_MIN_AGE_HOURS` | `24` | Don't ground hypotheses younger than this — gives external observation a chance to land first. |
+| `NMEM_SYM_HYPOTHESIS_GROUNDING_TTL_HOURS` | `168` (7 days) | Stop searching for evidence after this window. The 30-day TTL still applies for archival. |
+
+**Explicit grading** — three helpers on `SymbolGraph`, same shape as
+the prediction helpers:
+
+```python
+# Easiest path — host writes observed evidence; auto-grounding picks it up
+# next cycle
+await graph.observe_hypothesis_evidence(
+    hypothesis_id=42,
+    evidence_description="The gravity test result matched the predicted scaling",
+    mem=mem,  # optional: writes via nmem.ltm.save if provided
+)
+
+# Or explicit transitions when the host already knows the answer
+await graph.confirm_hypothesis(hypothesis_id=42, evidence=[ltm_id_a, ltm_id_b])
+await graph.refute_hypothesis(hypothesis_id=42, evidence=[ltm_id_c])
+```
+
+`confirm` applies LTP to the hypothesis's path edges; `refute`
+applies LTD. The dreamstate auto-grounder only confirms (it doesn't
+auto-refute on absence — too aggressive). Drivers who need
+refutation use the explicit helper.
+
 ## Substrate health and `python -m nmem_sym.status`
 
 Five "feedback channels" carry success signals from the substrate up

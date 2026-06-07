@@ -571,6 +571,142 @@ async def update_hypothesis_status(
     )
 
 
+# ── 0.5.4: Auto-grounding ────────────────────────────────────
+
+
+@dataclass
+class HypothesisGroundingStats:
+    """Outcomes from one auto-grounding pass."""
+    checked: int = 0
+    confirmed: int = 0
+    skipped_no_evidence: int = 0
+    ltp_edges_applied: int = 0
+
+
+async def auto_ground_hypotheses(
+    pool,
+    embedder,
+    *,
+    similarity: float | None = None,
+    min_age_hours: int | None = None,
+    ttl_hours: int | None = None,
+) -> HypothesisGroundingStats:
+    """Scan pending hypotheses for LTM evidence and confirm matches.
+
+    Mirrors PredictionPlugin._dreamstate_ground (prediction.py:1236):
+
+      1. Fetch hypotheses with status='speculative' older than min_age_hours
+         (gives external observation a chance to land first).
+      2. For each, embed the hypothesis description.
+      3. Search nmem_long_term_memory for entries created after the
+         hypothesis was created with cosine similarity ≥ threshold.
+      4. If matches found → confirm (LTP on path edges, status='grounded',
+         grounded_by records the LTM ids).
+      5. If no matches AND hypothesis age > ttl_hours → leave speculative.
+         We don't auto-refute on absence — too aggressive. The existing
+         30-day TTL archival handles cleanup.
+
+    Returns HypothesisGroundingStats. The caller (dreamstate cycle)
+    decides what to do with them.
+
+    Defensive — failures inside the loop log warnings and continue so
+    one bad row doesn't take down a whole grounding pass.
+    """
+    sim = (similarity if similarity is not None
+           else config.HYPOTHESIS_GROUNDING_SIMILARITY)
+    min_age = (min_age_hours if min_age_hours is not None
+               else config.HYPOTHESIS_GROUNDING_MIN_AGE_HOURS)
+    ttl = (ttl_hours if ttl_hours is not None
+           else config.HYPOTHESIS_GROUNDING_TTL_HOURS)
+    stats = HypothesisGroundingStats()
+
+    try:
+        pending = await pool.fetch(
+            """
+            SELECT id, description, path_edges, created_at
+            FROM symbol_hypotheses
+            WHERE status = 'speculative'
+              AND created_at < NOW() - make_interval(hours => $1)
+              AND created_at > NOW() - make_interval(hours => $2)
+            ORDER BY created_at ASC
+            LIMIT 100
+            """,
+            min_age, ttl,
+        )
+    except Exception as e:
+        log.warning("auto_ground_hypotheses: fetch pending failed: %s", e)
+        return stats
+
+    if not pending:
+        return stats
+
+    for row in pending:
+        stats.checked += 1
+        try:
+            description = row["description"] or ""
+            if not description:
+                continue
+            outcome_emb = embedder.encode(description).tolist()
+
+            # Search LTM for matching evidence created AFTER the
+            # hypothesis (we're looking for confirmation, not pre-existing
+            # statements that would have been part of the original
+            # extraction).
+            confirming = await pool.fetch(
+                f"""
+                SELECT id, content,
+                       1 - (embedding <=> $1::vector) AS similarity
+                FROM nmem_long_term_memory
+                WHERE created_at > $2
+                  AND embedding IS NOT NULL
+                  AND 1 - (embedding <=> $1::vector) > {sim}
+                ORDER BY similarity DESC
+                LIMIT 3
+                """,
+                json.dumps(outcome_emb),
+                row["created_at"],
+            )
+
+            if not confirming:
+                stats.skipped_no_evidence += 1
+                continue
+
+            entry_ids = [r["id"] for r in confirming]
+            await update_hypothesis_status(
+                pool, row["id"], "grounded", grounded_by=entry_ids,
+            )
+            stats.confirmed += 1
+
+            # Apply LTP to the hypothesis's path edges so the cognitive
+            # layer reinforces the traversal pattern that produced the
+            # confirmed hypothesis. Mirrors the prediction grounding.
+            raw_edges = row["path_edges"]
+            path_edges = (
+                raw_edges if isinstance(raw_edges, list)
+                else json.loads(raw_edges) if raw_edges
+                else []
+            )
+            if path_edges:
+                from nmem_sym.plasticity import apply_ltp
+                await apply_ltp(pool, path_edges)
+                stats.ltp_edges_applied += len(path_edges)
+
+            log.info(
+                "Hypothesis #%d auto-grounded via LTM %s (sim≥%.2f)",
+                row["id"], entry_ids, sim,
+            )
+        except Exception as e:
+            log.warning("auto_ground_hypotheses: row %s failed: %s", row.get("id"), e)
+            continue
+
+    if stats.checked:
+        log.info(
+            "Hypothesis auto-grounding: %d checked, %d confirmed, %d no-evidence",
+            stats.checked, stats.confirmed, stats.skipped_no_evidence,
+        )
+    return stats
+
+
 async def hypothesis_stats(pool: asyncpg.Pool) -> dict:
     """Return hypothesis metrics."""
     rows = await pool.fetch(

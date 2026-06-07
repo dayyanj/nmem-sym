@@ -92,6 +92,30 @@ HYPOTHESIS_MIN_NOVELTY = 0.3      # stage 2 filter threshold
 HYPOTHESIS_MIN_PLAUSIBILITY = 0.5 # stage 3 minimum to store
 HYPOTHESIS_MAX_PER_ACTIVATION = 10 # cap hypotheses per activate() call
 
+# 0.5.4 — Hypothesis grounding feedback loop. Closes the gap the audit
+# flagged: nothing in nmem-sym ever called update_hypothesis_status, so
+# every hypothesis stayed 'speculative' until TTL archival at 30 days.
+# Auto-grounding scans pending hypotheses every dreamstate cycle and
+# transitions matching ones to 'grounded' based on LTM evidence
+# similarity.
+HYPOTHESIS_AUTO_GROUND = os.environ.get(
+    "NMEM_SYM_HYPOTHESIS_AUTO_GROUND", "1") == "1"
+# Cosine similarity threshold for matching pending hypotheses to LTM
+# entries. Same shape as the 0.5.3 prediction default — 0.6 is a
+# sensible compromise between coverage and false-positive rate.
+HYPOTHESIS_GROUNDING_SIMILARITY = float(
+    os.environ.get("NMEM_SYM_HYPOTHESIS_GROUNDING_SIMILARITY", "0.6"))
+# Minimum age before a hypothesis is considered for auto-grounding.
+# Gives external observation a chance to land before the grounder
+# starts searching. Same shape as the prediction grounder.
+HYPOTHESIS_GROUNDING_MIN_AGE_HOURS = int(
+    os.environ.get("NMEM_SYM_HYPOTHESIS_GROUNDING_MIN_AGE_HOURS", "24"))
+# Maximum age before a hypothesis is considered "stale" for grounding
+# purposes — it still survives until TTL archival at 30 days, but the
+# grounder stops searching for evidence past this window.
+HYPOTHESIS_GROUNDING_TTL_HOURS = int(
+    os.environ.get("NMEM_SYM_HYPOTHESIS_GROUNDING_TTL_HOURS", "168"))
+
 # Hub-degree filter for hypothesis path generation (D2's experiment-node
 # case). Nodes whose degree puts them in the top N percentile of the graph
 # are excluded as path intermediates — they connect to everything and produce

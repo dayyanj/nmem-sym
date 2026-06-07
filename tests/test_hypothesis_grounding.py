@@ -1,0 +1,358 @@
+"""
+Acceptance tests for the 0.5.4 hypothesis grounding feedback loop.
+
+Covers the items in docs/0.5.4-implementation-plan.md:
+
+  A: graph.confirm_hypothesis / refute_hypothesis / observe_hypothesis_evidence
+     helpers — explicit grading + LTP/LTD application + LTM-tagging.
+  B: auto_ground_hypotheses scans pending hypotheses for LTM evidence
+     and confirms matches above the similarity threshold.
+  C: status warning rule + env-var gating.
+
+No real LLM or DB required.
+"""
+import json
+import importlib
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from nmem_sym import config, hypothesis
+
+
+# ──────────────────────────────────────────────────────────────
+# Lightweight FakePool that captures every SQL call
+# ──────────────────────────────────────────────────────────────
+
+
+class FakePool:
+    def __init__(self):
+        # Stubbed responses
+        self.path_edges_for: dict[int, list[int]] = {}
+        self.pending_rows: list[dict] = []
+        self.ltm_matches: list[dict] = []
+
+        # Captured calls
+        self.execute_calls: list[tuple[str, tuple]] = []
+        self.fetch_calls: list[tuple[str, tuple]] = []
+        self.fetchrow_calls: list[tuple[str, tuple]] = []
+        self.ltm_inserts: list[tuple[str, tuple]] = []
+
+    async def execute(self, sql, *args):
+        self.execute_calls.append((sql, args))
+
+    async def fetch(self, sql, *args):
+        self.fetch_calls.append((sql, args))
+        if "FROM symbol_hypotheses" in sql and "status = 'speculative'" in sql:
+            return self.pending_rows
+        if "FROM nmem_long_term_memory" in sql:
+            return self.ltm_matches
+        return []
+
+    async def fetchrow(self, sql, *args):
+        self.fetchrow_calls.append((sql, args))
+        if "INSERT INTO nmem_long_term_memory" in sql:
+            self.ltm_inserts.append((sql, args))
+            return {"id": 12345}
+        if "SELECT path_edges FROM symbol_hypotheses" in sql:
+            hyp_id = args[0]
+            edges = self.path_edges_for.get(hyp_id)
+            return {"path_edges": edges} if edges is not None else None
+        return None
+
+
+# ──────────────────────────────────────────────────────────────
+# Item C — config + env-var gating
+# ──────────────────────────────────────────────────────────────
+
+
+class TestConfigDefaults:
+
+    def test_defaults(self, monkeypatch):
+        for var in (
+            "NMEM_SYM_HYPOTHESIS_AUTO_GROUND",
+            "NMEM_SYM_HYPOTHESIS_GROUNDING_SIMILARITY",
+            "NMEM_SYM_HYPOTHESIS_GROUNDING_MIN_AGE_HOURS",
+            "NMEM_SYM_HYPOTHESIS_GROUNDING_TTL_HOURS",
+        ):
+            monkeypatch.delenv(var, raising=False)
+        importlib.reload(config)
+        assert config.HYPOTHESIS_AUTO_GROUND is True
+        assert config.HYPOTHESIS_GROUNDING_SIMILARITY == 0.6
+        assert config.HYPOTHESIS_GROUNDING_MIN_AGE_HOURS == 24
+        assert config.HYPOTHESIS_GROUNDING_TTL_HOURS == 168
+
+
+# ──────────────────────────────────────────────────────────────
+# Item A — confirm / refute / observe helpers
+# ──────────────────────────────────────────────────────────────
+# We test the helpers' SQL effects directly through SymbolGraph
+# methods, mocking only what they need to read from the pool.
+
+
+class _GraphSubset:
+    """Tiny stand-in for SymbolGraph that exposes only the parts the
+    grounding helpers use. We import the actual helpers and bind them
+    to this object so we test the real code paths, not a re-implementation.
+    """
+
+    def __init__(self, pool, embedder=None):
+        self.pool = pool
+        self.embedder = embedder or MagicMock()
+
+    # Bind the real helpers from SymbolGraph
+    from nmem_sym.api import SymbolGraph
+    confirm_hypothesis = SymbolGraph.confirm_hypothesis
+    refute_hypothesis = SymbolGraph.refute_hypothesis
+    observe_hypothesis_evidence = SymbolGraph.observe_hypothesis_evidence
+
+
+class TestConfirmHypothesis:
+
+    @pytest.mark.asyncio
+    async def test_confirm_updates_status_and_applies_ltp(self, monkeypatch):
+        pool = FakePool()
+        pool.path_edges_for[42] = [100, 101, 102]
+
+        ltp_calls: list[list[int]] = []
+        async def fake_ltp(pool_arg, edge_ids, strength=None):
+            ltp_calls.append(list(edge_ids))
+        # Patch the LTP function the helper imports.
+        import nmem_sym.plasticity as plasticity
+        monkeypatch.setattr(plasticity, "apply_ltp", fake_ltp)
+
+        graph = _GraphSubset(pool)
+        await graph.confirm_hypothesis(42, evidence=[7, 8])
+
+        update_calls = [c for c in pool.execute_calls
+                        if "UPDATE symbol_hypotheses" in c[0]]
+        assert update_calls, "confirm must UPDATE symbol_hypotheses"
+        assert update_calls[0][1][0] == 42  # hypothesis_id
+        assert update_calls[0][1][1] == "grounded"
+
+        assert ltp_calls, "confirm must call apply_ltp"
+        assert ltp_calls[0] == [100, 101, 102]
+
+    @pytest.mark.asyncio
+    async def test_confirm_handles_missing_path_edges(self, monkeypatch):
+        """If path_edges is empty or NULL, the helper must skip LTP
+        gracefully rather than crashing."""
+        pool = FakePool()
+        pool.path_edges_for[42] = []  # empty list
+
+        ltp_calls = []
+        async def fake_ltp(pool_arg, edge_ids, strength=None):
+            ltp_calls.append(list(edge_ids))
+        import nmem_sym.plasticity as plasticity
+        monkeypatch.setattr(plasticity, "apply_ltp", fake_ltp)
+
+        graph = _GraphSubset(pool)
+        await graph.confirm_hypothesis(42)
+        assert ltp_calls == []  # no LTP call for empty edges
+
+
+class TestRefuteHypothesis:
+
+    @pytest.mark.asyncio
+    async def test_refute_updates_status_and_applies_ltd(self, monkeypatch):
+        pool = FakePool()
+        pool.path_edges_for[42] = [100, 101, 102]
+
+        ltd_calls = []
+        async def fake_ltd(pool_arg, edge_ids, strength=None):
+            ltd_calls.append(list(edge_ids))
+        import nmem_sym.plasticity as plasticity
+        monkeypatch.setattr(plasticity, "apply_ltd", fake_ltd)
+
+        graph = _GraphSubset(pool)
+        await graph.refute_hypothesis(42, evidence=[9])
+
+        update_calls = [c for c in pool.execute_calls
+                        if "UPDATE symbol_hypotheses" in c[0]]
+        assert update_calls
+        assert update_calls[0][1][1] == "disputed"
+        assert ltd_calls and ltd_calls[0] == [100, 101, 102]
+
+
+class TestObserveHypothesisEvidence:
+
+    @pytest.mark.asyncio
+    async def test_observe_writes_ltm_with_hypothesis_id(self, monkeypatch):
+        pool = FakePool()
+        embedder = MagicMock()
+        # The encoder must return something .tolist()-able
+        encoded = MagicMock()
+        encoded.tolist = MagicMock(return_value=[0.1, 0.2, 0.3])
+        embedder.encode = MagicMock(return_value=encoded)
+        graph = _GraphSubset(pool, embedder)
+
+        ltm_id = await graph.observe_hypothesis_evidence(
+            42, "the gravity test matched the prediction",
+        )
+        assert ltm_id == 12345
+        assert pool.ltm_inserts, "observe must INSERT into LTM"
+        sql, args = pool.ltm_inserts[0]
+        assert args[0] == "the gravity test matched the prediction"
+        # metadata column must carry the hypothesis id
+        metadata = json.loads(args[4])
+        assert metadata["hypothesis_id"] == 42
+        # key column must reference the hypothesis id too so external
+        # code can identify these entries
+        assert "42" in args[1]
+        assert args[2] == "hypothesis_evidence"
+
+    @pytest.mark.asyncio
+    async def test_observe_uses_mem_when_provided(self):
+        """When `mem` is provided, the helper must use mem.ltm.save
+        rather than the raw INSERT path."""
+        pool = FakePool()
+        mem = MagicMock()
+        mem.ltm = MagicMock()
+        mem.ltm.save = AsyncMock(return_value={"id": 99999})
+
+        graph = _GraphSubset(pool, embedder=MagicMock())
+        ltm_id = await graph.observe_hypothesis_evidence(
+            7, "something", mem=mem,
+        )
+        assert ltm_id == 99999
+        assert pool.ltm_inserts == [], "must not write directly when mem provided"
+        assert mem.ltm.save.call_count == 1
+        kwargs = mem.ltm.save.call_args.kwargs
+        assert kwargs["content"] == "something"
+        assert kwargs["metadata"]["hypothesis_id"] == 7
+
+
+# ──────────────────────────────────────────────────────────────
+# Item B — auto_ground_hypotheses dreamstate hook
+# ──────────────────────────────────────────────────────────────
+
+
+class TestAutoGround:
+
+    @pytest.mark.asyncio
+    async def test_confirms_hypotheses_with_matching_ltm(self, monkeypatch):
+        """Pending hypothesis with LTM matches above threshold should be
+        transitioned to 'grounded' and have LTP applied to its path."""
+        pool = FakePool()
+        pool.pending_rows = [
+            {
+                "id": 42,
+                "description": "metformin reduces hepatic glucose output",
+                "path_edges": [100, 101],
+                "created_at": "2026-06-01",
+            },
+        ]
+        pool.ltm_matches = [
+            {"id": 700, "content": "metformin reduced hepatic output in trial",
+             "similarity": 0.85},
+        ]
+
+        embedder = MagicMock()
+        encoded = MagicMock()
+        encoded.tolist = MagicMock(return_value=[0.1] * 384)
+        embedder.encode = MagicMock(return_value=encoded)
+
+        ltp_calls = []
+        async def fake_ltp(pool_arg, edge_ids, strength=None):
+            ltp_calls.append(list(edge_ids))
+        import nmem_sym.plasticity as plasticity
+        monkeypatch.setattr(plasticity, "apply_ltp", fake_ltp)
+
+        stats = await hypothesis.auto_ground_hypotheses(pool, embedder)
+        assert stats.checked == 1
+        assert stats.confirmed == 1
+        assert stats.skipped_no_evidence == 0
+        assert stats.ltp_edges_applied == 2
+        # The status UPDATE must have been issued
+        updates = [c for c in pool.execute_calls
+                   if "UPDATE symbol_hypotheses" in c[0]]
+        assert updates and updates[0][1][1] == "grounded"
+        assert ltp_calls == [[100, 101]]
+
+    @pytest.mark.asyncio
+    async def test_no_evidence_leaves_speculative(self, monkeypatch):
+        """No LTM matches → hypothesis stays speculative, no LTP, count
+        in skipped_no_evidence. Auto-grounder does NOT auto-refute."""
+        pool = FakePool()
+        pool.pending_rows = [
+            {
+                "id": 42,
+                "description": "some hypothesis",
+                "path_edges": [100],
+                "created_at": "2026-06-01",
+            },
+        ]
+        pool.ltm_matches = []  # nothing above threshold
+
+        embedder = MagicMock()
+        encoded = MagicMock()
+        encoded.tolist = MagicMock(return_value=[0.1] * 384)
+        embedder.encode = MagicMock(return_value=encoded)
+
+        stats = await hypothesis.auto_ground_hypotheses(pool, embedder)
+        assert stats.checked == 1
+        assert stats.confirmed == 0
+        assert stats.skipped_no_evidence == 1
+        # Critically: no status update issued
+        updates = [c for c in pool.execute_calls
+                   if "UPDATE symbol_hypotheses" in c[0]]
+        assert not updates, "auto-grounder must NOT auto-refute on absence"
+
+    @pytest.mark.asyncio
+    async def test_skips_empty_description(self, monkeypatch):
+        """Pending hypothesis with no description (None or empty string)
+        must skip rather than crash on the encoder."""
+        pool = FakePool()
+        pool.pending_rows = [
+            {"id": 42, "description": "", "path_edges": [100],
+             "created_at": "2026-06-01"},
+            {"id": 43, "description": None, "path_edges": [101],
+             "created_at": "2026-06-01"},
+        ]
+        embedder = MagicMock()
+        embedder.encode = MagicMock(side_effect=AssertionError(
+            "must not be called for empty description"
+        ))
+
+        stats = await hypothesis.auto_ground_hypotheses(pool, embedder)
+        assert stats.checked == 2
+        assert stats.confirmed == 0
+
+    @pytest.mark.asyncio
+    async def test_no_pending_returns_zero(self):
+        pool = FakePool()
+        pool.pending_rows = []
+        stats = await hypothesis.auto_ground_hypotheses(pool, MagicMock())
+        assert stats.checked == 0
+        assert stats.confirmed == 0
+
+    @pytest.mark.asyncio
+    async def test_row_failure_isolated(self, monkeypatch):
+        """A single broken row must log and continue, not take down the
+        whole grounding pass."""
+        pool = FakePool()
+        pool.pending_rows = [
+            {"id": 1, "description": "ok", "path_edges": [100],
+             "created_at": "2026-06-01"},
+            {"id": 2, "description": "ok", "path_edges": [101],
+             "created_at": "2026-06-01"},
+        ]
+        pool.ltm_matches = [{"id": 1, "content": "match", "similarity": 0.9}]
+
+        encoded = MagicMock()
+        encoded.tolist = MagicMock(return_value=[0.1] * 384)
+        embedder = MagicMock()
+        embedder.encode = MagicMock(return_value=encoded)
+
+        ltp_calls = []
+        async def fake_ltp(pool_arg, edge_ids, strength=None):
+            if edge_ids == [100]:
+                raise RuntimeError("boom")
+            ltp_calls.append(list(edge_ids))
+        import nmem_sym.plasticity as plasticity
+        monkeypatch.setattr(plasticity, "apply_ltp", fake_ltp)
+
+        stats = await hypothesis.auto_ground_hypotheses(pool, embedder)
+        # First row raised, second should still process
+        assert stats.checked == 2
+        assert ltp_calls == [[101]]
