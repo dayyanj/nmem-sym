@@ -154,6 +154,23 @@ def _evaluate_warnings(health: dict) -> list[str]:
                 "working as designed) or extraction is missing mechanism "
                 "content. Check a sample LTM entry against the source text."
             ))
+        # 0.5.5: surface the 'other' bucket when it's significant.
+        # The deployment artefact showed 'other: 26.95%' which is what
+        # this rule catches — without naming the actual edge types
+        # leaking into 'other', operators can't tell whether the bucket
+        # is custom domain types, proposal-promoted types, or noise.
+        other_share = (dist.get("other") or 0) / total_edges
+        other_types = dist.get("other_types") or {}
+        if other_share > 0.10 and other_types:
+            top_other = sorted(other_types.items(), key=lambda kv: kv[1], reverse=True)[:5]
+            top_other_str = ", ".join(f"{t}({n})" for t, n in top_other)
+            warnings.append(dim(
+                f"edge distribution: {other_share:.0%} 'other' "
+                f"({dist['other']}/{total_edges}) — types outside the seven "
+                f"categorised groups. Top 5: {top_other_str}. "
+                "Consider adding these to the appropriate edge-type group "
+                "in config.py if they are stable domain extensions."
+            ))
 
     if (fc.get("analogies", {}).get("total") or 0) == 0:
         schemas = fc.get("schemas", {}).get("total") or 0

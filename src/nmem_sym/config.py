@@ -253,6 +253,25 @@ SELF_MODEL_CLUSTER_CUTOFF = float(
 # node-type path already produced). Raised to 3 to filter noise.
 SELF_MODEL_CLUSTER_MIN_SIZE = int(
     os.environ.get("NMEM_SYM_SELF_MODEL_CLUSTER_MIN_SIZE", "3"))
+# 0.5.5: concept-cluster aggregation needs an input set to cluster.
+# The primary source is resolved-prediction outcome nodes (so the
+# accuracy aggregation is meaningful). When too few predictions have
+# been resolved (deployment hasn't yet called confirm_prediction /
+# refute_prediction on enough predictions), fall back to clustering
+# the top-N most-grounded nodes — this gives meaningful concept
+# clusters on any populated graph, and the existing coverage-density
+# path in derive_assessments turns them into capability/limitation
+# labels regardless of whether predictions are resolved.
+#
+# Threshold below which the fallback kicks in:
+SELF_MODEL_CLUSTER_MIN_OUTCOME_NODES = int(
+    os.environ.get("NMEM_SYM_SELF_MODEL_CLUSTER_MIN_OUTCOME_NODES", "20"))
+# Fallback corpus size — top N most-grounded nodes used when the
+# primary source is too sparse. 200 is plenty for hierarchical
+# clustering and well below the 2000-node hard ceiling in
+# cluster_concept_nodes.
+SELF_MODEL_CLUSTER_FALLBACK_TOP_N = int(
+    os.environ.get("NMEM_SYM_SELF_MODEL_CLUSTER_FALLBACK_TOP_N", "200"))
 # No hard caps — self-model nodes follow the same organic decay/reinforcement
 # as world-knowledge. Old self-assessments fade via salience decay but remain
 # queryable (like human memories of past self).

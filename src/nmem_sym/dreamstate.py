@@ -537,7 +537,17 @@ class DreamstateScheduler:
         return stats
 
     async def _hypothesize_holes(self, holes: list[dict]) -> list[int]:
-        """Store hypotheses for structural holes (high-value: similar nodes, no edge)."""
+        """Store hypotheses for structural holes (high-value: similar nodes, no edge).
+
+        0.5.5: these bypass `generate_hypotheses` (no LLM scoring, no
+        mechanism / test_description / surprise rating), so they have
+        no honest way to compete with cascade-produced hypotheses on
+        the auto-grounding or hit_rate channels. Tag them with
+        `surprise_level='low'` so hypothesis_stats can compute a
+        useful hit_rate by excluding them, and the dreamstate's
+        `min_surprise='moderate'` filter naturally treats them as
+        what they are: structural pointers, not testable claims.
+        """
         stored_ids = []
         for hole in holes:
             try:
@@ -550,13 +560,17 @@ class DreamstateScheduler:
                     """
                     INSERT INTO symbol_hypotheses
                         (description, path_nodes, path_edges,
-                         novelty_score, plausibility, confidence, status)
-                    VALUES ($1, $2::jsonb, '[]'::jsonb, $3, 0.0, $3, 'speculative')
+                         novelty_score, plausibility, confidence, status,
+                         surprise_level, mechanism)
+                    VALUES ($1, $2::jsonb, '[]'::jsonb, $3, 0.0, $3, 'speculative',
+                            'low', $4)
                     RETURNING id
                     """,
                     description,
                     json.dumps([hole["id_a"], hole["id_b"]]),
                     hole["similarity"],
+                    f"structural hole-bridge: cosine similarity "
+                    f"{hole['similarity']:.2f} between disconnected nodes",
                 )
                 stored_ids.append(row["id"])
                 log.info("  Hole hypothesis #%d: [%s] <-> [%s] (sim=%.2f)",

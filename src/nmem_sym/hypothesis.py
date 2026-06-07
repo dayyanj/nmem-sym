@@ -721,17 +721,50 @@ async def auto_ground_hypotheses(
 
 
 async def hypothesis_stats(pool: asyncpg.Pool) -> dict:
-    """Return hypothesis metrics."""
+    """Return hypothesis metrics.
+
+    0.5.5: hit_rate is now computed over *gradable* hypotheses only —
+    those with `surprise_level != 'low'`. Hole-bridge hypotheses are
+    tagged 'low' (see dreamstate._hypothesize_holes) because they're
+    structural pointers, not testable claims; including them in
+    hit_rate dragged the figure toward zero on any deployment with
+    dreamstate running, which gave the appraiser a misleading signal.
+    """
     rows = await pool.fetch(
         "SELECT status, COUNT(*) as cnt FROM symbol_hypotheses GROUP BY status"
     )
     by_status = {r["status"]: r["cnt"] for r in rows}
     total = sum(by_status.values())
-    grounded = by_status.get("grounded", 0)
+
+    # Gradable subset: anything that isn't tagged surprise_level='low'.
+    # NULL surprise_level (legacy pre-0.5.1 hypotheses) is included as
+    # gradable — we don't know what they are, so don't exclude them.
+    try:
+        gradable_row = await pool.fetchrow(
+            """
+            SELECT
+                COUNT(*) FILTER (WHERE surprise_level IS DISTINCT FROM 'low') AS gradable,
+                COUNT(*) FILTER (WHERE surprise_level IS DISTINCT FROM 'low'
+                                 AND status = 'grounded')                     AS grounded
+            FROM symbol_hypotheses
+            """
+        )
+        gradable = (gradable_row["gradable"] or 0) if gradable_row else 0
+        grounded_gradable = (gradable_row["grounded"] or 0) if gradable_row else 0
+        hit_rate = round(grounded_gradable / gradable, 3) if gradable else 0
+    except Exception:
+        # Older databases without the surprise_level column — fall back
+        # to the legacy whole-population hit_rate.
+        grounded_gradable = by_status.get("grounded", 0)
+        gradable = total
+        hit_rate = round(grounded_gradable / total, 3) if total > 0 else 0
+
     return {
         "total": total,
         "by_status": by_status,
-        "hit_rate": round(grounded / total, 3) if total > 0 else 0,
+        "gradable": gradable,
+        "grounded_gradable": grounded_gradable,
+        "hit_rate": hit_rate,
     }
 
 

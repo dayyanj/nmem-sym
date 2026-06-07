@@ -381,7 +381,16 @@ class SymbolBridge:
         }
 
     async def _healthcheck_edge_distribution(self, pool) -> dict:
-        """Edge-type counts grouped by 0.5.0 category. Empty dict on error."""
+        """Edge-type counts grouped by 0.5.0 category. Empty dict on error.
+
+        0.5.5: also returns:
+          - `by_type`: exact edge_type → count, top 25 by frequency
+          - `other_types`: edge_type → count for everything that escaped
+            the seven categorised groups. This is what the deployment
+            artefact's "other: 26.95%" bucket needed — without this,
+            operators can't tell whether the 27% is domain-extended
+            types, proposal-promoted types, or noise.
+        """
         try:
             rows = await pool.fetch(
                 "SELECT edge_type, COUNT(*) AS n FROM symbol_edges GROUP BY edge_type"
@@ -399,9 +408,12 @@ class SymbolBridge:
             "other": 0,
             "total": 0,
         }
+        by_type: dict[str, int] = {}
+        other_types: dict[str, int] = {}
         for row in rows:
             et, n = row["edge_type"], int(row["n"])
             by_category["total"] += n
+            by_type[et] = n
             if et in config.CAUSAL_EDGE_TYPES:
                 by_category["causal"] += n
             elif et in config.MECHANISM_EDGE_TYPES:
@@ -418,6 +430,14 @@ class SymbolBridge:
                 by_category["procedural"] += n
             else:
                 by_category["other"] += n
+                other_types[et] = n
+        # Cap by_type to the top 25 most frequent edges so deployments
+        # with a tail of low-count proposed edges don't blow up the
+        # healthcheck response. The full breakdown is available via SQL
+        # for operators who need it.
+        top_by_type = dict(sorted(by_type.items(), key=lambda kv: kv[1], reverse=True)[:25])
+        by_category["by_type"] = top_by_type
+        by_category["other_types"] = other_types
         return by_category
 
     def connect(self, memory: Any) -> None:

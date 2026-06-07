@@ -386,7 +386,17 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
     # of by node_type, then compute per-cluster accuracy. The result
     # is what feeds derive_assessments' second loop and ultimately
     # produces the domain-meaningful capability labels.
+    #
+    # 0.5.5 fallback: deployment artefact data showed that production
+    # graphs commonly have predictions stored but never resolved
+    # (host doesn't call confirm/refute_prediction yet). In that case
+    # the primary source is empty and concept_clusters stays []
+    # forever — every cluster-using assessment becomes a no-op.
+    # Fall back to clustering the top-N most-grounded nodes when the
+    # primary source is too sparse, so coverage-density assessments
+    # still produce domain-meaningful labels.
     stats['concept_clusters'] = []
+    stats['concept_cluster_source'] = None
     if config.SELF_MODEL_CONCEPT_CLUSTERS:
         try:
             outcome_rows = await pool.fetch(
@@ -398,12 +408,32 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
                 """,
             )
             outcome_ids = [r['id'] for r in outcome_rows]
-            if outcome_ids:
-                clusters = await cluster_concept_nodes(pool, outcome_ids)
+            cluster_source_ids: list[int] = []
+            cluster_source = ''
+            if len(outcome_ids) >= config.SELF_MODEL_CLUSTER_MIN_OUTCOME_NODES:
+                cluster_source_ids = outcome_ids
+                cluster_source = 'resolved_predictions'
+            else:
+                # Fallback path: top-N most-grounded nodes
+                fallback_rows = await pool.fetch(
+                    """
+                    SELECT id FROM symbol_nodes
+                    WHERE NOT archived AND embedding IS NOT NULL
+                    ORDER BY groundedness DESC, id ASC
+                    LIMIT $1
+                    """,
+                    config.SELF_MODEL_CLUSTER_FALLBACK_TOP_N,
+                )
+                cluster_source_ids = [r['id'] for r in fallback_rows]
+                cluster_source = 'top_grounded_fallback'
+            if cluster_source_ids:
+                clusters = await cluster_concept_nodes(pool, cluster_source_ids)
                 stats['concept_clusters'] = await _concept_cluster_accuracy(pool, clusters)
+                stats['concept_cluster_source'] = cluster_source
         except Exception as e:
             log.debug("concept-cluster aggregation skipped: %s", e)
             stats['concept_clusters'] = []
+            stats['concept_cluster_source'] = 'error'
 
     # Bridge stats (if provided)
     if bridge_stats:
@@ -674,7 +704,48 @@ async def derive_assessments(
                 evidence=evidence,
             ))
 
-    # Coverage density
+    # 0.5.5: per-concept-cluster coverage density. The prediction-accuracy
+    # loop above only fires when clusters have resolved-prediction data.
+    # Deployments that haven't started grounding predictions yet still
+    # get useful concept-level assessments here based on cluster size and
+    # average groundedness — same shape as the node_type coverage path
+    # below, but with domain-meaningful labels ("dense knowledge about
+    # black hole thermodynamics" instead of "dense knowledge about
+    # concept").
+    for cluster in stats.get('concept_clusters', []):
+        size = cluster.get('size', 0)
+        if size < 5:
+            continue
+        label_text = cluster.get('label', '')
+        if not label_text or label_text.startswith('self_'):
+            continue
+        avg_grounded = cluster.get('avg_groundedness', 0) or 0
+        central_node_id = cluster.get('central_node_id')
+        coverage_evidence = {
+            'aggregation': 'concept_cluster',
+            'size': size,
+            'avg_groundedness': avg_grounded,
+            'central_node_id': central_node_id,
+            'sample_node_ids': cluster.get('node_ids', [])[:8],
+        }
+        if size >= 20:
+            capabilities.append(SelfAssessment(
+                label=f"I have dense knowledge about {label_text}",
+                node_type='self_coverage',
+                domain=label_text,
+                confidence=min(1.0, size / 200),
+                evidence=coverage_evidence,
+            ))
+        elif size < 10:
+            limitations.append(SelfAssessment(
+                label=f"I have sparse coverage of {label_text}",
+                node_type='self_coverage',
+                domain=label_text,
+                confidence=0.5,
+                evidence=coverage_evidence,
+            ))
+
+    # Coverage density (legacy node-type path)
     for domain, count in stats.get('node_types', {}).items():
         if domain.startswith('self_'):
             continue
