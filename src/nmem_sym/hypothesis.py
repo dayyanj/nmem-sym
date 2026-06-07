@@ -823,7 +823,7 @@ async def auto_ground_hypotheses(
             """
             SELECT id, description, path_edges, path_nodes, created_at,
                    test_predicate, evidence_confirming, evidence_refuting,
-                   hypothesis_type
+                   evidence_ids, hypothesis_type
             FROM symbol_hypotheses
             WHERE status = 'speculative'
               AND created_at < NOW() - make_interval(hours => $1)
@@ -843,15 +843,26 @@ async def auto_ground_hypotheses(
     for row in pending:
         stats.checked += 1
         try:
+            # Codex P1 dedupe: pull the set of evidence IDs already
+            # counted for this hypothesis. Watcher functions exclude
+            # these so the same observation can't be re-counted toward
+            # the threshold across multiple cycles.
+            seen_ids = _coerce_id_set(row.get("evidence_ids") if hasattr(row, "get")
+                                       else row["evidence_ids"])
+
             predicate = _coerce_predicate(row["test_predicate"])
             if predicate.get("kind"):
-                confirming_count, refuting_count, evidence_ids = (
-                    await _check_via_predicate(pool, embedder, row, predicate, sim)
+                confirming_count, refuting_count, new_evidence_ids = (
+                    await _check_via_predicate(
+                        pool, embedder, row, predicate, sim, seen_ids,
+                    )
                 )
             else:
                 stats.fallback_path_used += 1
-                confirming_count, refuting_count, evidence_ids = (
-                    await _check_via_fuzzy_fallback(pool, embedder, row, sim)
+                confirming_count, refuting_count, new_evidence_ids = (
+                    await _check_via_fuzzy_fallback(
+                        pool, embedder, row, sim, seen_ids,
+                    )
                 )
 
             if confirming_count == 0 and refuting_count == 0:
@@ -861,20 +872,26 @@ async def auto_ground_hypotheses(
             stats.accumulated_confirming += confirming_count
             stats.accumulated_refuting += refuting_count
 
-            # Update accumulated counts + evidence_score on the row.
+            # Update accumulated counts + evidence_score + the seen-ids
+            # set on the row. The seen-ids union is what prevents
+            # re-counting on subsequent cycles.
             new_confirming = (row["evidence_confirming"] or 0) + confirming_count
             new_refuting = (row["evidence_refuting"] or 0) + refuting_count
             new_score = new_confirming - 0.5 * new_refuting
+            updated_seen_ids = sorted(set(seen_ids) | set(new_evidence_ids))
             await pool.execute(
                 """
                 UPDATE symbol_hypotheses
                 SET evidence_confirming = $2,
                     evidence_refuting = $3,
-                    evidence_score = $4
+                    evidence_score = $4,
+                    evidence_ids = $5::jsonb
                 WHERE id = $1
                 """,
                 row["id"], new_confirming, new_refuting, new_score,
+                json.dumps(updated_seen_ids),
             )
+            evidence_ids = new_evidence_ids
 
             # Transition rules: refutation wins ties (the surprise is
             # the more informative signal — believe the negative).
@@ -936,6 +953,24 @@ async def auto_ground_hypotheses(
     return stats
 
 
+def _coerce_id_set(raw) -> set[int]:
+    """Decode the evidence_ids JSONB column to a set of ints.
+
+    Defensive against the same encoding variations as _coerce_predicate
+    (asyncpg may return dict, str, or list depending on path)."""
+    if raw is None:
+        return set()
+    if isinstance(raw, list):
+        return {int(x) for x in raw if isinstance(x, (int, str)) and str(x).isdigit()}
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            return _coerce_id_set(parsed)
+        except Exception:
+            return set()
+    return set()
+
+
 def _coerce_predicate(raw) -> dict:
     """Decode test_predicate from the DB row.
 
@@ -957,18 +992,19 @@ def _coerce_predicate(raw) -> dict:
 
 
 async def _check_via_predicate(
-    pool, embedder, row, predicate: dict, sim: float,
+    pool, embedder, row, predicate: dict, sim: float, seen_ids: set[int],
 ) -> tuple[int, int, list[int]]:
-    """Dispatch by predicate.kind. Returns (confirming, refuting, ids)."""
+    """Dispatch by predicate.kind. Returns (confirming, refuting,
+    new_ids). new_ids excludes anything in seen_ids — codex P1 dedupe."""
     kind = predicate.get("kind", "")
     polarity = predicate.get("polarity", "confirms")
 
     if kind == "ltm_observation":
         return await _check_ltm_observation(
-            pool, embedder, row, predicate, sim, polarity,
+            pool, embedder, row, predicate, sim, polarity, seen_ids,
         )
     if kind == "edge_appearance":
-        return await _check_edge_appearance(pool, row, predicate, polarity)
+        return await _check_edge_appearance(pool, row, predicate, polarity, seen_ids)
     if kind == "prediction_outcome":
         # Stage C/D will wire this to the prediction plugin's grounding.
         # For Stage B it's a no-op — return zero so the row stays
@@ -979,6 +1015,7 @@ async def _check_via_predicate(
 
 async def _check_ltm_observation(
     pool, embedder, row, predicate: dict, sim: float, polarity: str,
+    seen_ids: set[int],
 ) -> tuple[int, int, list[int]]:
     """Embed the watch_for phrase, search LTM, count by polarity.
 
@@ -1016,6 +1053,11 @@ async def _check_ltm_observation(
     confirming_ids: list[int] = []
     refuting_ids: list[int] = []
     for m in matches:
+        # Codex P1 dedupe — skip evidence we already counted on a
+        # previous cycle. Without this, the same LTM row would
+        # accumulate +1 each pass and trip the threshold falsely.
+        if m["id"] in seen_ids:
+            continue
         metadata = m["metadata"] or {}
         if isinstance(metadata, str):
             try:
@@ -1039,7 +1081,7 @@ async def _check_ltm_observation(
 
 
 async def _check_edge_appearance(
-    pool, row, predicate: dict, polarity: str,
+    pool, row, predicate: dict, polarity: str, seen_ids: set[int],
 ) -> tuple[int, int, list[int]]:
     """Check symbol_edges for a new edge between the anchors.
 
@@ -1070,7 +1112,8 @@ async def _check_edge_appearance(
         """,
         anchor_a, anchor_b, row["created_at"],
     )
-    edge_ids = [e["id"] for e in edges]
+    # Codex P1 dedupe — exclude edge IDs already counted.
+    edge_ids = [e["id"] for e in edges if e["id"] not in seen_ids]
     if not edge_ids:
         return 0, 0, []
     if polarity == "refutes":
@@ -1079,7 +1122,7 @@ async def _check_edge_appearance(
 
 
 async def _check_via_fuzzy_fallback(
-    pool, embedder, row, sim: float,
+    pool, embedder, row, sim: float, seen_ids: set[int],
 ) -> tuple[int, int, list[int]]:
     """Pre-0.6.0 path. Embed the description, find LTM matches.
 
@@ -1110,7 +1153,10 @@ async def _check_via_fuzzy_fallback(
     )
     if not matches:
         return 0, 0, []
-    ids = [m["id"] for m in matches]
+    # Codex P1 dedupe — exclude already-counted matches.
+    ids = [m["id"] for m in matches if m["id"] not in seen_ids]
+    if not ids:
+        return 0, 0, []
     return len(ids), 0, ids
 
 

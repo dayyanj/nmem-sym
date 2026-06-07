@@ -47,6 +47,14 @@ ALTER TABLE symbol_hypotheses
     ADD COLUMN IF NOT EXISTS evidence_score             FLOAT NOT NULL DEFAULT 0.0,
     ADD COLUMN IF NOT EXISTS evidence_confirming        INT   NOT NULL DEFAULT 0,
     ADD COLUMN IF NOT EXISTS evidence_refuting          INT   NOT NULL DEFAULT 0,
+    -- evidence_ids: set of LTM/edge IDs already counted as evidence for
+    -- this hypothesis. Used by the watcher to deduplicate across cycles
+    -- so the same matching row can't be re-counted toward the threshold
+    -- on every dreamstate pass. Codex P1 (Stage B): without this, the
+    -- multi-evidence threshold was satisfiable by counting one
+    -- observation N times across N cycles, defeating the entire point
+    -- of the user-locked N=3 default.
+    ADD COLUMN IF NOT EXISTS evidence_ids               JSONB NOT NULL DEFAULT '[]'::jsonb,
     ADD COLUMN IF NOT EXISTS competes_with              JSONB,
     ADD COLUMN IF NOT EXISTS superseded_by              BIGINT,
     ADD COLUMN IF NOT EXISTS journal_entry_id           BIGINT,

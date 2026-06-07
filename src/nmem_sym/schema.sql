@@ -142,6 +142,24 @@ CREATE TABLE IF NOT EXISTS symbol_hypotheses (
     test_description TEXT,
     surprise_level   TEXT,
 
+    -- 0.6.0 fields (also in migrations/010_hypothesis_architecture.sql).
+    -- Kept in sync with the migration so fresh manual installs from
+    -- schema.sql get the same columns the migration runner would add.
+    -- Codex P2 (Stage B): the 0.6.0 INSERT references these by name;
+    -- a fresh install without the migration runner would fail with
+    -- UndefinedColumn on first hypothesis store.
+    hypothesis_type            TEXT  NOT NULL DEFAULT 'path_bridge',
+    test_predicate             JSONB,
+    evidence_score             FLOAT NOT NULL DEFAULT 0.0,
+    evidence_confirming        INT   NOT NULL DEFAULT 0,
+    evidence_refuting          INT   NOT NULL DEFAULT 0,
+    evidence_ids               JSONB NOT NULL DEFAULT '[]'::jsonb,
+    competes_with              JSONB,
+    superseded_by              BIGINT,
+    journal_entry_id           BIGINT,
+    journal_consolidation_tier TEXT,
+    surprise_source            JSONB,
+
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     evaluated_at    TIMESTAMPTZ
 );
@@ -149,6 +167,16 @@ CREATE TABLE IF NOT EXISTS symbol_hypotheses (
 CREATE INDEX IF NOT EXISTS idx_hypotheses_surprise
     ON symbol_hypotheses (surprise_level)
     WHERE surprise_level IN ('moderate', 'high');
+
+-- 0.6.0 indexes (also in migrations/010_hypothesis_architecture.sql)
+CREATE INDEX IF NOT EXISTS idx_hypotheses_type_status
+    ON symbol_hypotheses (hypothesis_type, status);
+CREATE INDEX IF NOT EXISTS idx_hypotheses_journal_entry
+    ON symbol_hypotheses (journal_entry_id)
+    WHERE journal_entry_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_hypotheses_superseded_by
+    ON symbol_hypotheses (superseded_by)
+    WHERE superseded_by IS NOT NULL;
 
 
 -- ============================================================

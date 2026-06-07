@@ -168,7 +168,7 @@ def _mock_embedder():
 def _pending_row(
     *, id=1, description="hyp", path_edges=None, path_nodes=None,
     test_predicate=None, evidence_confirming=0, evidence_refuting=0,
-    hypothesis_type="path_bridge",
+    evidence_ids=None, hypothesis_type="path_bridge",
 ):
     return {
         "id": id, "description": description,
@@ -178,6 +178,7 @@ def _pending_row(
         "test_predicate": test_predicate,
         "evidence_confirming": evidence_confirming,
         "evidence_refuting": evidence_refuting,
+        "evidence_ids": evidence_ids if evidence_ids is not None else [],
         "hypothesis_type": hypothesis_type,
     }
 
@@ -404,6 +405,122 @@ class TestEvidenceAccumulation:
         assert stats.confirmed == 0
         assert ltd_calls == [[300]]
         assert ltp_calls == []
+
+
+# ──────────────────────────────────────────────────────────────
+# Stage B.3b — Evidence dedupe across cycles (codex P1 regression)
+# ──────────────────────────────────────────────────────────────
+
+
+class TestEvidenceDedupe:
+    """Codex P1 regression. Without per-row evidence-id tracking, the
+    same LTM/edge match counted as +1 on every dreamstate cycle, so
+    one observation could cross the N=3 threshold after three cycles
+    even though the system saw a single piece of evidence. The
+    evidence_ids JSONB column persists the seen-id set; the watcher
+    excludes anything in it before counting."""
+
+    @pytest.mark.asyncio
+    async def test_already_counted_evidence_not_recounted(self):
+        """An LTM match whose ID is already in evidence_ids must NOT
+        increment the accumulator. This is the regression — pre-fix,
+        the same row would be counted on every pass."""
+        pool = _StageB_Pool()
+        pool.pending_rows = [_pending_row(
+            test_predicate=None,
+            evidence_confirming=2,
+            # LTM row 700 has been counted on a previous cycle
+            evidence_ids=[700],
+        )]
+        # Same row turns up in the LTM matches again
+        pool.ltm_matches = [{"id": 700, "metadata": None}]
+
+        stats = await hypothesis.auto_ground_hypotheses(pool, _mock_embedder())
+        # No new evidence — already-seen ID was filtered out
+        assert stats.accumulated_confirming == 0
+        assert stats.confirmed == 0
+        # And no update happened because there was no new evidence
+        ev_updates = [c for c in pool.execute_calls
+                      if "evidence_confirming" in c[0]]
+        assert not ev_updates, (
+            "evidence count must not be re-incremented when the only "
+            "match is an ID that was already counted on a previous cycle"
+        )
+
+    @pytest.mark.asyncio
+    async def test_new_id_increments_but_old_id_does_not(self):
+        """Mixed batch — one already-seen ID, one new. Only the new
+        one counts toward the threshold."""
+        pool = _StageB_Pool()
+        pool.pending_rows = [_pending_row(
+            test_predicate=None,
+            evidence_confirming=1,
+            evidence_ids=[700],  # 700 already counted
+        )]
+        pool.ltm_matches = [
+            {"id": 700, "metadata": None},  # already seen, filtered
+            {"id": 701, "metadata": None},  # new, counted
+        ]
+
+        stats = await hypothesis.auto_ground_hypotheses(pool, _mock_embedder())
+        assert stats.accumulated_confirming == 1  # only 701 counted
+
+        # Evidence count update happened with the union
+        ev_updates = [c for c in pool.execute_calls
+                      if "evidence_confirming" in c[0]]
+        assert ev_updates
+        update_args = ev_updates[0][1]
+        # arg 4 is the JSONB evidence_ids
+        updated_seen_ids = json.loads(update_args[4])
+        assert set(updated_seen_ids) == {700, 701}, (
+            "seen-id set must be the union of old + new — old IDs "
+            "are persisted forward so future cycles also exclude them"
+        )
+
+    @pytest.mark.asyncio
+    async def test_repeated_observation_cannot_cross_threshold(self, monkeypatch):
+        """End-to-end of the codex P1 regression. A single LTM
+        observation, encountered three cycles in a row, must NOT
+        ground the hypothesis — that would defeat the whole point of
+        the N=3 user lock."""
+        monkeypatch.setattr(config, "HYPOTHESIS_EVIDENCE_THRESHOLD", 3)
+
+        # Persist state across cycles by mutating the same row in
+        # pending_rows after each pass.
+        pool = _StageB_Pool()
+        row = _pending_row(
+            test_predicate=None,
+            evidence_confirming=0,
+            evidence_ids=[],
+        )
+        pool.pending_rows = [row]
+        pool.ltm_matches = [{"id": 700, "metadata": None}]  # the same row each time
+
+        # Patch the execute call to mutate our row in-place — the real
+        # DB would persist evidence_confirming + evidence_ids; here we
+        # mimic that so the next iteration sees the post-update state.
+        async def fake_execute(sql, *args):
+            pool.execute_calls.append((sql, args))
+            if "evidence_confirming" in sql:
+                row["evidence_confirming"] = args[1]
+                row["evidence_refuting"] = args[2]
+                row["evidence_ids"] = json.loads(args[4])
+        pool.execute = fake_execute
+
+        # Three cycles
+        for _ in range(3):
+            stats = await hypothesis.auto_ground_hypotheses(
+                pool, _mock_embedder(),
+            )
+
+        # After three cycles seeing the same single observation, the
+        # hypothesis must still be speculative — only one unique piece
+        # of evidence was actually observed.
+        assert row["evidence_confirming"] == 1, (
+            f"expected 1 (the unique observation counted once), "
+            f"got {row['evidence_confirming']}. Codex P1 regression — "
+            f"the same observation must not accumulate across cycles."
+        )
 
 
 # ──────────────────────────────────────────────────────────────
