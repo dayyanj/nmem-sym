@@ -151,12 +151,18 @@ PREDICTION_LLM_REASONING_THRESHOLD = float(os.environ.get("NMEM_SYM_PREDICTION_L
 PREDICTION_LLM_REASONING_TIMEOUT_MS = int(os.environ.get("NMEM_SYM_PREDICTION_LLM_REASONING_TIMEOUT_MS", "5000"))
 PREDICTION_CONFOUNDER_DETECTION = os.environ.get("NMEM_SYM_PREDICTION_CONFOUNDER_DETECTION", "1") == "1"
 
-# Cosine similarity threshold for prediction outcome grounding. _dreamstate_ground
-# searches nmem_long_term_memory for entries whose embedding similarity to the
-# predicted outcome label exceeds this threshold. 0.7 (the original hardcoded
-# value) is conservative — outcomes phrased differently may not match. Lower to
-# ~0.6 if grounding rates are too low in your domain.
-PREDICTION_GROUNDING_SIMILARITY = float(os.environ.get("NMEM_SYM_PREDICTION_GROUNDING_SIMILARITY", "0.7"))
+# Cosine similarity threshold for prediction outcome grounding.
+# _dreamstate_ground searches nmem_long_term_memory for entries whose
+# embedding similarity to the predicted outcome label exceeds this
+# threshold.
+#
+# 0.5.3: default lowered from 0.7 → 0.6 after 0.4.4 confirmed predictions
+# actually persist (the PREDICTION_DEADLINE_FACTOR rename made the
+# store_predictions path work for the first time, exposing real grounding
+# rates). 0.7 was an inherited conservative default; deployment data on
+# observation-style content suggested it was starving valid matches.
+# Deployments that explicitly set the env var are unaffected.
+PREDICTION_GROUNDING_SIMILARITY = float(os.environ.get("NMEM_SYM_PREDICTION_GROUNDING_SIMILARITY", "0.6"))
 
 # ── Sensory context injection ────────────────────────────────
 # When set, nmem-sym can enrich symbol node activations with

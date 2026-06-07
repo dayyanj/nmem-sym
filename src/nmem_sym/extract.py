@@ -269,6 +269,49 @@ class Triple:
     causal_strength: str | None = None        # "strong" | "moderate" | "weak"
 
 
+# 0.5.3: pass-2 enrichment prompt for related_to upgrades. The primary
+# extraction prompt asks the LLM to propose all triples in one shot;
+# many `related_to` triples are produced when the LLM can't commit to
+# a stronger relationship in the context of dozens of competing triples.
+# Pass-2 revisits each related_to with a focused single-triple prompt
+# that lets the LLM concentrate. Gated by EXTRACTION_PASS2_ENRICH (env
+# var, default off because it doubles per-entry LLM cost on heavy
+# related_to corpora).
+PASS2_ENRICH_PROMPT = """\
+You previously proposed this triple from the source text:
+
+  ({subject}) --related_to--> ({object})
+
+Source text:
+---
+{content}
+---
+
+Re-read the text. Does it explicitly support a MORE SPECIFIC
+relationship between ({subject}) and ({object})? Allowed upgrade
+targets, in order of preference:
+
+  CAUSAL    — {causal_types}
+              (you MUST supply mechanism drawn from the text)
+  MECHANISM — {mechanism_types}
+  STRUCTURAL — {structural_types}
+
+If the text supports a CAUSAL upgrade but you cannot quote or
+paraphrase a mechanism from the source, do NOT upgrade to causal —
+fall back to MECHANISM or keep `related_to`.
+
+Respond with strict JSON (no other text):
+{{
+  "upgrade": "yes" | "no",
+  "new_edge_type": "..." | null,
+  "mechanism": "..." | null,
+  "explanation": "one sentence"
+}}
+
+When in doubt, prefer "no" — `related_to` is correct when the text
+genuinely supports nothing more specific."""
+
+
 async def extract_triples_llm(
     client: httpx.AsyncClient,
     content: str,
@@ -450,6 +493,143 @@ async def extract_triples_llm(
             continue
 
     return triples, rejected
+
+
+async def pass2_enrich_triples(
+    client: httpx.AsyncClient,
+    content: str,
+    ltm_id: int,
+    triples: list[Triple],
+    backend_url: str,
+    *,
+    domain: str | None = None,
+    model: str | None = None,
+) -> list[Triple]:
+    """Pass-2 enrichment: revisit each `related_to` triple with a focused
+    LLM call and upgrade it to a more specific causal/mechanism/
+    structural type when the text supports it.
+
+    0.5.3 substrate fix per docs/0.5.3-implementation-plan.md.
+    Non-related_to triples pass through untouched. If `triples` contains
+    no related_to entries, returns immediately without making any LLM
+    call. Failures (network, bad JSON, unknown edge type) keep the
+    original triple — pass-2 is purely additive, never lossy.
+    """
+    related_indices = [i for i, t in enumerate(triples) if t.edge_type == "related_to"]
+    if not related_indices:
+        return triples
+
+    causal_types = ", ".join(sorted(config.CAUSAL_EDGE_TYPES))
+    mechanism_types = ", ".join(sorted(config.MECHANISM_EDGE_TYPES))
+    structural_types = ", ".join(sorted(config.STRUCTURAL_EDGE_TYPES))
+
+    upgraded = list(triples)  # shallow copy — we replace whole Triples
+    upgrade_count = 0
+    semaphore = _get_extract_semaphore()
+
+    for idx in related_indices:
+        t = upgraded[idx]
+        prompt = PASS2_ENRICH_PROMPT.format(
+            subject=t.subject_label,
+            object=t.object_label,
+            content=content,
+            causal_types=causal_types,
+            mechanism_types=mechanism_types,
+            structural_types=structural_types,
+        )
+
+        try:
+            if semaphore is not None:
+                async with semaphore:
+                    resp = await client.post(
+                        f"{backend_url}/chat/completions",
+                        json={
+                            "model": model or config.VLLM_MODEL,
+                            "messages": [{"role": "user", "content": prompt}],
+                            "temperature": 0.2,
+                            "max_tokens": 256,
+                            "chat_template_kwargs": {"enable_thinking": False},
+                        },
+                        timeout=60.0,
+                    )
+            else:
+                resp = await client.post(
+                    f"{backend_url}/chat/completions",
+                    json={
+                        "model": model or config.VLLM_MODEL,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0.2,
+                        "max_tokens": 256,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    },
+                    timeout=60.0,
+                )
+            resp.raise_for_status()
+        except Exception as e:
+            log.warning(f"  pass-2 enrichment LLM call failed for entry {ltm_id}: {e}")
+            continue
+
+        raw = resp.json()["choices"][0]["message"].get("content", "")
+        text = raw.strip()
+        if text.startswith("```"):
+            lines = text.split("\n")
+            text = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])
+
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as e:
+            log.warning(f"  pass-2 JSON parse failed for entry {ltm_id}: {e}")
+            continue
+
+        if (data.get("upgrade") or "").lower() != "yes":
+            continue
+
+        new_edge_type = (data.get("new_edge_type") or "").strip()
+        new_mechanism = (data.get("mechanism") or "").strip() or None
+
+        # Reject upgrades to anything outside the allowed taxonomy. We
+        # accept upgrades to any DEFAULT_EDGE_TYPE here rather than
+        # restricting to the caller's `edge_types` because the caller
+        # may have a custom subset and we don't want to silently drop
+        # otherwise-valid upgrades. If the new type isn't in the
+        # taxonomy at all, keep the original related_to.
+        if not new_edge_type or new_edge_type not in config.DEFAULT_EDGE_TYPES:
+            continue
+
+        # Same parse-side enforcement as the primary pass — causal
+        # upgrades without a mechanism are downgraded to correlates_with.
+        if new_edge_type in config.CAUSAL_EDGE_TYPES:
+            if not new_mechanism:
+                if config.EXTRACTION_REQUIRE_MECHANISM:
+                    new_edge_type = "correlates_with"
+                else:
+                    new_mechanism = None
+
+        upgraded[idx] = Triple(
+            subject_label=t.subject_label,
+            subject_type=t.subject_type,
+            edge_type=new_edge_type,
+            object_label=t.object_label,
+            object_type=t.object_type,
+            confidence=t.confidence,
+            source_ltm_id=t.source_ltm_id,
+            conditions=t.conditions,
+            mechanism=new_mechanism if new_edge_type in config.CAUSAL_EDGE_TYPES else t.mechanism,
+            causal_strength=t.causal_strength,
+        )
+        upgrade_count += 1
+        log.info(
+            "  pass-2 upgrade in entry %d: (%s) related_to (%s) -> %s",
+            ltm_id, t.subject_label, t.object_label, new_edge_type,
+        )
+
+    if upgrade_count:
+        log.info(
+            "  pass-2 enrichment complete for entry %d: %d/%d related_to triples upgraded",
+            ltm_id, upgrade_count, len(related_indices),
+        )
+
+    return upgraded
 
 
 async def run_extraction(
@@ -650,6 +830,16 @@ async def _extract_one(client, entry, backend_url, index, total, *, edge_types, 
         client, entry["content"], entry["id"], backend_url,
         edge_types=edge_types, domain=domain, model=model,
     )
+
+    # 0.5.3: pass-2 enrichment opt-in via env var. Doubles per-entry LLM
+    # cost on related_to-heavy entries but produces a substantially
+    # richer substrate downstream. Default off.
+    if config.EXTRACTION_PASS2_ENRICH and triples:
+        triples = await pass2_enrich_triples(
+            client, entry["content"], entry["id"], triples, backend_url,
+            domain=domain, model=model,
+        )
+
     log.info(f"  Extracted {len(triples)} triples, {len(rejected)} proposals")
     for t in triples:
         log.info(f"    [{t.subject_label}] --{t.edge_type}--> [{t.object_label}] (conf={t.confidence:.2f})")
