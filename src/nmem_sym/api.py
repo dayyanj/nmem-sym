@@ -440,6 +440,60 @@ class SymbolGraph:
             action, mode=mode, llm_reasoning=llm_reasoning,
         )
 
+    # ── LTM fallback insert (0.5.5.1) ────────────────────────
+    #
+    # Used by observe_outcome and observe_hypothesis_evidence when the
+    # host doesn't provide a MemorySystem. nmem 0.7.0's
+    # `nmem_long_term_memory` table has 11 NOT NULL columns with
+    # Python-side SQLAlchemy defaults — raw INSERTs bypass those, so
+    # the helper must supply them explicitly. Reported by the
+    # emergent-gravity deployment after 0.5.4 upgrade.
+    #
+    # The metadata column is added by nmem-sym migration 009 since nmem
+    # 0.7.0 doesn't ship it; migration 009 is idempotent so this code
+    # path also works on a future nmem 0.8.0 that ships it natively.
+
+    async def _ltm_fallback_insert(
+        self,
+        *,
+        content: str,
+        key: str,
+        category: str,
+        metadata: dict,
+        agent_id: str = "nmem-sym",
+        record_type: str = "evidence",
+    ) -> int:
+        """Insert a row into nmem_long_term_memory with sensible defaults
+        for every NOT NULL column. Returns the inserted id.
+
+        Defaults match the SQLAlchemy LongTermMemory model in nmem 0.7.0;
+        when nmem ships Postgres-side DEFAULT clauses, these become
+        redundant overrides that produce the same result.
+        """
+        embedding = self.embedder.encode(content).tolist()
+        row = await self.pool.fetchrow(
+            """
+            INSERT INTO nmem_long_term_memory
+                (agent_id, category, key, content, embedding, metadata,
+                 importance, auto_importance, salience, access_count,
+                 promoted_to_shared, source, record_type, grounding,
+                 status, version)
+            VALUES ($1, $2, $3, $4, $5::vector, $6::jsonb,
+                    5,    TRUE,   1.0, 0,
+                    FALSE, 'nmem-sym', $7, 'inferred',
+                    'validated', 1)
+            RETURNING id
+            """,
+            agent_id,
+            category,
+            key,
+            content,
+            json.dumps(embedding),
+            json.dumps(metadata),
+            record_type,
+        )
+        return row["id"]
+
     # ── Prediction grounding helpers (0.4.2) ────────────────
     #
     # Background: PredictionPlugin._dreamstate_ground (prediction.py:1236)
@@ -486,23 +540,18 @@ class SymbolGraph:
             )
             return entry["id"] if isinstance(entry, dict) else entry.id
 
-        # Fallback: write straight into the LTM table. Requires the
-        # nmem schema to be present in the same DB as nmem-sym.
-        embedding = self.embedder.encode(outcome_description).tolist()
-        row = await self.pool.fetchrow(
-            """
-            INSERT INTO nmem_long_term_memory
-                (content, key, category, embedding, metadata)
-            VALUES ($1, $2, $3, $4::vector, $5::jsonb)
-            RETURNING id
-            """,
-            outcome_description,
-            f"prediction_{prediction_id}_outcome",
-            "prediction_outcome",
-            json.dumps(embedding),
-            json.dumps({"prediction_id": prediction_id}),
+        # Fallback: write straight into the LTM table via the shared
+        # helper that supplies all NOT NULL fields with the same
+        # defaults as the SQLAlchemy model. Pre-0.5.5.1 this INSERT
+        # omitted those fields and failed on every real nmem 0.7.0
+        # deployment.
+        return await self._ltm_fallback_insert(
+            content=outcome_description,
+            key=f"prediction_{prediction_id}_outcome",
+            category="prediction_outcome",
+            metadata={"prediction_id": prediction_id},
+            record_type="evidence",
         )
-        return row["id"]
 
     async def confirm_prediction(
         self,
@@ -689,19 +738,13 @@ class SymbolGraph:
             )
             return entry["id"] if isinstance(entry, dict) else entry.id
 
-        # Fallback: write straight into the LTM table.
-        embedding = self.embedder.encode(evidence_description).tolist()
-        row = await self.pool.fetchrow(
-            """
-            INSERT INTO nmem_long_term_memory
-                (content, key, category, embedding, metadata)
-            VALUES ($1, $2, $3, $4::vector, $5::jsonb)
-            RETURNING id
-            """,
-            evidence_description,
-            f"hypothesis_{hypothesis_id}_evidence",
-            "hypothesis_evidence",
-            json.dumps(embedding),
-            json.dumps(metadata),
+        # Fallback: write straight into the LTM table via the shared
+        # helper. See _ltm_fallback_insert for the NOT NULL field
+        # handling.
+        return await self._ltm_fallback_insert(
+            content=evidence_description,
+            key=f"hypothesis_{hypothesis_id}_evidence",
+            category="hypothesis_evidence",
+            metadata=metadata,
+            record_type="evidence",
         )
-        return row["id"]

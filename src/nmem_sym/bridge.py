@@ -317,8 +317,56 @@ class SymbolBridge:
 
         # Feedback channel counts — the substrate health table from D2
         health["feedback_channels"] = await self._healthcheck_feedback_channels(pool)
+        # 0.5.5.1: probe schema preconditions the 0.4.2+ grounding
+        # contracts rely on. The most common breakage on a fresh upgrade
+        # is the nmem_long_term_memory.metadata column missing — pre-
+        # nmem 0.8.0 doesn't ship it, and nmem-sym migration 009 adds
+        # it. If migration 009 hasn't run (e.g. older bootstrap that
+        # marked migrations applied without re-checking), every
+        # observe_outcome / observe_hypothesis_evidence write blows up.
+        health["schema_warnings"] = await self._healthcheck_schema_warnings(pool)
 
         return health
+
+    async def _healthcheck_schema_warnings(self, pool) -> list[str]:
+        """Probe LTM schema for the columns the 0.4.2+/0.5.4 grounding
+        contracts require. Returns a list of human-readable warnings;
+        empty list means no preconditions are missing.
+
+        Caught by emergent-gravity deployment after 0.5.4 upgrade — the
+        auto-grounder failed on `column "metadata" does not exist`
+        and the status CLI had no warning rule for it.
+        """
+        warnings: list[str] = []
+        try:
+            row = await pool.fetchrow(
+                """
+                SELECT
+                    (SELECT 1 FROM information_schema.columns
+                     WHERE table_name = 'nmem_long_term_memory'
+                       AND column_name = 'metadata') AS has_metadata,
+                    (SELECT 1 FROM information_schema.tables
+                     WHERE table_name = 'nmem_long_term_memory') AS has_ltm_table
+                """,
+            )
+        except Exception:
+            return warnings
+        if row is None:
+            return warnings
+        if not row["has_ltm_table"]:
+            return warnings  # nmem schema not present at all — that's a
+            # different problem the deployment will hit first.
+        if not row["has_metadata"]:
+            warnings.append(
+                "nmem_long_term_memory.metadata column is MISSING — the "
+                "0.5.4 hypothesis grounding contract and the 0.4.2 "
+                "prediction grounding contract both rely on it. "
+                "observe_hypothesis_evidence and observe_outcome will "
+                "fail on every call. Run nmem-sym migration 009 (or "
+                "upgrade to a nmem version that ships the column "
+                "natively). See migrations/009_nmem_metadata_column.sql."
+            )
+        return warnings
 
     async def _healthcheck_feedback_channels(self, pool) -> dict:
         """The substrate-health table — predictions / hypotheses / plasticity /

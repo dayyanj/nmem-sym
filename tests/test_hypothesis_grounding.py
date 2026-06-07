@@ -105,6 +105,10 @@ class _GraphSubset:
     confirm_hypothesis = SymbolGraph.confirm_hypothesis
     refute_hypothesis = SymbolGraph.refute_hypothesis
     observe_hypothesis_evidence = SymbolGraph.observe_hypothesis_evidence
+    # 0.5.5.1: observe_hypothesis_evidence now routes through the
+    # shared LTM fallback helper. Bind it too so the mem=None path
+    # works in this minimal stand-in.
+    _ltm_fallback_insert = SymbolGraph._ltm_fallback_insert
 
 
 class TestConfirmHypothesis:
@@ -192,14 +196,20 @@ class TestObserveHypothesisEvidence:
         assert ltm_id == 12345
         assert pool.ltm_inserts, "observe must INSERT into LTM"
         sql, args = pool.ltm_inserts[0]
-        assert args[0] == "the gravity test matched the prediction"
-        # metadata column must carry the hypothesis id
-        metadata = json.loads(args[4])
+        # 0.5.5.1: column layout changed when observe_hypothesis_evidence
+        # was routed through _ltm_fallback_insert. New INSERT shape:
+        #   (agent_id, category, key, content, embedding, metadata,
+        #    importance, auto_importance, salience, access_count,
+        #    promoted_to_shared, source, record_type, grounding,
+        #    status, version)
+        # = $1..$6 from caller + $7 for record_type (rest hardcoded).
+        assert args[0] == "nmem-sym"           # agent_id
+        assert args[1] == "hypothesis_evidence"  # category
+        assert "42" in args[2]                  # key contains the hypothesis id
+        assert args[3] == "the gravity test matched the prediction"  # content
+        # metadata column ($6) must carry the hypothesis id
+        metadata = json.loads(args[5])
         assert metadata["hypothesis_id"] == 42
-        # key column must reference the hypothesis id too so external
-        # code can identify these entries
-        assert "42" in args[1]
-        assert args[2] == "hypothesis_evidence"
 
     @pytest.mark.asyncio
     async def test_observe_uses_mem_when_provided(self):
@@ -380,12 +390,12 @@ class TestAutoGround:
         embedder.encode = MagicMock(return_value=encoded)
         graph = _GraphSubset(pool, embedder)
 
-        # Refuting evidence
+        # Refuting evidence — 0.5.5.1 column layout: metadata is $6 (args[5])
         asyncio.run(graph.observe_hypothesis_evidence(
             42, "metformin did NOT reduce hepatic output", supports=False,
         ))
         sql, args = pool.ltm_inserts[0]
-        metadata = json.loads(args[4])
+        metadata = json.loads(args[5])
         assert metadata.get("supports") is False, (
             "supports=False must round-trip into LTM metadata so the "
             "auto-grounder can filter it out"
@@ -396,7 +406,7 @@ class TestAutoGround:
             42, "metformin reduced hepatic output in trial",
         ))
         sql2, args2 = pool.ltm_inserts[1]
-        metadata2 = json.loads(args2[4])
+        metadata2 = json.loads(args2[5])
         assert metadata2.get("supports") is True
 
     @pytest.mark.asyncio

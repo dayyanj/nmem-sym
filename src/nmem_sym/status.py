@@ -55,6 +55,12 @@ def _evaluate_warnings(health: dict) -> list[str]:
     """
     warnings: list[str] = []
 
+    # 0.5.5.1: schema preconditions (most important — missing columns
+    # cause silent failures on every grounding call). Flag in red because
+    # these are showstoppers, not soft warnings.
+    for msg in (health.get("schema_warnings") or []):
+        warnings.append(red(msg))
+
     # 1. Subsystem enabled but not wired
     for name, sub in health.get("subsystems", {}).items():
         if sub.get("enabled") and not sub.get("wired"):
