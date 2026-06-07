@@ -140,6 +140,34 @@ HYPOTHESIS_EDGE_TYPE_WEIGHTS: dict[str, float] = {
     # Filled at module load below (after edge-type groups are defined).
 }
 
+# 0.6.0 — hypothesis architecture. Migration 010 adds the columns these
+# flags toggle. See docs/0.6.0-implementation-plan.md.
+#
+# Journal dual-write — every stored hypothesis also writes an nmem journal
+# entry tagged with the hypothesis id. The journal entry's natural
+# consolidation path (decay vs promote-to-LTM) becomes the substrate's
+# signal of importance. Default on. Set to 0 for sessions running against
+# an older nmem without the Memory.get_entry_tier() readback API — the
+# closed-loop hypothesis machinery still works, just without journal-
+# mediated TTL.
+HYPOTHESIS_JOURNAL_DUAL_WRITE = os.environ.get(
+    "NMEM_SYM_HYPOTHESIS_JOURNAL_DUAL_WRITE", "1") == "1"
+# Days a journal-orphaned hypothesis (journal entry decayed without
+# reaching LTM, evidence_score still zero) survives before being archived.
+# Shorter than the standard 30-day TTL — absence of substrate interest is
+# a soft refutation signal.
+HYPOTHESIS_ORPHAN_TTL_DAYS = int(
+    os.environ.get("NMEM_SYM_HYPOTHESIS_ORPHAN_TTL_DAYS", "3"))
+# Closed-loop evidence accumulation thresholds. User-locked to N=3:
+# "slower learning is fine" — a hypothesis transitions to grounded or
+# disputed only after this many supporting (or refuting) observations.
+# The refutation threshold is independent so deployments can prefer
+# faster refutation than confirmation if their data warrants.
+HYPOTHESIS_EVIDENCE_THRESHOLD = int(
+    os.environ.get("NMEM_SYM_HYPOTHESIS_EVIDENCE_THRESHOLD", "3"))
+HYPOTHESIS_REFUTATION_THRESHOLD = int(
+    os.environ.get("NMEM_SYM_HYPOTHESIS_REFUTATION_THRESHOLD", "3"))
+
 # Prediction plugin
 PREDICTION_MAX_HOPS = 4
 PREDICTION_DECAY_FACTOR = 0.7

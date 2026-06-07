@@ -907,6 +907,15 @@ class SymbolBridge:
         if stats.hypotheses_stored > 0 and self._config.emit_curiosity_for_hypotheses:
             await self._emit_hypothesis_curiosity()
 
+        # 0.6.0 Stage A: dual-write journal entries for new hypotheses,
+        # then refresh consolidation tier on the existing pending set.
+        # Both are best-effort — failures don't impact the cycle.
+        if stats.hypotheses_stored > 0:
+            await self._safe("hypothesis_journal_dual_write",
+                             self._dual_write_hypothesis_journals())
+        await self._safe("hypothesis_journal_tier_refresh",
+                         self._refresh_journal_tiers())
+
         # Run post-dreamstate plugin hooks (prediction, etc.)
         # Topological sort: hooks with depends_on run after their dependency
         executed: set[str] = set()
@@ -972,6 +981,186 @@ class SymbolBridge:
             except Exception:
                 log.warning("Bridge: failed to emit curiosity for hypothesis #%d",
                             row["id"], exc_info=True)
+
+    # ── 0.6.0 Stage A: Journal dual-write + tier refresh ────
+
+    async def _dual_write_hypothesis_journals(self) -> int:
+        """Write nmem journal entries for hypotheses that don't have one yet.
+
+        Each stored hypothesis gets a journal entry tagged with its id and
+        source. The journal entry's natural consolidation path (decay /
+        promote to LTM) then drives importance-aware TTL via the tier
+        refresh below — this is the "let the substrate decide importance"
+        design (user-locked Q4).
+
+        No-op when the memory bridge isn't wired or when journal dual-write
+        is disabled in config. Failures are logged but never propagate;
+        a missing journal entry is a degraded mode, not a hypothesis loss.
+
+        Called from _do_dreamstate after hypotheses are stored, and from
+        graph.hypothesize() for question-driven hypotheses (Stage E).
+
+        Returns the number of journal entries written.
+        """
+        if not config.HYPOTHESIS_JOURNAL_DUAL_WRITE:
+            return 0
+        if not self._memory or not hasattr(self._memory, "journal"):
+            return 0
+
+        pool = self._graph.pool
+        try:
+            rows = await pool.fetch(
+                """
+                SELECT id, description, hypothesis_type, surprise_source,
+                       seed_query
+                FROM symbol_hypotheses
+                WHERE journal_entry_id IS NULL
+                  AND status = 'speculative'
+                  AND created_at >= NOW() - INTERVAL '1 hour'
+                ORDER BY created_at DESC
+                LIMIT 50
+                """,
+            )
+        except Exception:
+            log.warning("Bridge: journal dual-write fetch failed", exc_info=True)
+            return 0
+
+        written = 0
+        for row in rows:
+            description = row["description"] or ""
+            if not description:
+                continue
+            source = self._classify_hypothesis_source(row)
+            try:
+                entry = await self._memory.journal.add(
+                    agent_id="nmem-sym",
+                    entry_type="hypothesis",
+                    title=description[:120],
+                    content=description,
+                    tags=[f"hypothesis:{row['hypothesis_type']}", f"source:{source}"],
+                    record_type="judgment",
+                    grounding="inferred",
+                    compress=False,
+                )
+                journal_id = getattr(entry, "id", None)
+                if journal_id is None:
+                    continue
+                await pool.execute(
+                    """
+                    UPDATE symbol_hypotheses
+                    SET journal_entry_id = $1,
+                        journal_consolidation_tier = 'journal'
+                    WHERE id = $2
+                    """,
+                    journal_id, row["id"],
+                )
+                written += 1
+            except Exception:
+                log.warning("Bridge: journal dual-write failed for hypothesis #%d",
+                            row["id"], exc_info=True)
+
+        if written:
+            log.info("Bridge: wrote %d journal entries for new hypotheses", written)
+        return written
+
+    @staticmethod
+    def _classify_hypothesis_source(row: dict) -> str:
+        """Map a hypothesis row to its provenance tag for the journal entry.
+
+        'question_seeded' when seed_query is populated AND surprise_source
+        is empty. 'surprise_triggered' when surprise_source is non-null
+        (abductive lineage). 'dreamstate' for the autonomous nightly path.
+        Defaults to 'dreamstate' on any ambiguity — least-surprising tag
+        for analytics consumers.
+        """
+        if row.get("surprise_source"):
+            return "surprise_triggered"
+        if row.get("seed_query"):
+            return "question_seeded"
+        return "dreamstate"
+
+    async def _refresh_journal_tiers(self) -> int:
+        """Update journal_consolidation_tier for pending hypotheses.
+
+        Queries nmem for the current tier of each journal entry and writes
+        it back to symbol_hypotheses. This is what makes the "journal
+        decay = soft refutation" lifecycle work (user-locked Q4 + Q2).
+
+        Requires the nmem-side Memory.get_entry_tier() readback API. Until
+        that ships, this method is a no-op — logged once at debug and the
+        column stays at whatever tier the dual-write recorded at creation.
+
+        No-op when memory bridge isn't wired or HYPOTHESIS_JOURNAL_DUAL_WRITE
+        is disabled. Failures are swallowed defensively.
+
+        Returns the number of rows updated.
+        """
+        if not config.HYPOTHESIS_JOURNAL_DUAL_WRITE:
+            return 0
+        if not self._memory:
+            return 0
+        get_tier = getattr(self._memory, "get_entry_tier", None)
+        if not callable(get_tier):
+            # nmem readback API not present on this consumer's version.
+            # Stage A ships with graceful degradation per the 0.6.0 plan;
+            # rerun once the nmem prerequisite lands.
+            log.debug(
+                "Bridge: Memory.get_entry_tier unavailable — skipping "
+                "journal tier refresh. Update nmem to enable importance-"
+                "aware hypothesis TTL."
+            )
+            return 0
+
+        pool = self._graph.pool
+        try:
+            rows = await pool.fetch(
+                """
+                SELECT id, journal_entry_id, journal_consolidation_tier
+                FROM symbol_hypotheses
+                WHERE journal_entry_id IS NOT NULL
+                  AND status = 'speculative'
+                """,
+            )
+        except Exception:
+            log.warning("Bridge: tier refresh fetch failed", exc_info=True)
+            return 0
+
+        updated = 0
+        for row in rows:
+            try:
+                tier_result = await get_tier(agent_id="nmem-sym",
+                                             entry_id=row["journal_entry_id"])
+            except Exception:
+                log.debug("Bridge: tier readback failed for journal entry %d",
+                          row["journal_entry_id"], exc_info=True)
+                continue
+            # Tolerate both shapes the prerequisite PR might land in:
+            # (tier_name, entry) tuple, or bare tier_name string.
+            if isinstance(tier_result, tuple):
+                tier_name = tier_result[0] if tier_result else None
+            else:
+                tier_name = tier_result
+            if not tier_name:
+                tier_name = "archived"
+            if tier_name == row["journal_consolidation_tier"]:
+                continue
+            try:
+                await pool.execute(
+                    """
+                    UPDATE symbol_hypotheses
+                    SET journal_consolidation_tier = $1
+                    WHERE id = $2
+                    """,
+                    tier_name, row["id"],
+                )
+                updated += 1
+            except Exception:
+                log.warning("Bridge: tier writeback failed for hypothesis #%d",
+                            row["id"], exc_info=True)
+
+        if updated:
+            log.info("Bridge: refreshed journal tier for %d hypotheses", updated)
+        return updated
 
     # ── Search augmentation (manual, not automatic) ─────────
 
