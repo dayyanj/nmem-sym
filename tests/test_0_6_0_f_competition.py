@@ -268,6 +268,48 @@ class TestStoreHypothesesIntegration:
 # ──────────────────────────────────────────────────────────────
 
 
+class TestCodexFinalP2Regressions:
+    """Regression tests for the final codex round on the v0.6.0 surface."""
+
+    @pytest.mark.asyncio
+    async def test_self_competition_excluded(self):
+        """Codex P2: store_hypotheses must pass exclude_id so the
+        just-inserted row doesn't compete with itself (Jaccard 1.0)."""
+        pool = MagicMock()
+        # Detect_competitors fetch should receive the inserted ID
+        captured_args: list = []
+        async def fake_fetch(sql, *args):
+            captured_args.append(args)
+            return []
+        pool.fetch = fake_fetch
+        cand = _candidate([1, 2, 3])
+        await hypothesis.detect_competitors(pool, cand, exclude_id=42)
+        # args[1] is the COALESCE($2, 0) for the exclusion
+        assert captured_args[0][1] == 42
+
+    @pytest.mark.asyncio
+    async def test_mark_competitors_handles_null_other_side(self):
+        """Codex P2: the predicate must NOT skip rows where
+        competes_with IS NULL — the COALESCE in the SET expression
+        handles the array creation, but the WHERE predicate previously
+        evaluated to NULL on NULL competes_with → no UPDATE → asymmetric
+        link."""
+        pool = MagicMock()
+        captured_sql: list = []
+        async def fake_execute(sql, *args):
+            captured_sql.append(sql)
+        pool.execute = fake_execute
+        await hypothesis.mark_competitors(pool, 100, [200])
+        # The second UPDATE (competitor → new row) must include the
+        # IS NULL branch
+        comp_update = [s for s in captured_sql if "$1" in s and "$2" in s][-1]
+        assert "IS NULL" in comp_update, (
+            "the competitor UPDATE must allow NULL competes_with to be "
+            "initialised — otherwise the first competitor relationship "
+            "is one-sided"
+        )
+
+
 class TestStageFConfig:
 
     def test_competition_defaults_on(self):

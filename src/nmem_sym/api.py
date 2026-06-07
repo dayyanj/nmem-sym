@@ -409,6 +409,11 @@ class SymbolGraph:
         backend = self.vllm_backends[0] if self.vllm_backends else None
         model = self.vllm_model
 
+        # Codex P2 (0.6.0 final): the generators take `store` and
+        # `max_results` so the max_per_shape cap is honored BEFORE the
+        # rows are persisted (not after the slice), and store=False
+        # passed through to the underlying calls so the dry-run path
+        # actually does what it says.
         if backend and model:
             import httpx
             async with httpx.AsyncClient(
@@ -419,10 +424,11 @@ class SymbolGraph:
                         self.pool, result,
                         client=client, backend_url=backend, model=model,
                         domain=self.domain,
+                        store=False, max_results=max_per_shape,
                     )
-                    for c in pb[:max_per_shape]:
+                    for c in pb:
                         c.seed_query = question
-                    all_candidates.extend(pb[:max_per_shape])
+                    all_candidates.extend(pb)
 
                 if "abductive" in active_shapes:
                     from nmem_sym.hypothesis import generate_abductive_hypotheses
@@ -434,8 +440,9 @@ class SymbolGraph:
                         self.pool, result, observation,
                         client=client, backend_url=backend, model=model,
                         domain=self.domain, max_hypotheses=max_per_shape,
+                        store=False,
                     )
-                    all_candidates.extend(abd[:max_per_shape])
+                    all_candidates.extend(abd)
 
                 # Other shapes can be added on demand — they're
                 # autonomous so plugging them into a question is less
@@ -447,23 +454,22 @@ class SymbolGraph:
                 self.pool, result,
                 client=None, backend_url=None, model=None,
                 domain=self.domain,
+                store=False, max_results=max_per_shape,
             )
-            for c in pb[:max_per_shape]:
+            for c in pb:
                 c.seed_query = question
-            all_candidates.extend(pb[:max_per_shape])
+            all_candidates.extend(pb)
 
-        # 0.6.0 Stage E: storage path. seed_query was already populated
-        # by score_plausibility / generate_abductive_hypotheses (both
-        # take seed_query from upstream), but we override here in case
-        # a shape generator forgot to set it.
+        # 0.6.0 Stage E: storage path. The generators were called with
+        # store=False so we control persistence here; this is what
+        # makes store=False actually dry-run, and it ensures only the
+        # max_per_shape * len(shapes) rows hit the DB.
         if store and all_candidates:
+            from nmem_sym.hypothesis import store_hypotheses
             for c in all_candidates:
                 if not c.seed_query:
                     c.seed_query = question
-            # Avoid double-storing — path_bridge and abductive already
-            # call store_hypotheses inside their generators. Items in
-            # all_candidates already have their .id-tracking done.
-            # No additional INSERT here.
+            await store_hypotheses(self.pool, all_candidates)
 
         return all_candidates
 

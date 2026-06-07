@@ -88,6 +88,12 @@ Based on this path AND your knowledge of {domain}:
    "ltm_query_hint" is the embedding-search query — terser than
    watch_for, optimized for similarity match.
 
+   "expected_edge_type" is OPTIONAL — only set it when
+   kind="edge_appearance". The exact edge type the watcher should
+   look for (e.g. "causes", "prevents", "correlates_with"). If
+   omitted, the watcher checks any causal-class edge between the
+   anchors as the safer default.
+
 Respond with ONLY a JSON object (no other text):
 {{
   "hypothesis": "<one-sentence statement of the proposed direct relationship>",
@@ -268,13 +274,21 @@ def _normalise_test_predicate(
     if not ltm_query_hint:
         ltm_query_hint = watch_for
 
-    return {
+    # Codex P2 (0.6.0 final): preserve expected_edge_type when the LLM
+    # provides one — used by edge_appearance kind to filter against
+    # the predicted edge type rather than ANY edge between the anchors.
+    expected_edge_type = str(raw.get("expected_edge_type") or "").strip().lower()
+
+    out = {
         "kind": kind,
         "anchors": anchors,
         "watch_for": watch_for,
         "polarity": polarity,
         "ltm_query_hint": ltm_query_hint,
     }
+    if expected_edge_type:
+        out["expected_edge_type"] = expected_edge_type
+    return out
 
 
 # ── Stage 1: Find novel paths ──────────────────────────────
@@ -769,9 +783,13 @@ async def store_hypotheses(
         # query (path_nodes overlap on the same hypothesis_type),
         # populates competes_with on both sides. Failures here are
         # decorative — the hypothesis is already stored.
+        # Pass the just-inserted ID so the new row doesn't match itself
+        # (codex P2, 0.6.0 final — self-Jaccard is always 1.0).
         try:
             if config.HYPOTHESIS_COMPETITION_ENABLED and c.path_node_ids:
-                competitors = await detect_competitors(pool, c)
+                competitors = await detect_competitors(
+                    pool, c, exclude_id=row["id"],
+                )
                 if competitors:
                     await mark_competitors(pool, row["id"], competitors)
         except Exception as e:
@@ -1180,6 +1198,14 @@ async def _check_edge_appearance(
     means the appearance confirms; polarity='refutes' means appearance
     refutes (rare — would only happen for hypotheses of the form "X
     and Y will NOT be directly connected").
+
+    Codex P2 (0.6.0 final): the query also filters by the predicted
+    edge_type when the predicate provides one. Without this filter,
+    a hypothesis predicting "A causes B" would be confirmed by an
+    unrelated `A related_to B` edge that happens to appear later.
+    When no expected_edge_type is given, falls back to the full
+    CAUSAL_EDGE_TYPES set — most edge_appearance predicates are about
+    causal links, so causal-only is the safer default than any-edge.
     """
     anchors = predicate.get("anchors") or []
     if len(anchors) < 2:
@@ -1189,6 +1215,15 @@ async def _check_edge_appearance(
     if not anchor_a or not anchor_b:
         return 0, 0, []
 
+    expected = (predicate.get("expected_edge_type") or "").strip().lower()
+    if expected:
+        edge_types = [expected]
+    else:
+        # Fallback — restrict to causal edges as the safest default
+        # when the predicate didn't specify (most edge_appearance
+        # predicates target causal links).
+        edge_types = list(config.CAUSAL_EDGE_TYPES)
+
     edges = await pool.fetch(
         """
         SELECT e.id
@@ -1197,10 +1232,11 @@ async def _check_edge_appearance(
         JOIN symbol_nodes b ON e.target_id = b.id
         WHERE LOWER(a.label) = LOWER($1)
           AND LOWER(b.label) = LOWER($2)
+          AND e.edge_type = ANY($4::text[])
           AND e.created_at > $3
         LIMIT 3
         """,
-        anchor_a, anchor_b, row["created_at"],
+        anchor_a, anchor_b, row["created_at"], edge_types,
     )
     # Codex P1 dedupe — exclude edge IDs already counted.
     edge_ids = [e["id"] for e in edges if e["id"] not in seen_ids]
@@ -1423,6 +1459,8 @@ async def generate_hypotheses(
     *,
     domain: str | None = None,
     min_surprise: str | None = None,
+    store: bool = True,
+    max_results: int | None = None,
 ) -> list[HypothesisCandidate]:
     """Full pipeline: find novel paths → filter → score → store.
 
@@ -1511,14 +1549,23 @@ async def generate_hypotheses(
                 )
             scored = kept
 
-    # Store
-    if scored:
+    # 0.6.0 final codex P2: enforce caller-supplied max_results BEFORE
+    # storage so callers using max_per_shape get the right number of
+    # rows persisted (not more). Default of None means no extra cap;
+    # the per-prompt MAX_PER_ACTIVATION already applied.
+    if max_results is not None and max_results >= 0:
+        scored = scored[:max_results]
+
+    # Store. The `store` flag is the dry-run path for
+    # SymbolGraph.hypothesize(store=False) — the cascade still runs
+    # and returns candidates, but nothing is persisted.
+    if scored and store:
         await store_hypotheses(pool, scored)
 
     elapsed = time.monotonic() - t0
     log.info(
         f"Hypothesis cascade: {stage1_count} paths → {stage2_count} after filter "
-        f"→ {len(scored)} stored ({elapsed:.1f}s)"
+        f"→ {len(scored)} {'stored' if store else 'returned (dry-run)'} ({elapsed:.1f}s)"
     )
     return scored
 
@@ -1536,6 +1583,7 @@ async def generate_abductive_hypotheses(
     *,
     domain: str | None = None,
     max_hypotheses: int | None = None,
+    store: bool = True,
 ) -> list[HypothesisCandidate]:
     """Propose candidate causes for an unexpected observation.
 
@@ -1701,11 +1749,13 @@ async def generate_abductive_hypotheses(
         )
         scored.append(c)
 
-    if scored:
+    if scored and store:
         await store_hypotheses(pool, scored)
 
-    log.info("Abductive: stored %d candidate causes for surprise (%s)",
-             len(scored), obs_kind)
+    log.info(
+        "Abductive: %d candidate causes %s for surprise (%s)",
+        len(scored), "stored" if store else "returned (dry-run)", obs_kind,
+    )
     return scored
 
 
@@ -2297,6 +2347,7 @@ async def detect_competitors(
     candidate: "HypothesisCandidate",
     *,
     jaccard_threshold: float | None = None,
+    exclude_id: int | None = None,
 ) -> list[int]:
     """Find existing hypothesis IDs that compete with this candidate.
 
@@ -2304,6 +2355,14 @@ async def detect_competitors(
     share the same hypothesis_type. Jaccard similarity on the path-
     node sets is the cheap deterministic proxy — anything above the
     threshold is considered a competitor.
+
+    Args:
+        exclude_id: Hypothesis ID to exclude from competitor search.
+            Used by store_hypotheses after a new row is inserted —
+            without this exclusion the just-inserted row matches
+            itself with Jaccard 1.0 and gets recorded as its own
+            competitor, polluting supersession metadata. (Codex P2,
+            0.6.0 final.)
 
     Returns the list of competing hypothesis IDs (excluding archived
     and superseded ones). Empty list when no competitors.
@@ -2329,7 +2388,7 @@ async def detect_competitors(
             LIMIT 200
             """,
             candidate.hypothesis_type,
-            None,  # candidate hasn't been stored yet
+            exclude_id,
         )
     except Exception:
         return []
@@ -2382,7 +2441,13 @@ async def mark_competitors(
             """,
             hypothesis_id, json.dumps(competitor_ids),
         )
-        # Each competitor → new row (merge into existing array)
+        # Each competitor → new row (merge into existing array).
+        # The NOT (NULL @> ...) predicate evaluates to NULL (treated as
+        # false in WHERE), so for competitors whose competes_with is
+        # still NULL the UPDATE would have been skipped — leaving the
+        # relationship one-sided. Codex P2 (0.6.0 final): explicitly
+        # allow the NULL case so the first competitor link writes
+        # symmetrically.
         for comp_id in competitor_ids:
             await pool.execute(
                 """
@@ -2390,7 +2455,10 @@ async def mark_competitors(
                 SET competes_with = COALESCE(competes_with, '[]'::jsonb)
                                     || jsonb_build_array($2::bigint)
                 WHERE id = $1
-                  AND NOT (competes_with @> jsonb_build_array($2::bigint))
+                  AND (
+                      competes_with IS NULL
+                      OR NOT (competes_with @> jsonb_build_array($2::bigint))
+                  )
                 """,
                 comp_id, hypothesis_id,
             )

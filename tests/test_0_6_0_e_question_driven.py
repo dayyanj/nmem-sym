@@ -98,16 +98,57 @@ class TestSymbolGraphHypothesize:
             "nmem_sym.api._generate_hypotheses", fake_generate,
         )
 
-        result = await graph.hypothesize("question")
+        # store=False to skip the storage path (pool is a MagicMock)
+        result = await graph.hypothesize("question", store=False)
         assert len(result) == 1
         # seed_query must be populated
         assert result[0].seed_query == "question"
 
     @pytest.mark.asyncio
+    async def test_store_false_does_not_persist(self, monkeypatch):
+        """Codex P2 (0.6.0 final): store=False must actually skip
+        storage. The first draft of hypothesize() called the generators
+        which stored internally, then checked the `if store` flag —
+        too late. Now the generators receive store=False and
+        hypothesize() controls persistence."""
+        graph = _make_graph_stub()
+
+        from nmem_sym.hypothesis import HypothesisCandidate
+        cand = HypothesisCandidate(
+            path_node_ids=[1, 2], path_labels=["a", "b"],
+            path_edge_types=[], path_edge_ids=[],
+            hop_count=1, description="hyp",
+        )
+        store_kwargs_seen = []
+        async def fake_generate(pool, result, **kwargs):
+            store_kwargs_seen.append(kwargs.get("store"))
+            return [cand]
+
+        monkeypatch.setattr(
+            "nmem_sym.api._generate_hypotheses", fake_generate,
+        )
+
+        # Critical: store=False must propagate to the underlying
+        # generator, not just be a no-op check at the end.
+        result = await graph.hypothesize("q", shapes=["path_bridge"],
+                                          store=False)
+        assert len(result) == 1
+        assert store_kwargs_seen == [False], (
+            "hypothesize(store=False) must pass store=False to "
+            "_generate_hypotheses so the cascade's internal "
+            "store_hypotheses call is skipped"
+        )
+
+    @pytest.mark.asyncio
     async def test_respects_max_per_shape(self, monkeypatch):
         """The cap applies per shape — passing max_per_shape=2 means
         no more than 2 from path_bridge and no more than 2 from
-        abductive."""
+        abductive.
+
+        Codex P2 fix (0.6.0 final): the cap is enforced BEFORE
+        storage by passing max_results into _generate_hypotheses,
+        so the fake generator here must respect that kwarg to
+        validate the cap behaviour."""
         graph = _make_graph_stub()
 
         from nmem_sym.hypothesis import HypothesisCandidate
@@ -119,14 +160,19 @@ class TestSymbolGraphHypothesize:
             )
             for i in range(5)
         ]
+        # The new contract: _generate_hypotheses receives max_results
+        # and must honor it. Our fake honors it the same way the real
+        # one does (slice before return).
         async def fake_generate(pool, result, **kwargs):
-            return many
+            cap = kwargs.get("max_results")
+            return many[:cap] if cap is not None else many
         monkeypatch.setattr(
             "nmem_sym.api._generate_hypotheses", fake_generate,
         )
 
-        result = await graph.hypothesize("q", shapes=["path_bridge"],
-                                          max_per_shape=2)
+        result = await graph.hypothesize(
+            "q", shapes=["path_bridge"], max_per_shape=2, store=False,
+        )
         assert len(result) == 2
 
 

@@ -236,6 +236,41 @@ class TestPredicateDispatch:
         )
 
     @pytest.mark.asyncio
+    async def test_edge_appearance_filters_by_expected_edge_type(self):
+        """Codex P2 (0.6.0 final): edge_appearance must filter by the
+        predicted edge type, not match any edge between the anchors.
+        A hypothesis predicting "A causes B" must NOT be confirmed by
+        an unrelated `A related_to B` edge appearing later."""
+        pool = _StageB_Pool()
+        pool.pending_rows = [_pending_row(
+            test_predicate={
+                "kind": "edge_appearance",
+                "anchors": ["A", "B"],
+                "watch_for": "A causes B edge",
+                "polarity": "confirms",
+                "ltm_query_hint": "A B causal",
+                "expected_edge_type": "causes",
+            },
+        )]
+        pool.edge_matches = [{"id": 1}]
+
+        await hypothesis.auto_ground_hypotheses(pool, _mock_embedder())
+
+        # The SQL must include an edge_type filter
+        edge_queries = [c for c in pool.fetch_calls
+                        if "FROM symbol_edges" in c[0]]
+        assert edge_queries
+        sql = edge_queries[0][0]
+        assert "edge_type = ANY" in sql, (
+            "edge_appearance kind must filter by the predicted edge "
+            "type, not match any edge between the anchors"
+        )
+        # And the SQL args must include the expected type
+        sql_args = edge_queries[0][1]
+        # last positional should be the edge_types list
+        assert "causes" in sql_args[-1] or sql_args[-1] == ["causes"]
+
+    @pytest.mark.asyncio
     async def test_prediction_outcome_kind_is_noop_in_stage_b(self):
         """Stage C/D will wire prediction_outcome to the prediction
         plugin. For now it's a zero-evidence no-op so the hypothesis
