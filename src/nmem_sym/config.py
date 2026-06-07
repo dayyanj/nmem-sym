@@ -188,6 +188,21 @@ HYPOTHESIS_ABDUCTIVE_MAX_PER_HOUR = int(
 HYPOTHESIS_ABDUCTIVE_MAX_HYPOTHESES = int(
     os.environ.get("NMEM_SYM_HYPOTHESIS_ABDUCTIVE_MAX_HYPOTHESES", "5"))
 
+# 0.6.0 Stage D — other hypothesis shapes. Each runs autonomously when
+# enabled and either runs in dreamstate (mechanistic, counterfactual)
+# or fires event-driven (exception, analogical_completion). Mechanistic
+# defaults on because it fills in mechanism metadata the 0.5.0 substrate
+# push asks for; counterfactual defaults off because it's corpus-bound
+# (needs grounded chains, opt-in per deployment).
+HYPOTHESIS_MECHANISTIC_ENABLED = os.environ.get(
+    "NMEM_SYM_HYPOTHESIS_MECHANISTIC_ENABLED", "1") == "1"
+HYPOTHESIS_COUNTERFACTUAL_ENABLED = os.environ.get(
+    "NMEM_SYM_HYPOTHESIS_COUNTERFACTUAL_ENABLED", "0") == "1"
+HYPOTHESIS_EXCEPTION_ENABLED = os.environ.get(
+    "NMEM_SYM_HYPOTHESIS_EXCEPTION_ENABLED", "1") == "1"
+HYPOTHESIS_ANALOGICAL_COMPLETION_ENABLED = os.environ.get(
+    "NMEM_SYM_HYPOTHESIS_ANALOGICAL_COMPLETION_ENABLED", "1") == "1"
+
 # Prediction plugin
 PREDICTION_MAX_HOPS = 4
 PREDICTION_DECAY_FACTOR = 0.7

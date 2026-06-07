@@ -1732,3 +1732,518 @@ async def count_recent_abductive(pool: asyncpg.Pool, source_kind: str) -> int:
         ) or 0
     except Exception:
         return 0
+
+
+# ── 0.6.0 Stage D: Additional hypothesis shapes ──────────────
+#
+# Four more shape generators, all writing to symbol_hypotheses with
+# their own hypothesis_type. Each fits into the closed loop from
+# Stage B automatically — the structured test_predicate they emit is
+# consumed by auto_ground_hypotheses regardless of shape.
+#
+#   mechanistic            — fires for causal edges with no mechanism
+#                            ("how does X→Y actually work?")
+#   counterfactual         — fires for highly-grounded causal chains
+#                            ("what changes if seed varies?")
+#   exception              — fires for schema violations
+#                            ("under what conditions does the rule fail?")
+#   analogical_completion  — fires for cross-region analogies
+#                            ("predicted target features matching source")
+
+
+# Shared prompt header — the common preamble all four shapes use so
+# the LLM gets consistent framing.
+_SHAPE_PROMPT_HEADER = (
+    "You are reasoning about a knowledge graph in the domain of {domain}.\n"
+)
+
+
+MECHANISTIC_PROMPT = _SHAPE_PROMPT_HEADER + """\
+
+The graph has a causal edge that lacks a documented mechanism:
+
+  [{subject}] --{edge_type}--> [{object}]
+  current mechanism field: (empty)
+
+Your task is to propose the most likely mechanism — the intermediate
+steps or processes that connect subject to object. Be specific; "the
+mechanism" is the chain of *events or intermediate causes*, not just
+restating the link.
+
+Respond with ONLY a JSON object (no other text):
+{{
+  "hypothesis": "<one-sentence statement of the proposed mechanism>",
+  "mechanism": "<the chain of intermediate causes — sentence or two>",
+  "test": "<observation that would confirm this is the mechanism>",
+  "surprise_level": "low" | "moderate" | "high",
+  "plausibility": <0.0-1.0>,
+  "test_predicate": {{
+    "kind": "ltm_observation" | "edge_appearance",
+    "anchors": ["{subject}", "{object}"],
+    "watch_for": "<specific intermediate observation>",
+    "polarity": "confirms" | "refutes",
+    "ltm_query_hint": "<short phrase for embedding search>"
+  }}
+}}"""
+
+
+COUNTERFACTUAL_PROMPT = _SHAPE_PROMPT_HEADER + """\
+
+The graph has a grounded causal chain:
+
+  {causal_chain}
+
+Consider a counterfactual: what if [{pivot_node}] were different (its
+absence, a stronger variant, a different polarity)? Propose the most
+informative way the downstream would change.
+
+This is a *testable* counterfactual — propose something the system
+could check by observing variation in the pivot node over time, not a
+purely philosophical alternative.
+
+Respond with ONLY a JSON object (no other text):
+{{
+  "hypothesis": "<one-sentence statement of the counterfactual claim>",
+  "mechanism": "<why this counterfactual would change downstream>",
+  "test": "<observation showing the variation>",
+  "surprise_level": "low" | "moderate" | "high",
+  "plausibility": <0.0-1.0>,
+  "test_predicate": {{
+    "kind": "ltm_observation" | "edge_appearance",
+    "anchors": ["{pivot_node}", "{downstream_target}"],
+    "watch_for": "<observation distinguishing the counterfactual>",
+    "polarity": "confirms" | "refutes",
+    "ltm_query_hint": "<short phrase>"
+  }}
+}}"""
+
+
+EXCEPTION_PROMPT = _SHAPE_PROMPT_HEADER + """\
+
+The graph holds this rule, induced from multiple observations:
+
+  Rule: {rule_description}
+
+A new observation appears to violate it:
+
+  Counterexample: {counterexample_description}
+
+Your task is to propose the conditions under which the rule fails —
+what is special about the counterexample? What attribute distinguishes
+it from the cases that supported the rule?
+
+Respond with ONLY a JSON object (no other text):
+{{
+  "hypothesis": "<one-sentence statement of the exception condition>",
+  "mechanism": "<why the rule's normal mechanism is blocked/altered>",
+  "test": "<observation showing the distinguishing condition>",
+  "surprise_level": "low" | "moderate" | "high",
+  "plausibility": <0.0-1.0>,
+  "test_predicate": {{
+    "kind": "ltm_observation",
+    "anchors": ["{rule_anchor}", "exception_condition"],
+    "watch_for": "<other instances exhibiting the same exception>",
+    "polarity": "confirms" | "refutes",
+    "ltm_query_hint": "<short phrase>"
+  }}
+}}"""
+
+
+ANALOGICAL_COMPLETION_PROMPT = _SHAPE_PROMPT_HEADER + """\
+
+The system found a structural analogy between two regions of the
+graph:
+
+  Source region: {source_region}
+  Target region: {target_region}
+  Mapping: {mapping_summary}
+
+The source region has features the target region lacks. Propose which
+feature is most likely to also exist in the target region — i.e.,
+predict that the analogy will hold for one more attribute.
+
+Respond with ONLY a JSON object (no other text):
+{{
+  "hypothesis": "<one-sentence prediction about the target region>",
+  "mechanism": "<why the analogy should extend to this feature>",
+  "test": "<observation that would confirm the predicted feature>",
+  "surprise_level": "low" | "moderate" | "high",
+  "plausibility": <0.0-1.0>,
+  "test_predicate": {{
+    "kind": "edge_appearance" | "ltm_observation",
+    "anchors": ["{target_anchor}", "{predicted_feature}"],
+    "watch_for": "<observation showing the predicted feature>",
+    "polarity": "confirms" | "refutes",
+    "ltm_query_hint": "<short phrase>"
+  }}
+}}"""
+
+
+async def _call_shape_llm(
+    client, backend_url: str, model: str, prompt: str,
+) -> dict | None:
+    """Common LLM invocation for shape generators. Returns parsed JSON
+    or None on any failure. Mirrors the abductive generator's pattern
+    so future shape additions stay terse."""
+    try:
+        resp = await client.post(
+            f"{backend_url}/chat/completions",
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.3,
+                "max_tokens": 512,
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+            timeout=60.0,
+        )
+        resp.raise_for_status()
+        raw = resp.json()["choices"][0]["message"].get("content", "")
+    except Exception as e:
+        log.warning("shape LLM call failed: %s", e)
+        return None
+
+    text = raw.strip()
+    if text.startswith("```"):
+        lines = text.split("\n")
+        text = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])
+    try:
+        return json.loads(text)
+    except Exception as e:
+        log.warning("shape JSON parse failed: %s", e)
+        return None
+
+
+def _candidate_from_llm_response(
+    data: dict,
+    *,
+    hypothesis_type: str,
+    path_node_ids: list[int],
+    path_labels: list[str],
+    path_edge_types: list[str],
+    path_edge_ids: list[int],
+    fallback_anchors: list[str],
+    surprise_source: dict | None = None,
+    domain: str | None = None,
+    seed_query: str = "",
+    default_surprise: str = "moderate",
+) -> HypothesisCandidate:
+    """Convert an LLM JSON response into a HypothesisCandidate for any
+    Stage D shape. Centralises the parsing so each shape generator
+    only needs to construct its prompt + provide its seed metadata."""
+    try:
+        plausibility = float(data.get("plausibility", 0))
+    except (TypeError, ValueError):
+        plausibility = 0.0
+    surprise = (data.get("surprise_level") or "").strip().lower()
+    if surprise not in ("low", "moderate", "high"):
+        surprise = default_surprise
+
+    hypothesis_text = (data.get("hypothesis") or "").strip()
+    mechanism = (data.get("mechanism") or "").strip()
+    test_text = (data.get("test") or "").strip()
+
+    predicate = _normalise_test_predicate(
+        data.get("test_predicate") or {},
+        fallback_anchors=fallback_anchors,
+        fallback_watch_for=test_text or hypothesis_text,
+    )
+
+    return HypothesisCandidate(
+        path_node_ids=path_node_ids,
+        path_labels=path_labels,
+        path_edge_types=path_edge_types,
+        path_edge_ids=path_edge_ids,
+        hop_count=max(1, len(path_node_ids) - 1),
+        novelty_score=0.5,
+        plausibility=plausibility,
+        confidence=round(plausibility, 3),
+        description=(
+            f"{hypothesis_text} — {mechanism}" if hypothesis_text and mechanism
+            else (hypothesis_text or mechanism or "")
+        ),
+        mechanism=mechanism,
+        test_description=test_text,
+        surprise_level=surprise,
+        test_predicate=predicate,
+        surprise_source=surprise_source or {},
+        hypothesis_type=hypothesis_type,
+        domain=domain,
+        seed_query=seed_query,
+    )
+
+
+# ── Mechanistic — fires for causal edges with empty mechanism ──
+
+
+async def generate_mechanistic_hypotheses(
+    pool: asyncpg.Pool,
+    client: httpx.AsyncClient | None = None,
+    backend_url: str | None = None,
+    model: str | None = None,
+    *,
+    domain: str | None = None,
+    limit: int | None = None,
+) -> list[HypothesisCandidate]:
+    """Find causal edges whose mechanism field is empty and propose one.
+
+    Cheap autonomous shape — the candidate set is a SQL query, no
+    activation needed. Called from dreamstate after the path_bridge
+    cascade.
+    """
+    if client is None or backend_url is None or model is None:
+        return []
+    max_n = limit or config.HYPOTHESIS_MAX_PER_ACTIVATION
+
+    try:
+        edges = await pool.fetch(
+            """
+            SELECT e.id AS edge_id, e.source_id, e.target_id, e.edge_type,
+                   s.label AS subject_label, t.label AS object_label
+            FROM symbol_edges e
+            JOIN symbol_nodes s ON e.source_id = s.id
+            JOIN symbol_nodes t ON e.target_id = t.id
+            WHERE e.edge_type = ANY($1::text[])
+              AND (
+                  e.metadata IS NULL
+                  OR NOT e.metadata ? 'mechanism'
+                  OR e.metadata->>'mechanism' = ''
+              )
+              AND NOT s.archived AND NOT t.archived
+            ORDER BY RANDOM()
+            LIMIT $2
+            """,
+            list(config.CAUSAL_EDGE_TYPES), max_n,
+        )
+    except Exception as e:
+        log.warning("mechanistic: edge fetch failed: %s", e)
+        return []
+
+    if not edges:
+        return []
+
+    scored: list[HypothesisCandidate] = []
+    for e in edges:
+        prompt = MECHANISTIC_PROMPT.format(
+            domain=domain or "general",
+            subject=e["subject_label"],
+            object=e["object_label"],
+            edge_type=e["edge_type"],
+        )
+        data = await _call_shape_llm(client, backend_url, model, prompt)
+        if data is None:
+            continue
+        c = _candidate_from_llm_response(
+            data,
+            hypothesis_type="mechanistic",
+            path_node_ids=[e["source_id"], e["target_id"]],
+            path_labels=[e["subject_label"], e["object_label"]],
+            path_edge_types=[e["edge_type"]],
+            path_edge_ids=[e["edge_id"]],
+            fallback_anchors=[e["subject_label"], e["object_label"]],
+            domain=domain,
+            seed_query=f"mechanism for {e['subject_label']} {e['edge_type']} {e['object_label']}",
+            default_surprise="low",  # mechanism is rarely surprising;
+                                      # it's filling in a known link
+        )
+        scored.append(c)
+
+    if scored:
+        await store_hypotheses(pool, scored)
+    log.info("mechanistic: stored %d hypotheses", len(scored))
+    return scored
+
+
+# ── Counterfactual — fires for highly-grounded causal chains ──
+
+
+async def generate_counterfactual_hypotheses(
+    pool: asyncpg.Pool,
+    client: httpx.AsyncClient | None = None,
+    backend_url: str | None = None,
+    model: str | None = None,
+    *,
+    domain: str | None = None,
+    limit: int | None = None,
+) -> list[HypothesisCandidate]:
+    """For each highly-grounded causal triple, propose a counterfactual.
+
+    Counterfactuals are most informative when the causal chain is
+    well-established — propose against shaky chains and the LLM has
+    no foundation to vary from. We require status='grounded' or
+    groundedness>5 on the seed edge.
+    """
+    if client is None or backend_url is None or model is None:
+        return []
+    max_n = limit or 5  # smaller default — counterfactuals are expensive
+
+    try:
+        edges = await pool.fetch(
+            """
+            SELECT e.id AS edge_id, e.source_id, e.target_id, e.edge_type,
+                   e.groundedness,
+                   s.label AS subject_label, t.label AS object_label
+            FROM symbol_edges e
+            JOIN symbol_nodes s ON e.source_id = s.id
+            JOIN symbol_nodes t ON e.target_id = t.id
+            WHERE e.edge_type = ANY($1::text[])
+              AND e.groundedness > 5
+              AND NOT s.archived AND NOT t.archived
+            ORDER BY e.groundedness DESC
+            LIMIT $2
+            """,
+            list(config.CAUSAL_EDGE_TYPES), max_n,
+        )
+    except Exception as e:
+        log.warning("counterfactual: edge fetch failed: %s", e)
+        return []
+
+    if not edges:
+        return []
+
+    scored: list[HypothesisCandidate] = []
+    for e in edges:
+        chain = f"[{e['subject_label']}] --{e['edge_type']}--> [{e['object_label']}]"
+        prompt = COUNTERFACTUAL_PROMPT.format(
+            domain=domain or "general",
+            causal_chain=chain,
+            pivot_node=e["subject_label"],
+            downstream_target=e["object_label"],
+        )
+        data = await _call_shape_llm(client, backend_url, model, prompt)
+        if data is None:
+            continue
+        c = _candidate_from_llm_response(
+            data,
+            hypothesis_type="counterfactual",
+            path_node_ids=[e["source_id"], e["target_id"]],
+            path_labels=[e["subject_label"], e["object_label"]],
+            path_edge_types=[e["edge_type"]],
+            path_edge_ids=[e["edge_id"]],
+            fallback_anchors=[e["subject_label"], e["object_label"]],
+            domain=domain,
+            seed_query=f"counterfactual on {e['subject_label']}",
+            default_surprise="moderate",
+        )
+        scored.append(c)
+
+    if scored:
+        await store_hypotheses(pool, scored)
+    log.info("counterfactual: stored %d hypotheses", len(scored))
+    return scored
+
+
+# ── Exception — fires when extraction breaks a schema rule ──
+
+
+async def generate_exception_hypothesis(
+    pool: asyncpg.Pool,
+    rule_description: str,
+    rule_anchor: str,
+    counterexample_description: str,
+    client: httpx.AsyncClient,
+    backend_url: str,
+    model: str,
+    *,
+    domain: str | None = None,
+    rule_node_ids: list[int] | None = None,
+) -> HypothesisCandidate | None:
+    """Propose conditions under which a rule fails, given a specific
+    counterexample. Event-driven (not autonomous) — fired by extraction
+    or schema-induction when a violation is detected."""
+    prompt = EXCEPTION_PROMPT.format(
+        domain=domain or "general",
+        rule_description=rule_description,
+        rule_anchor=rule_anchor,
+        counterexample_description=counterexample_description,
+    )
+    data = await _call_shape_llm(client, backend_url, model, prompt)
+    if data is None:
+        return None
+
+    c = _candidate_from_llm_response(
+        data,
+        hypothesis_type="exception",
+        path_node_ids=rule_node_ids or [],
+        path_labels=[rule_anchor],
+        path_edge_types=[],
+        path_edge_ids=[],
+        fallback_anchors=[rule_anchor, "exception_condition"],
+        surprise_source={
+            "kind": "rule_violation",
+            "rule": rule_description[:200],
+            "counterexample": counterexample_description[:200],
+        },
+        domain=domain,
+        seed_query=f"exception to: {rule_description[:80]}",
+        default_surprise="moderate",
+    )
+    await store_hypotheses(pool, [c])
+    log.info("exception: stored hypothesis for rule violation")
+    return c
+
+
+# ── Analogical completion — fires when analogy plugin maps regions ──
+
+
+async def generate_analogical_hypotheses(
+    pool: asyncpg.Pool,
+    source_region: dict,   # {'label': '...', 'features': [...]}
+    target_region: dict,
+    mapping: dict,          # {'matched_features': [...], 'unmatched_in_target': [...]}
+    client: httpx.AsyncClient,
+    backend_url: str,
+    model: str,
+    *,
+    domain: str | None = None,
+    max_predictions: int = 3,
+) -> list[HypothesisCandidate]:
+    """For each feature present in the source region but missing from
+    the target, propose that the target may have it too. Event-driven
+    by the analogy plugin's analogy.found emission."""
+    unmatched = mapping.get("unmatched_in_target") or []
+    if not unmatched:
+        return []
+
+    target_anchor = target_region.get("label", "target")
+    mapping_summary = (
+        f"matched features: {', '.join(mapping.get('matched_features', []))}"
+    )
+    scored: list[HypothesisCandidate] = []
+
+    for predicted_feature in unmatched[:max_predictions]:
+        prompt = ANALOGICAL_COMPLETION_PROMPT.format(
+            domain=domain or "general",
+            source_region=source_region.get("label", "source"),
+            target_region=target_anchor,
+            mapping_summary=mapping_summary,
+            target_anchor=target_anchor,
+            predicted_feature=predicted_feature,
+        )
+        data = await _call_shape_llm(client, backend_url, model, prompt)
+        if data is None:
+            continue
+        c = _candidate_from_llm_response(
+            data,
+            hypothesis_type="analogical_completion",
+            path_node_ids=[],
+            path_labels=[target_anchor, predicted_feature],
+            path_edge_types=[],
+            path_edge_ids=[],
+            fallback_anchors=[target_anchor, predicted_feature],
+            surprise_source={
+                "kind": "analogy_found",
+                "source_region": source_region.get("label", ""),
+                "target_region": target_anchor,
+                "predicted_feature": predicted_feature,
+            },
+            domain=domain,
+            seed_query=f"analogical completion: {target_anchor} ← {source_region.get('label','')}",
+            default_surprise="moderate",
+        )
+        scored.append(c)
+
+    if scored:
+        await store_hypotheses(pool, scored)
+    log.info("analogical_completion: stored %d hypotheses", len(scored))
+    return scored

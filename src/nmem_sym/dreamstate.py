@@ -467,6 +467,38 @@ class DreamstateScheduler:
             except Exception as e:
                 log.warning("  Hole hypothesis generation failed: %s", e)
 
+        # 0.6.0 Stage D: autonomous shape generators. Both run after
+        # path_bridge so the cascade's outputs are visible to them
+        # (mechanistic in particular looks at causal edges, which
+        # path_bridge can produce).
+        if llm_client and llm_backend:
+            if config.HYPOTHESIS_MECHANISTIC_ENABLED:
+                try:
+                    from nmem_sym.hypothesis import generate_mechanistic_hypotheses
+                    mech = await generate_mechanistic_hypotheses(
+                        self._pool,
+                        client=llm_client,
+                        backend_url=llm_backend,
+                        model=self._vllm_model,
+                        domain=self._domain,
+                    )
+                    stats.hypotheses_stored += len(mech)
+                except Exception as e:
+                    log.warning("  Mechanistic generation failed: %s", e)
+            if config.HYPOTHESIS_COUNTERFACTUAL_ENABLED:
+                try:
+                    from nmem_sym.hypothesis import generate_counterfactual_hypotheses
+                    counterf = await generate_counterfactual_hypotheses(
+                        self._pool,
+                        client=llm_client,
+                        backend_url=llm_backend,
+                        model=self._vllm_model,
+                        domain=self._domain,
+                    )
+                    stats.hypotheses_stored += len(counterf)
+                except Exception as e:
+                    log.warning("  Counterfactual generation failed: %s", e)
+
         # Step 7: Hebbian pass
         try:
             shortcuts = await run_hebbian_pass(self._pool)
