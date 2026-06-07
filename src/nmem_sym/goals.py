@@ -129,7 +129,7 @@ async def create_goal(
 
     Returns the goal ID.
     """
-    embedding = await embedder.encode(objective)
+    embedding = embedder.encode(objective).tolist()
 
     # Determine depth from parent
     depth = 0
@@ -202,7 +202,7 @@ async def decompose_goal(pool, graph: "SymbolGraph", goal_id: int) -> GoalDecomp
     Uses causal activation to find the gap between current state and goal.
     Creates sub-goals for each stepping stone, and matches procedures.
     """
-    from .activation import ActivationParams
+    from .activation import ActivationParams, spread_activation
     from .prediction import CAUSAL_EDGE_TYPES
 
     result = GoalDecomposition(parent_goal_id=goal_id)
@@ -233,8 +233,8 @@ async def decompose_goal(pool, graph: "SymbolGraph", goal_id: int) -> GoalDecomp
         interventional=True,
     )
 
-    activation_result = await graph.activate(
-        goal["objective"], params=params,
+    activation_result = await spread_activation(
+        graph.pool, goal_emb, goal["objective"], params=params,
     )
 
     if not activation_result.activated_nodes:
