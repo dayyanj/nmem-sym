@@ -327,6 +327,79 @@ class TestAutoGround:
         assert stats.confirmed == 0
 
     @pytest.mark.asyncio
+    async def test_supports_false_evidence_is_excluded(self):
+        """0.5.4 codex P2 regression. observe_hypothesis_evidence
+        accepts a `supports=False` polarity marker for refuting
+        observations. The auto-grounder MUST exclude such rows —
+        embedding similarity doesn't capture negation, so without the
+        filter a refuting observation would auto-confirm the
+        hypothesis. The filter lives in the LTM query as a `NOT
+        metadata @> '{"supports": false}'` containment check.
+        """
+        pool = FakePool()
+        pool.pending_rows = [
+            {"id": 1, "description": "metformin reduces hepatic output",
+             "path_edges": [100], "created_at": "2026-06-01"},
+        ]
+        # The auto-grounder uses the LTM query result; even if the LTM
+        # contained a refuting row, the query's WHERE clause would
+        # filter it out. We assert the filter is in the SQL that the
+        # auto-grounder issues.
+        pool.ltm_matches = []  # empty result == filter worked
+
+        encoded = MagicMock()
+        encoded.tolist = MagicMock(return_value=[0.1] * 384)
+        embedder = MagicMock()
+        embedder.encode = MagicMock(return_value=encoded)
+
+        stats = await hypothesis.auto_ground_hypotheses(pool, embedder)
+        assert stats.confirmed == 0
+
+        # The actual SQL issued must include the supports-false exclusion.
+        ltm_queries = [c for c in pool.fetch_calls
+                       if "nmem_long_term_memory" in c[0]]
+        assert ltm_queries, "auto-grounder must query LTM"
+        sql = ltm_queries[0][0]
+        # The defensive filter shape:
+        assert "supports" in sql, (
+            "auto-grounder LTM query missing the supports-polarity filter — "
+            "negated observations could be auto-confirmed via embedding "
+            "similarity. See codex review of 0.5.4."
+        )
+        assert "false" in sql or "FALSE" in sql
+
+    def test_observe_records_supports_metadata(self):
+        """The polarity marker must be persisted in LTM metadata so
+        the auto-grounder's filter has something to read."""
+        import asyncio
+
+        pool = FakePool()
+        embedder = MagicMock()
+        encoded = MagicMock()
+        encoded.tolist = MagicMock(return_value=[0.1] * 384)
+        embedder.encode = MagicMock(return_value=encoded)
+        graph = _GraphSubset(pool, embedder)
+
+        # Refuting evidence
+        asyncio.run(graph.observe_hypothesis_evidence(
+            42, "metformin did NOT reduce hepatic output", supports=False,
+        ))
+        sql, args = pool.ltm_inserts[0]
+        metadata = json.loads(args[4])
+        assert metadata.get("supports") is False, (
+            "supports=False must round-trip into LTM metadata so the "
+            "auto-grounder can filter it out"
+        )
+
+        # Supporting evidence (default)
+        asyncio.run(graph.observe_hypothesis_evidence(
+            42, "metformin reduced hepatic output in trial",
+        ))
+        sql2, args2 = pool.ltm_inserts[1]
+        metadata2 = json.loads(args2[4])
+        assert metadata2.get("supports") is True
+
+    @pytest.mark.asyncio
     async def test_row_failure_isolated(self, monkeypatch):
         """A single broken row must log and continue, not take down the
         whole grounding pass."""

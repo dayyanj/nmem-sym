@@ -652,6 +652,15 @@ async def auto_ground_hypotheses(
             # hypothesis (we're looking for confirmation, not pre-existing
             # statements that would have been part of the original
             # extraction).
+            #
+            # 0.5.4 codex P2: skip rows explicitly marked
+            # `metadata.supports = false` (refuting evidence written via
+            # observe_hypothesis_evidence(supports=False)). Embedding
+            # similarity does not capture negation — "X reduces Y" and
+            # "X does NOT reduce Y" embed similarly — so without this
+            # filter the auto-grounder would confirm hypotheses on
+            # refuting observations. The metadata containment check is
+            # a single JSONB op and is index-friendly.
             confirming = await pool.fetch(
                 f"""
                 SELECT id, content,
@@ -660,6 +669,10 @@ async def auto_ground_hypotheses(
                 WHERE created_at > $2
                   AND embedding IS NOT NULL
                   AND 1 - (embedding <=> $1::vector) > {sim}
+                  AND NOT (
+                      metadata IS NOT NULL
+                      AND metadata @> '{{"supports": false}}'::jsonb
+                  )
                 ORDER BY similarity DESC
                 LIMIT 3
                 """,

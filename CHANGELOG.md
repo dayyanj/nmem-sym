@@ -3,6 +3,109 @@
 All notable changes to nmem-sym are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.4] — 2026-06-07
+
+**Theme: Hypothesis grounding feedback loop.** Closes the gap the
+audit flagged: until 0.5.4, `update_hypothesis_status` existed but
+nothing in the package ever called it, so every hypothesis stayed
+`'speculative'` until the 30-day TTL archival. 0.5.4 closes the
+loop with both explicit grading helpers (mirroring the 0.4.2
+prediction helpers) and a dreamstate auto-grounding step that
+matches pending hypotheses to LTM evidence.
+
+### Added
+
+- **Three new helpers on `SymbolGraph`**:
+  - `await graph.confirm_hypothesis(hypothesis_id, evidence=None)`
+    — explicit grading. Sets `status='grounded'`, applies LTP to
+    the hypothesis's path edges, records `evidence` LTM ids in
+    `grounded_by`.
+  - `await graph.refute_hypothesis(hypothesis_id, evidence=None)`
+    — explicit grading. Sets `status='disputed'`, applies LTD.
+  - `await graph.observe_hypothesis_evidence(hypothesis_id, description, mem=None)`
+    — writes an LTM entry tagged with `metadata.hypothesis_id` so
+    the dreamstate auto-grounder finds it. Uses `mem.ltm.save()`
+    when `mem` is provided, raw INSERT otherwise. Same shape as
+    `observe_outcome` for predictions.
+- **`auto_ground_hypotheses(pool, embedder)`** ([hypothesis.py](src/nmem_sym/hypothesis.py))
+  — new function that scans pending hypotheses older than
+  `MIN_AGE_HOURS`, embeds the description, searches LTM for matches
+  above the configured cosine threshold, confirms on hit. Does NOT
+  auto-refute on absence (too aggressive — hosts that need
+  refutation use `refute_hypothesis` explicitly).
+- **Dreamstate Step 8.5**: runs `auto_ground_hypotheses` before the
+  existing Step 9 TTL archival so newly-grounded hypotheses survive
+  the sweep. Gated by `NMEM_SYM_HYPOTHESIS_AUTO_GROUND` (default on).
+  Failures are isolated per-row.
+- **`HypothesisGroundingStats`** dataclass: per-cycle outcomes
+  (`checked`, `confirmed`, `skipped_no_evidence`, `ltp_edges_applied`).
+- **`DreamstateStats.hypotheses_grounded`** — new field surfacing
+  the per-cycle confirmation count.
+- **Four env vars**:
+  - `NMEM_SYM_HYPOTHESIS_AUTO_GROUND=1` — enable the dreamstate
+    auto-grounding step.
+  - `NMEM_SYM_HYPOTHESIS_GROUNDING_SIMILARITY=0.6` — cosine threshold
+    for LTM matches.
+  - `NMEM_SYM_HYPOTHESIS_GROUNDING_MIN_AGE_HOURS=24` — minimum age
+    before a hypothesis is considered. Gives external observation a
+    chance to land first.
+  - `NMEM_SYM_HYPOTHESIS_GROUNDING_TTL_HOURS=168` (7 days) — stop
+    searching for evidence past this window. The 30-day archival
+    still applies.
+- **New "Closing the hypothesis loop" section** in
+  `bringing-the-system-online.md` mirroring the existing "Closing
+  the prediction loop" section.
+- **11 unit tests** in `tests/test_hypothesis_grounding.py`.
+  Cover confirm + LTP, defensive handling of missing path_edges,
+  refute + LTD, observe-writes-LTM-with-hypothesis-id, observe uses
+  mem.ltm.save when provided, auto-grounding confirms matches,
+  auto-grounding leaves speculative on no evidence (critical: no
+  auto-refute), skips empty descriptions, no-pending returns zero,
+  single-row failure isolation.
+
+### Changed
+
+- **`status.py` healthcheck warning rule** for "hypotheses: N
+  total, 0 grounded" is now context-aware. Pre-0.5.4 it said
+  "deferred to 0.5.0" — which was stale once the feature shipped.
+  New rule fires different messages depending on whether
+  `HYPOTHESIS_AUTO_GROUND` is enabled (suggesting
+  `observe_hypothesis_evidence` calls or threshold tuning when on,
+  suggesting enabling the flag when off).
+
+### Fixed (codex review against 0.5.3 base)
+
+- **`observe_hypothesis_evidence` could auto-confirm refuting
+  observations.** The 0.5.4 helper's docstring originally said the
+  host "may confirm or refute" with it, but the auto-grounder uses
+  embedding similarity which does NOT capture negation — "metformin
+  reduces hepatic output" and "metformin does NOT reduce hepatic
+  output" embed similarly, so a refuting observation would have
+  triggered `status='grounded'` and applied LTP to the hypothesis's
+  path. Fix: added `supports: bool = True` parameter to the helper,
+  persisted as `metadata.supports` in the LTM row, and added a
+  metadata containment filter to the auto-grounder's LTM query
+  excluding rows tagged `supports=false`. The helper's docstring
+  now explicitly directs hosts that want to apply refutation
+  feedback to call `refute_hypothesis` after writing the evidence.
+  Two regression tests (`test_supports_false_evidence_is_excluded`
+  inspects the SQL the auto-grounder issues;
+  `test_observe_records_supports_metadata` round-trips the marker).
+  Caught by codex peer review (P2).
+
+### Out of scope (deferred)
+
+- **nmem-side hypothesis observation events** (nmem emits when
+  consolidation surfaces content matching a hypothesis path) →
+  0.6.0; genuinely cross-package work.
+- **Emotion behaviour fixes** → 0.5.5+ if substrate-cascade data
+  still shows lock-in.
+- **Analogy threshold / schema enrichment** → 0.5.5+ when schemas
+  accumulate.
+- **Unified config** → opportunistic.
+- **Separate critic LLM** → 0.6.0+; re-evaluate after auto-grounded
+  hypotheses produce confirmed/disputed ratio data.
+
 ## [0.5.3] — 2026-06-07
 
 **Theme: Completing the substrate fix before the batched re-extraction.**

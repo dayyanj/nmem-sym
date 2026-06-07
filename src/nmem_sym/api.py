@@ -638,16 +638,31 @@ class SymbolGraph:
         hypothesis_id: int,
         evidence_description: str,
         mem=None,
+        supports: bool = True,
     ) -> int:
         """Write an LTM entry tagged with the hypothesis id so the next
         dreamstate auto-grounding cycle can match it.
 
-        Same shape as `observe_outcome` for predictions. Use after the
-        host application observes content that may confirm or refute a
-        pending hypothesis. The dreamstate auto-grounder (gated by
-        NMEM_SYM_HYPOTHESIS_AUTO_GROUND, default on) will embed this
-        entry and check for hypothesis matches above the configured
-        similarity threshold.
+        The `supports` parameter records the polarity of the evidence.
+        This matters because the auto-grounder uses embedding similarity,
+        which does NOT distinguish supportive content from negated
+        statements ("X reduces Y" vs "X does NOT reduce Y" embed
+        similarly). Without a polarity marker, refuting evidence
+        accidentally confirms the hypothesis.
+
+        Use:
+          - `supports=True` (default) — the observation confirms or is
+            consistent with the hypothesis. Auto-grounder may transition
+            to `'grounded'` on a similarity match.
+          - `supports=False` — the observation refutes the hypothesis.
+            The entry is written for audit but the auto-grounder
+            **explicitly ignores** it. If you want plasticity feedback
+            applied, **also call** `refute_hypothesis(hypothesis_id)` —
+            this helper only persists the observation, it does not
+            transition status by itself.
+
+        Recorded as `metadata.supports` in the LTM row alongside
+        `metadata.hypothesis_id`. Caught by codex peer review of 0.5.4.
 
         Args:
             hypothesis_id: The symbol_hypotheses.id this evidence may
@@ -659,16 +674,18 @@ class SymbolGraph:
                 mem.ltm.save() so the entry participates in normal nmem
                 consolidation. When None, writes directly into
                 nmem_long_term_memory with minimal fields.
+            supports: Polarity of the evidence; see above. Default True.
 
         Returns:
             The LTM entry id.
         """
+        metadata = {"hypothesis_id": hypothesis_id, "supports": bool(supports)}
         if mem is not None:
             entry = await mem.ltm.save(
                 content=evidence_description,
                 key=f"hypothesis_{hypothesis_id}_evidence",
                 category="hypothesis_evidence",
-                metadata={"hypothesis_id": hypothesis_id},
+                metadata=metadata,
             )
             return entry["id"] if isinstance(entry, dict) else entry.id
 
@@ -685,6 +702,6 @@ class SymbolGraph:
             f"hypothesis_{hypothesis_id}_evidence",
             "hypothesis_evidence",
             json.dumps(embedding),
-            json.dumps({"hypothesis_id": hypothesis_id}),
+            json.dumps(metadata),
         )
         return row["id"]
