@@ -1016,8 +1016,7 @@ class SymbolBridge:
                 FROM symbol_hypotheses
                 WHERE journal_entry_id IS NULL
                   AND status = 'speculative'
-                  AND created_at >= NOW() - INTERVAL '1 hour'
-                ORDER BY created_at DESC
+                ORDER BY created_at ASC
                 LIMIT 50
                 """,
             )

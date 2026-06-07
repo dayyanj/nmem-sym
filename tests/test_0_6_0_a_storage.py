@@ -285,6 +285,65 @@ class TestDualWriteHelper:
         assert "source:surprise_triggered" in tags
 
     @pytest.mark.asyncio
+    async def test_picks_up_backlog_older_than_one_hour(self, monkeypatch):
+        """Codex P2 regression. The first Stage A draft filtered the
+        dual-write query to hypotheses created in the last hour, copying
+        the pattern from _emit_hypothesis_curiosity. But curiosity is
+        time-relevant (recent hypotheses surface as questions), while
+        dual-write is *unconditional bookkeeping* — every speculative
+        hypothesis without a journal entry needs one, even if nmem was
+        down for a day. The fix removes the time filter and orders
+        oldest-first so backlog drains before new arrivals.
+        """
+        monkeypatch.setattr(config, "HYPOTHESIS_JOURNAL_DUAL_WRITE", True)
+        bridge = _make_bridge()
+
+        memory = MagicMock()
+        entry = MagicMock()
+        entry.id = 500
+        memory.journal = MagicMock()
+        memory.journal.add = AsyncMock(return_value=entry)
+        bridge._memory = memory
+
+        # The bridge composes the SQL itself, so we can't directly check
+        # the time filter is gone — but we *can* assert the query that
+        # actually fires has the right shape: no NOW() reference, oldest-
+        # first ordering.
+        captured_sql = {}
+
+        async def capture_fetch(sql, *args):
+            captured_sql["sql"] = sql
+            return [{
+                "id": 999, "description": "backlog hypothesis from yesterday",
+                "hypothesis_type": "path_bridge",
+                "surprise_source": None, "seed_query": None,
+            }]
+
+        pool = MagicMock()
+        pool.fetch = capture_fetch
+        pool.execute = AsyncMock()
+        bridge._graph.pool = pool
+
+        written = await bridge._dual_write_hypothesis_journals()
+        assert written == 1
+
+        sql = captured_sql["sql"]
+        # No time-based filter — old hypotheses must remain eligible.
+        assert "INTERVAL" not in sql, (
+            "dual-write query must not filter by created_at — old "
+            "hypotheses need their journal entries too. See codex review "
+            "of 0.6.0 Stage A."
+        )
+        assert "NOW()" not in sql, (
+            "dual-write query must not have a NOW()-based filter"
+        )
+        # Backlog drain — oldest-first so we catch up before adding more.
+        assert "ORDER BY created_at ASC" in sql, (
+            "dual-write must order oldest-first to drain backlog before "
+            "new arrivals starve old rows"
+        )
+
+    @pytest.mark.asyncio
     async def test_journal_failure_is_swallowed(self, monkeypatch):
         """One bad write must not take down the batch — we swallow and
         continue. Symmetric with the existing curiosity emission path."""

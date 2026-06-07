@@ -271,7 +271,7 @@ async def decompose_goal(pool, graph: "SymbolGraph", goal_id: int) -> GoalDecomp
 
             # Try to match a procedure for this sub-goal
             from .procedural import find_matching_procedures
-            sub_emb = await graph._embedder.encode(sub_objective)
+            sub_emb = graph._embedder.encode(sub_objective).tolist()
             procs = await find_matching_procedures(pool, sub_emb, limit=1)
             if procs:
                 result.procedures_matched += 1
