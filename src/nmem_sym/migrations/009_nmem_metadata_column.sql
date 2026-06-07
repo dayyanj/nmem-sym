@@ -22,17 +22,40 @@
 -- owned table. The choice is between adding it here or refactoring
 -- to a separate nmem-sym-owned join table — the former ships faster
 -- and degrades cleanly when nmem catches up.
+--
+-- Codex P2 (0.5.5.1): SymbolGraph.connect() runs migrations BEFORE
+-- the healthcheck has a chance to flag a missing LTM table. On a
+-- standalone nmem-sym deployment (no nmem schema installed at all)
+-- an unconditional ALTER would raise UndefinedTable and block the
+-- entire startup, even for features that don't need LTM. Wrap the
+-- whole thing in a DO block that checks for the table first via
+-- to_regclass — when the table doesn't exist the migration is a no-op,
+-- the healthcheck still reports its absence at runtime, and any
+-- subsequent observe_outcome / observe_hypothesis_evidence call
+-- fails with a clear "missing nmem schema" symptom rather than at
+-- migration time.
 
-ALTER TABLE nmem_long_term_memory
-    ADD COLUMN IF NOT EXISTS metadata JSONB;
+DO $migration$
+BEGIN
+    IF to_regclass('public.nmem_long_term_memory') IS NULL THEN
+        RAISE NOTICE 'nmem-sym migration 009: nmem_long_term_memory '
+            'table not present — skipping metadata column addition. '
+            'Install the nmem schema first, then re-run migrations.';
+        RETURN;
+    END IF;
 
--- Indexed lookups by hypothesis_id / prediction_id metadata tag.
--- Partial index so we don't pay storage for the (large) untagged
--- majority of LTM rows.
-CREATE INDEX IF NOT EXISTS idx_ltm_metadata_hypothesis
-    ON nmem_long_term_memory ((metadata ->> 'hypothesis_id'))
-    WHERE metadata ? 'hypothesis_id';
+    ALTER TABLE nmem_long_term_memory
+        ADD COLUMN IF NOT EXISTS metadata JSONB;
 
-CREATE INDEX IF NOT EXISTS idx_ltm_metadata_prediction
-    ON nmem_long_term_memory ((metadata ->> 'prediction_id'))
-    WHERE metadata ? 'prediction_id';
+    -- Indexed lookups by hypothesis_id / prediction_id metadata tag.
+    -- Partial index so we don't pay storage for the (large) untagged
+    -- majority of LTM rows.
+    CREATE INDEX IF NOT EXISTS idx_ltm_metadata_hypothesis
+        ON nmem_long_term_memory ((metadata ->> 'hypothesis_id'))
+        WHERE metadata ? 'hypothesis_id';
+
+    CREATE INDEX IF NOT EXISTS idx_ltm_metadata_prediction
+        ON nmem_long_term_memory ((metadata ->> 'prediction_id'))
+        WHERE metadata ? 'prediction_id';
+END;
+$migration$;

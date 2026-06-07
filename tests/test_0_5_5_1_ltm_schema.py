@@ -51,6 +51,47 @@ class TestMigration009Shape:
         assert "idx_ltm_metadata_hypothesis" in sql
         assert "idx_ltm_metadata_prediction" in sql
 
+    def test_migration_guards_against_missing_ltm_table(self):
+        """0.5.5.1 codex P2 regression. SymbolGraph.connect() runs
+        migrations BEFORE the healthcheck has any chance to flag a
+        missing LTM table. On a standalone nmem-sym deployment (no
+        nmem schema installed) an unconditional ALTER TABLE would
+        raise UndefinedTable and block startup for features that don't
+        even need LTM. The migration must wrap the ALTER in a
+        to_regclass guard so it's a no-op on databases without the
+        table.
+        """
+        import os
+        import nmem_sym
+        mig_path = os.path.join(
+            os.path.dirname(nmem_sym.__file__),
+            "migrations", "009_nmem_metadata_column.sql",
+        )
+        with open(mig_path) as f:
+            sql = f.read()
+        # to_regclass is the canonical "does this table exist?" check
+        # for PostgreSQL. Catch both the to_regclass call and the
+        # NULL-check that selects the no-op path.
+        assert "to_regclass" in sql, (
+            "migration must guard the ALTER with to_regclass to avoid "
+            "blocking startup on standalone deployments without nmem "
+            "schema. See codex review of 0.5.5.1."
+        )
+        assert "IS NULL" in sql, (
+            "migration must check `to_regclass(...) IS NULL` and skip "
+            "when the table is absent"
+        )
+        # And the ALTER must live inside the guarded block, not before
+        # it. Crude but effective: the ALTER's line number must come
+        # after the to_regclass line.
+        lines = sql.splitlines()
+        regclass_line = next(i for i, ln in enumerate(lines) if "to_regclass" in ln)
+        alter_line = next(i for i, ln in enumerate(lines) if "ALTER TABLE" in ln)
+        assert alter_line > regclass_line, (
+            "ALTER TABLE must be inside the to_regclass guard block, "
+            "not before it"
+        )
+
 
 # ──────────────────────────────────────────────────────────────
 # Bug 2 — fallback INSERT supplies every NOT NULL field

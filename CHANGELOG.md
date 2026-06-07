@@ -3,6 +3,109 @@
 All notable changes to nmem-sym are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.5.1] — 2026-06-07
+
+**Theme: Real-deployment LTM schema fixes.** Three production bugs
+reported by the emergent-gravity deployment after upgrading to 0.5.4.
+All three blocked the grounding contract on a real nmem 0.7.0
+database. None were caught by the unit suite because they only
+manifest against the actual LTM schema, not the test fixture.
+
+### Fixed
+
+- **`nmem_long_term_memory.metadata` column missing on nmem 0.7.0.**
+  The 0.5.4 hypothesis grounding contract (and the 0.4.2 prediction
+  grounding contract before it) both read/write
+  `metadata.hypothesis_id` and `metadata.supports`, but nmem 0.7.0
+  doesn't ship the column. Both `observe_hypothesis_evidence` and
+  the `auto_ground_hypotheses` LTM filter blow up with
+  `column "metadata" does not exist`. New migration **009**
+  (`009_nmem_metadata_column.sql`) adds the column idempotently
+  along with two partial indexes for the tag lookups
+  (`idx_ltm_metadata_hypothesis`, `idx_ltm_metadata_prediction`).
+  First nmem-sym migration to touch an nmem-owned table; becomes a
+  no-op once nmem 0.8.0 ships the column natively.
+- **Fallback LTM INSERTs omitted 11 NOT NULL columns.** Both
+  `observe_outcome` (0.4.2) and `observe_hypothesis_evidence` (0.5.4)
+  had a `mem=None` fallback path that wrote just
+  `(content, key, category, embedding, metadata)` — but nmem 0.7.0's
+  SQLAlchemy model has Python-side defaults on 11 other NOT NULL
+  columns (`agent_id`, `importance`, `auto_importance`, `salience`,
+  `access_count`, `promoted_to_shared`, `source`, `record_type`,
+  `grounding`, `status`, `version`). Raw INSERTs bypass those
+  defaults; the DB rejects on every call. Fixed by extracting both
+  fallbacks into a shared `_ltm_fallback_insert` helper that supplies
+  explicit values for every NOT NULL column matching the model
+  defaults.
+- **`python -m nmem_sym.status` had no warning rule** for the
+  missing metadata column. New `bridge._healthcheck_schema_warnings`
+  probes `information_schema.columns` and surfaces a red warning
+  pointing operators at migration 009 when the column is absent.
+  Empty when the column is present or when the nmem schema isn't
+  installed at all (different problem, different breakage path).
+
+### Added
+
+- **`SymbolGraph._ltm_fallback_insert`** — shared helper for the
+  raw-INSERT path used by both `observe_outcome` and
+  `observe_hypothesis_evidence`. Supplies sensible defaults for every
+  NOT NULL column. The duplication of the broken INSERT across two
+  call sites was exactly what made the 0.4.2 bug latent until 0.5.4
+  surfaced it again.
+- **`bridge.healthcheck()` `schema_warnings`** key — list of
+  human-readable warnings about missing schema preconditions. Empty
+  on healthy DBs.
+- **8 unit tests** in `tests/test_0_5_5_1_ltm_schema.py` covering
+  migration 009 shape (idempotent ALTER + partial indexes), the
+  shared helper supplies every required NOT NULL column,
+  `observe_outcome` and `observe_hypothesis_evidence` both route
+  through the helper, and the healthcheck probe behaviour on
+  present/missing/absent-table scenarios.
+
+### Changed
+
+- Both `observe_outcome` (0.4.2) and `observe_hypothesis_evidence`
+  (0.5.4) `mem=None` fallback paths now route through
+  `_ltm_fallback_insert`. Existing callers see no API change.
+
+### Fixed (codex review against 0.5.5 base)
+
+- **Migration 009 could block startup on standalone deployments.**
+  The original 009 unconditionally ran `ALTER TABLE
+  nmem_long_term_memory`, but `SymbolGraph.connect()` runs migrations
+  BEFORE the new `_healthcheck_schema_warnings` ever has a chance to
+  surface a missing-table problem. On a standalone nmem-sym
+  deployment (no nmem schema installed) the ALTER would raise
+  `UndefinedTable` and block startup for features that don't even
+  need LTM. Wrapped the ALTER and the two CREATE INDEX statements in
+  a PostgreSQL `DO $$ ... $$` block that checks `to_regclass(...) IS
+  NULL` first and exits cleanly when the table is absent — issuing
+  a `RAISE NOTICE` so the operator can see it skipped, but not
+  raising. Subsequent calls to `observe_outcome` /
+  `observe_hypothesis_evidence` against the missing schema fail
+  with a clear runtime symptom rather than at migration time.
+  Regression test (`test_migration_guards_against_missing_ltm_table`)
+  inspects the SQL string for `to_regclass`, the `IS NULL` check,
+  and verifies the ALTER lives inside the guard block. Caught by
+  codex peer review (P2).
+
+### Coordination note
+
+Deployments running 0.5.4 against nmem 0.7.0 should:
+
+```bash
+# Apply migration 009. The MigrationRunner picks it up on the next
+# `await graph.connect()`; no manual SQL needed unless you want to
+# preview the change first.
+python -m nmem_sym.status --db-dsn <yours>
+# A red "metadata column is MISSING" warning before the upgrade
+# becomes an empty schema_warnings list after.
+```
+
+Deployments that worked around bug 1 inline with direct DDL (as
+emergent-gravity did) can leave the column in place — migration 009
+is `IF NOT EXISTS` and won't conflict.
+
 ## [0.5.5] — 2026-06-07
 
 **Theme: Unified config (tiered) + artefact-driven polish.** Two
