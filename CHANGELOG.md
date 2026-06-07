@@ -3,6 +3,82 @@
 All notable changes to nmem-sym are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.3] — 2026-06-07
+
+**Theme: Completing the substrate fix before the batched re-extraction.**
+Downstream consumers confirmed they're deferring the vLLM
+reprocessing until all nmem-sym substrate changes are in. 0.5.3
+lands two final substrate-affecting items so the one-shot
+reprocess produces the richest possible graph.
+
+### Added
+
+- **`pass2_enrich_triples`** ([extract.py](src/nmem_sym/extract.py)) —
+  new function that revisits each `related_to` triple from the
+  primary extraction pass with a focused single-triple LLM call.
+  Allowed upgrade targets in preference order: CAUSAL (must supply
+  mechanism), MECHANISM, STRUCTURAL. Reuses the same parse-side
+  mechanism enforcement as 0.5.0 — causal upgrades without
+  mechanism downgrade to `correlates_with`. Shares the 0.5.0.1/2
+  `_extract_semaphores` so it doesn't saturate the backend
+  independently. Defensive throughout: unknown edge types,
+  malformed JSON, and network failures all keep the original
+  `related_to` rather than dropping the triple.
+- **`PASS2_ENRICH_PROMPT`** template documenting the upgrade
+  contract for the LLM, including the explicit "fall back to
+  `related_to` when in doubt" instruction.
+- **`_extract_one` invokes pass-2** after the primary pass when
+  `EXTRACTION_PASS2_ENRICH` is on. Default off — doubles per-entry
+  LLM cost on `related_to`-heavy entries but produces a
+  substantially richer substrate. Opt-in for the one-shot
+  re-extraction window where the LLM bill is already committed.
+- **13 unit tests** in `tests/test_pass2_enrichment.py`. Cover
+  upgrade success, no-upgrade preservation, causal-without-mechanism
+  downgrade, no-LLM-when-no-related_to, unknown-edge-type defensive
+  keep, malformed JSON defensive keep, network failure defensive
+  keep, mixed-triple selective upgrade, grounding default change,
+  env-var override, and the env-var gating on `_extract_one`.
+
+### Changed
+
+- **`NMEM_SYM_PREDICTION_GROUNDING_SIMILARITY` default lowered from
+  0.7 to 0.6.** The inherited 0.7 was conservative; D2's
+  observation-style content showed it starving valid matches. 0.4.4
+  confirmed predictions actually persist, so we have real grounding
+  rates to tune against now. **Deployments that set the env var
+  explicitly are unaffected.** Deployments relying on the default
+  should expect a higher grounding hit rate on observation-style
+  outcomes (with a correspondingly small chance of admitting a less
+  precise match).
+
+### Out of scope (deferred)
+
+- **Emotion behaviour fixes** → 0.5.4+ if deployment data still
+  shows lock-in after the substrate cascade fully propagates.
+- **Analogy corpus-aware threshold / schema enrichment** → 0.5.4+,
+  corpus-bound (needs schemas to accumulate past the 30–50
+  collision floor).
+- **Hypothesis grounding feedback loop** → 0.6.0; needs nmem-side
+  observation work.
+- **Separate critic LLM for plausibility scoring** → 0.6.0+;
+  re-evaluate after 0.5.1 surprise_level data is in.
+- **Unified config** → opportunistic.
+
+### Coordination note
+
+After 0.5.3, the recommended one-shot re-extraction setup is:
+
+```bash
+export NMEM_SYM_EXTRACTION_BIAS_CAUSAL=1      # 0.5.0 default
+export NMEM_SYM_EXTRACTION_REQUIRE_MECHANISM=1 # 0.5.0 default
+export NMEM_SYM_EXTRACTION_PASS2_ENRICH=1     # NEW in 0.5.3 — worth the doubled cost on this one pass
+python -m nmem_sym.extract --all --domain "<your domain>"
+```
+
+After re-extraction, the substrate cascade produces all subsequent
+graph activity at the new quality bar — no need to keep
+`PASS2_ENRICH=1` for steady-state extraction unless you want to.
+
 ## [0.5.2] — 2026-06-07
 
 **Theme: Self-model concept-cluster aggregation.** Adds a domain-
