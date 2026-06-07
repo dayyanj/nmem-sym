@@ -1,0 +1,691 @@
+"""
+Goal-directed reasoning for nmem-sym.
+
+Decomposes high-level objectives into sub-goals using the knowledge graph,
+tracks progress, detects impasses (like SOAR), and resolves them.
+
+Goals are the planning layer between drives ("why") and procedures ("how"):
+  Drives → Goals → Procedures → Action → Self-model observes → Drives
+
+Goals come from four sources:
+1. Drive intents — when a drive fires, the intent becomes a goal
+2. External injection — human-directed via bridge.inject_goal()
+3. Self-model gaps — coverage/capability gaps auto-generate goals
+4. Prediction failures — refuted predictions generate investigation goals
+
+Opt-in via NMEM_SYM_GOALS_ENABLED=1.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+from . import config
+from .viz_events import viz_emit
+
+if TYPE_CHECKING:
+    from .api import SymbolGraph
+    from .bridge import SymbolBridge
+    from .drives import DriveAccumulator, Intent
+
+log = logging.getLogger(__name__)
+
+
+# ── Table SQL (idempotent) ──────────────────────────────────
+
+GOALS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS symbol_goals (
+    id                    BIGSERIAL PRIMARY KEY,
+    objective             TEXT NOT NULL,
+    objective_embedding   vector(384),
+    priority              FLOAT NOT NULL DEFAULT 0.5,
+    deadline              TIMESTAMP WITH TIME ZONE,
+    parent_id             BIGINT REFERENCES symbol_goals(id) ON DELETE SET NULL,
+    depth                 INTEGER NOT NULL DEFAULT 0,
+    status                TEXT NOT NULL DEFAULT 'pending',
+    progress              FLOAT NOT NULL DEFAULT 0.0,
+    impasse_cycles        INTEGER NOT NULL DEFAULT 0,
+    impasse_type          TEXT,
+    procedure_ids         JSONB NOT NULL DEFAULT '[]',
+    source_type           TEXT NOT NULL DEFAULT 'external',
+    source_ref            JSONB NOT NULL DEFAULT '{}',
+    created_at            TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    updated_at            TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    resolved_at           TIMESTAMP WITH TIME ZONE,
+    metadata              JSONB NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_goals_status
+    ON symbol_goals (status)
+    WHERE status IN ('pending', 'active', 'decomposed', 'pursuing');
+CREATE INDEX IF NOT EXISTS idx_goals_parent
+    ON symbol_goals (parent_id) WHERE parent_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_goals_priority
+    ON symbol_goals (priority DESC)
+    WHERE status IN ('pending', 'active', 'decomposed', 'pursuing');
+CREATE INDEX IF NOT EXISTS idx_goals_objective_emb
+    ON symbol_goals USING hnsw (objective_embedding vector_cosine_ops)
+    WITH (m = 16, ef_construction = 64);
+"""
+
+# Active statuses for filtering
+ACTIVE_STATUSES = ('pending', 'active', 'decomposed', 'pursuing')
+
+
+# ── Data types ──────────────────────────────────────────────
+
+@dataclass
+class Goal:
+    """A goal in the system."""
+    id: int
+    objective: str
+    priority: float
+    status: str
+    parent_id: int | None
+    depth: int
+    progress: float
+    impasse_cycles: int
+    impasse_type: str | None
+    procedure_ids: list[int]
+    source_type: str
+    source_ref: dict
+
+
+@dataclass
+class GoalDecomposition:
+    """Result of decomposing a goal into sub-goals."""
+    parent_goal_id: int
+    sub_goals_created: int = 0
+    procedures_matched: int = 0
+    gaps: int = 0
+
+
+@dataclass
+class GoalStats:
+    """Aggregate goal statistics."""
+    total: int = 0
+    by_status: dict[str, int] = field(default_factory=dict)
+    active: int = 0
+    achieved: int = 0
+    impasses: int = 0
+    avg_depth: float = 0
+
+
+# ── Goal lifecycle ─────────────────────────────────────────
+
+
+async def create_goal(
+    pool,
+    embedder,
+    objective: str,
+    priority: float = 0.5,
+    source_type: str = "external",
+    source_ref: dict | None = None,
+    parent_id: int | None = None,
+) -> int:
+    """Create a new goal.
+
+    Returns the goal ID.
+    """
+    embedding = await embedder.encode(objective)
+
+    # Determine depth from parent
+    depth = 0
+    if parent_id is not None:
+        parent_depth = await pool.fetchval(
+            "SELECT depth FROM symbol_goals WHERE id = $1", parent_id,
+        )
+        if parent_depth is not None:
+            depth = parent_depth + 1
+
+    # Enforce max depth
+    if depth >= config.GOAL_MAX_DEPTH:
+        log.warning("Goal depth %d >= max %d, skipping: %s",
+                    depth, config.GOAL_MAX_DEPTH, objective[:80])
+        return -1
+
+    row = await pool.fetchrow("""
+        INSERT INTO symbol_goals
+            (objective, objective_embedding, priority, parent_id, depth,
+             source_type, source_ref)
+        VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+        RETURNING id
+    """,
+        objective,
+        json.dumps(embedding),
+        priority,
+        parent_id,
+        depth,
+        source_type,
+        json.dumps(source_ref or {}),
+    )
+
+    goal_id = row["id"]
+
+    await viz_emit("goal.created", {
+        "goal_id": goal_id,
+        "objective": objective[:120],
+        "priority": round(priority, 3),
+        "source_type": source_type,
+        "parent_id": parent_id,
+        "depth": depth,
+    })
+
+    log.info("Created goal #%d (depth=%d, priority=%.2f): %s",
+             goal_id, depth, priority, objective[:80])
+    return goal_id
+
+
+async def create_goal_from_intent(
+    pool, embedder, intent: "Intent",
+) -> int:
+    """Create a goal from a drive intent."""
+    objective = f"Satisfy {intent.drive_name} drive: {intent.context.get('reason', intent.action)}"
+    return await create_goal(
+        pool, embedder,
+        objective=objective,
+        priority=intent.pressure,
+        source_type="drive_intent",
+        source_ref={
+            "drive": intent.drive_name,
+            "action": intent.action,
+            "pressure": intent.pressure,
+        },
+    )
+
+
+async def decompose_goal(pool, graph: "SymbolGraph", goal_id: int) -> GoalDecomposition:
+    """Decompose a goal into sub-goals using spreading activation.
+
+    Uses causal activation to find the gap between current state and goal.
+    Creates sub-goals for each stepping stone, and matches procedures.
+    """
+    from .activation import ActivationParams
+    from .prediction import CAUSAL_EDGE_TYPES
+
+    result = GoalDecomposition(parent_goal_id=goal_id)
+
+    goal = await pool.fetchrow(
+        "SELECT objective, objective_embedding, depth FROM symbol_goals WHERE id = $1",
+        goal_id,
+    )
+    if not goal:
+        return result
+
+    if goal["depth"] >= config.GOAL_MAX_DEPTH - 1:
+        log.debug("Goal #%d at max depth, skipping decomposition", goal_id)
+        return result
+
+    # Run causal activation from goal embedding
+    goal_emb = json.loads(goal["objective_embedding"]) if isinstance(
+        goal["objective_embedding"], str
+    ) else goal["objective_embedding"]
+
+    params = ActivationParams(
+        max_hops=3,
+        decay_factor=0.7,
+        max_activated_nodes=30,
+        timeout_ms=500,
+        threshold_scale=0.7,
+        edge_type_filter=frozenset(CAUSAL_EDGE_TYPES),
+        interventional=True,
+    )
+
+    activation_result = await graph.activate(
+        goal["objective"], params=params,
+    )
+
+    if not activation_result.activated_nodes:
+        log.debug("Goal #%d: no activated nodes for decomposition", goal_id)
+        return result
+
+    # Identify stepping stones — nodes not directly matching the goal
+    # but on the causal path toward it
+    sub_goal_candidates = []
+    for node in activation_result.activated_nodes:
+        # Skip seeds (they're the starting point, not stepping stones)
+        if node.hop == 0:
+            continue
+        # Skip if too many sub-goals already
+        if len(sub_goal_candidates) >= config.GOAL_MAX_SUB_GOALS:
+            break
+        sub_goal_candidates.append(node)
+
+    # Create sub-goals ordered by hop distance
+    sub_goal_candidates.sort(key=lambda n: n.hop)
+
+    for node in sub_goal_candidates:
+        sub_objective = f"Establish: {node.label}"
+        sub_id = await create_goal(
+            pool, graph._embedder,
+            objective=sub_objective,
+            priority=goal.get("priority", 0.5) if hasattr(goal, "get") else 0.5,
+            source_type="decomposition",
+            source_ref={"parent_goal_id": goal_id, "target_node_id": node.id},
+            parent_id=goal_id,
+        )
+        if sub_id > 0:
+            result.sub_goals_created += 1
+
+            # Try to match a procedure for this sub-goal
+            from .procedural import find_matching_procedures
+            sub_emb = await graph._embedder.encode(sub_objective)
+            procs = await find_matching_procedures(pool, sub_emb, limit=1)
+            if procs:
+                result.procedures_matched += 1
+                await pool.execute("""
+                    UPDATE symbol_goals
+                    SET status = 'pursuing',
+                        procedure_ids = $2::jsonb,
+                        updated_at = NOW()
+                    WHERE id = $1
+                """, sub_id, json.dumps([p.id for p in procs]))
+            else:
+                result.gaps += 1
+
+    # Update parent goal status
+    if result.sub_goals_created > 0:
+        await pool.execute("""
+            UPDATE symbol_goals
+            SET status = 'decomposed', updated_at = NOW()
+            WHERE id = $1
+        """, goal_id)
+
+        await viz_emit("goal.decomposed", {
+            "goal_id": goal_id,
+            "sub_goal_count": result.sub_goals_created,
+            "procedures_matched": result.procedures_matched,
+            "gaps": result.gaps,
+        })
+
+    return result
+
+
+async def update_goal_progress(pool, goal_id: int) -> float:
+    """Recompute goal progress from sub-goal status.
+
+    Progress = achieved_sub_goals / total_sub_goals.
+    Returns the new progress value.
+    """
+    rows = await pool.fetch("""
+        SELECT status FROM symbol_goals WHERE parent_id = $1
+    """, goal_id)
+
+    if not rows:
+        return 0.0
+
+    total = len(rows)
+    achieved = sum(1 for r in rows if r["status"] == "achieved")
+    progress = achieved / total
+
+    await pool.execute("""
+        UPDATE symbol_goals
+        SET progress = $2, updated_at = NOW()
+        WHERE id = $1
+    """, goal_id, progress)
+
+    await viz_emit("goal.progress", {
+        "goal_id": goal_id,
+        "progress": round(progress, 3),
+    })
+
+    # If all sub-goals achieved, mark parent as achieved
+    if progress >= 1.0:
+        await resolve_goal(pool, goal_id, "achieved")
+
+    return progress
+
+
+async def resolve_goal(
+    pool, goal_id: int, status: str,
+    procedure_ids: list[int] | None = None,
+) -> None:
+    """Mark a goal as achieved, failed, or abandoned."""
+    await pool.execute("""
+        UPDATE symbol_goals
+        SET status = $2,
+            procedure_ids = CASE WHEN $3::jsonb IS NOT NULL
+                            THEN $3::jsonb ELSE procedure_ids END,
+            resolved_at = NOW(),
+            updated_at = NOW()
+        WHERE id = $1
+    """, goal_id, status,
+        json.dumps(procedure_ids) if procedure_ids else None,
+    )
+
+    if status == "achieved":
+        await viz_emit("goal.achieved", {
+            "goal_id": goal_id,
+            "procedure_ids": procedure_ids or [],
+        })
+    elif status == "abandoned":
+        await viz_emit("goal.abandoned", {
+            "goal_id": goal_id,
+            "reason": "priority_below_threshold",
+        })
+
+    # Propagate to parent
+    parent_id = await pool.fetchval(
+        "SELECT parent_id FROM symbol_goals WHERE id = $1", goal_id,
+    )
+    if parent_id is not None:
+        await update_goal_progress(pool, parent_id)
+
+
+async def abandon_stale_goals(pool, max_impasse_cycles: int | None = None) -> int:
+    """Abandon goals that have been in impasse too long."""
+    threshold = max_impasse_cycles or config.GOAL_IMPASSE_THRESHOLD
+    abandon_priority = config.GOAL_PRIORITY_ABANDON_THRESHOLD
+
+    rows = await pool.fetch("""
+        SELECT id, objective, priority, impasse_cycles
+        FROM symbol_goals
+        WHERE status IN ('active', 'decomposed', 'pursuing')
+          AND impasse_cycles >= $1
+          AND priority < $2
+    """, threshold, abandon_priority)
+
+    for row in rows:
+        await resolve_goal(pool, row["id"], "abandoned")
+        log.info("Abandoned stale goal #%d (impasse_cycles=%d, priority=%.2f): %s",
+                 row["id"], row["impasse_cycles"], row["priority"],
+                 row["objective"][:80])
+
+    return len(rows)
+
+
+# ── Impasse detection and resolution ──────────────────────
+
+
+async def detect_impasses(pool) -> list[Goal]:
+    """Find goals in impasse (active but not progressing)."""
+    rows = await pool.fetch("""
+        SELECT id, objective, priority, status, parent_id, depth,
+               progress, impasse_cycles, impasse_type, procedure_ids,
+               source_type, source_ref
+        FROM symbol_goals
+        WHERE status IN ('active', 'decomposed', 'pursuing')
+          AND impasse_cycles >= $1
+        ORDER BY priority DESC
+        LIMIT 20
+    """, config.GOAL_IMPASSE_THRESHOLD)
+
+    result = []
+    for r in rows:
+        result.append(Goal(
+            id=r["id"],
+            objective=r["objective"],
+            priority=r["priority"],
+            status=r["status"],
+            parent_id=r["parent_id"],
+            depth=r["depth"],
+            progress=r["progress"],
+            impasse_cycles=r["impasse_cycles"],
+            impasse_type=r["impasse_type"],
+            procedure_ids=json.loads(r["procedure_ids"])
+                if isinstance(r["procedure_ids"], str)
+                else r["procedure_ids"],
+            source_type=r["source_type"],
+            source_ref=json.loads(r["source_ref"])
+                if isinstance(r["source_ref"], str)
+                else r["source_ref"],
+        ))
+    return result
+
+
+async def resolve_impasse(
+    pool, graph: "SymbolGraph", goal: Goal,
+    drives: "DriveAccumulator | None" = None,
+) -> str:
+    """Attempt to resolve a goal impasse.
+
+    Returns the resolution strategy used.
+    """
+    # Classify impasse
+    sub_goals = await pool.fetch("""
+        SELECT id, status, procedure_ids
+        FROM symbol_goals
+        WHERE parent_id = $1
+    """, goal.id)
+
+    has_procedures = any(
+        (json.loads(sg["procedure_ids"]) if isinstance(sg["procedure_ids"], str)
+         else sg["procedure_ids"])
+        for sg in sub_goals
+    )
+
+    if not has_procedures:
+        # No procedure impasse — inject exploration pressure
+        impasse_type = "no_procedure"
+        if drives is not None:
+            drives.inject_pressure("novelty", 0.15,
+                          f"goal #{goal.id} has no matching procedures")
+            drives.inject_pressure("competence", 0.1,
+                          f"need capability for: {goal.objective[:60]}")
+
+        await viz_emit("goal.impasse", {
+            "goal_id": goal.id,
+            "objective": goal.objective[:120],
+            "impasse_type": impasse_type,
+            "impasse_cycles": goal.impasse_cycles,
+        })
+
+        # Update impasse type
+        await pool.execute("""
+            UPDATE symbol_goals
+            SET impasse_type = $2, updated_at = NOW()
+            WHERE id = $1
+        """, goal.id, impasse_type)
+
+        return impasse_type
+
+    # Stalled impasse — progress hasn't changed
+    impasse_type = "stalled"
+
+    if goal.priority < config.GOAL_PRIORITY_ABANDON_THRESHOLD:
+        # Priority too low — abandon
+        await resolve_goal(pool, goal.id, "abandoned")
+        return "abandoned"
+
+    # Otherwise — re-decompose (try again with fresh activation)
+    await pool.execute("""
+        UPDATE symbol_goals
+        SET status = 'active',
+            impasse_type = $2,
+            updated_at = NOW()
+        WHERE id = $1
+    """, goal.id, impasse_type)
+
+    await decompose_goal(pool, graph, goal.id)
+
+    await viz_emit("goal.impasse", {
+        "goal_id": goal.id,
+        "objective": goal.objective[:120],
+        "impasse_type": impasse_type,
+        "impasse_cycles": goal.impasse_cycles,
+    })
+
+    return "re-decomposed"
+
+
+# ── Search augmentation ────────────────────────────────────
+
+
+async def find_active_goals(
+    pool, query_embedding: list[float], *, limit: int = 3,
+) -> list[Goal]:
+    """Find active goals relevant to a query."""
+    rows = await pool.fetch("""
+        SELECT id, objective, priority, status, parent_id, depth,
+               progress, impasse_cycles, impasse_type, procedure_ids,
+               source_type, source_ref,
+               1 - (objective_embedding <=> $1::vector) AS similarity
+        FROM symbol_goals
+        WHERE status IN ('pending', 'active', 'decomposed', 'pursuing')
+          AND objective_embedding IS NOT NULL
+        ORDER BY (1 - (objective_embedding <=> $1::vector)) DESC
+        LIMIT $2
+    """, json.dumps(query_embedding), limit)
+
+    result = []
+    for r in rows:
+        if r["similarity"] < config.GOAL_DECOMPOSITION_MIN_SIMILARITY:
+            continue
+        result.append(Goal(
+            id=r["id"],
+            objective=r["objective"],
+            priority=r["priority"],
+            status=r["status"],
+            parent_id=r["parent_id"],
+            depth=r["depth"],
+            progress=r["progress"],
+            impasse_cycles=r["impasse_cycles"],
+            impasse_type=r["impasse_type"],
+            procedure_ids=json.loads(r["procedure_ids"])
+                if isinstance(r["procedure_ids"], str)
+                else r["procedure_ids"],
+            source_type=r["source_type"],
+            source_ref=json.loads(r["source_ref"])
+                if isinstance(r["source_ref"], str)
+                else r["source_ref"],
+        ))
+    return result
+
+
+def format_goal_context(goals: list[Goal]) -> str:
+    """Format active goals for LLM context injection."""
+    if not goals:
+        return ""
+
+    lines = ["## Active Goals\n"]
+    for g in goals:
+        status_icon = {
+            "pending": "[ ]",
+            "active": "[~]",
+            "decomposed": "[>]",
+            "pursuing": "[>>]",
+        }.get(g.status, "[?]")
+        impasse_tag = f" [IMPASSE: {g.impasse_type}]" if g.impasse_type else ""
+        lines.append(
+            f"- {status_icon} **{g.objective[:100]}**{impasse_tag} "
+            f"(priority: {g.priority:.2f}, progress: {g.progress:.0%})"
+        )
+        if g.procedure_ids:
+            lines.append(f"  Using procedures: {g.procedure_ids}")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+# ── Statistics ─────────────────────────────────────────────
+
+
+async def goal_stats(pool) -> GoalStats:
+    """Get aggregate goal statistics."""
+    rows = await pool.fetch("""
+        SELECT status, COUNT(*) as cnt FROM symbol_goals GROUP BY status
+    """)
+    by_status = {r["status"]: r["cnt"] for r in rows}
+
+    avg_depth = await pool.fetchval("""
+        SELECT COALESCE(AVG(depth), 0) FROM symbol_goals
+        WHERE status IN ('pending', 'active', 'decomposed', 'pursuing')
+    """)
+
+    impasses = await pool.fetchval("""
+        SELECT COUNT(*) FROM symbol_goals
+        WHERE status IN ('active', 'decomposed', 'pursuing')
+          AND impasse_cycles >= $1
+    """, config.GOAL_IMPASSE_THRESHOLD)
+
+    return GoalStats(
+        total=sum(by_status.values()),
+        by_status=by_status,
+        active=sum(by_status.get(s, 0) for s in ACTIVE_STATUSES),
+        achieved=by_status.get("achieved", 0),
+        impasses=impasses or 0,
+        avg_depth=float(avg_depth or 0),
+    )
+
+
+# ── Plugin class ──────────────────────────────────────────
+
+
+class GoalPlugin:
+    """Goal-directed reasoning plugin for nmem-sym.
+
+    Hooks into dreamstate to evaluate goals, detect impasses, and
+    resolve them. Follows the SchemaInductionPlugin pattern.
+    """
+
+    def __init__(self, graph: "SymbolGraph"):
+        self._graph = graph
+
+    async def setup(self):
+        """Create tables if needed (idempotent)."""
+        await self._graph.pool.execute(GOALS_TABLE_SQL)
+        log.info("Goal-directed reasoning: tables ready")
+
+    def register_dreamstate(self, bridge: "SymbolBridge"):
+        """Register as a post-dreamstate hook.
+
+        Depends on procedure_compile so we have fresh procedures
+        for matching during goal decomposition.
+        """
+        bridge.register_post_dreamstate(
+            "goal_evaluate",
+            self._dreamstate_goals,
+            depends_on="procedure_compile",
+        )
+        log.info("Goal-directed reasoning: registered dreamstate hook")
+
+    async def _dreamstate_goals(self):
+        """Evaluate active goals during dreamstate.
+
+        1. Increment impasse_cycles on non-progressing goals
+        2. Decompose pending goals
+        3. Detect and resolve impasses
+        4. Abandon stale goals
+        """
+        pool = self._graph.pool
+        t0 = time.monotonic()
+
+        # 1. Increment impasse cycles on all active goals
+        await pool.execute("""
+            UPDATE symbol_goals
+            SET impasse_cycles = impasse_cycles + 1,
+                updated_at = NOW()
+            WHERE status IN ('active', 'decomposed', 'pursuing')
+        """)
+
+        # 2. Decompose any pending goals
+        pending = await pool.fetch("""
+            SELECT id FROM symbol_goals
+            WHERE status = 'pending'
+            ORDER BY priority DESC
+            LIMIT 5
+        """)
+        for row in pending:
+            await pool.execute("""
+                UPDATE symbol_goals
+                SET status = 'active', updated_at = NOW()
+                WHERE id = $1
+            """, row["id"])
+            await decompose_goal(pool, self._graph, row["id"])
+
+        # 3. Detect and resolve impasses
+        impasses = await detect_impasses(pool)
+        for goal in impasses:
+            await resolve_impasse(pool, self._graph, goal)
+
+        # 4. Abandon stale, low-priority goals
+        abandoned = await abandon_stale_goals(pool)
+
+        elapsed = (time.monotonic() - t0) * 1000
+        log.info(
+            "Goal dreamstate: decomposed %d pending, %d impasses detected, "
+            "%d abandoned (%.1fms)",
+            len(pending), len(impasses), abandoned, elapsed,
+        )

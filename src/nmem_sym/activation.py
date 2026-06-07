@@ -15,6 +15,7 @@ import argparse
 import asyncio
 import json
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 
@@ -131,6 +132,7 @@ async def get_outgoing_edges(
             """
             SELECT e.id, e.source_id, e.target_id, e.edge_type, e.weight,
                    e.ltp_score, e.myelinated, e.confidence,
+                   e.somatic_marker,
                    n.label AS target_label, n.node_type AS target_type,
                    n.firing_threshold AS target_threshold,
                    n.salience AS target_salience
@@ -148,6 +150,7 @@ async def get_outgoing_edges(
             """
             SELECT e.id, e.source_id, e.target_id, e.edge_type, e.weight,
                    e.ltp_score, e.myelinated, e.confidence,
+                   e.somatic_marker,
                    n.label AS target_label, n.node_type AS target_type,
                    n.firing_threshold AS target_threshold,
                    n.salience AS target_salience
@@ -161,12 +164,33 @@ async def get_outgoing_edges(
     return [dict(r) for r in rows]
 
 
+def _safe_observe(observer, method: str, *args):
+    """Call an observer method with crash isolation. Never raises."""
+    try:
+        fn = getattr(observer, method, None)
+        if fn:
+            fn(*args)
+    except Exception:
+        pass  # observer failures never propagate to activation
+
+
+def _somatic_modulation(marker: float) -> float:
+    """Modulate signal strength by somatic marker.
+
+    Neutral at 0 (returns 1.0), amplifies at +1 (~1.9), dampens at -1 (~0.1).
+    Based on Damasio's somatic marker hypothesis: edges tagged with past
+    outcome signals influence future activation strength.
+    """
+    return 2.0 / (1.0 + math.exp(-3.0 * marker))
+
+
 async def spread_activation(
     pool: asyncpg.Pool,
     query_embedding: list[float],
     query_text: str,
     params: ActivationParams | None = None,
     skip_plasticity: bool = False,
+    observer=None,
 ) -> ActivationResult:
     """Spreading activation from seed nodes through the symbol graph.
 
@@ -175,6 +199,8 @@ async def spread_activation(
                 Use EXPLORATION_PARAMS for dreamstate deep exploration.
         skip_plasticity: If True, skip recording traversals and coactivations.
                          Used by prediction plugin to avoid inflating counts.
+        observer: Optional ActivationObserver for metacognitive self-observation.
+                  Observer failures are isolated — they never crash activation.
     """
     p = params or QUERY_PARAMS
     t0 = time.monotonic()
@@ -257,6 +283,15 @@ async def spread_activation(
             signal = parent.activation * e["weight"] * p.decay_factor
             if e["myelinated"]:
                 signal *= 1.5
+            # Somatic marker modulation: edges with negative markers (past failures)
+            # dampen signal; positive markers (past successes) amplify.
+            if config.SELF_MODEL_SOMATIC_MARKERS:
+                raw_marker = e.get("somatic_marker")
+                marker = float(raw_marker) if raw_marker is not None else 0.0
+                if marker != 0.0:  # explicit != comparison (0.0 is falsy in Python)
+                    signal *= _somatic_modulation(marker)
+            if observer:
+                _safe_observe(observer, 'on_edge_signal', e["id"], e["source_id"], target_id, signal, hop)
             pending.setdefault(target_id, 0.0)
             pending[target_id] += signal
             pending_info.setdefault(target_id, []).append(e)
@@ -267,6 +302,12 @@ async def spread_activation(
                 break
             info = pending_info[target_id]
             threshold = info[0]["target_threshold"] * p.threshold_scale
+            if observer:
+                _safe_observe(
+                    observer, 'on_node_evaluated',
+                    target_id, info[0]["target_label"], info[0]["target_type"],
+                    total_activation, threshold, total_activation >= threshold, hop,
+                )
             if total_activation >= threshold:
                 node = ActivatedNode(
                     id=target_id,
@@ -291,6 +332,47 @@ async def spread_activation(
                     f"    Hop {hop}: [{node.label}] activation={total_activation:.3f} "
                     f"(threshold={threshold:.3f}) via {[e['edge_type'] for e in info]}"
                 )
+
+        # Dead-end detection: frontier nodes that produced no children
+        if observer:
+            try:
+                parents_of_new = {e["source_id"] for tid in new_frontier for e in pending_info.get(tid, [])}
+
+                # Pre-index pending_info by source_id for O(1) lookup (fixes O(n²) issue)
+                source_to_targets: dict[int, list[int]] = {}
+                for tid, info_list in pending_info.items():
+                    for e in info_list:
+                        source_to_targets.setdefault(e["source_id"], []).append(tid)
+
+                for fid in frontier:
+                    if fid not in parents_of_new and fid in activated:
+                        anode = activated[fid]
+                        # Gather sub-threshold targets via pre-indexed lookup (O(1))
+                        sub_thresh = []
+                        for tid in source_to_targets.get(fid, []):
+                            if tid not in activated and tid in pending:
+                                t_info = pending_info[tid][0]
+                                t_thresh = t_info["target_threshold"] * p.threshold_scale
+                                sub_thresh.append({
+                                    'node_id': tid,
+                                    'label': t_info["target_label"],
+                                    'signal': round(pending[tid], 4),
+                                    'threshold': round(t_thresh, 4),
+                                    'margin': round(pending[tid] - t_thresh, 4),
+                                })
+                                if len(sub_thresh) >= 5:
+                                    break
+
+                        outgoing = sum(1 for e in edges if e["source_id"] == fid)
+                        _safe_observe(
+                            observer, 'on_dead_end',
+                            fid, anode.label, anode.node_type, anode.hop,
+                            anode.activation, outgoing, sub_thresh,
+                        )
+
+                _safe_observe(observer, 'on_hop_complete', hop, len(new_frontier), len(activated))
+            except Exception:
+                pass  # entire dead-end detection is non-critical
 
         frontier = new_frontier
         hops_reached = hop

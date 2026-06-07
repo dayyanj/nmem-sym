@@ -300,6 +300,21 @@ EVENT_PRESSURE_MAP: dict[str, list[tuple[str, float]]] = {
     'goal.abandoned': [
         ('uncertainty', -0.05),  # accepted limitation, reduced pressure
     ],
+
+    # ── Communication events (from nmem-sym-sensor, when enabled) ──
+    'recognition.known_object': [
+        ('communication', 0.1),     # "I know what this is, I want to say it"
+    ],
+    'communication.success': [
+        ('communication', -0.3),    # satisfaction from being understood
+    ],
+    'communication.failure': [
+        ('communication', 0.1),     # frustration, need to improve
+        ('competence', 0.1),        # competence pressure from failure
+    ],
+    'grounding.new': [
+        ('communication', 0.05),    # new word learned, want to use it
+    ],
 }
 
 # Passive pressure accumulators — these grow over TIME not events.
@@ -310,6 +325,7 @@ PASSIVE_PRESSURES: dict[str, float] = {
     'uncertainty': 0.001,   # speculations accumulate
     'integration': 0.0005,  # cross-system gaps slowly noticed
     'competence': 0.0005,   # slight anxiety about readiness
+    'communication': 0.001, # natural desire to communicate (only active if drive exists)
 }
 
 
@@ -322,6 +338,7 @@ DRIVE_ACTIONS: dict[str, str] = {
     'uncertainty': 'verify',         # ground speculative hypotheses, rechallenge
     'competence': 'extract',         # extract more triples from unprocessed LTM
     'integration': 'ground_sensory', # ground sensory clusters to symbol nodes
+    'communication': 'communicate',  # produce speech about known concepts
 }
 
 
@@ -360,6 +377,18 @@ class DriveAccumulator:
                 threshold=0.8, decay_rate=0.002, satisfaction=0.5, cooldown=120,
             ))),
         }
+
+        # Communication drive: only added when nmem-sym-sensor is connected
+        # and has a vocal tract. Disabled by default — the drive is inert
+        # without a handler, but we avoid polluting the drive system when
+        # the sensory system isn't present.
+        from nmem_sym import config as _sym_cfg
+        if _sym_cfg.COMMUNICATION_DRIVE_ENABLED:
+            self.drives['communication'] = Drive('communication', params=defaults.get(
+                'communication', DriveParams(
+                    threshold=0.8, decay_rate=0.002, satisfaction=0.4, cooldown=30,
+                ),
+            ))
 
         self._intent_handlers: list[Callable[[Intent], Awaitable[None]]] = []
         self._tick_handlers: list[Callable[[dict[str, dict]], None]] = []

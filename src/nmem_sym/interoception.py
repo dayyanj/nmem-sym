@@ -1,0 +1,321 @@
+"""
+Interoception for nmem-sym.
+
+Synthesizes all internal signals into a continuous PAD+energy+stability
+state vector — the system's "body sense." Pure arithmetic, no LLM calls.
+
+Inputs come from existing infrastructure:
+- Drive pressures (5 floats from DriveAccumulator)
+- Somatic marker average (from symbol_edges)
+- Prediction accuracy + hypothesis hit rate (from self-model snapshot)
+- Myelination ratio, error rate, dead-end rate, novelty rate, impasse rate
+
+Output is an InteroceptiveState with 5 dimensions:
+- arousal (0-1): overall activation level
+- valence (-1 to +1): positive/negative balance
+- dominance (0-1): control vs helplessness
+- energy (0-1): resource availability
+- stability (0-1): rate of change (low = turbulent)
+
+All values EWMA-smoothed to prevent oscillation.
+
+Opt-in via NMEM_SYM_EMOTION_ENABLED=1 (requires DRIVES_ENABLED=1).
+"""
+from __future__ import annotations
+
+import logging
+import statistics
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+from . import config
+
+if TYPE_CHECKING:
+    from .drives import DriveAccumulator
+
+log = logging.getLogger(__name__)
+
+
+# ── Table SQL (idempotent) ──────────────────────────────────
+
+EMOTIONAL_STATES_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS emotional_states (
+    id              BIGSERIAL PRIMARY KEY,
+    arousal         FLOAT NOT NULL,
+    valence         FLOAT NOT NULL,
+    dominance       FLOAT NOT NULL,
+    energy          FLOAT NOT NULL,
+    stability       FLOAT NOT NULL,
+    category        TEXT NOT NULL,
+    intensity       FLOAT NOT NULL,
+    action_tendency TEXT NOT NULL,
+    appraisal       JSONB NOT NULL DEFAULT '{}',
+    source_signals  JSONB NOT NULL DEFAULT '{}',
+    created_at      TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_emotional_states_created
+    ON emotional_states (created_at DESC);
+"""
+
+
+# ── Data types ──────────────────────────────────────────────
+
+@dataclass
+class InteroceptiveState:
+    """Continuous multidimensional internal state vector."""
+    arousal: float = 0.3        # 0-1
+    valence: float = 0.0        # -1 to +1
+    dominance: float = 0.5      # 0-1
+    energy: float = 0.5         # 0-1
+    stability: float = 0.8      # 0-1
+    source_signals: dict = field(default_factory=dict)
+    timestamp: float = 0.0
+
+
+# ── Interoceptor ───────────────────────────────────────────
+
+class Interoceptor:
+    """Synthesizes internal signals into a continuous state vector.
+
+    Reads from drives, somatic markers, self-model stats, and system
+    metrics. All computation is pure arithmetic — no LLM, no network
+    calls beyond 3-4 simple DB aggregates.
+    """
+
+    def __init__(self):
+        self._history: deque[InteroceptiveState] = deque(maxlen=50)
+        self._ewma: dict[str, float] = {
+            'arousal': 0.3,
+            'valence': 0.0,
+            'dominance': 0.5,
+            'energy': 0.5,
+        }
+        # Cached stats from self-model (refreshed on dreamstate, not per-tick)
+        self._cached_stats: dict[str, Any] = {}
+
+    def update_cached_stats(self, stats: dict) -> None:
+        """Update cached self-model stats. Called after dreamstate."""
+        self._cached_stats = stats
+
+    async def sense(
+        self,
+        drives: "DriveAccumulator",
+        pool,
+        bridge_stats: Any = None,
+    ) -> InteroceptiveState:
+        """Compute interoceptive state from all internal signals.
+
+        Args:
+            drives: The drive accumulator with current pressures.
+            pool: asyncpg connection pool for DB queries.
+            bridge_stats: Optional BridgeStats for error rate.
+
+        Returns:
+            InteroceptiveState with smoothed dimensional values.
+        """
+        signals = await self._collect_signals(drives, pool, bridge_stats)
+
+        # Compute stability from history variance (before other dimensions need it)
+        stability = self._compute_stability()
+
+        # Compute raw dimensions
+        raw_arousal = self._compute_arousal(signals, stability)
+        raw_valence = self._compute_valence(signals)
+        raw_dominance = self._compute_dominance(signals)
+        raw_energy = self._compute_energy(signals)
+
+        # EWMA smoothing (prevents oscillation)
+        alpha = 1.0 - config.EMOTION_INERTIA  # default 0.2
+        self._ewma['arousal'] = alpha * raw_arousal + (1 - alpha) * self._ewma['arousal']
+        self._ewma['valence'] = alpha * raw_valence + (1 - alpha) * self._ewma['valence']
+        self._ewma['dominance'] = alpha * raw_dominance + (1 - alpha) * self._ewma['dominance']
+        self._ewma['energy'] = alpha * raw_energy + (1 - alpha) * self._ewma['energy']
+
+        state = InteroceptiveState(
+            arousal=_clamp(self._ewma['arousal'], 0.0, 1.0),
+            valence=_clamp(self._ewma['valence'], -1.0, 1.0),
+            dominance=_clamp(self._ewma['dominance'], 0.0, 1.0),
+            energy=_clamp(self._ewma['energy'], 0.0, 1.0),
+            stability=_clamp(stability, 0.0, 1.0),
+            source_signals=signals,
+            timestamp=time.monotonic(),
+        )
+
+        self._history.append(state)
+        return state
+
+    async def _collect_signals(
+        self, drives: "DriveAccumulator", pool, bridge_stats: Any,
+    ) -> dict:
+        """Gather all raw signals from existing infrastructure."""
+        signals: dict[str, float] = {}
+
+        # Drive pressures (in-memory, no DB)
+        drive_pressures = {
+            name: drive.pressure
+            for name, drive in drives.drives.items()
+        }
+        signals['drive_pressures'] = drive_pressures
+        signals['drive_pressure_mean'] = (
+            sum(drive_pressures.values()) / max(len(drive_pressures), 1)
+        )
+
+        # Somatic marker average (single aggregate query)
+        try:
+            marker_avg = await pool.fetchval("""
+                SELECT COALESCE(AVG(somatic_marker), 0.0)
+                FROM symbol_edges
+                WHERE ABS(somatic_marker) > 0.01
+            """)
+            signals['somatic_marker_avg'] = float(marker_avg or 0.0)
+        except Exception:
+            signals['somatic_marker_avg'] = 0.0
+
+        # Myelination ratio (single aggregate query)
+        try:
+            myel = await pool.fetchrow("""
+                SELECT
+                    COUNT(*) FILTER (WHERE myelinated) AS myelinated,
+                    GREATEST(COUNT(*), 1) AS total
+                FROM symbol_edges
+            """)
+            signals['myelination_ratio'] = (
+                myel['myelinated'] / myel['total'] if myel else 0.0
+            )
+        except Exception:
+            signals['myelination_ratio'] = 0.0
+
+        # Dead-end rate (single aggregate, last hour)
+        try:
+            dead_end = await pool.fetchval("""
+                SELECT COALESCE(AVG(dead_end_ratio), 0.0) FROM (
+                    SELECT dead_end_count::float / GREATEST(hops_reached, 1)
+                        AS dead_end_ratio
+                    FROM activation_traces
+                    WHERE created_at > NOW() - INTERVAL '1 hour'
+                    ORDER BY created_at DESC
+                    LIMIT 20
+                ) sub
+            """)
+            signals['dead_end_rate'] = float(dead_end or 0.0)
+        except Exception:
+            signals['dead_end_rate'] = 0.0
+
+        # Novelty rate (recent new nodes, normalized)
+        try:
+            recent_nodes = await pool.fetchval("""
+                SELECT COUNT(*) FROM symbol_nodes
+                WHERE created_at > NOW() - INTERVAL '10 minutes'
+            """)
+            total_nodes = await pool.fetchval(
+                "SELECT GREATEST(COUNT(*), 1) FROM symbol_nodes"
+            )
+            signals['novelty_rate'] = min(
+                1.0, (recent_nodes or 0) / max(total_nodes / 100, 1)
+            )
+        except Exception:
+            signals['novelty_rate'] = 0.0
+
+        # Impasse rate (from goals)
+        try:
+            impasse_count = await pool.fetchval("""
+                SELECT COUNT(*) FROM symbol_goals
+                WHERE impasse_cycles > 0
+                  AND status IN ('active', 'decomposed', 'pursuing')
+            """)
+            active_goals = await pool.fetchval("""
+                SELECT GREATEST(COUNT(*), 1) FROM symbol_goals
+                WHERE status IN ('active', 'decomposed', 'pursuing')
+            """)
+            signals['impasse_rate'] = (impasse_count or 0) / (active_goals or 1)
+        except Exception:
+            signals['impasse_rate'] = 0.0
+
+        # Error rate (from bridge stats, in-memory)
+        if bridge_stats is not None:
+            triggered = getattr(bridge_stats, 'extractions_triggered', 0)
+            errors = getattr(bridge_stats, 'errors', 0)
+            signals['error_rate'] = errors / max(triggered, 1)
+        else:
+            signals['error_rate'] = 0.0
+
+        # Cached self-model stats (refreshed on dreamstate, not per-tick)
+        signals['prediction_accuracy'] = self._cached_stats.get(
+            'predictions', {}
+        ).get('accuracy', 0.5)
+        signals['hypothesis_hit_rate'] = self._cached_stats.get(
+            'hypotheses', {}
+        ).get('hit_rate', 0.2)
+        signals['procedure_match_rate'] = self._cached_stats.get(
+            'procedures', {}
+        ).get('match_rate', 0.0)
+
+        return signals
+
+    def _compute_arousal(self, signals: dict, stability: float) -> float:
+        """Arousal = how activated is the system overall."""
+        return (
+            config.EMOTION_AROUSAL_WEIGHT_DRIVES * signals.get('drive_pressure_mean', 0.3)
+            + config.EMOTION_AROUSAL_WEIGHT_ERRORS * signals.get('error_rate', 0.0)
+            + config.EMOTION_AROUSAL_WEIGHT_DEAD_ENDS * signals.get('dead_end_rate', 0.0)
+            + config.EMOTION_AROUSAL_WEIGHT_INSTABILITY * (1.0 - stability)
+        )
+
+    def _compute_valence(self, signals: dict) -> float:
+        """Valence = positive/negative balance. Normalized to [-1, +1]."""
+        # Raw range: ~-0.5 to ~0.8 → normalize to full [-1, +1]
+        raw = (
+            0.3 * signals.get('somatic_marker_avg', 0.0)
+            + 0.25 * signals.get('prediction_accuracy', 0.5)
+            + 0.25 * signals.get('hypothesis_hit_rate', 0.2)
+            - 0.2 * signals.get('error_rate', 0.0)
+        )
+        # Center at 0.15 (neutral with default inputs), scale to [-1, +1]
+        return (raw - 0.15) / 0.65  # maps ~-0.5→-1.0, ~0.8→+1.0
+
+    def _compute_dominance(self, signals: dict) -> float:
+        """Dominance = control vs helplessness. Normalized to [0, 1]."""
+        # Raw range: -0.35 to +0.65 → normalize to [0, 1]
+        raw = (
+            0.35 * signals.get('myelination_ratio', 0.0)
+            + 0.30 * signals.get('procedure_match_rate', 0.0)
+            - 0.35 * signals.get('impasse_rate', 0.0)
+        )
+        # Shift and scale: -0.35→0.0, +0.65→1.0
+        return (raw + 0.35) / 1.0
+
+    def _compute_energy(self, signals: dict) -> float:
+        """Energy = resource availability."""
+        return (
+            0.5 * (1.0 - signals.get('error_rate', 0.0))
+            + 0.5 * signals.get('novelty_rate', 0.0)
+        )
+
+    def _compute_stability(self) -> float:
+        """Stability = inverse of recent state variance.
+
+        High stability = calm (state hasn't been changing).
+        Low stability = turbulent (state has been oscillating).
+        """
+        if len(self._history) < 3:
+            return 0.8  # default calm until enough data
+
+        recent = list(self._history)[-10:]
+        try:
+            variances = [
+                statistics.variance([s.arousal for s in recent]),
+                statistics.variance([s.valence for s in recent]),
+                statistics.variance([s.dominance for s in recent]),
+            ]
+            avg_variance = sum(variances) / len(variances)
+            # Scale: variance of 0.1 → stability 0.0 (very turbulent)
+            return max(0.0, 1.0 - min(avg_variance * 10, 1.0))
+        except statistics.StatisticsError:
+            return 0.8
+
+
+def _clamp(value: float, lo: float, hi: float) -> float:
+    """Clamp value to [lo, hi]."""
+    return max(lo, min(hi, value))
