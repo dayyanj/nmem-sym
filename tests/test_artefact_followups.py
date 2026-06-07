@@ -285,6 +285,83 @@ class TestEdgeDistributionByType:
         }
 
 
+class TestSelfModelHitRateAlignment:
+    """0.5.5 codex P2 regression. self_model.collect_stats() had a
+    duplicate hit_rate calculation that didn't apply the gradable
+    filter. Whatever the public hypothesis_stats() helper reports,
+    the snapshot fed to the appraiser MUST match — otherwise the
+    very signal follow-up 2 was supposed to give the appraiser is
+    silently overridden by the duplicate calc.
+    """
+
+    @pytest.mark.asyncio
+    async def test_self_model_hit_rate_excludes_surprise_low(self):
+        pool = MagicMock()
+
+        # Track which query is called so we can return the right shape
+        async def fake_fetch(sql, *args):
+            if "FROM symbol_hypotheses" in sql and "GROUP BY status" in sql:
+                # 100 speculative + 5 grounded, total = 105
+                return [
+                    {"status": "speculative", "cnt": 100},
+                    {"status": "grounded", "cnt": 5},
+                ]
+            # The other fetches inside collect_stats (graph stats, etc.)
+            return []
+
+        async def fake_fetchrow(sql, *args):
+            if "FILTER (WHERE surprise_level" in sql:
+                # 75 of the 105 are gradable; all 5 grounded are gradable
+                return {"gradable": 75, "grounded_gradable": 5}
+            return None
+
+        async def fake_fetchval(sql, *args):
+            return 0
+
+        pool.fetch = fake_fetch
+        pool.fetchrow = fake_fetchrow
+        pool.fetchval = fake_fetchval
+
+        stats = await self_model.collect_stats(pool)
+        h = stats["hypotheses"]
+        assert h["total"] == 105
+        assert h["gradable"] == 75
+        assert h["grounded_gradable"] == 5
+        # Must match the gradable hit_rate, not the legacy whole-population
+        # 5/105 = 0.048
+        assert h["hit_rate"] == round(5 / 75, 3)
+
+    @pytest.mark.asyncio
+    async def test_self_model_hit_rate_falls_back_on_missing_column(self):
+        """Older DBs without the surprise_level column must not crash
+        collect_stats. Falls back to legacy whole-population hit_rate."""
+        pool = MagicMock()
+
+        async def fake_fetch(sql, *args):
+            if "FROM symbol_hypotheses" in sql and "GROUP BY status" in sql:
+                return [
+                    {"status": "speculative", "cnt": 100},
+                    {"status": "grounded", "cnt": 5},
+                ]
+            return []
+
+        async def fake_fetchrow(sql, *args):
+            if "FILTER (WHERE surprise_level" in sql:
+                raise RuntimeError('column "surprise_level" does not exist')
+            return None
+
+        async def fake_fetchval(sql, *args):
+            return 0
+
+        pool.fetch = fake_fetch
+        pool.fetchrow = fake_fetchrow
+        pool.fetchval = fake_fetchval
+
+        stats = await self_model.collect_stats(pool)
+        # Legacy whole-population hit_rate
+        assert stats["hypotheses"]["hit_rate"] == round(5 / 105, 3)
+
+
 class TestStatusOtherWarning:
     def test_status_fires_warning_on_high_other_share(self):
         from nmem_sym.status import _evaluate_warnings

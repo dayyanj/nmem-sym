@@ -322,6 +322,16 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
     }
 
     # Hypothesis stats
+    # 0.5.5 codex P2: align with hypothesis.hypothesis_stats() — hit_rate
+    # is computed over the *gradable* subset (surprise_level IS DISTINCT
+    # FROM 'low'). Dreamstate hole-bridge hypotheses are tagged 'low'
+    # because they're structural pointers, not testable claims; including
+    # them in hit_rate drags the figure toward zero and feeds the appraiser
+    # a misleading signal — which is exactly the situation follow-up 2 was
+    # supposed to resolve. Fixed the public hypothesis_stats() helper in
+    # the original 0.5.5 batch but missed this duplicate calculation in
+    # self_model.collect_stats() that powers the snapshot the appraiser
+    # actually reads.
     hyp_rows = await pool.fetch("""
         SELECT status, count(*) AS cnt
         FROM symbol_hypotheses
@@ -330,10 +340,32 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
     hyp_by_status = {r['status']: r['cnt'] for r in hyp_rows}
     total_hyp = sum(hyp_by_status.values())
     grounded = hyp_by_status.get('grounded', 0)
+
+    # Gradable subset (matches hypothesis.hypothesis_stats()'s logic).
+    # Older DBs without the surprise_level column → fall back to the
+    # legacy whole-population calculation.
+    try:
+        gradable_row = await pool.fetchrow("""
+            SELECT
+                COUNT(*) FILTER (WHERE surprise_level IS DISTINCT FROM 'low') AS gradable,
+                COUNT(*) FILTER (WHERE surprise_level IS DISTINCT FROM 'low'
+                                 AND status = 'grounded')                     AS grounded_gradable
+            FROM symbol_hypotheses
+        """)
+        gradable = (gradable_row['gradable'] or 0) if gradable_row else 0
+        grounded_gradable = (gradable_row['grounded_gradable'] or 0) if gradable_row else 0
+        hit_rate = round(grounded_gradable / gradable, 3) if gradable else 0
+    except Exception:
+        gradable = total_hyp
+        grounded_gradable = grounded
+        hit_rate = round(grounded / max(total_hyp, 1), 3)
+
     stats['hypotheses'] = {
         'by_status': hyp_by_status,
         'total': total_hyp,
-        'hit_rate': round(grounded / max(total_hyp, 1), 3),
+        'gradable': gradable,
+        'grounded_gradable': grounded_gradable,
+        'hit_rate': hit_rate,
     }
 
     # Prediction stats (if table exists)

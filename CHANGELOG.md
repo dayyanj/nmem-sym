@@ -3,6 +3,110 @@
 All notable changes to nmem-sym are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.5.5] — 2026-06-07
+
+**Theme: Unified config (tiered) + artefact-driven polish.** Two
+shipments fused into one release: the planned unified-config work
+that lets drivers and tests control subsystem configuration through
+`BridgeConfig` instead of `os.environ`, plus three follow-up fixes
+driven by the emergent-gravity deployment artefact bundle.
+
+### Added
+
+- **Three-tier `BridgeConfig`** ([bridge.py](src/nmem_sym/bridge.py)):
+  - **Tier 1** — the original 8 bridge-behaviour flags, unchanged.
+  - **Tier 2** — 17 typed fields for subsystem on/off and hot-path
+    tuning knobs (`drives_enabled`, `schemas_enabled`,
+    `hypothesis_min_hops`, `prediction_grounding_similarity`, etc.).
+    Default `None` = inherit from env var; non-`None` overrides at
+    bridge init.
+  - **Tier 3** — `overrides: dict[str, Any]` escape hatch for the
+    long-tail tuning constants we haven't typed yet
+    (`EMOTION_AROUSAL_WEIGHT_*`, `SELF_MODEL_*_THRESHOLD`, etc.).
+    Unknown keys are still applied (forward-compat) but logged at
+    warning level so typos surface.
+- **`SymbolBridge.effective_config()`** — returns the resolved
+  overrides that actually took effect. Surfaced in `healthcheck()`
+  as `applied_overrides`.
+- **`_apply_config_overrides()`** at module level applies `BridgeConfig`
+  values to module-level `nmem_sym.config` BEFORE any subsystem
+  reads it. Single-bridge-per-process — multi-tenant support
+  remains out of scope until 0.6.0.
+- **`NMEM_SYM_SELF_MODEL_CLUSTER_MIN_OUTCOME_NODES`** env var
+  (default 20) — minimum resolved-prediction count before
+  concept-cluster aggregation uses the primary source. Below this,
+  falls back to the top-N grounded nodes.
+- **`NMEM_SYM_SELF_MODEL_CLUSTER_FALLBACK_TOP_N`** env var (default
+  200) — fallback corpus size when the primary source is too sparse.
+- **`stats['concept_cluster_source']`** — `'resolved_predictions'`,
+  `'top_grounded_fallback'`, or `'error'`. Lets operators see which
+  path produced the snapshot's concept clusters.
+- **Coverage-density path** in `derive_assessments` for concept
+  clusters — produces "I have dense knowledge about X" assessments
+  from cluster size + groundedness, so the fallback path works
+  even without resolved predictions.
+- **`edge_distribution.by_type`** + **`other_types`** in
+  `bridge.healthcheck()` — top 25 edge types by frequency plus a
+  breakdown of everything that escaped the seven categorised groups.
+- **15 unit tests** in `tests/test_unified_config.py` covering
+  `BridgeConfig` shape, override application, `effective_config`,
+  and bridge-init ordering.
+- **8 unit tests** in `tests/test_artefact_followups.py` covering
+  concept-cluster fallback path selection, coverage-density
+  assessments on fallback, hole-bridge SQL shape, hit_rate
+  exclusion + legacy fallback, edge-type breakdown, status warning
+  for high `other` share.
+
+### Changed
+
+- **`_hypothesize_holes`** ([dreamstate.py](src/nmem_sym/dreamstate.py))
+  now writes `surprise_level='low'` and a mechanism string
+  identifying the hypothesis as a structural pointer. Previously
+  hole-bridge hypotheses had NULL on all 0.5.x columns and dragged
+  hit_rate down toward zero on every deployment running dreamstate.
+- **`hypothesis_stats`** ([hypothesis.py](src/nmem_sym/hypothesis.py))
+  now computes `hit_rate` over the *gradable* subset
+  (`surprise_level IS DISTINCT FROM 'low'`). Reports new
+  `gradable` and `grounded_gradable` counts alongside the legacy
+  `total`. Falls back to the legacy whole-population calculation
+  when the `surprise_level` column doesn't exist (very old DBs).
+- **`status.py`** fires a new warning when the `other` edge-type
+  share exceeds 10% on a graph of ≥200 edges, naming the top 5
+  uncategorised types so operators can decide whether to add them
+  to a category in `config.py` or audit them for noise.
+
+### Fixed (codex review against 0.5.4 base)
+
+- **Self-model hit_rate calculation was duplicated and bypassed the
+  follow-up 2 fix.**
+  [`self_model.collect_stats()`](src/nmem_sym/self_model.py) computed
+  its own `stats['hypotheses']['hit_rate'] = grounded / total`,
+  ignoring the `surprise_level` filter that
+  `hypothesis.hypothesis_stats()` was updated to apply. Result:
+  whatever the public stats helper reported, the snapshot fed to the
+  appraiser still saw the misleading low rate dragged down by
+  hole-bridge structural pointers — exactly the situation follow-up
+  2 was supposed to resolve, undone by a duplicate calculation
+  elsewhere in the package. The self-model now runs the same
+  gradable-subset query as the public helper, with the same
+  defensive fallback for older DBs missing the `surprise_level`
+  column. Two regression tests
+  (`test_self_model_hit_rate_excludes_surprise_low` and
+  `test_self_model_hit_rate_falls_back_on_missing_column`) inspect
+  the resulting stats dict; the pre-fix code would have failed both.
+  Caught by codex peer review (P2).
+
+### Out of scope (deferred)
+
+- **Full multi-tenant** (two bridges with different configs in one
+  process) → 0.6.0 via contextvars.
+- **Typed fields for the remaining ~40 env vars** → opportunistic.
+- **Emotion EWMA fixes** — likely never needed; deployment data
+  shows the cascade healed it ("bored" steady state).
+- **Analogy threshold tuning** — still corpus-bound; re-evaluate
+  once schemas accumulate past the 30–50 distinct-signature floor.
+- **Separate critic LLM** → 0.6.0+.
+
 ## [0.5.4] — 2026-06-07
 
 **Theme: Hypothesis grounding feedback loop.** Closes the gap the
