@@ -52,6 +52,7 @@ class DreamstateStats:
     hypotheses_stored: int = 0
     hypotheses_archived: int = 0
     hypotheses_grounded: int = 0  # 0.5.4: auto-grounded count per cycle
+    hypotheses_disputed: int = 0  # 0.6.0: auto-disputed count per cycle
     hebbian_shortcuts_created: int = 0
     salience_decayed: int = 0
     predictions_explored: int = 0
@@ -490,10 +491,17 @@ class DreamstateScheduler:
         if config.HYPOTHESIS_AUTO_GROUND:
             try:
                 from nmem_sym.hypothesis import auto_ground_hypotheses
+                # 0.6.0 Stage B: wire drive_emit so hypothesis.confirmed
+                # and hypothesis.disputed events reach the drive
+                # accumulator. The emitter is None on standalone
+                # SymbolGraph instances (no bridge); in that case the
+                # closed loop still runs, just without drive feedback.
                 ground_stats = await auto_ground_hypotheses(
                     self._pool, self._embedder,
+                    event_emitter=drive_emit,
                 )
                 stats.hypotheses_grounded = ground_stats.confirmed
+                stats.hypotheses_disputed = ground_stats.disputed
             except Exception as e:
                 log.warning("  Hypothesis auto-grounding failed: %s", e)
 

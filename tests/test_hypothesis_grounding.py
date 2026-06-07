@@ -241,20 +241,31 @@ class TestAutoGround:
 
     @pytest.mark.asyncio
     async def test_confirms_hypotheses_with_matching_ltm(self, monkeypatch):
-        """Pending hypothesis with LTM matches above threshold should be
-        transitioned to 'grounded' and have LTP applied to its path."""
+        """0.6.0 Stage B: confirmation requires HYPOTHESIS_EVIDENCE_THRESHOLD
+        (default 3) supporting LTM matches. Three matches → grounded
+        transition + LTP on path edges. The legacy single-match
+        behaviour from 0.5.4 no longer holds — the closed loop is
+        intentionally slower per the N=3 user lock.
+        """
         pool = FakePool()
         pool.pending_rows = [
             {
                 "id": 42,
                 "description": "metformin reduces hepatic glucose output",
                 "path_edges": [100, 101],
+                "path_nodes": [50, 51],
                 "created_at": "2026-06-01",
+                "test_predicate": None,  # forces 0.5.4 fallback path
+                "evidence_confirming": 0,
+                "evidence_refuting": 0,
+                "hypothesis_type": "path_bridge",
             },
         ]
+        # Three matches → fallback path counts them all as confirming.
         pool.ltm_matches = [
-            {"id": 700, "content": "metformin reduced hepatic output in trial",
-             "similarity": 0.85},
+            {"id": 700, "metadata": None},
+            {"id": 701, "metadata": None},
+            {"id": 702, "metadata": None},
         ]
 
         embedder = MagicMock()
@@ -271,13 +282,63 @@ class TestAutoGround:
         stats = await hypothesis.auto_ground_hypotheses(pool, embedder)
         assert stats.checked == 1
         assert stats.confirmed == 1
-        assert stats.skipped_no_evidence == 0
+        assert stats.disputed == 0
+        assert stats.accumulated_confirming == 3
         assert stats.ltp_edges_applied == 2
-        # The status UPDATE must have been issued
+        # Two execute calls: (1) evidence count update, (2) status='grounded'
+        # via update_hypothesis_status.
         updates = [c for c in pool.execute_calls
                    if "UPDATE symbol_hypotheses" in c[0]]
-        assert updates and updates[0][1][1] == "grounded"
+        assert any(u[1][1] == "grounded" for u in updates), (
+            "status must transition to 'grounded' after threshold met"
+        )
         assert ltp_calls == [[100, 101]]
+
+    @pytest.mark.asyncio
+    async def test_single_match_accumulates_without_grounding(self, monkeypatch):
+        """0.6.0 Stage B: one supporting observation increments
+        evidence_confirming but does NOT cross the N=3 threshold. The
+        hypothesis stays speculative; the count is the closed-loop
+        machinery's working memory."""
+        pool = FakePool()
+        pool.pending_rows = [
+            {
+                "id": 42,
+                "description": "metformin reduces hepatic glucose output",
+                "path_edges": [100],
+                "path_nodes": [50, 51],
+                "created_at": "2026-06-01",
+                "test_predicate": None,
+                "evidence_confirming": 0,
+                "evidence_refuting": 0,
+                "hypothesis_type": "path_bridge",
+            },
+        ]
+        pool.ltm_matches = [{"id": 700, "metadata": None}]  # only one
+
+        embedder = MagicMock()
+        encoded = MagicMock()
+        encoded.tolist = MagicMock(return_value=[0.1] * 384)
+        embedder.encode = MagicMock(return_value=encoded)
+
+        stats = await hypothesis.auto_ground_hypotheses(pool, embedder)
+        assert stats.checked == 1
+        assert stats.confirmed == 0  # not yet — only 1 confirming evidence
+        assert stats.disputed == 0
+        assert stats.accumulated_confirming == 1
+        # Evidence count UPDATE happened, but no status transition.
+        evidence_updates = [
+            c for c in pool.execute_calls
+            if "evidence_confirming" in c[0]
+        ]
+        assert evidence_updates, "evidence count must be persisted"
+        status_updates = [
+            c for c in pool.execute_calls
+            if "SET status = $2" in c[0]
+        ]
+        assert not status_updates, (
+            "below threshold: status must not transition yet"
+        )
 
     @pytest.mark.asyncio
     async def test_no_evidence_leaves_speculative(self, monkeypatch):
@@ -289,7 +350,12 @@ class TestAutoGround:
                 "id": 42,
                 "description": "some hypothesis",
                 "path_edges": [100],
+                "path_nodes": [50, 51],
                 "created_at": "2026-06-01",
+                "test_predicate": None,
+                "evidence_confirming": 0,
+                "evidence_refuting": 0,
+                "hypothesis_type": "path_bridge",
             },
         ]
         pool.ltm_matches = []  # nothing above threshold
@@ -349,11 +415,16 @@ class TestAutoGround:
         pool = FakePool()
         pool.pending_rows = [
             {"id": 1, "description": "metformin reduces hepatic output",
-             "path_edges": [100], "created_at": "2026-06-01"},
+             "path_edges": [100], "path_nodes": [50, 51],
+             "created_at": "2026-06-01",
+             "test_predicate": None,
+             "evidence_confirming": 0, "evidence_refuting": 0,
+             "hypothesis_type": "path_bridge"},
         ]
         # The auto-grounder uses the LTM query result; even if the LTM
         # contained a refuting row, the query's WHERE clause would
-        # filter it out. We assert the filter is in the SQL that the
+        # filter it out (in the fallback path used when test_predicate
+        # is None). We assert the filter is in the SQL that the
         # auto-grounder issues.
         pool.ltm_matches = []  # empty result == filter worked
 
@@ -416,11 +487,21 @@ class TestAutoGround:
         pool = FakePool()
         pool.pending_rows = [
             {"id": 1, "description": "ok", "path_edges": [100],
-             "created_at": "2026-06-01"},
+             "path_nodes": [50], "created_at": "2026-06-01",
+             "test_predicate": None,
+             "evidence_confirming": 2, "evidence_refuting": 0,
+             "hypothesis_type": "path_bridge"},
             {"id": 2, "description": "ok", "path_edges": [101],
-             "created_at": "2026-06-01"},
+             "path_nodes": [51], "created_at": "2026-06-01",
+             "test_predicate": None,
+             "evidence_confirming": 2, "evidence_refuting": 0,
+             "hypothesis_type": "path_bridge"},
         ]
-        pool.ltm_matches = [{"id": 1, "content": "match", "similarity": 0.9}]
+        # One LTM match per row → 1 additional confirming evidence each.
+        # With prior evidence_confirming=2, that pushes both to N=3 →
+        # both attempt to ground. The first row's LTP fake_ltp raises,
+        # exercising the row-failure-isolated path; the second succeeds.
+        pool.ltm_matches = [{"id": 1, "metadata": None}]
 
         encoded = MagicMock()
         encoded.tolist = MagicMock(return_value=[0.1] * 384)

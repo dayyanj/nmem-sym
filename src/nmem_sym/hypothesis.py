@@ -31,6 +31,16 @@ log = logging.getLogger(__name__)
 # *testable claim* about the direct relationship, plus a mechanism, plus
 # what observation would distinguish it, plus a self-rated surprise level.
 # See docs/0.5.1-implementation-plan.md item A.
+#
+# 0.6.0 Stage B: added a structured `test_predicate` field. The pre-0.6.0
+# prompt asked for a `test` natural-language description that nothing
+# read — the auto-grounder did fuzzy similarity against the hypothesis
+# description, not against the test predicate. Now the LLM also emits a
+# JSON predicate the watcher actually checks: kind ('ltm_observation' |
+# 'edge_appearance' | 'prediction_outcome'), anchors, watch_for,
+# polarity, ltm_query_hint. The natural-language `test` stays as the
+# human-readable fallback when JSON parse fails. See
+# docs/0.6.0-implementation-plan.md Stage B.
 PLAUSIBILITY_PROMPT = """\
 You are reasoning about a knowledge graph in the domain of {domain}.
 The system is exploring this question: {seed_query}
@@ -52,6 +62,31 @@ Based on this path AND your knowledge of {domain}:
      "high"     — would meaningfully extend what's known if confirmed
 5. Rate plausibility 0.0–1.0 — how likely is this to be true given the
    evidence?
+6. Provide a STRUCTURED test predicate the system will use to confirm
+   or refute the hypothesis later. This is what closes the inference
+   loop — it's not narrative, it's a machine-checkable specification.
+
+   For "kind", pick one of:
+     "ltm_observation"     — expect to see a future memory entry
+                             discussing the predicted relationship
+     "edge_appearance"     — expect a new edge of a specific type to
+                             appear in the graph between the anchors
+     "prediction_outcome"  — defer to the prediction plugin's grounding
+
+   "anchors" is the array of concept labels the predicate is about —
+   typically [{start_label}, {end_label}].
+
+   "watch_for" is a short phrase (under 20 words) describing the
+   specific observation that would confirm the hypothesis. This phrase
+   gets embedded and searched against future LTM rows. Be concrete:
+   "X increases Y by N%" beats "X affects Y".
+
+   "polarity" is "confirms" or "refutes" — what role does watch_for
+   play. Usually "confirms" but for hypotheses framed as negations
+   (e.g. "X does NOT cause Y"), "refutes" is correct.
+
+   "ltm_query_hint" is the embedding-search query — terser than
+   watch_for, optimized for similarity match.
 
 Respond with ONLY a JSON object (no other text):
 {{
@@ -59,7 +94,14 @@ Respond with ONLY a JSON object (no other text):
   "mechanism": "<one-sentence explanation grounded in the path>",
   "test": "<what observation would distinguish it>",
   "surprise_level": "low" | "moderate" | "high",
-  "plausibility": <0.0-1.0>
+  "plausibility": <0.0-1.0>,
+  "test_predicate": {{
+    "kind": "ltm_observation" | "edge_appearance" | "prediction_outcome",
+    "anchors": ["<concept>", "<concept>"],
+    "watch_for": "<concrete expected observation>",
+    "polarity": "confirms" | "refutes",
+    "ltm_query_hint": "<short phrase for similarity search>"
+  }}
 }}"""
 
 
@@ -84,6 +126,89 @@ class HypothesisCandidate:
     mechanism: str = ""
     test_description: str = ""
     surprise_level: str = ""
+    # 0.6.0 Stage B: structured form of the test field. The watcher reads
+    # `test_predicate.watch_for` for the embedding query and dispatches
+    # by `kind` when checking confirming/refuting evidence. Empty dict
+    # when the LLM call fails or the parse misses; auto-grounder falls
+    # back to the legacy description-similarity path in that case.
+    test_predicate: dict = field(default_factory=dict)
+    # 0.6.0 Stage C: populated by abductive shape generators with the
+    # upstream surprise event id (failed prediction, disputed
+    # hypothesis, contradiction). Empty for path_bridge and other
+    # autonomous shapes. Stored as JSONB on symbol_hypotheses.
+    surprise_source: dict = field(default_factory=dict)
+    # 0.6.0 Stage A: hypothesis type — drives the per-shape generator
+    # used and the per-shape filter defaults. Default 'path_bridge'
+    # matches the only shape that existed before 0.6.0.
+    hypothesis_type: str = "path_bridge"
+
+
+# ── 0.6.0 Stage B: structured test predicate normalisation ──
+
+_VALID_PREDICATE_KINDS = {"ltm_observation", "edge_appearance", "prediction_outcome"}
+_VALID_POLARITIES = {"confirms", "refutes"}
+
+
+def _normalise_test_predicate(
+    raw: dict,
+    *,
+    fallback_anchors: list[str],
+    fallback_watch_for: str,
+) -> dict:
+    """Normalise the LLM-emitted test_predicate into a stable shape.
+
+    The watcher trusts the returned dict's shape — any missing or
+    malformed field becomes a defaulted-or-fallback value rather than
+    being passed through unchanged. This keeps the closed-loop machinery
+    robust against partial LLM compliance without hiding the parse
+    failure entirely: callers can inspect predicate.get('kind') to know
+    whether structured or fallback path will be used.
+
+    Defaults:
+      kind          → 'ltm_observation' if missing or unrecognised
+      anchors       → from path endpoints if missing
+      watch_for     → from the description test if missing
+      polarity      → 'confirms' if missing or unrecognised
+      ltm_query_hint → watch_for if missing (auto-grounder will
+                      use one or the other)
+
+    Returns an empty dict ({}) only when *no* salvage is possible —
+    i.e. the raw input wasn't a dict at all. Empty-dict signals the
+    auto-grounder to skip structured matching and use the legacy
+    description-fuzzy fallback (same behaviour as pre-0.6.0).
+    """
+    if not isinstance(raw, dict):
+        return {}
+
+    kind = str(raw.get("kind") or "").strip().lower()
+    if kind not in _VALID_PREDICATE_KINDS:
+        kind = "ltm_observation"
+
+    anchors_raw = raw.get("anchors")
+    if isinstance(anchors_raw, list) and anchors_raw:
+        anchors = [str(a).strip() for a in anchors_raw if str(a).strip()]
+    else:
+        anchors = [str(a).strip() for a in fallback_anchors if str(a).strip()]
+
+    watch_for = str(raw.get("watch_for") or "").strip()
+    if not watch_for:
+        watch_for = fallback_watch_for or " ".join(anchors)
+
+    polarity = str(raw.get("polarity") or "").strip().lower()
+    if polarity not in _VALID_POLARITIES:
+        polarity = "confirms"
+
+    ltm_query_hint = str(raw.get("ltm_query_hint") or "").strip()
+    if not ltm_query_hint:
+        ltm_query_hint = watch_for
+
+    return {
+        "kind": kind,
+        "anchors": anchors,
+        "watch_for": watch_for,
+        "polarity": polarity,
+        "ltm_query_hint": ltm_query_hint,
+    }
 
 
 # ── Stage 1: Find novel paths ──────────────────────────────
@@ -474,6 +599,18 @@ async def score_plausibility(
             c.plausibility = float(data.get("plausibility", data.get("score", 0)))
             c.mechanism = (data.get("mechanism") or "").strip()
             c.test_description = (data.get("test") or "").strip()
+            # 0.6.0 Stage B: parse the structured test_predicate. The
+            # field is validated for shape but not semantics — a
+            # malformed kind or polarity downgrades gracefully (the
+            # watcher's fallback path is the legacy description-fuzzy
+            # match, so a missing predicate doesn't break the loop, it
+            # just makes evidence accumulation noisier).
+            raw_predicate = data.get("test_predicate") or {}
+            c.test_predicate = _normalise_test_predicate(
+                raw_predicate,
+                fallback_anchors=[c.path_labels[0], c.path_labels[-1]],
+                fallback_watch_for=(data.get("test") or "").strip(),
+            )
             surprise = (data.get("surprise_level") or "").strip().lower()
             if surprise not in ("low", "moderate", "high"):
                 surprise = ""
@@ -518,6 +655,13 @@ async def store_hypotheses(
     test_description, surprise_level (migration 008). Existing columns
     keep their pre-0.5.1 shape so legacy readers continue to work; the
     new fields fall back to NULL when not populated.
+
+    0.6.0 Stage B: also persists hypothesis_type, test_predicate,
+    surprise_source (migration 010). hypothesis_type defaults to
+    'path_bridge' for legacy candidates that don't set it explicitly.
+    test_predicate is the structured form of the LLM-emitted test the
+    watcher uses for closed-loop grounding. surprise_source is the
+    abductive-lineage marker populated by Stage C generators.
     """
     ids = []
     for c in candidates:
@@ -527,11 +671,13 @@ async def store_hypotheses(
                 (description, path_nodes, path_edges,
                  novelty_score, plausibility, confidence, status,
                  seed_query, seed_node_ids, domain_context,
-                 mechanism, test_description, surprise_level)
+                 mechanism, test_description, surprise_level,
+                 hypothesis_type, test_predicate, surprise_source)
             VALUES ($1, $2::jsonb, $3::jsonb,
                     $4, $5, $6, 'speculative',
                     $7, $8::jsonb, $9,
-                    $10, $11, $12)
+                    $10, $11, $12,
+                    $13, $14::jsonb, $15::jsonb)
             RETURNING id
             """,
             c.description or f"[{c.path_labels[0]}] may relate to [{c.path_labels[-1]}]",
@@ -546,6 +692,9 @@ async def store_hypotheses(
             c.mechanism or None,
             c.test_description or None,
             c.surprise_level or None,
+            c.hypothesis_type or "path_bridge",
+            json.dumps(c.test_predicate) if c.test_predicate else None,
+            json.dumps(c.surprise_source) if c.surprise_source else None,
         )
         ids.append(row["id"])
         log.info(f"  Stored hypothesis #{row['id']}: confidence={c.confidence:.2f}")
@@ -571,16 +720,60 @@ async def update_hypothesis_status(
     )
 
 
-# ── 0.5.4: Auto-grounding ────────────────────────────────────
+# ── 0.6.0 Stage B: Closed test loop ──────────────────────────
+#
+# Replaces the 0.5.4 one-shot grounder with an accumulating two-outcome
+# watcher that uses the structured test_predicate. The 0.5.4 grounder
+# matched ANY LTM row above the similarity threshold and immediately
+# transitioned the hypothesis to 'grounded' — one observation was enough,
+# and refuting evidence was only consumed via the metadata.supports=false
+# filter when checking for confirmations.
+#
+# The new flow:
+#
+#   1. For each speculative hypothesis with a test_predicate, dispatch
+#      by predicate.kind:
+#        ltm_observation     → embed predicate.ltm_query_hint, search
+#                              LTM created after the hypothesis,
+#                              accumulate confirming / refuting counts
+#        edge_appearance     → check symbol_edges for a new edge of the
+#                              predicted type between the anchors,
+#                              created after the hypothesis
+#        prediction_outcome  → defer to the prediction plugin's grounding
+#                              (Stage C/D will wire this)
+#   2. If predicate is missing or unparseable, fall back to the 0.5.4
+#      legacy path (fuzzy similarity against description).
+#   3. Accumulate evidence_confirming / evidence_refuting columns. The
+#      hypothesis transitions:
+#        confirming >= HYPOTHESIS_EVIDENCE_THRESHOLD  →  grounded
+#        refuting   >= HYPOTHESIS_REFUTATION_THRESHOLD →  disputed
+#        both above (rare) →  disputed (refutation wins; the system
+#                             should believe the surprise)
+#   4. On grounded: LTP on path edges + emit hypothesis.confirmed.
+#      On disputed: LTD on path edges + emit hypothesis.disputed.
+#
+# User-locked defaults (Q2): both thresholds = 3. Slower learning.
 
 
 @dataclass
 class HypothesisGroundingStats:
-    """Outcomes from one auto-grounding pass."""
+    """Outcomes from one auto-grounding pass.
+
+    0.6.0: extended with refutation/accumulation counters. confirmed
+    and disputed are non-overlapping terminal-transition counts.
+    accumulated_confirming/accumulated_refuting count *evidence
+    increments* across all rows touched in the pass, not transitions —
+    they're the "this pass found N supporting observations" signal.
+    """
     checked: int = 0
     confirmed: int = 0
+    disputed: int = 0
+    accumulated_confirming: int = 0
+    accumulated_refuting: int = 0
     skipped_no_evidence: int = 0
     ltp_edges_applied: int = 0
+    ltd_edges_applied: int = 0
+    fallback_path_used: int = 0  # how many rows used the pre-0.6.0 fuzzy path
 
 
 async def auto_ground_hypotheses(
@@ -590,27 +783,30 @@ async def auto_ground_hypotheses(
     similarity: float | None = None,
     min_age_hours: int | None = None,
     ttl_hours: int | None = None,
+    event_emitter=None,
 ) -> HypothesisGroundingStats:
-    """Scan pending hypotheses for LTM evidence and confirm matches.
+    """Two-outcome accumulating watcher closing the hypothesis loop.
 
-    Mirrors PredictionPlugin._dreamstate_ground (prediction.py:1236):
+    For each pending hypothesis, dispatches by test_predicate.kind to
+    accumulate confirming or refuting evidence. Transitions to
+    'grounded' (LTP) or 'disputed' (LTD) only after the configured
+    threshold has been crossed — N=3 by default per user lock.
 
-      1. Fetch hypotheses with status='speculative' older than min_age_hours
-         (gives external observation a chance to land first).
-      2. For each, embed the hypothesis description.
-      3. Search nmem_long_term_memory for entries created after the
-         hypothesis was created with cosine similarity ≥ threshold.
-      4. If matches found → confirm (LTP on path edges, status='grounded',
-         grounded_by records the LTM ids).
-      5. If no matches AND hypothesis age > ttl_hours → leave speculative.
-         We don't auto-refute on absence — too aggressive. The existing
-         30-day TTL archival handles cleanup.
+    Falls back to the 0.5.4 fuzzy similarity path when test_predicate
+    is missing or malformed; in that mode only confirming evidence is
+    counted (the legacy behaviour).
+
+    Args:
+        event_emitter: Optional async callable for emitting
+            hypothesis.confirmed / hypothesis.disputed events.
+            Bridge sets this to its drive_emit. None = no emission
+            (test/standalone path).
 
     Returns HypothesisGroundingStats. The caller (dreamstate cycle)
     decides what to do with them.
 
-    Defensive — failures inside the loop log warnings and continue so
-    one bad row doesn't take down a whole grounding pass.
+    Defensive — failures inside the per-row loop log warnings and
+    continue so one bad hypothesis doesn't take down the whole pass.
     """
     sim = (similarity if similarity is not None
            else config.HYPOTHESIS_GROUNDING_SIMILARITY)
@@ -618,12 +814,16 @@ async def auto_ground_hypotheses(
                else config.HYPOTHESIS_GROUNDING_MIN_AGE_HOURS)
     ttl = (ttl_hours if ttl_hours is not None
            else config.HYPOTHESIS_GROUNDING_TTL_HOURS)
+    confirm_threshold = config.HYPOTHESIS_EVIDENCE_THRESHOLD
+    refute_threshold = config.HYPOTHESIS_REFUTATION_THRESHOLD
     stats = HypothesisGroundingStats()
 
     try:
         pending = await pool.fetch(
             """
-            SELECT id, description, path_edges, created_at
+            SELECT id, description, path_edges, path_nodes, created_at,
+                   test_predicate, evidence_confirming, evidence_refuting,
+                   hypothesis_type
             FROM symbol_hypotheses
             WHERE status = 'speculative'
               AND created_at < NOW() - make_interval(hours => $1)
@@ -643,81 +843,319 @@ async def auto_ground_hypotheses(
     for row in pending:
         stats.checked += 1
         try:
-            description = row["description"] or ""
-            if not description:
-                continue
-            outcome_emb = embedder.encode(description).tolist()
+            predicate = _coerce_predicate(row["test_predicate"])
+            if predicate.get("kind"):
+                confirming_count, refuting_count, evidence_ids = (
+                    await _check_via_predicate(pool, embedder, row, predicate, sim)
+                )
+            else:
+                stats.fallback_path_used += 1
+                confirming_count, refuting_count, evidence_ids = (
+                    await _check_via_fuzzy_fallback(pool, embedder, row, sim)
+                )
 
-            # Search LTM for matching evidence created AFTER the
-            # hypothesis (we're looking for confirmation, not pre-existing
-            # statements that would have been part of the original
-            # extraction).
-            #
-            # 0.5.4 codex P2: skip rows explicitly marked
-            # `metadata.supports = false` (refuting evidence written via
-            # observe_hypothesis_evidence(supports=False)). Embedding
-            # similarity does not capture negation — "X reduces Y" and
-            # "X does NOT reduce Y" embed similarly — so without this
-            # filter the auto-grounder would confirm hypotheses on
-            # refuting observations. The metadata containment check is
-            # a single JSONB op and is index-friendly.
-            confirming = await pool.fetch(
-                f"""
-                SELECT id, content,
-                       1 - (embedding <=> $1::vector) AS similarity
-                FROM nmem_long_term_memory
-                WHERE created_at > $2
-                  AND embedding IS NOT NULL
-                  AND 1 - (embedding <=> $1::vector) > {sim}
-                  AND NOT (
-                      metadata IS NOT NULL
-                      AND metadata @> '{{"supports": false}}'::jsonb
-                  )
-                ORDER BY similarity DESC
-                LIMIT 3
-                """,
-                json.dumps(outcome_emb),
-                row["created_at"],
-            )
-
-            if not confirming:
+            if confirming_count == 0 and refuting_count == 0:
                 stats.skipped_no_evidence += 1
                 continue
 
-            entry_ids = [r["id"] for r in confirming]
-            await update_hypothesis_status(
-                pool, row["id"], "grounded", grounded_by=entry_ids,
-            )
-            stats.confirmed += 1
+            stats.accumulated_confirming += confirming_count
+            stats.accumulated_refuting += refuting_count
 
-            # Apply LTP to the hypothesis's path edges so the cognitive
-            # layer reinforces the traversal pattern that produced the
-            # confirmed hypothesis. Mirrors the prediction grounding.
-            raw_edges = row["path_edges"]
-            path_edges = (
-                raw_edges if isinstance(raw_edges, list)
-                else json.loads(raw_edges) if raw_edges
-                else []
+            # Update accumulated counts + evidence_score on the row.
+            new_confirming = (row["evidence_confirming"] or 0) + confirming_count
+            new_refuting = (row["evidence_refuting"] or 0) + refuting_count
+            new_score = new_confirming - 0.5 * new_refuting
+            await pool.execute(
+                """
+                UPDATE symbol_hypotheses
+                SET evidence_confirming = $2,
+                    evidence_refuting = $3,
+                    evidence_score = $4
+                WHERE id = $1
+                """,
+                row["id"], new_confirming, new_refuting, new_score,
             )
-            if path_edges:
-                from nmem_sym.plasticity import apply_ltp
-                await apply_ltp(pool, path_edges)
-                stats.ltp_edges_applied += len(path_edges)
 
-            log.info(
-                "Hypothesis #%d auto-grounded via LTM %s (sim≥%.2f)",
-                row["id"], entry_ids, sim,
+            # Transition rules: refutation wins ties (the surprise is
+            # the more informative signal — believe the negative).
+            should_dispute = new_refuting >= refute_threshold
+            should_ground = (
+                new_confirming >= confirm_threshold and not should_dispute
             )
+
+            if should_dispute:
+                await update_hypothesis_status(
+                    pool, row["id"], "disputed", grounded_by=evidence_ids,
+                )
+                stats.disputed += 1
+                ltd_count = await _apply_plasticity(pool, row, apply_ltd=True)
+                stats.ltd_edges_applied += ltd_count
+                await _emit_hypothesis_event(
+                    event_emitter, "hypothesis.disputed", row, evidence_ids,
+                )
+                log.info(
+                    "Hypothesis #%d disputed: %d refuting evidence (threshold=%d)",
+                    row["id"], new_refuting, refute_threshold,
+                )
+            elif should_ground:
+                await update_hypothesis_status(
+                    pool, row["id"], "grounded", grounded_by=evidence_ids,
+                )
+                stats.confirmed += 1
+                ltp_count = await _apply_plasticity(pool, row, apply_ltd=False)
+                stats.ltp_edges_applied += ltp_count
+                await _emit_hypothesis_event(
+                    event_emitter, "hypothesis.confirmed", row, evidence_ids,
+                )
+                log.info(
+                    "Hypothesis #%d grounded: %d confirming evidence (threshold=%d)",
+                    row["id"], new_confirming, confirm_threshold,
+                )
+            else:
+                # Below threshold — accumulating but not transitioning.
+                # The state lives in the DB; next pass continues.
+                log.debug(
+                    "Hypothesis #%d: confirming=%d refuting=%d (need %d/%d)",
+                    row["id"], new_confirming, new_refuting,
+                    confirm_threshold, refute_threshold,
+                )
         except Exception as e:
-            log.warning("auto_ground_hypotheses: row %s failed: %s", row.get("id"), e)
+            log.warning("auto_ground_hypotheses: row %s failed: %s",
+                        row.get("id"), e)
             continue
 
     if stats.checked:
         log.info(
-            "Hypothesis auto-grounding: %d checked, %d confirmed, %d no-evidence",
-            stats.checked, stats.confirmed, stats.skipped_no_evidence,
+            "Hypothesis auto-grounding: %d checked, %d grounded, %d disputed, "
+            "%d accumulated confirming, %d accumulated refuting, %d no-evidence, "
+            "%d via fallback path",
+            stats.checked, stats.confirmed, stats.disputed,
+            stats.accumulated_confirming, stats.accumulated_refuting,
+            stats.skipped_no_evidence, stats.fallback_path_used,
         )
     return stats
+
+
+def _coerce_predicate(raw) -> dict:
+    """Decode test_predicate from the DB row.
+
+    asyncpg returns JSONB as dict directly, but if the column was
+    written via raw SQL it can come back as str. Defensive coercion
+    keeps the watcher honest.
+    """
+    if raw is None:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+async def _check_via_predicate(
+    pool, embedder, row, predicate: dict, sim: float,
+) -> tuple[int, int, list[int]]:
+    """Dispatch by predicate.kind. Returns (confirming, refuting, ids)."""
+    kind = predicate.get("kind", "")
+    polarity = predicate.get("polarity", "confirms")
+
+    if kind == "ltm_observation":
+        return await _check_ltm_observation(
+            pool, embedder, row, predicate, sim, polarity,
+        )
+    if kind == "edge_appearance":
+        return await _check_edge_appearance(pool, row, predicate, polarity)
+    if kind == "prediction_outcome":
+        # Stage C/D will wire this to the prediction plugin's grounding.
+        # For Stage B it's a no-op — return zero so the row stays
+        # speculative until the prediction plugin reports an outcome.
+        return 0, 0, []
+    return 0, 0, []
+
+
+async def _check_ltm_observation(
+    pool, embedder, row, predicate: dict, sim: float, polarity: str,
+) -> tuple[int, int, list[int]]:
+    """Embed the watch_for phrase, search LTM, count by polarity.
+
+    polarity='confirms' (the default): matches count as confirming.
+    polarity='refutes' (for hypotheses framed as negations like "X
+    does NOT cause Y"): matches count as refuting — the watch_for
+    is the thing whose presence would refute the hypothesis.
+
+    The 0.5.4 metadata.supports=false filter is preserved but
+    repurposed: explicit refutation tags written via
+    observe_hypothesis_evidence(supports=False) now feed evidence_refuting
+    directly, regardless of the predicate's polarity.
+    """
+    query_text = predicate.get("ltm_query_hint") or predicate.get("watch_for") or ""
+    if not query_text:
+        return 0, 0, []
+    emb = embedder.encode(query_text).tolist()
+
+    # Confirming/refuting partition runs in one query — fetch matches,
+    # then partition by metadata.supports flag.
+    matches = await pool.fetch(
+        f"""
+        SELECT id, content, metadata,
+               1 - (embedding <=> $1::vector) AS similarity
+        FROM nmem_long_term_memory
+        WHERE created_at > $2
+          AND embedding IS NOT NULL
+          AND 1 - (embedding <=> $1::vector) > {sim}
+        ORDER BY similarity DESC
+        LIMIT 10
+        """,
+        json.dumps(emb), row["created_at"],
+    )
+
+    confirming_ids: list[int] = []
+    refuting_ids: list[int] = []
+    for m in matches:
+        metadata = m["metadata"] or {}
+        if isinstance(metadata, str):
+            try:
+                metadata = json.loads(metadata)
+            except Exception:
+                metadata = {}
+        if isinstance(metadata, dict) and metadata.get("supports") is False:
+            # Explicit refutation tag — always counts as refuting
+            # regardless of predicate polarity.
+            refuting_ids.append(m["id"])
+        elif polarity == "refutes":
+            refuting_ids.append(m["id"])
+        else:
+            confirming_ids.append(m["id"])
+
+    # Cap per-pass increments to prevent a single noisy LTM batch from
+    # crossing the threshold in one go.
+    confirming_ids = confirming_ids[:3]
+    refuting_ids = refuting_ids[:3]
+    return len(confirming_ids), len(refuting_ids), confirming_ids + refuting_ids
+
+
+async def _check_edge_appearance(
+    pool, row, predicate: dict, polarity: str,
+) -> tuple[int, int, list[int]]:
+    """Check symbol_edges for a new edge between the anchors.
+
+    Looks up the anchor nodes by label (case-insensitive), then for
+    new edges created after the hypothesis was made. polarity='confirms'
+    means the appearance confirms; polarity='refutes' means appearance
+    refutes (rare — would only happen for hypotheses of the form "X
+    and Y will NOT be directly connected").
+    """
+    anchors = predicate.get("anchors") or []
+    if len(anchors) < 2:
+        return 0, 0, []
+    anchor_a = str(anchors[0]).strip()
+    anchor_b = str(anchors[1]).strip()
+    if not anchor_a or not anchor_b:
+        return 0, 0, []
+
+    edges = await pool.fetch(
+        """
+        SELECT e.id
+        FROM symbol_edges e
+        JOIN symbol_nodes a ON e.source_id = a.id
+        JOIN symbol_nodes b ON e.target_id = b.id
+        WHERE LOWER(a.label) = LOWER($1)
+          AND LOWER(b.label) = LOWER($2)
+          AND e.created_at > $3
+        LIMIT 3
+        """,
+        anchor_a, anchor_b, row["created_at"],
+    )
+    edge_ids = [e["id"] for e in edges]
+    if not edge_ids:
+        return 0, 0, []
+    if polarity == "refutes":
+        return 0, len(edge_ids), edge_ids
+    return len(edge_ids), 0, edge_ids
+
+
+async def _check_via_fuzzy_fallback(
+    pool, embedder, row, sim: float,
+) -> tuple[int, int, list[int]]:
+    """Pre-0.6.0 path. Embed the description, find LTM matches.
+
+    Only counts confirming evidence — refutation requires the
+    structured predicate. The 0.5.4 metadata.supports=false filter
+    is still applied as a hard refutation signal.
+    """
+    description = row["description"] or ""
+    if not description:
+        return 0, 0, []
+    emb = embedder.encode(description).tolist()
+
+    matches = await pool.fetch(
+        f"""
+        SELECT id, metadata
+        FROM nmem_long_term_memory
+        WHERE created_at > $1
+          AND embedding IS NOT NULL
+          AND 1 - (embedding <=> $2::vector) > {sim}
+          AND NOT (
+              metadata IS NOT NULL
+              AND metadata @> '{{"supports": false}}'::jsonb
+          )
+        ORDER BY 1 - (embedding <=> $2::vector) DESC
+        LIMIT 3
+        """,
+        row["created_at"], json.dumps(emb),
+    )
+    if not matches:
+        return 0, 0, []
+    ids = [m["id"] for m in matches]
+    return len(ids), 0, ids
+
+
+async def _apply_plasticity(pool, row, *, apply_ltd: bool) -> int:
+    """Apply LTP (confirmation) or LTD (refutation) to the path edges.
+
+    Returns the number of edges affected. Errors swallowed defensively.
+    """
+    raw_edges = row.get("path_edges") if hasattr(row, "get") else row["path_edges"]
+    path_edges = (
+        raw_edges if isinstance(raw_edges, list)
+        else json.loads(raw_edges) if raw_edges
+        else []
+    )
+    if not path_edges:
+        return 0
+    try:
+        if apply_ltd:
+            from nmem_sym.plasticity import apply_ltd as _apply
+        else:
+            from nmem_sym.plasticity import apply_ltp as _apply
+        await _apply(pool, path_edges)
+    except Exception as e:
+        log.warning("plasticity application failed: %s", e)
+        return 0
+    return len(path_edges)
+
+
+async def _emit_hypothesis_event(
+    emitter, event_name: str, row, evidence_ids: list[int],
+) -> None:
+    """Fire hypothesis.confirmed or hypothesis.disputed via the bridge
+    drive emitter. No-op when emitter is None (standalone path)."""
+    if emitter is None:
+        return
+    try:
+        await emitter(event_name, {
+            "hypothesis_id": row["id"],
+            "hypothesis_type": row.get("hypothesis_type", "path_bridge")
+                if hasattr(row, "get") else row["hypothesis_type"],
+            "evidence_ids": evidence_ids,
+        })
+    except Exception:
+        log.debug("hypothesis event emission failed for #%d", row["id"],
+                  exc_info=True)
 
 
 async def hypothesis_stats(pool: asyncpg.Pool) -> dict:
@@ -729,6 +1167,16 @@ async def hypothesis_stats(pool: asyncpg.Pool) -> dict:
     structural pointers, not testable claims; including them in
     hit_rate dragged the figure toward zero on any deployment with
     dreamstate running, which gave the appraiser a misleading signal.
+
+    0.6.0 Stage B: introduces hit_rate_v06 = grounded / (grounded +
+    disputed). This is the honest belief-revision rate — counts only
+    hypotheses where the system has actually formed a terminal belief
+    one way or the other. Speculative-but-still-pending hypotheses
+    don't drag the rate down; disputed ones explicitly count in the
+    denominator. The legacy `hit_rate` is kept unchanged for
+    backwards compatibility with downstream observers; new dashboards
+    should switch to `hit_rate_v06`. Also exposes evidence_score
+    statistics so operators can see *belief strength*, not just status.
     """
     rows = await pool.fetch(
         "SELECT status, COUNT(*) as cnt FROM symbol_hypotheses GROUP BY status"
@@ -759,12 +1207,55 @@ async def hypothesis_stats(pool: asyncpg.Pool) -> dict:
         gradable = total
         hit_rate = round(grounded_gradable / total, 3) if total > 0 else 0
 
+    # 0.6.0 Stage B: hit_rate_v06 + by_type breakdown + evidence stats.
+    # Wrapped in try/except so deployments on pre-0.6.0 schemas still
+    # get the legacy fields without crashing.
+    hit_rate_v06 = 0.0
+    by_type: dict[str, int] = {}
+    average_evidence_score = 0.0
+    try:
+        v06_row = await pool.fetchrow(
+            """
+            SELECT
+                COUNT(*) FILTER (WHERE surprise_level IS DISTINCT FROM 'low'
+                                 AND status = 'grounded')                AS grounded,
+                COUNT(*) FILTER (WHERE surprise_level IS DISTINCT FROM 'low'
+                                 AND status = 'disputed')                AS disputed,
+                COUNT(*) FILTER (WHERE surprise_level IS DISTINCT FROM 'low'
+                                 AND status IN ('grounded', 'disputed')) AS resolved,
+                AVG(evidence_score) FILTER (WHERE status = 'speculative')
+                    AS avg_evidence_score
+            FROM symbol_hypotheses
+            """
+        )
+        if v06_row:
+            resolved = v06_row["resolved"] or 0
+            hit_rate_v06 = (
+                round((v06_row["grounded"] or 0) / resolved, 3)
+                if resolved else 0.0
+            )
+            average_evidence_score = round(
+                float(v06_row["avg_evidence_score"] or 0.0), 3,
+            )
+
+        type_rows = await pool.fetch(
+            "SELECT hypothesis_type, COUNT(*) AS cnt "
+            "FROM symbol_hypotheses GROUP BY hypothesis_type",
+        )
+        by_type = {r["hypothesis_type"]: r["cnt"] for r in type_rows}
+    except Exception:
+        # Pre-0.6.0 schema — silently skip the new metrics.
+        pass
+
     return {
         "total": total,
         "by_status": by_status,
+        "by_type": by_type,
         "gradable": gradable,
         "grounded_gradable": grounded_gradable,
         "hit_rate": hit_rate,
+        "hit_rate_v06": hit_rate_v06,
+        "average_evidence_score": average_evidence_score,
     }
 
 

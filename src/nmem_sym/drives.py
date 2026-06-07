@@ -153,6 +153,18 @@ EVENT_PRESSURE_MAP: dict[str, list[tuple[str, float]]] = {
         ('uncertainty', 0.08),   # new speculation to verify
     ],
 
+    # 0.6.0 Stage B — closed-loop transitions
+    'hypothesis.confirmed': [
+        ('uncertainty', -0.15),  # belief solidified — one less open question
+        ('competence',  -0.1),   # successful inference is a competence signal
+        ('coherence',   -0.05),  # graph state now consistent with the claim
+    ],
+    'hypothesis.disputed': [
+        ('uncertainty', 0.1),    # the refutation generates fresh questions
+        ('coherence',   0.15),   # the graph was wrong — needs reconciliation
+        ('novelty',     -0.05),  # learning happened, even if disconfirming
+    ],
+
     # Curiosity signals partially satisfy novelty
     'bridge.curiosity': [
         ('novelty', -0.05),
