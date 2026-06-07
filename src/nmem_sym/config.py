@@ -203,6 +203,18 @@ HYPOTHESIS_EXCEPTION_ENABLED = os.environ.get(
 HYPOTHESIS_ANALOGICAL_COMPLETION_ENABLED = os.environ.get(
     "NMEM_SYM_HYPOTHESIS_ANALOGICAL_COMPLETION_ENABLED", "1") == "1"
 
+# 0.6.0 Stage F — competition / supersession. When enabled, new
+# hypotheses are checked against existing same-type rows for path-node
+# overlap (Jaccard similarity above HYPOTHESIS_COMPETITION_JACCARD); a
+# grounded hypothesis marks its competitors superseded. Refinement —
+# off-by-default would be safe, but on-by-default surfaces explanation
+# alternatives that the system can actually evaluate, which matches the
+# 0.6.0 "hypothesise like a human" theme.
+HYPOTHESIS_COMPETITION_ENABLED = os.environ.get(
+    "NMEM_SYM_HYPOTHESIS_COMPETITION_ENABLED", "1") == "1"
+HYPOTHESIS_COMPETITION_JACCARD = float(
+    os.environ.get("NMEM_SYM_HYPOTHESIS_COMPETITION_JACCARD", "0.7"))
+
 # Prediction plugin
 PREDICTION_MAX_HOPS = 4
 PREDICTION_DECAY_FACTOR = 0.7

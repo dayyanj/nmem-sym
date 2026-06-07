@@ -3,6 +3,192 @@
 All notable changes to nmem-sym are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.6.0] — 2026-06-07
+
+**Theme: Hypothesise like a human.** Closes the five architectural
+gaps that the 0.5.x mechanical fixes left untouched, turning the
+hypothesis subsystem from a periodic graph-mining batch into a
+reactive belief-revision engine.
+
+See [docs/0.6.0-implementation-plan.md](docs/0.6.0-implementation-plan.md)
+for the full rationale. The release ships six internal stages
+(A storage, B closed loop, C surprise + abductive, D other shapes,
+E question-driven API, F competition) under a single version tag.
+
+### Added
+
+- **Closed test loop (Stage B — keystone).** Each hypothesis carries a
+  structured `test_predicate` JSONB emitted by the LLM alongside the
+  natural-language test. The watcher (`auto_ground_hypotheses`)
+  dispatches by predicate kind (`ltm_observation` / `edge_appearance`
+  / `prediction_outcome`), accumulates `evidence_confirming` /
+  `evidence_refuting` counts over multiple passes, and only
+  transitions a hypothesis to `grounded` or `disputed` after the
+  N=3 threshold is crossed (user-locked Q2 — slower learning is
+  fine). New `disputed` terminal state. LTP on confirmation, LTD on
+  refutation. New events `hypothesis.confirmed` / `hypothesis.disputed`
+  fed into the drive system.
+
+- **Surprise triggers + abductive shape (Stage C).** Three new
+  surprise events route into abductive hypothesis generation:
+  - `prediction.failed` — fired by `prediction.ground_predictions`
+    when an action was observed but the predicted outcome didn't
+    materialise.
+  - `hypothesis.disputed` — fired by Stage B's auto-grounder on N=3
+    refutation; the now-refuted claim becomes the seed for "why?".
+  - `extraction.contradiction` — fired by `extract.run_extraction`
+    when a new triple opposes an existing edge between the same pair
+    (uses `CONTRADICTING_EDGE_PAIRS` config — symmetric).
+
+  New `generate_abductive_hypotheses` function with its own prompt
+  asks the LLM for candidate causes drawn from causal-filtered
+  activation. Stored with `hypothesis_type='abductive'` and
+  `surprise_source` populated for lineage. Per-source-kind rate
+  limiter (`HYPOTHESIS_ABDUCTIVE_MAX_PER_HOUR=20`) prevents event
+  storms.
+
+- **Four additional hypothesis shapes (Stage D).** Each writes to
+  `symbol_hypotheses` with its own `hypothesis_type` and participates
+  in the closed loop automatically:
+  - `mechanistic` — autonomous, fires in dreamstate for causal edges
+    with empty `metadata.mechanism`. Proposes the intermediate
+    process. Default on.
+  - `counterfactual` — autonomous, fires for highly-grounded
+    (`groundedness > 5`) causal triples. Proposes downstream changes
+    if the seed varies. Default off (corpus-bound).
+  - `exception` — event-driven, fires when a rule has a specific
+    counterexample. Proposes conditions under which the rule fails.
+  - `analogical_completion` — event-driven, fires on `analogy.found`.
+    Predicts which source-region features may also exist in the
+    target region.
+
+- **Question-driven API (Stage E).** `SymbolGraph.hypothesize(question,
+  shapes=..., max_per_shape=3, store=True)` runs activation from the
+  question and applies the requested shape generators against the
+  result. `SymbolBridge.hypothesize_for_query(question, query_id)`
+  wraps it for host applications — triggers journal dual-write
+  immediately, surfaces results through the curiosity channel
+  tagged `trigger_type='question_seeded'`, returns serialised dicts.
+
+- **Competition + supersession (Stage F).** New hypotheses are
+  checked against existing same-type rows via path-node Jaccard
+  similarity (default ≥ 0.7). Competitors are linked symmetrically
+  via the new `competes_with` JSONB column. When a hypothesis
+  transitions to `grounded`, its competitors get `status='superseded',
+  superseded_by=<winner>`. Superseded rows do not receive LTD —
+  they lost to a better-evidenced alternative, not to refutation.
+
+- **Journal-mediated lifespan (Stage A).** Every stored hypothesis
+  gets a corresponding nmem journal entry tagged
+  `source='dreamstate' | 'question_seeded' | 'surprise_triggered'`.
+  The journal entry's natural consolidation tier (read via the new
+  nmem `Memory.get_entry_tier` API) drives importance-aware TTL:
+  orphaned hypotheses (journal decayed, no evidence accrued) are
+  archived early; promoted ones get extended lifespan. Graceful
+  degradation when the nmem readback isn't available
+  (`HYPOTHESIS_JOURNAL_DUAL_WRITE=False`).
+
+- **Migration 010** — `symbol_hypotheses` gains eleven columns:
+  `hypothesis_type`, `test_predicate`, `evidence_score`,
+  `evidence_confirming`, `evidence_refuting`, `evidence_ids`,
+  `competes_with`, `superseded_by`, `journal_entry_id`,
+  `journal_consolidation_tier`, `surprise_source`. Plus three
+  indexes (`idx_hypotheses_type_status`,
+  `idx_hypotheses_journal_entry`, `idx_hypotheses_superseded_by`).
+  Idempotent `ADD COLUMN IF NOT EXISTS`; FK to self via DO block.
+
+### Changed
+
+- `hypothesis_stats` introduces `hit_rate_v06 = grounded /
+  (grounded + disputed)` — the honest belief-revision rate.
+  Speculative-but-still-pending rows don't drag it down; disputed
+  rows explicitly count in the denominator. Also exposes `by_type`
+  breakdown, `average_evidence_score` (belief strength of speculative
+  hypotheses), and `competition_count`. Legacy `hit_rate` kept
+  unchanged for backwards compatibility with existing dashboards;
+  deprecated for removal in 0.7.0.
+
+- `PLAUSIBILITY_PROMPT` extended to ask for the structured
+  `test_predicate` field. Existing fields (`hypothesis`, `mechanism`,
+  `test`, `surprise_level`, `plausibility`) unchanged.
+
+- `EVENT_PRESSURE_MAP` gains entries for `hypothesis.confirmed`
+  (negative uncertainty + competence) and `hypothesis.disputed`
+  (positive uncertainty + coherence pressure — graph state misaligned).
+
+- `auto_ground_hypotheses` signature extended with optional
+  `event_emitter` kwarg. The bridge passes `drive_emit` so
+  transitions fire on the existing drive event bus.
+
+### Fixed (codex review)
+
+- **Stage A P2 — `goals.py:274` await on sync.** Third occurrence
+  of the same pattern caught in 0.5.5.1 (`goals.py:132`, `:236`);
+  this one in `decompose_goal`'s procedure-matching branch. All
+  three now match the rest of the codebase's `embedder.encode(x).tolist()`
+  pattern.
+- **Stage A P2 — dual-write SQL backlog.** The first draft filtered
+  the dual-write to hypotheses created in the last hour (copied from
+  the curiosity emission pattern). If nmem was down for >1 hour, every
+  speculative hypothesis from that window would have been permanently
+  ineligible for journal mediation. Filter removed; query orders
+  oldest-first to drain backlog.
+- **Stage B P1 — evidence double-counting across cycles.** The first
+  draft of the accumulator could be tricked into crossing the N=3
+  threshold by counting the same LTM row three times across three
+  cycles. New `evidence_ids` JSONB column tracks the per-row seen-id
+  set; watcher functions exclude already-counted IDs before
+  incrementing. This is the load-bearing fix that makes the
+  user-locked N=3 actually do what it says.
+- **Stage B P2 — `schema.sql` out of sync.** Manual installs from
+  the canonical schema would have failed on first hypothesis store
+  with `UndefinedColumn`. `schema.sql` now mirrors migration 010 in
+  full, with cross-reference comments.
+
+### Configuration
+
+All new env vars (defaults shown):
+
+```
+NMEM_SYM_HYPOTHESIS_JOURNAL_DUAL_WRITE=1
+NMEM_SYM_HYPOTHESIS_EVIDENCE_THRESHOLD=3
+NMEM_SYM_HYPOTHESIS_REFUTATION_THRESHOLD=3
+NMEM_SYM_HYPOTHESIS_ORPHAN_TTL_DAYS=3
+NMEM_SYM_HYPOTHESIS_ABDUCTIVE_ENABLED=1
+NMEM_SYM_HYPOTHESIS_ABDUCTIVE_MAX_PER_HOUR=20
+NMEM_SYM_HYPOTHESIS_ABDUCTIVE_MAX_HYPOTHESES=5
+NMEM_SYM_HYPOTHESIS_MECHANISTIC_ENABLED=1
+NMEM_SYM_HYPOTHESIS_COUNTERFACTUAL_ENABLED=0  # opt-in
+NMEM_SYM_HYPOTHESIS_EXCEPTION_ENABLED=1
+NMEM_SYM_HYPOTHESIS_ANALOGICAL_COMPLETION_ENABLED=1
+NMEM_SYM_HYPOTHESIS_COMPETITION_ENABLED=1
+NMEM_SYM_HYPOTHESIS_COMPETITION_JACCARD=0.7
+```
+
+### Prerequisites
+
+- nmem ≥ commit 73ec29a (adds `Memory.get_entry_tier`). Without
+  this, set `HYPOTHESIS_JOURNAL_DUAL_WRITE=0` for graceful
+  degradation — the closed loop still works without
+  journal-mediated TTL.
+
+### Migration
+
+Run via the `MigrationRunner` on first `SymbolGraph.connect()` or
+manually:
+
+```bash
+psql $DSN -f src/nmem_sym/migrations/010_hypothesis_architecture.sql
+```
+
+Idempotent. All new columns are NULL-able or have safe defaults.
+
+### Acceptance
+
+113 new unit tests across six dedicated test files
+(`test_0_6_0_a_storage.py` through `test_0_6_0_f_competition.py`).
+238 unit + 2 integration green at v0.6.0 release.
+
 ## [0.5.5.1] — 2026-06-07
 
 **Theme: Real-deployment LTM schema fixes.** Three production bugs

@@ -764,6 +764,18 @@ async def store_hypotheses(
         )
         ids.append(row["id"])
         log.info(f"  Stored hypothesis #{row['id']}: confidence={c.confidence:.2f}")
+
+        # 0.6.0 Stage F: competitor detection at store time. Cheap
+        # query (path_nodes overlap on the same hypothesis_type),
+        # populates competes_with on both sides. Failures here are
+        # decorative — the hypothesis is already stored.
+        try:
+            if config.HYPOTHESIS_COMPETITION_ENABLED and c.path_node_ids:
+                competitors = await detect_competitors(pool, c)
+                if competitors:
+                    await mark_competitors(pool, row["id"], competitors)
+        except Exception as e:
+            log.debug("competitor detection failed for #%d: %s", row["id"], e)
     return ids
 
 
@@ -834,6 +846,7 @@ class HypothesisGroundingStats:
     checked: int = 0
     confirmed: int = 0
     disputed: int = 0
+    superseded: int = 0  # 0.6.0 Stage F — competitors knocked out by grounded winners
     accumulated_confirming: int = 0
     accumulated_refuting: int = 0
     skipped_no_evidence: int = 0
@@ -990,6 +1003,17 @@ async def auto_ground_hypotheses(
                 await _emit_hypothesis_event(
                     event_emitter, "hypothesis.confirmed", row, evidence_ids,
                 )
+                # 0.6.0 Stage F: a grounded hypothesis supersedes its
+                # competitors (same path_nodes, same type, different
+                # mechanism). The competing rows get status='superseded'
+                # — kept for lineage but excluded from hit_rate
+                # denominators. They do NOT get LTD: we don't know
+                # they're wrong, they just lost to a better-evidenced
+                # explanation.
+                if config.HYPOTHESIS_COMPETITION_ENABLED:
+                    superseded = await supersede_competitors(pool, row["id"])
+                    if superseded:
+                        stats.superseded += superseded
                 log.info(
                     "Hypothesis #%d grounded: %d confirming evidence (threshold=%d)",
                     row["id"], new_confirming, confirm_threshold,
@@ -1322,9 +1346,13 @@ async def hypothesis_stats(pool: asyncpg.Pool) -> dict:
     # 0.6.0 Stage B: hit_rate_v06 + by_type breakdown + evidence stats.
     # Wrapped in try/except so deployments on pre-0.6.0 schemas still
     # get the legacy fields without crashing.
+    # 0.6.0 Stage F: competition_count is the number of speculative
+    # rows that have at least one competitor — visible in the stats so
+    # operators can see how many hypotheses are explanation-alternatives.
     hit_rate_v06 = 0.0
     by_type: dict[str, int] = {}
     average_evidence_score = 0.0
+    competition_count = 0
     try:
         v06_row = await pool.fetchrow(
             """
@@ -1355,6 +1383,17 @@ async def hypothesis_stats(pool: asyncpg.Pool) -> dict:
             "FROM symbol_hypotheses GROUP BY hypothesis_type",
         )
         by_type = {r["hypothesis_type"]: r["cnt"] for r in type_rows}
+
+        # Stage F competition count
+        comp_count = await pool.fetchval(
+            """
+            SELECT COUNT(*) FROM symbol_hypotheses
+            WHERE status = 'speculative'
+              AND competes_with IS NOT NULL
+              AND jsonb_array_length(competes_with) > 0
+            """,
+        )
+        competition_count = int(comp_count or 0)
     except Exception:
         # Pre-0.6.0 schema — silently skip the new metrics.
         pass
@@ -1368,6 +1407,7 @@ async def hypothesis_stats(pool: asyncpg.Pool) -> dict:
         "hit_rate": hit_rate,
         "hit_rate_v06": hit_rate_v06,
         "average_evidence_score": average_evidence_score,
+        "competition_count": competition_count,
     }
 
 
@@ -2247,3 +2287,176 @@ async def generate_analogical_hypotheses(
         await store_hypotheses(pool, scored)
     log.info("analogical_completion: stored %d hypotheses", len(scored))
     return scored
+
+
+# ── 0.6.0 Stage F: Competition + supersession ───────────────
+
+
+async def detect_competitors(
+    pool: asyncpg.Pool,
+    candidate: "HypothesisCandidate",
+    *,
+    jaccard_threshold: float | None = None,
+) -> list[int]:
+    """Find existing hypothesis IDs that compete with this candidate.
+
+    Two hypotheses compete when they cover overlapping path_nodes and
+    share the same hypothesis_type. Jaccard similarity on the path-
+    node sets is the cheap deterministic proxy — anything above the
+    threshold is considered a competitor.
+
+    Returns the list of competing hypothesis IDs (excluding archived
+    and superseded ones). Empty list when no competitors.
+    """
+    if not candidate.path_node_ids:
+        return []
+    threshold = (jaccard_threshold if jaccard_threshold is not None
+                 else config.HYPOTHESIS_COMPETITION_JACCARD)
+    candidate_nodes = set(candidate.path_node_ids)
+    if not candidate_nodes:
+        return []
+
+    try:
+        rows = await pool.fetch(
+            """
+            SELECT id, path_nodes
+            FROM symbol_hypotheses
+            WHERE hypothesis_type = $1
+              AND status NOT IN ('archived', 'superseded')
+              AND path_nodes IS NOT NULL
+              AND id != COALESCE($2, 0)
+            ORDER BY created_at DESC
+            LIMIT 200
+            """,
+            candidate.hypothesis_type,
+            None,  # candidate hasn't been stored yet
+        )
+    except Exception:
+        return []
+
+    competitors: list[int] = []
+    for row in rows:
+        raw_nodes = row["path_nodes"]
+        if raw_nodes is None:
+            continue
+        if isinstance(raw_nodes, str):
+            try:
+                other = set(json.loads(raw_nodes))
+            except Exception:
+                continue
+        else:
+            other = set(raw_nodes)
+        if not other:
+            continue
+        intersection = candidate_nodes & other
+        union = candidate_nodes | other
+        if not union:
+            continue
+        jaccard = len(intersection) / len(union)
+        if jaccard >= threshold:
+            competitors.append(row["id"])
+    return competitors
+
+
+async def mark_competitors(
+    pool: asyncpg.Pool,
+    hypothesis_id: int,
+    competitor_ids: list[int],
+) -> None:
+    """Persist the competes_with relationship symmetrically.
+
+    Writes the competitor list to the new row's competes_with column,
+    and adds the new row's ID to each competitor's competes_with array.
+    Both sides stay symmetric so neither end has to do graph traversal
+    to find rivals.
+    """
+    if not competitor_ids:
+        return
+    try:
+        # New row → competitors
+        await pool.execute(
+            """
+            UPDATE symbol_hypotheses
+            SET competes_with = $2::jsonb
+            WHERE id = $1
+            """,
+            hypothesis_id, json.dumps(competitor_ids),
+        )
+        # Each competitor → new row (merge into existing array)
+        for comp_id in competitor_ids:
+            await pool.execute(
+                """
+                UPDATE symbol_hypotheses
+                SET competes_with = COALESCE(competes_with, '[]'::jsonb)
+                                    || jsonb_build_array($2::bigint)
+                WHERE id = $1
+                  AND NOT (competes_with @> jsonb_build_array($2::bigint))
+                """,
+                comp_id, hypothesis_id,
+            )
+    except Exception as e:
+        log.debug("competitor wiring failed for #%d: %s", hypothesis_id, e)
+
+
+async def supersede_competitors(
+    pool: asyncpg.Pool,
+    winning_hypothesis_id: int,
+) -> int:
+    """When a hypothesis is grounded, mark its competitors superseded.
+
+    The winning hypothesis's competes_with list is the supersession
+    set. Competitors get status='superseded', superseded_by=winner's
+    id, and an evaluated_at timestamp. Returns the count of
+    superseded rows.
+
+    Superseded hypotheses do NOT get LTD on their path edges — we
+    don't know they're wrong, they just lost to a better explanation.
+    They're filtered out of hit_rate denominators in Stage B's
+    hypothesis_stats.
+    """
+    try:
+        row = await pool.fetchrow(
+            "SELECT competes_with FROM symbol_hypotheses WHERE id = $1",
+            winning_hypothesis_id,
+        )
+    except Exception:
+        return 0
+    if not row or not row["competes_with"]:
+        return 0
+    raw = row["competes_with"]
+    if isinstance(raw, str):
+        try:
+            competitor_ids = json.loads(raw)
+        except Exception:
+            return 0
+    else:
+        competitor_ids = raw
+    if not competitor_ids:
+        return 0
+
+    try:
+        result = await pool.execute(
+            """
+            UPDATE symbol_hypotheses
+            SET status = 'superseded',
+                superseded_by = $1,
+                evaluated_at = NOW()
+            WHERE id = ANY($2::bigint[])
+              AND status = 'speculative'
+            """,
+            winning_hypothesis_id, list(competitor_ids),
+        )
+    except Exception as e:
+        log.debug("supersession update failed for winner #%d: %s",
+                  winning_hypothesis_id, e)
+        return 0
+    try:
+        count = int(result.split()[-1]) if result else 0
+    except Exception:
+        count = 0
+    if count:
+        log.info(
+            "Supersession: #%d won, %d competitors marked superseded",
+            winning_hypothesis_id, count,
+        )
+    return count

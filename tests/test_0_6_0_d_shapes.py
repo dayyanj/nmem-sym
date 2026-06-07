@@ -112,9 +112,12 @@ class TestMechanistic:
         assert "AMPK" in result[0].description
         # Stored
         assert len(pool.inserted) == 1
-        # SQL filter checks for empty/missing mechanism
-        fetch_sql = pool.fetch.await_args.args[0]
-        assert "mechanism" in fetch_sql
+        # SQL filter checks for empty/missing mechanism. Stage F's
+        # competitor detection also runs a fetch after store, so check
+        # the FIRST fetch (the mechanistic edge candidate query),
+        # not the last.
+        fetch_call_args = pool.fetch.await_args_list[0].args
+        assert "mechanism" in fetch_call_args[0]
 
 
 # ──────────────────────────────────────────────────────────────
