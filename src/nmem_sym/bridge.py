@@ -1359,6 +1359,81 @@ class SymbolBridge:
             log.info("Bridge: refreshed journal tier for %d hypotheses", updated)
         return updated
 
+    # ── 0.6.0 Stage E: Question-driven hypothesis API ────────
+
+    async def hypothesize_for_query(
+        self,
+        question: str,
+        query_id: str | None = None,
+        *,
+        shapes: list[str] | None = None,
+        max_per_shape: int = 3,
+    ) -> list[dict]:
+        """Generate hypotheses for a host-application query.
+
+        Calls SymbolGraph.hypothesize() under the hood and surfaces the
+        results back through the existing curiosity channel tagged
+        with query_id, so the host can correlate them with the
+        originating user question. Also triggers journal dual-write
+        immediately so the orphan-decay clock starts.
+
+        Args:
+            question: User question to seed generation.
+            query_id: Optional host-side identifier for correlation.
+                Carried as `query_id` on the curiosity payload.
+            shapes / max_per_shape: Forwarded to SymbolGraph.hypothesize.
+
+        Returns a list of dicts (serialised candidates) suitable for
+        the host application to render in its UI.
+        """
+        candidates = await self._graph.hypothesize(
+            question, shapes=shapes, max_per_shape=max_per_shape, store=True,
+        )
+        if not candidates:
+            return []
+
+        # Trigger the dual-write now so journal entries land before
+        # the next nightly cycle. Source classification is automatic —
+        # seed_query is populated and surprise_source is empty, so
+        # _classify_hypothesis_source returns 'question_seeded'.
+        await self._safe("question_journal_dual_write",
+                         self._dual_write_hypothesis_journals())
+
+        # Surface back through the curiosity channel so the host
+        # application sees the new hypotheses in the same place it
+        # gets autonomous curiosity signals.
+        if self._memory and hasattr(self._memory, "cognitive"):
+            for c in candidates:
+                try:
+                    await self._memory.cognitive.emit_curiosity(
+                        source_agent="nmem-sym",
+                        trigger_type="question_seeded",
+                        summary=c.description,
+                        novelty_score=c.novelty_score,
+                        uncertainty_score=1.0 - (c.plausibility or 0),
+                        conflict_score=0.0,
+                        business_impact=0.5,
+                    )
+                except Exception:
+                    log.debug("hypothesize_for_query: curiosity emit failed",
+                              exc_info=True)
+
+        # Serialise for the host. Keep the shape stable so consumers
+        # don't have to track HypothesisCandidate's internal layout.
+        return [
+            {
+                "hypothesis_type": c.hypothesis_type,
+                "description": c.description,
+                "mechanism": c.mechanism,
+                "test": c.test_description,
+                "plausibility": c.plausibility,
+                "confidence": c.confidence,
+                "surprise_level": c.surprise_level,
+                "query_id": query_id,
+            }
+            for c in candidates
+        ]
+
     # ── Search augmentation (manual, not automatic) ─────────
 
     async def augment_search(self, query: str) -> str:

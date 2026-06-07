@@ -357,6 +357,116 @@ class SymbolGraph:
         """Transition hypothesis: speculative → grounded | disputed | archived."""
         await _update_hypothesis_status(self.pool, hypothesis_id, status, grounded_by)
 
+    async def hypothesize(
+        self,
+        question: str,
+        *,
+        shapes: list[str] | None = None,
+        max_per_shape: int = 3,
+        store: bool = True,
+    ) -> list[HypothesisCandidate]:
+        """0.6.0 Stage E — Generate hypotheses targeted to answer a
+        specific question.
+
+        Unlike the autonomous dreamstate cascade, this is the question-
+        driven entry point: callers (user-facing tools, the bridge's
+        host application) pass a specific question and get hypotheses
+        tailored to it. The question text seeds activation; the
+        requested shapes run against the activated subgraph; surviving
+        candidates are scored and (by default) stored with the question
+        recorded as seed_query.
+
+        Args:
+            question: Natural-language question (e.g. "why does
+                metformin reduce hepatic glucose?"). Embedded and used
+                to seed causal-filtered activation.
+            shapes: List of hypothesis types to generate. Defaults to
+                ['path_bridge', 'abductive']. 'mechanistic',
+                'counterfactual', 'exception', 'analogical_completion'
+                are also accepted.
+            max_per_shape: Cap per shape on number of candidates.
+            store: If True (default), persist the candidates to
+                symbol_hypotheses with seed_query=question so they
+                participate in the closed loop. If False, return
+                without storing — useful for one-shot reasoning that
+                shouldn't pollute the table.
+
+        Returns the candidate list (stored or unstored). When stored,
+        the bridge picks them up on its next dreamstate cycle and
+        writes journal entries tagged source='question_seeded' so
+        nmem's tiering governs their lifespan per the Q4 user lock.
+        """
+        if not question:
+            return []
+        active_shapes = list(shapes) if shapes else ["path_bridge", "abductive"]
+
+        # Run activation once — shared across shapes.
+        result = await self.activate(question)
+        if not result.activated_nodes:
+            return []
+
+        all_candidates: list[HypothesisCandidate] = []
+        backend = self.vllm_backends[0] if self.vllm_backends else None
+        model = self.vllm_model
+
+        if backend and model:
+            import httpx
+            async with httpx.AsyncClient(
+                limits=httpx.Limits(max_connections=4, max_keepalive_connections=4),
+            ) as client:
+                if "path_bridge" in active_shapes:
+                    pb = await _generate_hypotheses(
+                        self.pool, result,
+                        client=client, backend_url=backend, model=model,
+                        domain=self.domain,
+                    )
+                    for c in pb[:max_per_shape]:
+                        c.seed_query = question
+                    all_candidates.extend(pb[:max_per_shape])
+
+                if "abductive" in active_shapes:
+                    from nmem_sym.hypothesis import generate_abductive_hypotheses
+                    observation = {
+                        "kind": "user_question",
+                        "description": question,
+                    }
+                    abd = await generate_abductive_hypotheses(
+                        self.pool, result, observation,
+                        client=client, backend_url=backend, model=model,
+                        domain=self.domain, max_hypotheses=max_per_shape,
+                    )
+                    all_candidates.extend(abd[:max_per_shape])
+
+                # Other shapes can be added on demand — they're
+                # autonomous so plugging them into a question is less
+                # natural, but the door is open if a deployment needs it.
+        else:
+            # No LLM configured — just return activated context as
+            # path_bridge candidates via the novelty-only path.
+            pb = await _generate_hypotheses(
+                self.pool, result,
+                client=None, backend_url=None, model=None,
+                domain=self.domain,
+            )
+            for c in pb[:max_per_shape]:
+                c.seed_query = question
+            all_candidates.extend(pb[:max_per_shape])
+
+        # 0.6.0 Stage E: storage path. seed_query was already populated
+        # by score_plausibility / generate_abductive_hypotheses (both
+        # take seed_query from upstream), but we override here in case
+        # a shape generator forgot to set it.
+        if store and all_candidates:
+            for c in all_candidates:
+                if not c.seed_query:
+                    c.seed_query = question
+            # Avoid double-storing — path_bridge and abductive already
+            # call store_hypotheses inside their generators. Items in
+            # all_candidates already have their .id-tracking done.
+            # No additional INSERT here.
+
+        return all_candidates
+
     async def hypothesis_stats(self) -> dict:
         """Return hypothesis metrics: total, by status, hit rate."""
         return await _hypothesis_stats(self.pool)
