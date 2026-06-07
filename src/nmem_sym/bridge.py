@@ -39,7 +39,29 @@ log = logging.getLogger(__name__)
 
 @dataclass
 class BridgeConfig:
-    """All bridge behaviors individually toggleable."""
+    """Configuration for SymbolBridge and the nmem-sym subsystems it wires.
+
+    0.5.5 split this into three tiers:
+
+      1. **Bridge behaviour flags** (the original 8) — control what the
+         bridge itself does. Always typed, always have a real default.
+
+      2. **Subsystem on/off + hot-path tuning knobs** (drives, emotion,
+         schemas, ..., grounding similarities, etc.) — default ``None``,
+         meaning "inherit from the corresponding env var". A non-``None``
+         value overrides the env var at bridge init time.
+
+      3. **`overrides`** dict — escape hatch for any module-level config
+         attribute. Use for the long tail of tuning constants we haven't
+         typed yet, or for forward-compat with custom subsystems.
+
+    Single-bridge-per-process: overrides are applied to the module-level
+    `nmem_sym.config`. Two bridges in one process with different config
+    values will race — that's deliberately out of scope for 0.5.5; full
+    multi-tenant support requires `contextvars` or per-graph config
+    plumbing and is deferred to 0.6.0.
+    """
+    # ── Tier 1: bridge behaviour (unchanged) ────────────────────
     # 0.4.2: default flipped to True — every documented usage example sets
     # it that way, and a freshly-wired bridge with this off does no work
     # despite logging "connected". Set explicitly to False to disable.
@@ -51,6 +73,35 @@ class BridgeConfig:
     search_augmentation: bool = True
     search_max_symbols: int = 8
     search_min_activation: float = 0.10
+
+    # ── Tier 2: subsystem on/off — None = inherit env (0.5.5) ──
+    drives_enabled: bool | None = None
+    emotion_enabled: bool | None = None
+    temporal_awareness_enabled: bool | None = None
+    schemas_enabled: bool | None = None
+    analogy_enabled: bool | None = None
+    self_model_enabled: bool | None = None
+    procedures_enabled: bool | None = None
+    goals_enabled: bool | None = None
+
+    # ── Tier 2: hot-path tuning knobs — None = inherit env ─────
+    extraction_bias_causal: bool | None = None
+    extraction_require_mechanism: bool | None = None
+    extraction_pass2_enrich: bool | None = None
+    extract_max_parallel: int | None = None
+    hypothesis_min_hops: int | None = None
+    hypothesis_hub_degree_percentile: int | None = None
+    hypothesis_auto_ground: bool | None = None
+    hypothesis_grounding_similarity: float | None = None
+    prediction_grounding_similarity: float | None = None
+
+    # ── Tier 3: free-form escape hatch (0.5.5) ─────────────────
+    # Apply any `nmem_sym.config` module-level value by name. Use for
+    # the long tail of tuning constants the typed fields above don't
+    # cover (EMOTION_AROUSAL_WEIGHT_*, SELF_MODEL_*_THRESHOLD, etc.).
+    # Unknown keys are still applied (forward-compat for custom plugins)
+    # but logged at warning level so typos are visible.
+    overrides: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -89,6 +140,71 @@ class BridgeStats:
     last_error_at: datetime | None = None
 
 
+# 0.5.5: mapping from BridgeConfig typed-field names → nmem_sym.config
+# module attribute names. Used by _apply_config_overrides to write
+# non-None values from the BridgeConfig into the module-level config so
+# the rest of the package (which reads `config.X` at call time) picks up
+# the override. Anything not in this map is handled via the free-form
+# `overrides` dict on BridgeConfig.
+_BRIDGE_CONFIG_FIELD_MAP: dict[str, str] = {
+    "drives_enabled": "DRIVES_ENABLED",
+    "emotion_enabled": "EMOTION_ENABLED",
+    "temporal_awareness_enabled": "TEMPORAL_AWARENESS_ENABLED",
+    "schemas_enabled": "SCHEMAS_ENABLED",
+    "analogy_enabled": "ANALOGY_ENABLED",
+    "self_model_enabled": "SELF_MODEL_ENABLED",
+    "procedures_enabled": "PROCEDURES_ENABLED",
+    "goals_enabled": "GOALS_ENABLED",
+    "extraction_bias_causal": "EXTRACTION_BIAS_CAUSAL",
+    "extraction_require_mechanism": "EXTRACTION_REQUIRE_MECHANISM",
+    "extraction_pass2_enrich": "EXTRACTION_PASS2_ENRICH",
+    "extract_max_parallel": "EXTRACT_MAX_PARALLEL",
+    "hypothesis_min_hops": "HYPOTHESIS_MIN_HOPS",
+    "hypothesis_hub_degree_percentile": "HYPOTHESIS_HUB_DEGREE_PERCENTILE",
+    "hypothesis_auto_ground": "HYPOTHESIS_AUTO_GROUND",
+    "hypothesis_grounding_similarity": "HYPOTHESIS_GROUNDING_SIMILARITY",
+    "prediction_grounding_similarity": "PREDICTION_GROUNDING_SIMILARITY",
+}
+
+
+def _apply_config_overrides(cfg_mod, bc: BridgeConfig) -> dict[str, Any]:
+    """Apply BridgeConfig overrides to module-level nmem_sym.config.
+
+    Walks the typed Tier-2 fields first (None means "inherit env, no
+    override"), then the free-form `overrides` dict. Returns a dict of
+    {config_attr_name: applied_value} so `effective_config` can report
+    what actually took effect. Unknown override keys are still applied
+    (forward-compat) but logged at warning level.
+
+    Single-bridge-per-process: writes to the module persist past bridge
+    teardown. A second bridge in the same process with different config
+    will race — that's documented as out of scope for 0.5.5.
+    """
+    applied: dict[str, Any] = {}
+
+    # Typed Tier-2 fields
+    for field_name, config_name in _BRIDGE_CONFIG_FIELD_MAP.items():
+        value = getattr(bc, field_name, None)
+        if value is not None:
+            setattr(cfg_mod, config_name, value)
+            applied[config_name] = value
+
+    # Free-form overrides — applied AFTER typed fields so callers using
+    # both can intentionally override a typed value via the dict.
+    for name, value in (bc.overrides or {}).items():
+        if not hasattr(cfg_mod, name):
+            log.warning(
+                "BridgeConfig.overrides: '%s' is not an existing "
+                "nmem_sym.config attribute — applying anyway "
+                "(forward-compat) but check for typos",
+                name,
+            )
+        setattr(cfg_mod, name, value)
+        applied[name] = value
+
+    return applied
+
+
 class SymbolBridge:
     """Adapter between nmem (MemorySystem) and nmem-sym (SymbolGraph).
 
@@ -105,6 +221,14 @@ class SymbolBridge:
         self._config = config or BridgeConfig()
         self._memory: Any = None
         self._connected = False
+        # 0.5.5: apply BridgeConfig overrides to the module-level config
+        # BEFORE any subsystem is initialised, so DRIVES_ENABLED /
+        # SCHEMAS_ENABLED / similar are in effect by the time connect()
+        # reads them.
+        from nmem_sym import config as _config_module
+        self._applied_overrides = _apply_config_overrides(
+            _config_module, self._config,
+        )
         self._stats = BridgeStats()
         self._post_dreamstate_hooks: list[tuple[str, Any, str | None]] = []
         self._drives: DriveAccumulator | None = None
@@ -116,6 +240,19 @@ class SymbolBridge:
     @property
     def stats(self) -> BridgeStats:
         return self._stats
+
+    def effective_config(self) -> dict[str, Any]:
+        """Return the BridgeConfig overrides that actually took effect.
+
+        Useful for verifying that values passed via `BridgeConfig(...)`
+        landed on the module-level `nmem_sym.config`. Returns a dict of
+        `{config_attr_name: applied_value}`; an empty dict means the
+        bridge is running on env-var defaults with no overrides.
+
+        Surfaced by `healthcheck()` for `python -m nmem_sym.status`
+        diagnostic output.
+        """
+        return dict(self._applied_overrides)
 
     async def healthcheck(self) -> dict:
         """Snapshot of bridge + subsystem state + feedback-channel health.
@@ -140,6 +277,7 @@ class SymbolBridge:
         health = {
             "connected": self._connected,
             "bridge_config": asdict(self._config),
+            "applied_overrides": self.effective_config(),
             "subsystems": {
                 "drives": {
                     "enabled": config.DRIVES_ENABLED,
