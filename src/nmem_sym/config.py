@@ -557,3 +557,32 @@ EXTRACTION_PASS2_ENRICH = os.environ.get("NMEM_SYM_EXTRACTION_PASS2_ENRICH", "0"
 # pool. Default 8 = generous for typical 1-3 backend setups; set to 0
 # to disable the semaphore entirely.
 EXTRACT_MAX_PARALLEL = int(os.environ.get("NMEM_SYM_EXTRACT_MAX_PARALLEL", "8"))
+
+# LLM max_tokens budgets. Previously hard-coded — large source content
+# (long-form articles, multi-paragraph LTM entries) overflowed the
+# 2048 ceiling, truncating the JSON response mid-triple and producing
+# parse errors. Deployments running on larger backends (8B-30B+ models
+# with 8K+ output limits) can raise these. The defaults match the
+# pre-config values so existing deployments see no behaviour change.
+#
+# Long-term: chunked multi-turn extraction would handle arbitrarily
+# large content without raising the per-call ceiling. Configurable
+# limits are the unblock for now; multi-turn is a 0.7.0 candidate
+# if deployments still hit ceilings.
+EXTRACT_MAX_TOKENS = int(os.environ.get("NMEM_SYM_EXTRACT_MAX_TOKENS", "2048"))
+# Pass-2 enrichment (single-edge upgrade query) — intentionally small.
+EXTRACT_ENRICH_MAX_TOKENS = int(
+    os.environ.get("NMEM_SYM_EXTRACT_ENRICH_MAX_TOKENS", "256"))
+PREDICTION_MAX_TOKENS = int(
+    os.environ.get("NMEM_SYM_PREDICTION_MAX_TOKENS", "2048"))
+# Hypothesis-shape LLM budgets. plausibility = path_bridge cascade
+# (single hypothesis), abductive = candidate-causes list (up to ~5),
+# shape = mechanistic/counterfactual/exception/analogical (single).
+HYPOTHESIS_PLAUSIBILITY_MAX_TOKENS = int(
+    os.environ.get("NMEM_SYM_HYPOTHESIS_PLAUSIBILITY_MAX_TOKENS", "512"))
+HYPOTHESIS_ABDUCTIVE_MAX_TOKENS = int(
+    os.environ.get("NMEM_SYM_HYPOTHESIS_ABDUCTIVE_MAX_TOKENS", "1024"))
+HYPOTHESIS_SHAPE_MAX_TOKENS = int(
+    os.environ.get("NMEM_SYM_HYPOTHESIS_SHAPE_MAX_TOKENS", "512"))
+PROCEDURAL_ENRICH_MAX_TOKENS = int(
+    os.environ.get("NMEM_SYM_PROCEDURAL_ENRICH_MAX_TOKENS", "512"))

@@ -764,7 +764,7 @@ Return ONLY valid JSON."""
                         "model": config.VLLM_MODEL,
                         "messages": [{"role": "user", "content": prompt}],
                         "temperature": 0.2,
-                        "max_tokens": 2048,
+                        "max_tokens": config.PREDICTION_MAX_TOKENS,
                         "chat_template_kwargs": {"enable_thinking": False},
                         "response_format": {
                             "type": "json_schema",

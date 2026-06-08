@@ -413,7 +413,7 @@ async def _enrich_via_llm(
                     "model": config.VLLM_MODEL,
                     "messages": [{"role": "user", "content": prompt}],
                     "temperature": 0.2,
-                    "max_tokens": 512,
+                    "max_tokens": config.PROCEDURAL_ENRICH_MAX_TOKENS,
                     "chat_template_kwargs": {"enable_thinking": False},
                     "response_format": {
                         "type": "json_schema",
