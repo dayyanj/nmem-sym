@@ -3,6 +3,38 @@
 All notable changes to nmem-sym are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.6.1] — 2026-07-12
+
+Backwards-compatible patch. Defaults are unchanged; existing
+deployments see no behaviour difference.
+
+### Added
+
+- **Configurable LLM `max_tokens` budgets.** Seven new env vars cover
+  every LLM call site in the package, so deployments on larger
+  backends can raise output ceilings without forking. Reported by
+  users hitting mid-triple JSON truncation on long-form source
+  content with the previously hard-coded `max_tokens=2048`.
+
+  | Env var | Default | Call site |
+  |---|---|---|
+  | `NMEM_SYM_EXTRACT_MAX_TOKENS` | 2048 | extraction main call |
+  | `NMEM_SYM_EXTRACT_ENRICH_MAX_TOKENS` | 256 | pass-2 enrichment |
+  | `NMEM_SYM_PREDICTION_MAX_TOKENS` | 2048 | causal prediction |
+  | `NMEM_SYM_HYPOTHESIS_PLAUSIBILITY_MAX_TOKENS` | 512 | path_bridge cascade |
+  | `NMEM_SYM_HYPOTHESIS_ABDUCTIVE_MAX_TOKENS` | 1024 | abductive candidates |
+  | `NMEM_SYM_HYPOTHESIS_SHAPE_MAX_TOKENS` | 512 | Stage D shape helper |
+  | `NMEM_SYM_PROCEDURAL_ENRICH_MAX_TOKENS` | 512 | procedural enrichment |
+
+### Changed
+
+- **Repo hygiene for public release.** Implementation plans,
+  deployment notes, audits, and internal findings moved out of
+  `docs/` into an ignored `.dev-notes/` folder — the tracked docs
+  tree now contains only user-facing guides, component references,
+  and the benchmark write-up. Author metadata and a stray
+  private-project name in a docstring example were corrected.
+
 ## [0.6.0] — 2026-06-07
 
 **Theme: Hypothesise like a human.** Closes the five architectural
