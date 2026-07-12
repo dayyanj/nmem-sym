@@ -86,7 +86,7 @@ class SymbolGraph:
 
         # Merge any per-domain promoted edge types from the canonical table.
         # Snapshot at connect time — long-running processes need to reconnect
-        # to see newly-promoted labels. See docs/triple-extractor-findings.md
+        # to see newly-promoted labels. See .dev-notes/triple-extractor-findings.md
         # and migration 006_edge_type_proposals.sql.
         await self._load_canonical_edge_types()
 
@@ -743,7 +743,7 @@ class SymbolGraph:
     # system never learned which hypothesis families turned out true.
     # These helpers close the gap, same pattern as observe_outcome /
     # confirm_prediction / refute_prediction. See
-    # docs/0.5.4-implementation-plan.md.
+    # .dev-notes/0.5.4-implementation-plan.md.
 
     async def confirm_hypothesis(
         self,

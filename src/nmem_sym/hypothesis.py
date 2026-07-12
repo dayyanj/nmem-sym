@@ -30,7 +30,7 @@ log = logging.getLogger(__name__)
 # prompt takes the path as evidence and asks the LLM to propose a
 # *testable claim* about the direct relationship, plus a mechanism, plus
 # what observation would distinguish it, plus a self-rated surprise level.
-# See docs/0.5.1-implementation-plan.md item A.
+# See .dev-notes/0.5.1-implementation-plan.md item A.
 #
 # 0.6.0 Stage B: added a structured `test_predicate` field. The pre-0.6.0
 # prompt asked for a `test` natural-language description that nothing
@@ -40,7 +40,7 @@ log = logging.getLogger(__name__)
 # 'edge_appearance' | 'prediction_outcome'), anchors, watch_for,
 # polarity, ltm_query_hint. The natural-language `test` stays as the
 # human-readable fallback when JSON parse fails. See
-# docs/0.6.0-implementation-plan.md Stage B.
+# .dev-notes/0.6.0-implementation-plan.md Stage B.
 PLAUSIBILITY_PROMPT = """\
 You are reasoning about a knowledge graph in the domain of {domain}.
 The system is exploring this question: {seed_query}
@@ -1478,7 +1478,7 @@ async def generate_hypotheses(
         min_surprise: If set, drop scored candidates whose surprise_level
             is below the threshold. Accepts "low" (no filter), "moderate"
             (drop low), or "high" (drop low + moderate). Used by
-            dreamstate's Item G filter — see docs/0.5.1-implementation-plan.md.
+            dreamstate's Item G filter — see .dev-notes/0.5.1-implementation-plan.md.
     """
     t0 = time.monotonic()
 

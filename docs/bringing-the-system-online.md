@@ -94,7 +94,7 @@ async def main():
     await mem.initialize()
 
     # 2. SymbolGraph. `domain` is now load-bearing — it gates per-domain
-    #    canonical edge type promotion (see triple-extractor-findings.md).
+    #    canonical edge type promotion.
     graph = SymbolGraph(
         domain="healthcare",
         edge_types={"treats", "contraindicates", "interacts_with"},
@@ -148,7 +148,7 @@ asyncio.run(main())
 | `bridge.connect(mem)` | The `ltm.saved` hook + consolidation hooks register **nothing**; bridge state is "not connected" |
 | `mem.start_consolidation()` | `cluster_on_full_cycle` and `dreamstate_on_nightly` hooks never fire even though they look connected. Extraction-on-LTM-saved still works (it's tied to a synchronous event, not the scheduler). |
 | `bridge.tick_drives()` loop | Drives accumulate pressure from `feed_event` but never fire intents. Emotion and temporal awareness piggyback on this — they also go silent. |
-| Setting `domain=` on `SymbolGraph` | Per-domain promoted edge types from `symbol_canonical_edge_types` are not loaded (see [triple-extractor-findings.md](triple-extractor-findings.md)). |
+| Setting `domain=` on `SymbolGraph` | Per-domain promoted edge types from `symbol_canonical_edge_types` are not loaded. |
 
 ## Trigger → effect reference
 
@@ -326,8 +326,6 @@ does; read this one for **when it fires**:
 - [analogy-engine.md](analogy-engine.md) — structural matching
 - [prediction-plugin.md](prediction-plugin.md) — causal-forward activation
 - [sensory-bridges.md](sensory-bridges.md) — sym-sensor integration
-- [triple-extractor-findings.md](triple-extractor-findings.md) — open-vocabulary
-  edge-type capture (the v0.4.0 proposals system)
 - [configuration.md](configuration.md) — full env var table
 - [mental-model.md](mental-model.md) — high-level cognitive architecture
 

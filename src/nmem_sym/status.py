@@ -5,7 +5,7 @@ Prints a human-readable health report by calling bridge.healthcheck()
 against an in-process or DB-connected SymbolGraph. Highlights subsystems
 that are enabled but not wired, and feedback channels that are empty
 despite activity elsewhere — the failure modes named in
-docs/cognitive-behavior-audit.md and docs/multi-deployment-synthesis.md.
+.dev-notes/cognitive-behavior-audit.md and .dev-notes/multi-deployment-synthesis.md.
 
 This is the single command that would have caught the issues reported
 in D2/D3/D4 on the first deployment, including:
@@ -19,10 +19,10 @@ in D2/D3/D4 on the first deployment, including:
 Usage:
     python -m nmem_sym.status                       # connect from env
     python -m nmem_sym.status --db-dsn postgresql://...
-    python -m nmem_sym.status --domain physics-advisor
+    python -m nmem_sym.status --domain healthcare
     python -m nmem_sym.status --json                # raw structured output
 
-See docs/0.4.2-implementation-plan.md item 5 for the warning rule list.
+See .dev-notes/0.4.2-implementation-plan.md item 5 for the warning rule list.
 """
 import argparse
 import asyncio
@@ -51,7 +51,7 @@ def _check(ok: bool) -> str:
 
 def _evaluate_warnings(health: dict) -> list[str]:
     """Produce a list of warning strings based on the same rules in
-    docs/0.4.2-implementation-plan.md item 5.
+    .dev-notes/0.4.2-implementation-plan.md item 5.
     """
     warnings: list[str] = []
 
@@ -150,7 +150,7 @@ def _evaluate_warnings(health: dict) -> list[str]:
                 f"({dist['associative']}/{total_edges}) — substrate is being "
                 "starved by `related_to`. Check NMEM_SYM_EXTRACTION_BIAS_CAUSAL=1 "
                 "and verify the extraction prompt is the 0.5.0+ causal-bias variant. "
-                "See docs/0.5.0-implementation-plan.md."
+                "See .dev-notes/0.5.0-implementation-plan.md."
             ))
         if total_edges >= 1000 and causal_share < 0.05:
             warnings.append(yellow(
@@ -189,7 +189,7 @@ def _evaluate_warnings(health: dict) -> list[str]:
             warnings.append(yellow(
                 f"analogies: 0 despite {schemas} schemas — schemas may be too "
                 "generic (pure edge-type sequences); see "
-                "docs/multi-deployment-synthesis.md analogies section"
+                ".dev-notes/multi-deployment-synthesis.md analogies section"
             ))
 
     traces = fc.get("activation_traces", {})
@@ -215,7 +215,7 @@ def _evaluate_warnings(health: dict) -> list[str]:
     if cur.get("name") == "anxiety":
         warnings.append(yellow(
             "emotion: currently 'anxiety/avoid' — if this persists across many "
-            "ticks, see docs/cognitive-behavior-audit.md §1 (feedback loop)"
+            "ticks, see .dev-notes/cognitive-behavior-audit.md §1 (feedback loop)"
         ))
 
     return warnings

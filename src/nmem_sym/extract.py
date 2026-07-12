@@ -116,7 +116,7 @@ Extract all triples from this entry. Return ONLY valid JSON, no other text."""
 # when config.EXTRACTION_BIAS_CAUSAL is true (default). The structural rules
 # match the base prompt verbatim; only the edge-type guidance differs.
 #
-# Rationale (docs/0.5.0-implementation-plan.md): the flat list in the base
+# Rationale (.dev-notes/0.5.0-implementation-plan.md): the flat list in the base
 # prompt biases the LLM toward `related_to` as the safe default, producing
 # graphs that are >98% topological. Both hypothesis generation and prediction
 # consume that starved substrate. This prompt makes the preference order
@@ -509,7 +509,7 @@ async def pass2_enrich_triples(
     LLM call and upgrade it to a more specific causal/mechanism/
     structural type when the text supports it.
 
-    0.5.3 substrate fix per docs/0.5.3-implementation-plan.md.
+    0.5.3 substrate fix per .dev-notes/0.5.3-implementation-plan.md.
     Non-related_to triples pass through untouched. If `triples` contains
     no related_to entries, returns immediately without making any LLM
     call. Failures (network, bad JSON, unknown edge type) keep the

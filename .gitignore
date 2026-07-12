@@ -7,3 +7,6 @@ build/
 *.egg
 .pytest_cache/
 .deploy-key
+.deploy-key.pub
+.dev-notes/
+.claude/

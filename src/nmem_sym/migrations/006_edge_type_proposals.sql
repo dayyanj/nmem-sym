@@ -8,7 +8,7 @@
 --   symbol_edge_type_proposals — rejected triples kept verbatim, replay-able.
 --   symbol_canonical_edge_types — promoted labels, scoped per domain, persistent.
 --
--- See docs/triple-extractor-findings.md for the full motivation.
+-- See .dev-notes/triple-extractor-findings.md for the full motivation.
 
 -- ============================================================
 -- PROPOSALS: rejected triples held for review/promotion

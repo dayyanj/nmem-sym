@@ -11,7 +11,7 @@
 --
 -- Same shape as the 0.4.1 activation_traces fix. Caught by codex peer
 -- review against 0.5.0 (P1: "Add a migration before selecting
--- somatic_marker"). See docs/0.5.0-implementation-plan.md.
+-- somatic_marker"). See .dev-notes/0.5.0-implementation-plan.md.
 --
 -- Idempotent: ADD COLUMN IF NOT EXISTS is a no-op on databases that
 -- already received the column via 001's in-place ALTER. Safe on any

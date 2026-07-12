@@ -269,7 +269,7 @@ class SymbolBridge:
               grounded, hypotheses grounded, plasticity, analogies, traces).
               Empty feedback channels here are the root cause of most
               "system seems alive but produces nothing" reports —
-              see docs/cognitive-behavior-audit.md.
+              see .dev-notes/cognitive-behavior-audit.md.
         """
         from dataclasses import asdict
         pool = self._graph.pool

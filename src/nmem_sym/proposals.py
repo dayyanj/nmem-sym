@@ -11,7 +11,7 @@ Usage:
     python -m nmem_sym.proposals promote LABEL [LABEL ...] [--domain X] [--as CANONICAL] [--re-extract]
     python -m nmem_sym.proposals demote LABEL --domain X
 
-See docs/triple-extractor-findings.md for motivation. See migration 006 for
+See .dev-notes/triple-extractor-findings.md for motivation. See migration 006 for
 schema. Promotion default is REPLAY (deterministic, no LLM call); --re-extract
 triggers a fresh LLM pass over the source LTM entries instead.
 """

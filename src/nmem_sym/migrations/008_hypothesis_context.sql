@@ -1,6 +1,6 @@
 -- 0.5.1: add the context fields the rewritten hypothesis generator needs.
 --
--- Background (docs/0.5.1-implementation-plan.md): the original
+-- Background (.dev-notes/0.5.1-implementation-plan.md): the original
 -- symbol_hypotheses schema stored only path_nodes + path_edges + scores.
 -- Reviewers loading a hypothesis couldn't judge "surprising relative to
 -- what?" because the seed query that triggered the activation wasn't

@@ -30,7 +30,7 @@ Usage:
 The bridge wires itself up automatically when drives are enabled; no
 caller action required.
 
-See docs/0.4.2-implementation-plan.md item 1 for the full event-source
+See .dev-notes/0.4.2-implementation-plan.md item 1 for the full event-source
 matrix.
 """
 import asyncio

@@ -46,7 +46,7 @@ MIN_SEED_SIMILARITY = 0.05
 # ends, edge contributions, per-node margins) into activation_traces. Inserts
 # are fire-and-forget so activate() latency is unaffected. Procedural memory,
 # interoception, and the self-model all read from this table — without
-# persistence they silently produce no output. See docs/activation-traces-not-persisted.md.
+# persistence they silently produce no output. See .dev-notes/activation-traces-not-persisted.md.
 TRACE_PERSIST_ENABLED = os.environ.get("NMEM_SYM_TRACE_PERSIST", "1") == "1"
 TRACE_SAMPLE_RATE = float(os.environ.get("NMEM_SYM_TRACE_SAMPLE_RATE", "1.0"))
 
@@ -141,7 +141,7 @@ HYPOTHESIS_EDGE_TYPE_WEIGHTS: dict[str, float] = {
 }
 
 # 0.6.0 — hypothesis architecture. Migration 010 adds the columns these
-# flags toggle. See docs/0.6.0-implementation-plan.md.
+# flags toggle. See .dev-notes/0.6.0-implementation-plan.md.
 #
 # Journal dual-write — every stored hypothesis also writes an nmem journal
 # entry tagged with the hypothesis id. The journal entry's natural
@@ -315,7 +315,7 @@ SELF_MODEL_TREND_WINDOW = int(os.environ.get("NMEM_SYM_SELF_MODEL_TREND_WINDOW",
 # 0.5.2 — Concept-cluster aggregation path in derive_assessments. When
 # enabled (default), the self-model produces a second set of capability /
 # limitation assessments keyed by domain-meaningful concept clusters
-# instead of just `node_type`. See docs/0.5.2-implementation-plan.md.
+# instead of just `node_type`. See .dev-notes/0.5.2-implementation-plan.md.
 SELF_MODEL_CONCEPT_CLUSTERS = os.environ.get(
     "NMEM_SYM_SELF_MODEL_CONCEPT_CLUSTERS", "1") == "1"
 # Cosine-distance cutoff for scipy hierarchical agglomerative clustering.
@@ -441,7 +441,7 @@ EMOTION_STATE_HISTORY_LIMIT = int(os.environ.get("NMEM_SYM_EMOTION_STATE_HISTORY
 # biased the LLM toward `related_to` (always defensible). The 0.5.0
 # substrate fix surfaces the categories as actual sets the prompt
 # uses to enforce a preference order: CAUSAL > MECHANISM > STRUCTURAL
-# > TEMPORAL > ASSOCIATIVE. See docs/0.5.0-implementation-plan.md.
+# > TEMPORAL > ASSOCIATIVE. See .dev-notes/0.5.0-implementation-plan.md.
 #
 # These groups are also re-used by:
 #   - 0.5.1 hypothesis path-sampler edge-type weighting
