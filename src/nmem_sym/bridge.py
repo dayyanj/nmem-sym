@@ -541,15 +541,23 @@ class SymbolBridge:
             drive_on(self._on_drive_event)
             log.info("Drive system enabled — scheduled triggers will be supplemented by drive pressure")
 
-            # 0.6.0 Stage C: register the surprise-event handler so
-            # hypothesis.disputed / prediction.failed / extraction.
-            # contradiction route into the abductive generator.
-            # Independent of drives proper — this is a separate handler
-            # subscribing to the same drive_emit channel because that's
-            # the established event bus.
-            if config.HYPOTHESIS_ABDUCTIVE_ENABLED:
-                drive_on(self._on_surprise_event)
-                log.info("Abductive generator wired to surprise events")
+        # 0.6.0 Stage C — abductive surprise event handler.
+        # Codex P2 (0.7.0 final): moved out of the `if DRIVES_ENABLED`
+        # branch. Abductive generation is documented as independent
+        # of drives, and HYPOTHESIS_ABDUCTIVE_ENABLED defaults to True
+        # while DRIVES_ENABLED defaults to False — so the previous
+        # nesting meant surprise-event handlers were silently
+        # unregistered on every default deployment. hypothesis.disputed,
+        # prediction.failed, and extraction.contradiction would fire
+        # but no one would listen.
+        #
+        # The drive_emit channel is the established event bus we
+        # subscribe on; that channel works regardless of whether a
+        # DriveAccumulator is attached.
+        if config.HYPOTHESIS_ABDUCTIVE_ENABLED:
+            from nmem_sym.drive_events import drive_on
+            drive_on(self._on_surprise_event)
+            log.info("Abductive generator wired to surprise events")
 
         # Initialize emotion system if enabled (requires drives)
         if config.EMOTION_ENABLED and config.DRIVES_ENABLED:

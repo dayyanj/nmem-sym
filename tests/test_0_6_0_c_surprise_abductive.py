@@ -387,6 +387,52 @@ class TestBridgeSurpriseRouting:
         result = bridge._on_surprise_event("dreamstate.complete", {})
         assert result is None
 
+    def test_surprise_handler_registered_when_drives_disabled(self, monkeypatch):
+        """Codex P2 (0.7.0 final): abductive generation is independent
+        of drives. The surprise handler must be registered even when
+        NMEM_SYM_DRIVES_ENABLED=0 (the default) so
+        prediction.failed / hypothesis.disputed / extraction.contradiction
+        actually reach the abductive generator.
+
+        Pre-fix, the registration was inside `if DRIVES_ENABLED:` — on
+        default deployments (drives off, abductive on), surprise events
+        fired but no handler listened."""
+        monkeypatch.setattr(config, "DRIVES_ENABLED", False)
+        monkeypatch.setattr(config, "HYPOTHESIS_ABDUCTIVE_ENABLED", True)
+
+        from nmem_sym.bridge import SymbolBridge, BridgeConfig, BridgeStats
+        import nmem_sym.drive_events as drive_events_mod
+
+        # Isolate the handler registry across tests
+        original_handlers = list(drive_events_mod._handlers)
+        drive_events_mod._handlers.clear()
+        try:
+            bridge = SymbolBridge.__new__(SymbolBridge)
+            bridge._config = BridgeConfig()
+            bridge._stats = BridgeStats()
+            bridge._graph = MagicMock()
+            bridge._memory = None
+            bridge._connected = False
+            bridge._drives = None
+            bridge._emotion = None
+            bridge._temporal = None
+            bridge._plugins = {}
+            bridge._activation_params = {}
+            bridge._post_dreamstate_hooks = []
+
+            # Build a memory stub with the minimum surface connect() reads
+            mem = MagicMock()
+            mem.on = MagicMock(return_value=lambda fn: fn)
+            mem.consolidation.register_full_cycle_step = MagicMock()
+            mem.consolidation.register_nightly_step = MagicMock()
+
+            bridge.connect(mem)
+
+            # The surprise handler must be registered even with drives off
+            assert bridge._on_surprise_event in drive_events_mod._handlers
+        finally:
+            drive_events_mod._handlers[:] = original_handlers
+
     def test_disabled_flag_disables_routing(self, monkeypatch):
         """When the env var is off, the handler is a no-op even for
         surprise events."""

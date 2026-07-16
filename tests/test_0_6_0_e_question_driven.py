@@ -76,6 +76,39 @@ class TestSymbolGraphHypothesize:
         assert result == []
 
     @pytest.mark.asyncio
+    async def test_no_llm_fallback_respects_shape_filter(self, monkeypatch):
+        """Codex P2 regression (0.7.0 final). Without a vLLM backend
+        the fallback path used to unconditionally generate path_bridge
+        candidates. A caller asking for shapes=['abductive'] would
+        still get path_bridge rows produced (and stored under
+        store=True). The fix guards the fallback with an explicit
+        `path_bridge in active_shapes` check."""
+        graph = _make_graph_stub()
+
+        from nmem_sym.hypothesis import HypothesisCandidate
+        pb_candidate = HypothesisCandidate(
+            path_node_ids=[1, 2], path_labels=["a", "b"],
+            path_edge_types=["causes"], path_edge_ids=[1],
+            hop_count=1,
+        )
+
+        async def fake_generate(pool, result, **kwargs):
+            return [pb_candidate]
+        monkeypatch.setattr(
+            "nmem_sym.api._generate_hypotheses", fake_generate,
+        )
+
+        # Ask only for abductive; no vLLM configured. Fallback must
+        # NOT produce path_bridge candidates.
+        result = await graph.hypothesize(
+            "q", shapes=["abductive"], store=False,
+        )
+        assert result == [], (
+            "no-LLM fallback must respect shape filter — an "
+            "abductive-only request must not yield path_bridge rows"
+        )
+
+    @pytest.mark.asyncio
     async def test_no_llm_uses_novelty_only(self, monkeypatch):
         """When no vLLM backend is configured, the path falls back to
         the novelty-only generation path. Still returns candidates if

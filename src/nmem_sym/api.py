@@ -448,17 +448,23 @@ class SymbolGraph:
                 # autonomous so plugging them into a question is less
                 # natural, but the door is open if a deployment needs it.
         else:
-            # No LLM configured — just return activated context as
-            # path_bridge candidates via the novelty-only path.
-            pb = await _generate_hypotheses(
-                self.pool, result,
-                client=None, backend_url=None, model=None,
-                domain=self.domain,
-                store=False, max_results=max_per_shape,
-            )
-            for c in pb:
-                c.seed_query = question
-            all_candidates.extend(pb)
+            # No LLM configured — the novelty-only path only makes
+            # sense for path_bridge. Abductive / mechanistic / etc.
+            # need LLM reasoning to produce useful output. Codex P2
+            # (0.7.0 final): guard the fallback with an explicit
+            # path_bridge shape check so callers requesting only
+            # abductive shapes don't get path_bridge rows sneakily
+            # persisted.
+            if "path_bridge" in active_shapes:
+                pb = await _generate_hypotheses(
+                    self.pool, result,
+                    client=None, backend_url=None, model=None,
+                    domain=self.domain,
+                    store=False, max_results=max_per_shape,
+                )
+                for c in pb:
+                    c.seed_query = question
+                all_candidates.extend(pb)
 
         # 0.6.0 Stage E: storage path. The generators were called with
         # store=False so we control persistence here; this is what

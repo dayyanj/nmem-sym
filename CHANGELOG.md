@@ -3,6 +3,183 @@
 All notable changes to nmem-sym are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.7.0] — 2026-07-16
+
+**Theme: MCP integration + multi-turn extraction.** Two independent
+user needs converging on the same window: (1) LLMs and agents can
+now reach nmem-sym's symbolic cognition via nmem's MCP server with
+zero programmatic setup on the client side, and (2) chunked multi-
+turn extraction handles content sizes that overflow even the
+0.6.1-configurable max_tokens ceiling.
+
+See [docs/0.7.0-implementation-plan.md](docs/0.7.0-implementation-plan.md)
+for the full rationale. The release ships six stages (A nmem
+prereqs, B multi-turn extraction, C MCP integration module, D 7 MCP
+tools, E nmem lifespan hook, F briefing integration) under a
+single version tag.
+
+### Added
+
+- **Multi-turn extraction** (Stage B). `EXTRACT_MULTI_TURN_ENABLED=1`
+  activates paragraph-boundary chunking for large content. Public
+  API unchanged — `extract_triples_llm` transparently dispatches
+  to the chunked path when content exceeds
+  `EXTRACT_CHUNK_THRESHOLD_CHARS` (default 6000). Per-chunk failures
+  isolated: one bad LLM call or malformed JSON response drops that
+  chunk without losing triples from the others. Dedup responsibility
+  offloaded to `upsert_edge`'s existing ON CONFLICT logic — repeated
+  triples across chunks increment `groundedness` as expected.
+
+- **`chunk_by_paragraphs(content, max_chars)`** public helper.
+  Greedy accumulation on blank-line boundaries; oversized single
+  paragraphs sentence-split; absolute last resort is hard char-count
+  split. Content is never lost.
+
+- **`wire_into_mcp(mcp_server, memory, ...) -> WiredState`** (Stage
+  C). The load-bearing MCP integration entrypoint. Never raises;
+  every failure returns `WiredState(enabled=False, disabled_reason=...)`.
+  Handles DSN derivation from nmem's SQLAlchemy URL, graceful
+  degradation on any wiring failure, drive tick loop lifecycle,
+  and MCP tool registration.
+
+- **Seven MCP tools** blended into nmem's `memory_*` namespace
+  (Stage D):
+  - `memory_augment(query)` — activated subgraph + relevant
+    hypotheses for prompt enrichment
+  - `memory_hypothesize(question, shapes=..., max_per_shape=..., store=...)`
+    — question-driven generation surfaced via MCP
+  - `memory_hypothesis_stats()` — belief health (`hit_rate_v06`,
+    `by_type`, `average_evidence_score`, `competition_count`)
+  - `memory_hypothesis_list(status=..., type=..., limit=...)` —
+    filtered hypothesis retrieval
+  - `memory_hypothesis_explain(id)` — full lineage (path,
+    test_predicate, evidence trail, competitors)
+  - `memory_hypothesis_evaluate(id, verdict, notes)` — explicit
+    agent verdicts with four semantics: `confirms` / `refutes`
+    (one vote toward the accumulator threshold), `decisive_confirm`
+    / `decisive_refute` (direct status transition)
+  - `memory_symbol_stats()` — graph shape (nodes, edges,
+    edge-type distribution, proposals)
+
+  All return JSON strings, matching nmem's existing tool convention.
+  Every tool degrades gracefully when nmem-sym isn't wired.
+
+- **Journal-mediated briefing integration** (Stage F). nmem's
+  `memory_briefing` tool auto-includes a "Relevant grounded
+  hypotheses" section pulled from `bridge.augment_search()` when
+  nmem-sym is wired and a query is provided. Default on
+  (per user Q4); opt-out via `NMEM_BRIEFING_INCLUDE_SYMBOLS=0`.
+
+### Fixed
+
+- **Codex P2 (Stage B) — malformed JSON shape isolation.** A
+  chunk returning valid JSON with the wrong top-level shape
+  (bare list, null, string — anything that isn't
+  `{"triples": [...]}`) would raise AttributeError from
+  `data.get()` and abort the entire multi-turn extraction. Two-
+  layer fix: `_extract_from_prompt` validates `isinstance(data, dict)`
+  before calling `.get()`; multi-turn dispatch wraps each chunk in
+  try/except with continue-on-error semantics as belt-and-
+  suspenders.
+
+- **Codex P2 (Stage C) — invalid tick interval env escaped
+  no-raise contract.** `float(os.environ.get("NMEM_SYM_TICK_INTERVAL"))`
+  called outside try/except would propagate ValueError out of
+  `wire_into_mcp`, breaking the documented "never raises" contract.
+  Now wrapped with warning-log + 1.0s fallback.
+
+- **Codex P2 (Stage D) — `memory_hypothesize(store=False)` still
+  persisted rows.** The first draft called
+  `bridge.hypothesize_for_query` first and then overwrote results
+  from a dry-run `graph.hypothesize` call, but the bridge method
+  had already stored + emitted side effects. Fixed by branching on
+  `store` before choosing the code path.
+
+- **Codex P2 (final) — surprise handlers only registered when
+  drives enabled.** The 0.6.0 Stage C wiring nested surprise event
+  registration inside `if config.DRIVES_ENABLED:`, but abductive
+  generation is documented as independent of drives. With
+  `HYPOTHESIS_ABDUCTIVE_ENABLED=1` (default) and
+  `DRIVES_ENABLED=0` (default), `prediction.failed` /
+  `hypothesis.disputed` / `extraction.contradiction` events fired
+  but no handler listened. Moved out of the drives block; abductive
+  now wires reactively on every default deployment.
+
+- **Codex P2 (final) — no-LLM fallback in `graph.hypothesize`
+  ignored shapes.** Without a vLLM backend, the fallback path
+  produced path_bridge candidates unconditionally. A caller asking
+  for `shapes=['abductive']` still got path_bridge rows persisted.
+  Fix guards the fallback with `"path_bridge" in active_shapes`.
+
+- **Codex P3 (final) — version mismatch between
+  `__init__.py` and `pyproject.toml`.** Runtime `nmem_sym.__version__`
+  reported 0.6.0 while pyproject advertised 0.6.1. Aligned to 0.7.0
+  as part of the release.
+
+### Configuration
+
+New env vars (all optional; defaults keep existing deployments on
+their current behaviour):
+
+```
+# Stage B — multi-turn extraction
+NMEM_SYM_EXTRACT_MULTI_TURN_ENABLED=0        # opt-in
+NMEM_SYM_EXTRACT_CHUNK_THRESHOLD_CHARS=6000  # single-shot below
+NMEM_SYM_EXTRACT_CHUNK_MAX_CHARS=3000        # target per-chunk size
+
+# Stage C — MCP integration (all read by wire_into_mcp)
+NMEM_SYMBOLIC_ENABLED=1                      # master switch (read on nmem side)
+NMEM_SYM_DOMAIN=<optional>
+NMEM_SYM_DB_DSN=<optional override>          # derives from nmem's URL otherwise
+NMEM_SYM_VLLM_BACKEND=http://gpu-server:8000/v1
+NMEM_SYM_VLLM_MODEL=Qwen/Qwen3-14B-AWQ
+NMEM_SYM_TICK_INTERVAL=1.0                   # drive tick period
+
+# Stage F — briefing integration (read on nmem side)
+NMEM_BRIEFING_INCLUDE_SYMBOLS=1              # default on; set 0 for strict compat
+```
+
+### Prerequisites
+
+- **nmem ≥ commit 666e9bb** — adds `DatabaseManager.url` public
+  property + starts `mem.start_consolidation()` in the MCP lifespan.
+- **nmem ≥ commit 1ac4c3a** — MCP lifespan hook that imports
+  `wire_into_mcp`. Nmem-sym degrades to disabled state on older
+  nmem (`NMEM_SYM_DB_DSN` must be set explicitly).
+- **nmem ≥ commit e3d4dd7** — memory_briefing symbol-section
+  integration. Only affects the Stage F feature.
+
+### Downstream impact
+
+Every deployment currently doing programmatic
+SymbolGraph/SymbolBridge construction can migrate to the MCP path
+for zero-code integration:
+
+- **refinery** — Marketing Manager gets `memory_hypothesize` via MCP
+- **NUHS stroke** — Stroke Analyst can call
+  `memory_hypothesis_explain(id)` for reasoning lineage
+- **DJ-AI** — founder-context questions map onto
+  `memory_hypothesize`
+- **emergent-gravity** — physics-advisor agents get abductive
+  cascade via MCP
+- **nmem-sym-sensor** — `memory_hypothesis_evaluate` for
+  cross-modal ground truth
+- **healthcare benchmark** — evaluable `memory_hypothesis_stats`
+  via MCP
+
+Existing programmatic wiring paths keep working unchanged; the
+MCP path is additive.
+
+### Acceptance
+
+- 121 new unit tests across six dedicated test files
+  (`test_0_7_0_b_multi_turn.py` through `test_0_7_0_d_mcp_tools.py`,
+  plus the nmem-side `test_v0_7_0_a_mcp_prereqs.py`,
+  `test_v0_7_0_e_mcp_symbolic_hook.py`, `test_v0_7_0_f_briefing_symbols.py`).
+- 324 nmem-sym + 203 nmem tests green at release.
+- Three codex review rounds (Stage B, Stage C+D, full-surface
+  final) — six P2 findings caught and folded before tag.
+
 ## [0.6.1] — 2026-07-12
 
 Backwards-compatible patch. Defaults are unchanged; existing
