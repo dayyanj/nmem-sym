@@ -586,3 +586,28 @@ HYPOTHESIS_SHAPE_MAX_TOKENS = int(
     os.environ.get("NMEM_SYM_HYPOTHESIS_SHAPE_MAX_TOKENS", "512"))
 PROCEDURAL_ENRICH_MAX_TOKENS = int(
     os.environ.get("NMEM_SYM_PROCEDURAL_ENRICH_MAX_TOKENS", "512"))
+
+# 0.7.0 Stage B — multi-turn extraction. Even with EXTRACT_MAX_TOKENS
+# raised, truly large source content (long-form articles, aggregated
+# LTM entries) will overflow any single-call output budget. Chunked
+# multi-turn extraction is the durable fix: split content by
+# paragraph, extract per chunk, combine results.
+#
+# Default off — deployments opt in once they've verified the
+# behaviour on their content. The dedup responsibility stays with
+# `upsert_edge`'s ON CONFLICT logic; overlapping chunks that produce
+# the same triple twice cause the second write to increment
+# groundedness, which is *good* signal that the fact appeared
+# multiple times in the source.
+EXTRACT_MULTI_TURN_ENABLED = os.environ.get(
+    "NMEM_SYM_EXTRACT_MULTI_TURN_ENABLED", "0") == "1"
+# Content shorter than this stays single-shot even when multi-turn is
+# enabled. Sized so single-paragraph LTM entries and typical journal
+# entries never chunk unnecessarily.
+EXTRACT_CHUNK_THRESHOLD_CHARS = int(
+    os.environ.get("NMEM_SYM_EXTRACT_CHUNK_THRESHOLD_CHARS", "6000"))
+# Target chars per chunk. Paragraphs are grouped greedily until the
+# next paragraph would exceed this. Pathological single paragraphs
+# above the cap get sentence-boundary split as a last resort.
+EXTRACT_CHUNK_MAX_CHARS = int(
+    os.environ.get("NMEM_SYM_EXTRACT_CHUNK_MAX_CHARS", "3000"))

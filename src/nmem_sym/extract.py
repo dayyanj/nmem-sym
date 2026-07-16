@@ -56,6 +56,138 @@ def _get_extract_semaphore() -> asyncio.Semaphore | None:
         _extract_semaphores[loop] = sem
     return sem
 
+# 0.7.0 Stage B — Paragraph-boundary chunking for multi-turn extraction.
+#
+# When content is too large for a single LLM call to extract without
+# truncating the JSON response mid-triple, we chunk on paragraph
+# boundaries (double-newline) and extract per chunk. Paragraph
+# boundaries preserve semantic coherence — the LLM sees complete
+# thoughts rather than half-sentences.
+#
+# The dedup contract is offloaded to upsert_edge's ON CONFLICT logic:
+# if two adjacent chunks both mention the same (A, causes, B), the
+# second write increments groundedness, which is *good* signal.
+
+import re as _re
+
+
+def _split_paragraphs(content: str) -> list[str]:
+    """Split content into paragraphs on blank-line boundaries.
+
+    Preserves paragraph internal structure (single newlines stay).
+    Filters empty paragraphs from the result.
+    """
+    parts = _re.split(r"\n\s*\n", content.strip())
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _split_sentences(paragraph: str) -> list[str]:
+    """Last-resort splitter for oversized single paragraphs.
+
+    Splits on `.`, `!`, `?` followed by whitespace + capital letter.
+    Not perfect (misses "e.g." style abbreviations, dialog quotes)
+    but the common case is prose where naive splitting suffices.
+    """
+    sentences = _re.split(r"(?<=[.!?])\s+(?=[A-Z])", paragraph.strip())
+    return [s.strip() for s in sentences if s.strip()]
+
+
+def chunk_by_paragraphs(
+    content: str,
+    max_chars: int | None = None,
+) -> list[str]:
+    """Chunk content on paragraph boundaries, capping per-chunk size.
+
+    Greedy accumulation: add paragraphs to the current chunk until
+    the next paragraph would push the chunk past max_chars, then
+    start a new chunk. Pathological single paragraphs above max_chars
+    get sentence-split as a fallback.
+
+    Args:
+        content: Source text.
+        max_chars: Target maximum chars per chunk. Falls back to
+            config.EXTRACT_CHUNK_MAX_CHARS when None.
+
+    Returns:
+        List of chunk strings. Empty input → empty list. All chunks
+        preserve paragraph internal structure (no fragmentation).
+    """
+    from nmem_sym import config as _cfg
+    cap = max_chars if max_chars is not None else _cfg.EXTRACT_CHUNK_MAX_CHARS
+    if not content or not content.strip():
+        return []
+
+    paragraphs = _split_paragraphs(content)
+    if not paragraphs:
+        return []
+
+    chunks: list[str] = []
+    current: list[str] = []
+    current_len = 0
+
+    for para in paragraphs:
+        para_len = len(para)
+
+        # Fallback path: paragraph too large for a single chunk on its own.
+        # Flush anything in the current chunk, then split the paragraph
+        # by sentences and greedily fill chunks from those.
+        if para_len > cap:
+            if current:
+                chunks.append("\n\n".join(current))
+                current = []
+                current_len = 0
+            sentences = _split_sentences(para)
+            # If the "sentences" collapse into one big blob still above
+            # cap (no punctuation found), fall through to hard-split.
+            # This is the absolute last resort — one ugly chunk is
+            # better than losing content entirely.
+            if not sentences or (
+                len(sentences) == 1 and len(sentences[0]) > cap
+            ):
+                for i in range(0, para_len, cap):
+                    chunks.append(para[i : i + cap])
+                continue
+            sent_current: list[str] = []
+            sent_len = 0
+            for sent in sentences:
+                sl = len(sent)
+                # An individual sentence still above cap → hard-split
+                # it and flush.
+                if sl > cap:
+                    if sent_current:
+                        chunks.append(" ".join(sent_current))
+                        sent_current = []
+                        sent_len = 0
+                    for i in range(0, sl, cap):
+                        chunks.append(sent[i : i + cap])
+                    continue
+                if sent_current and sent_len + sl + 1 > cap:
+                    chunks.append(" ".join(sent_current))
+                    sent_current = [sent]
+                    sent_len = sl
+                else:
+                    sent_current.append(sent)
+                    sent_len += sl + 1
+            if sent_current:
+                chunks.append(" ".join(sent_current))
+            continue
+
+        # Normal path: fits in a chunk.
+        # +2 accounts for the "\n\n" joiner between paragraphs.
+        if current and current_len + para_len + 2 > cap:
+            chunks.append("\n\n".join(current))
+            current = [para]
+            current_len = para_len
+        else:
+            current.append(para)
+            current_len += para_len + 2
+
+    if current:
+        chunks.append("\n\n".join(current))
+
+    return chunks
+
+
 EXTRACTION_PROMPT = """\
 You are a knowledge graph triple extractor.{domain_line}
 
@@ -312,6 +444,50 @@ When in doubt, prefer "no" — `related_to` is correct when the text
 genuinely supports nothing more specific."""
 
 
+def _build_extraction_prompt(
+    chunk_content: str,
+    types: set[str],
+    domain: str | None,
+) -> str:
+    """Build the LLM prompt for a single chunk of content.
+
+    Extracted for 0.7.0 Stage B — multi-turn extraction chunks the
+    input and calls this per chunk, but the prompt structure is
+    identical to the pre-Stage-B single-shot path.
+    """
+    domain_line = f"\nDomain context: {domain}" if domain else ""
+
+    # 0.5.0: when EXTRACTION_BIAS_CAUSAL is set (default), use the
+    # category-aware prompt that puts causal/mechanism types ahead of
+    # `related_to`. Falls back to the flat-list prompt when set to 0 for
+    # benchmark reproducibility.
+    if config.EXTRACTION_BIAS_CAUSAL:
+        prompt = EXTRACTION_PROMPT_CAUSAL_BIAS.format(
+            domain_line=domain_line,
+            content=chunk_content,
+            causal_types=", ".join(sorted(types & config.CAUSAL_EDGE_TYPES)) or "(none active)",
+            mechanism_types=", ".join(sorted(types & config.MECHANISM_EDGE_TYPES)) or "(none active)",
+            structural_types=", ".join(sorted(types & config.STRUCTURAL_EDGE_TYPES)) or "(none active)",
+            temporal_types=", ".join(sorted(types & config.TEMPORAL_EDGE_TYPES)) or "(none active)",
+            associative_types=", ".join(sorted(types & config.ASSOCIATIVE_EDGE_TYPES)) or "(none active)",
+        )
+    else:
+        prompt = EXTRACTION_PROMPT.format(
+            edge_types=", ".join(sorted(types)),
+            content=chunk_content,
+            domain_line=domain_line,
+        )
+
+    # Append causal metadata instructions when causal edge types are present
+    if types & CAUSAL_EDGE_TYPES:
+        active_causal = sorted(types & CAUSAL_EDGE_TYPES)
+        prompt += CAUSAL_EXTRACTION_ADDENDUM.format(
+            causal_types=", ".join(active_causal),
+        )
+
+    return prompt
+
+
 async def extract_triples_llm(
     client: httpx.AsyncClient,
     content: str,
@@ -333,37 +509,80 @@ async def extract_triples_llm(
         (accepted_triples, rejected_proposals). Rejected proposals are raw dicts
         carrying the full triple payload so the caller can persist them for later
         promotion without losing the subject/object/confidence context.
+
+    0.7.0 Stage B: when EXTRACT_MULTI_TURN_ENABLED is set AND content
+    exceeds EXTRACT_CHUNK_THRESHOLD_CHARS, the content is chunked on
+    paragraph boundaries and the LLM is called once per chunk. Per-
+    chunk failures degrade gracefully — one failed chunk doesn't lose
+    triples from the others. The (triples, rejected) return shape is
+    unchanged. Dedup responsibility stays with upsert_edge's ON CONFLICT
+    logic; overlapping chunks that produce the same triple twice cause
+    groundedness to increment.
     """
     types = edge_types or config.DEFAULT_EDGE_TYPES
-    domain_line = f"\nDomain context: {domain}" if domain else ""
 
-    # 0.5.0: when EXTRACTION_BIAS_CAUSAL is set (default), use the
-    # category-aware prompt that puts causal/mechanism types ahead of
-    # `related_to`. Falls back to the flat-list prompt when set to 0 for
-    # benchmark reproducibility.
-    if config.EXTRACTION_BIAS_CAUSAL:
-        prompt = EXTRACTION_PROMPT_CAUSAL_BIAS.format(
-            domain_line=domain_line,
-            content=content,
-            causal_types=", ".join(sorted(types & config.CAUSAL_EDGE_TYPES)) or "(none active)",
-            mechanism_types=", ".join(sorted(types & config.MECHANISM_EDGE_TYPES)) or "(none active)",
-            structural_types=", ".join(sorted(types & config.STRUCTURAL_EDGE_TYPES)) or "(none active)",
-            temporal_types=", ".join(sorted(types & config.TEMPORAL_EDGE_TYPES)) or "(none active)",
-            associative_types=", ".join(sorted(types & config.ASSOCIATIVE_EDGE_TYPES)) or "(none active)",
-        )
-    else:
-        prompt = EXTRACTION_PROMPT.format(
-            edge_types=", ".join(sorted(types)),
-            content=content,
-            domain_line=domain_line,
-        )
+    # 0.7.0 Stage B: decide single-shot vs multi-turn.
+    should_chunk = (
+        config.EXTRACT_MULTI_TURN_ENABLED
+        and len(content) > config.EXTRACT_CHUNK_THRESHOLD_CHARS
+    )
 
-    # Append causal metadata instructions when causal edge types are present
-    if types & CAUSAL_EDGE_TYPES:
-        active_causal = sorted(types & CAUSAL_EDGE_TYPES)
-        prompt += CAUSAL_EXTRACTION_ADDENDUM.format(
-            causal_types=", ".join(active_causal),
+    if should_chunk:
+        chunks = chunk_by_paragraphs(content, config.EXTRACT_CHUNK_MAX_CHARS)
+        log.info(
+            "  Multi-turn extraction for entry %d: %d chunks (content=%d chars, threshold=%d)",
+            ltm_id, len(chunks), len(content), config.EXTRACT_CHUNK_THRESHOLD_CHARS,
         )
+        all_triples: list[Triple] = []
+        all_rejected: list[dict] = []
+        for i, chunk in enumerate(chunks):
+            prompt = _build_extraction_prompt(chunk, types, domain)
+            chunk_triples, chunk_rejected = await _extract_from_prompt(
+                client, prompt, ltm_id, backend_url, model, types,
+                chunk_index=i, chunk_count=len(chunks),
+            )
+            all_triples.extend(chunk_triples)
+            all_rejected.extend(chunk_rejected)
+        log.info(
+            "  Multi-turn extraction complete for entry %d: %d triples, %d rejected across %d chunks",
+            ltm_id, len(all_triples), len(all_rejected), len(chunks),
+        )
+        return all_triples, all_rejected
+
+    # Single-shot path (unchanged behaviour).
+    prompt = _build_extraction_prompt(content, types, domain)
+    return await _extract_from_prompt(
+        client, prompt, ltm_id, backend_url, model, types,
+        chunk_index=0, chunk_count=1,
+    )
+
+
+async def _extract_from_prompt(
+    client: httpx.AsyncClient,
+    prompt: str,
+    ltm_id: int,
+    backend_url: str,
+    model: str | None,
+    types: set[str],
+    *,
+    chunk_index: int = 0,
+    chunk_count: int = 1,
+) -> tuple[list[Triple], list[dict]]:
+    """Fire the LLM, parse the JSON response, validate triples.
+
+    Extracted from extract_triples_llm for 0.7.0 Stage B so multi-turn
+    can invoke it per chunk. Failures return (empty, empty) so callers
+    (the multi-turn dispatch above) can degrade one chunk without
+    losing the whole extraction.
+
+    The chunk_index / chunk_count parameters are logged for
+    traceability on multi-turn extractions; on single-shot they
+    default to (0, 1) and only slightly change the log output.
+    """
+    chunk_label = (
+        f"entry {ltm_id}" if chunk_count == 1
+        else f"entry {ltm_id} chunk {chunk_index + 1}/{chunk_count}"
+    )
 
     t0 = time.monotonic()
     semaphore = _get_extract_semaphore()
@@ -399,16 +618,19 @@ async def extract_triples_llm(
             )
         resp.raise_for_status()
     except Exception as e:
-        log.error(f"  LLM call failed for entry {ltm_id}: {e}")
+        log.error(f"  LLM call failed for {chunk_label}: {e}")
         # Bug fix (caught during 0.5.0 work): the function signature is
         # tuple[list, list] but this return path returned a bare list,
         # causing tuple-unpacking errors in _extract_one on any LLM failure.
+        # 0.7.0 Stage B: per-chunk failure isolation — returning empty
+        # here means the multi-turn caller loses this chunk's triples
+        # but keeps everything else.
         return [], []
 
     elapsed = time.monotonic() - t0
     msg = resp.json()["choices"][0]["message"]
     raw = msg.get("content") or ""
-    log.info(f"  LLM response for entry {ltm_id} in {elapsed:.1f}s ({len(raw)} chars)")
+    log.info(f"  LLM response for {chunk_label} in {elapsed:.1f}s ({len(raw)} chars)")
 
     # Parse JSON (handle markdown code blocks)
     text = raw.strip()
@@ -419,7 +641,7 @@ async def extract_triples_llm(
     try:
         data = json.loads(text)
     except json.JSONDecodeError as e:
-        log.error(f"  JSON parse failed for entry {ltm_id}: {e}")
+        log.error(f"  JSON parse failed for {chunk_label}: {e}")
         log.error(f"  Raw response: {raw[:500]}")
         return [], []
 
@@ -452,7 +674,7 @@ async def extract_triples_llm(
                         },
                     })
                 except (KeyError, TypeError) as inner:
-                    log.warning(f"  Rejected triple was malformed in entry {ltm_id}: {inner}")
+                    log.warning(f"  Rejected triple was malformed in {chunk_label}: {inner}")
                 continue
             # 0.5.0 substrate fix: a causal edge type without a mechanism
             # contradicts the prompt's contract — the LLM was told it MUST
@@ -489,7 +711,7 @@ async def extract_triples_llm(
                 causal_strength=t.get("causal_strength"),
             ))
         except (KeyError, TypeError) as e:
-            log.warning(f"  Malformed triple in entry {ltm_id}: {e}")
+            log.warning(f"  Malformed triple in {chunk_label}: {e}")
             continue
 
     return triples, rejected
