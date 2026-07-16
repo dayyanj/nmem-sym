@@ -287,6 +287,62 @@ class TestMultiTurnDispatch:
         assert call_count["n"] >= 2
 
     @pytest.mark.asyncio
+    async def test_malformed_json_shape_per_chunk_isolated(self, monkeypatch):
+        """Codex P2 (0.7.0 Stage B). A chunk that returns valid JSON
+        with the wrong top-level shape (e.g. `[]`, `null`, a raw list
+        instead of `{"triples": [...]}`) must NOT abort the whole
+        multi-turn extraction. The dispatch loop's per-chunk failure
+        isolation depends on _extract_from_prompt validating the
+        top-level shape before calling data.get(); without the guard,
+        AttributeError propagates and every remaining chunk's triples
+        are lost."""
+        monkeypatch.setattr(config, "EXTRACT_MULTI_TURN_ENABLED", True)
+        monkeypatch.setattr(config, "EXTRACT_CHUNK_THRESHOLD_CHARS", 50)
+        monkeypatch.setattr(config, "EXTRACT_CHUNK_MAX_CHARS", 40)
+        monkeypatch.setattr(config, "EXTRACT_MAX_PARALLEL", 0)
+
+        content = "First paragraph here.\n\nSecond paragraph here.\n\nThird paragraph here."
+
+        call_count = {"n": 0}
+        async def fake_post(url, json=None, timeout=None):
+            idx = call_count["n"]
+            call_count["n"] += 1
+            # Second chunk returns malformed shape (a bare list —
+            # valid JSON, wrong type). First and third are normal.
+            if idx == 1:
+                bad_payload = []  # not a dict
+            else:
+                bad_payload = {"triples": [{
+                    "subject": {"label": f"good{idx}", "type": "concept"},
+                    "edge_type": "causes",
+                    "object": {"label": f"other{idx}", "type": "concept"},
+                    "confidence": 0.8, "mechanism": "yes",
+                }]}
+            resp = MagicMock()
+            resp.json = MagicMock(return_value={
+                "choices": [{"message": {"content": json_mod.dumps(bad_payload)}}],
+            })
+            resp.raise_for_status = MagicMock()
+            return resp
+
+        client = MagicMock()
+        client.post = fake_post
+
+        triples, rejected = await extract.extract_triples_llm(
+            client=client, content=content, ltm_id=42,
+            backend_url="http://x", edge_types={"causes"}, model="m",
+        )
+
+        # Extraction did NOT abort — surviving chunks yielded triples
+        assert len(triples) >= 1, (
+            "malformed JSON shape in ONE chunk must not lose triples "
+            "from the other chunks. Codex P2 (0.7.0 Stage B)."
+        )
+        # And we DID try every chunk (the bad one didn't short-circuit
+        # subsequent iterations)
+        assert call_count["n"] >= 3
+
+    @pytest.mark.asyncio
     async def test_rejected_proposals_combined_across_chunks(self, monkeypatch):
         """Rejected proposals (unknown edge_type) from every chunk are
         combined into the returned list — same as accepted triples."""

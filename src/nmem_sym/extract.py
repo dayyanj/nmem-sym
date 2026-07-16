@@ -536,13 +536,27 @@ async def extract_triples_llm(
         all_triples: list[Triple] = []
         all_rejected: list[dict] = []
         for i, chunk in enumerate(chunks):
-            prompt = _build_extraction_prompt(chunk, types, domain)
-            chunk_triples, chunk_rejected = await _extract_from_prompt(
-                client, prompt, ltm_id, backend_url, model, types,
-                chunk_index=i, chunk_count=len(chunks),
-            )
-            all_triples.extend(chunk_triples)
-            all_rejected.extend(chunk_rejected)
+            # Belt-and-suspenders around the codex P2 fix in
+            # _extract_from_prompt: even if a future edit to
+            # _extract_from_prompt introduces a new raise path, the
+            # multi-turn dispatch's advertised per-chunk isolation
+            # holds. Any per-chunk exception logs and drops that
+            # chunk's triples but keeps the loop moving.
+            try:
+                prompt = _build_extraction_prompt(chunk, types, domain)
+                chunk_triples, chunk_rejected = await _extract_from_prompt(
+                    client, prompt, ltm_id, backend_url, model, types,
+                    chunk_index=i, chunk_count=len(chunks),
+                )
+                all_triples.extend(chunk_triples)
+                all_rejected.extend(chunk_rejected)
+            except Exception:
+                log.warning(
+                    "  Unhandled failure in chunk %d/%d for entry %d — "
+                    "chunk dropped, continuing with remaining chunks",
+                    i + 1, len(chunks), ltm_id, exc_info=True,
+                )
+                continue
         log.info(
             "  Multi-turn extraction complete for entry %d: %d triples, %d rejected across %d chunks",
             ltm_id, len(all_triples), len(all_rejected), len(chunks),
@@ -643,6 +657,20 @@ async def _extract_from_prompt(
     except json.JSONDecodeError as e:
         log.error(f"  JSON parse failed for {chunk_label}: {e}")
         log.error(f"  Raw response: {raw[:500]}")
+        return [], []
+
+    # Codex P2 (0.7.0 Stage B): validate the top-level shape. A
+    # truncated/buggy model can produce valid JSON that isn't the dict
+    # this code expects (e.g. `[]`, `null`, a raw list of triples).
+    # Without this guard, data.get() raises AttributeError and — in
+    # multi-turn mode — aborts the entire extraction loop, defeating
+    # the per-chunk failure isolation the loop was supposed to provide.
+    if not isinstance(data, dict):
+        log.error(
+            "  Unexpected top-level JSON shape for %s: expected object, "
+            "got %s. Raw response: %s",
+            chunk_label, type(data).__name__, raw[:500],
+        )
         return [], []
 
     triples = []
