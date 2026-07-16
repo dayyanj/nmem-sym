@@ -1,0 +1,494 @@
+"""
+0.7.0 Stage D — MCP tools for nmem-sym.
+
+Seven tools registered under nmem's `memory_*` namespace so LLMs and
+agents see one coherent memory-and-reasoning surface. Each tool is a
+thin adapter over the existing SymbolGraph / SymbolBridge / hypothesis
+module API — no new business logic here.
+
+Return contract: every tool returns a JSON string, matching nmem's
+existing tool convention. Callers who want structured dicts can
+json.loads the return value.
+
+Registered by nmem_sym.mcp_integration.wire_into_mcp() at MCP server
+startup — the `register(mcp, state)` function below hooks each tool
+into the FastMCP instance.
+"""
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any
+
+log = logging.getLogger(__name__)
+
+
+# ──────────────────────────────────────────────────────────────
+# Serialisation helpers
+# ──────────────────────────────────────────────────────────────
+
+
+def _dumps(obj: Any) -> str:
+    """Serialise to JSON with a stable shape. Handles the common
+    non-JSON types (Decimal, datetime, sets) via a default fallback."""
+    def _default(o):
+        # Datetimes → ISO 8601 strings
+        if hasattr(o, "isoformat"):
+            return o.isoformat()
+        # Sets / frozensets → sorted lists
+        if isinstance(o, (set, frozenset)):
+            return sorted(o)
+        # Fallback: str() representation
+        return str(o)
+    return json.dumps(obj, default=_default, ensure_ascii=False)
+
+
+def _serialise_candidate(c: Any) -> dict:
+    """Serialise a HypothesisCandidate for MCP output. Selects the
+    fields agents actually consume; omits internal implementation
+    details like path_edge_ids."""
+    return {
+        "hypothesis_type": getattr(c, "hypothesis_type", "path_bridge"),
+        "description": getattr(c, "description", ""),
+        "mechanism": getattr(c, "mechanism", ""),
+        "test": getattr(c, "test_description", ""),
+        "plausibility": getattr(c, "plausibility", 0.0),
+        "confidence": getattr(c, "confidence", 0.0),
+        "surprise_level": getattr(c, "surprise_level", ""),
+        "path_labels": list(getattr(c, "path_labels", [])),
+        "seed_query": getattr(c, "seed_query", ""),
+    }
+
+
+# ──────────────────────────────────────────────────────────────
+# Tool implementations (module-level so they're testable
+# without a running FastMCP)
+# ──────────────────────────────────────────────────────────────
+
+
+async def _memory_augment(state: Any, query: str) -> str:
+    """Activate the symbol graph from `query` and return typed
+    connections + relevant grounded hypotheses.
+
+    Used by an LLM to append symbolic context to its prompt beyond
+    what memory_search returns from LTM alone."""
+    if not state or not state.enabled or state.bridge is None:
+        return _dumps({"context": "", "reason": "nmem-sym not wired"})
+    try:
+        context = await state.bridge.augment_search(query)
+    except Exception as e:
+        log.exception("memory_augment failed")
+        return _dumps({"context": "", "error": str(e)})
+    return _dumps({"context": context or "", "query": query})
+
+
+async def _memory_hypothesize(
+    state: Any,
+    question: str,
+    shapes: list[str] | None = None,
+    max_per_shape: int = 3,
+    store: bool = True,
+) -> str:
+    """Generate hypotheses targeted to answer a specific question.
+
+    Wraps SymbolGraph.hypothesize (0.6.0 Stage E) via the bridge's
+    hypothesize_for_query when available (which also handles journal
+    dual-write + curiosity surfacing)."""
+    if not state or not state.enabled or state.bridge is None:
+        return _dumps({"candidates": [], "reason": "nmem-sym not wired"})
+    if not question:
+        return _dumps({"candidates": [], "reason": "empty question"})
+    try:
+        # bridge.hypothesize_for_query returns serialised dicts already
+        results = await state.bridge.hypothesize_for_query(
+            question, query_id=None, shapes=shapes,
+            max_per_shape=max_per_shape,
+        )
+        # Optional non-storing path: pass through graph.hypothesize
+        if not store:
+            candidates = await state.graph.hypothesize(
+                question, shapes=shapes, max_per_shape=max_per_shape,
+                store=False,
+            )
+            results = [_serialise_candidate(c) for c in candidates]
+    except Exception as e:
+        log.exception("memory_hypothesize failed")
+        return _dumps({"candidates": [], "error": str(e)})
+    return _dumps({"candidates": results, "question": question})
+
+
+async def _memory_hypothesis_stats(state: Any) -> str:
+    """Belief health snapshot — hit_rate_v06, by_type breakdown,
+    average_evidence_score, competition_count. Surface for agents
+    that want to introspect the system's belief state."""
+    if not state or not state.enabled or state.graph is None:
+        return _dumps({"reason": "nmem-sym not wired"})
+    try:
+        stats = await state.graph.hypothesis_stats()
+    except Exception as e:
+        log.exception("memory_hypothesis_stats failed")
+        return _dumps({"error": str(e)})
+    return _dumps(stats)
+
+
+async def _memory_hypothesis_list(
+    state: Any,
+    status: str | None = None,
+    hypothesis_type: str | None = None,
+    limit: int = 10,
+) -> str:
+    """Retrieve hypotheses ordered by created_at DESC. Filter by
+    status ('speculative' | 'grounded' | 'disputed' | 'superseded'
+    | 'archived') and/or hypothesis_type."""
+    if not state or not state.enabled or state.graph is None:
+        return _dumps({"hypotheses": [], "reason": "nmem-sym not wired"})
+    limit = max(1, min(int(limit or 10), 100))
+    try:
+        pool = state.graph.pool
+        clauses = []
+        args = []
+        if status:
+            clauses.append(f"status = ${len(args) + 1}")
+            args.append(status)
+        if hypothesis_type:
+            clauses.append(f"hypothesis_type = ${len(args) + 1}")
+            args.append(hypothesis_type)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        args.append(limit)
+        rows = await pool.fetch(
+            f"""
+            SELECT id, hypothesis_type, description, mechanism,
+                   status, novelty_score, plausibility, confidence,
+                   surprise_level, evidence_score,
+                   evidence_confirming, evidence_refuting,
+                   seed_query, created_at, evaluated_at
+            FROM symbol_hypotheses
+            {where}
+            ORDER BY created_at DESC
+            LIMIT ${len(args)}
+            """,
+            *args,
+        )
+    except Exception as e:
+        log.exception("memory_hypothesis_list failed")
+        return _dumps({"hypotheses": [], "error": str(e)})
+    return _dumps({"hypotheses": [dict(r) for r in rows]})
+
+
+async def _memory_hypothesis_explain(state: Any, hypothesis_id: int) -> str:
+    """Lineage view — everything an agent needs to reason about a
+    specific hypothesis: path, seed, test predicate, evidence trail,
+    competitors, superseded_by."""
+    if not state or not state.enabled or state.graph is None:
+        return _dumps({"reason": "nmem-sym not wired"})
+    try:
+        pool = state.graph.pool
+        row = await pool.fetchrow(
+            """
+            SELECT id, hypothesis_type, description, mechanism,
+                   test_description, test_predicate,
+                   status, novelty_score, plausibility, confidence,
+                   surprise_level, evidence_score,
+                   evidence_confirming, evidence_refuting,
+                   evidence_ids, grounded_by,
+                   competes_with, superseded_by,
+                   surprise_source, seed_query, seed_node_ids,
+                   path_nodes, path_edges,
+                   journal_entry_id, journal_consolidation_tier,
+                   domain_context, created_at, evaluated_at
+            FROM symbol_hypotheses
+            WHERE id = $1
+            """,
+            int(hypothesis_id),
+        )
+    except Exception as e:
+        log.exception("memory_hypothesis_explain failed")
+        return _dumps({"error": str(e)})
+    if row is None:
+        return _dumps({"error": "not_found", "hypothesis_id": hypothesis_id})
+    return _dumps({"hypothesis": dict(row)})
+
+
+async def _memory_hypothesis_evaluate(
+    state: Any,
+    hypothesis_id: int,
+    verdict: str,
+    notes: str = "",
+) -> str:
+    """Explicit human/agent verdict on a hypothesis.
+
+    Four verdict semantics:
+      'confirms' → observe_hypothesis_evidence(supports=True); counts
+        as one supporting observation toward HYPOTHESIS_EVIDENCE_THRESHOLD
+      'refutes' → observe_hypothesis_evidence(supports=False); counts
+        as one refuting observation
+      'decisive_confirm' → directly transitions status='grounded'
+        (skips accumulator for high-confidence verdicts)
+      'decisive_refute' → directly transitions status='disputed'
+
+    The distinction matters — an agent may have low confidence and
+    want its verdict to be one vote toward N=3, or high confidence
+    and want the transition immediate.
+
+    Note: `notes` is captured in the LTM entry's description so the
+    audit trail is preserved."""
+    if not state or not state.enabled or state.graph is None:
+        return _dumps({"outcome": "skipped", "reason": "nmem-sym not wired"})
+    verdict = (verdict or "").strip().lower()
+    if verdict not in ("confirms", "refutes", "decisive_confirm", "decisive_refute"):
+        return _dumps({
+            "outcome": "invalid_verdict",
+            "expected": ["confirms", "refutes", "decisive_confirm", "decisive_refute"],
+            "got": verdict,
+        })
+    try:
+        graph = state.graph
+        if verdict in ("confirms", "refutes"):
+            supports = (verdict == "confirms")
+            # Craft the evidence description with the notes appended
+            desc_parts = [
+                f"Agent verdict on hypothesis #{hypothesis_id}: "
+                f"{'supports' if supports else 'refutes'}"
+            ]
+            if notes:
+                desc_parts.append(f"Notes: {notes}")
+            evidence_description = " — ".join(desc_parts)
+            ltm_id = await graph.observe_hypothesis_evidence(
+                hypothesis_id=int(hypothesis_id),
+                evidence_description=evidence_description,
+                supports=supports,
+            )
+            return _dumps({
+                "outcome": "recorded",
+                "ltm_id": ltm_id,
+                "verdict": verdict,
+            })
+        # Decisive verdicts — direct status transition
+        new_status = "grounded" if verdict == "decisive_confirm" else "disputed"
+        await graph.update_hypothesis(
+            hypothesis_id=int(hypothesis_id),
+            status=new_status,
+            grounded_by=None,
+        )
+        return _dumps({
+            "outcome": "transitioned",
+            "verdict": verdict,
+            "new_status": new_status,
+        })
+    except Exception as e:
+        log.exception("memory_hypothesis_evaluate failed")
+        return _dumps({"outcome": "error", "error": str(e)})
+
+
+async def _memory_symbol_stats(state: Any) -> str:
+    """Graph shape health snapshot — nodes, edges, edge-type
+    distribution, proposals count."""
+    if not state or not state.enabled or state.graph is None:
+        return _dumps({"reason": "nmem-sym not wired"})
+    try:
+        pool = state.graph.pool
+        node_count = await pool.fetchval(
+            "SELECT COUNT(*) FROM symbol_nodes WHERE NOT archived"
+        )
+        archived_count = await pool.fetchval(
+            "SELECT COUNT(*) FROM symbol_nodes WHERE archived"
+        )
+        edge_count = await pool.fetchval("SELECT COUNT(*) FROM symbol_edges")
+        edge_types_raw = await pool.fetch(
+            """
+            SELECT edge_type, COUNT(*) AS cnt
+            FROM symbol_edges
+            GROUP BY edge_type
+            ORDER BY cnt DESC
+            LIMIT 50
+            """
+        )
+        edge_types = {r["edge_type"]: r["cnt"] for r in edge_types_raw}
+        # Proposals table may not exist on older schemas — best effort
+        try:
+            proposals = await pool.fetchval(
+                "SELECT COUNT(*) FROM symbol_edge_type_proposals"
+            ) or 0
+        except Exception:
+            proposals = 0
+    except Exception as e:
+        log.exception("memory_symbol_stats failed")
+        return _dumps({"error": str(e)})
+    return _dumps({
+        "nodes": node_count or 0,
+        "nodes_archived": archived_count or 0,
+        "edges": edge_count or 0,
+        "edge_types": edge_types,
+        "proposals": proposals,
+    })
+
+
+# ──────────────────────────────────────────────────────────────
+# FastMCP registration
+# ──────────────────────────────────────────────────────────────
+
+
+def register(mcp_server: Any, state: Any) -> list[str]:
+    """Register the seven nmem-sym MCP tools on a FastMCP instance.
+
+    Returns the list of tool names that were registered so the caller
+    (wire_into_mcp) can log the count and add it to WiredState.
+
+    Each tool is registered as a closure over `state` so it has the
+    same WiredState the wiring created. The MCP framework's Context
+    argument would normally provide the memory system, but nmem-sym
+    tools need the graph/bridge which lives in the sibling `sym`
+    lifespan context — the closure closure is cleaner than reaching
+    through the FastMCP context.
+    """
+    registered: list[str] = []
+
+    @mcp_server.tool()
+    async def memory_augment(query: str) -> str:
+        """Activate the symbol graph and return typed connections + relevant
+        grounded hypotheses. Use to enrich search or reasoning context beyond
+        what memory_search returns from LTM alone.
+
+        Args:
+            query: The reasoning target — a concept, question, or observation
+                whose activated subgraph the LLM wants to see.
+
+        Returns:
+            JSON: {context: str, query: str} where context is a formatted
+            multi-line summary of activated nodes and relevant hypotheses.
+        """
+        return await _memory_augment(state, query)
+    registered.append("memory_augment")
+
+    @mcp_server.tool()
+    async def memory_hypothesize(
+        question: str,
+        shapes: list[str] | None = None,
+        max_per_shape: int = 3,
+        store: bool = True,
+    ) -> str:
+        """Generate hypotheses targeted to answer a specific question.
+
+        Runs the closed-loop hypothesis cascade (0.6.0) seeded on the
+        question. Default shapes are path_bridge + abductive; other
+        available: mechanistic, counterfactual, exception, analogical_completion.
+
+        Args:
+            question: Natural-language question to seed generation.
+            shapes: List of hypothesis types. Default ['path_bridge', 'abductive'].
+            max_per_shape: Cap per shape (default 3).
+            store: If True (default), persist to symbol_hypotheses; if False,
+                one-shot reasoning that doesn't pollute the table.
+
+        Returns:
+            JSON: {candidates: [...], question: str}. Each candidate has
+            hypothesis_type, description, mechanism, test, plausibility,
+            confidence, surprise_level, path_labels.
+        """
+        return await _memory_hypothesize(
+            state, question, shapes=shapes,
+            max_per_shape=max_per_shape, store=store,
+        )
+    registered.append("memory_hypothesize")
+
+    @mcp_server.tool()
+    async def memory_hypothesis_stats() -> str:
+        """Belief health snapshot.
+
+        Returns:
+            JSON with: total, by_status, by_type, gradable, hit_rate,
+            hit_rate_v06 (grounded / (grounded + disputed)),
+            average_evidence_score (belief strength of speculative
+            hypotheses), competition_count.
+        """
+        return await _memory_hypothesis_stats(state)
+    registered.append("memory_hypothesis_stats")
+
+    @mcp_server.tool()
+    async def memory_hypothesis_list(
+        status: str | None = None,
+        hypothesis_type: str | None = None,
+        limit: int = 10,
+    ) -> str:
+        """Retrieve hypotheses ordered by created_at DESC.
+
+        Args:
+            status: Filter by status: 'speculative' | 'grounded' | 'disputed'
+                | 'superseded' | 'archived'.
+            hypothesis_type: Filter by shape: 'path_bridge' | 'abductive' |
+                'mechanistic' | 'counterfactual' | 'exception' |
+                'analogical_completion'.
+            limit: Max rows (default 10, capped at 100).
+
+        Returns:
+            JSON: {hypotheses: [...]} — each row includes id, type,
+            description, status, scores, evidence counts, seed_query,
+            timestamps.
+        """
+        return await _memory_hypothesis_list(
+            state, status=status,
+            hypothesis_type=hypothesis_type, limit=limit,
+        )
+    registered.append("memory_hypothesis_list")
+
+    @mcp_server.tool()
+    async def memory_hypothesis_explain(hypothesis_id: int) -> str:
+        """Lineage view for a specific hypothesis.
+
+        Args:
+            hypothesis_id: The hypothesis id from memory_hypothesis_list.
+
+        Returns:
+            JSON: {hypothesis: {...}} with path_nodes, path_edges,
+            test_predicate, evidence trail (confirming/refuting counts
+            + ids), competitors, superseded_by, surprise_source,
+            seed_query, journal tier, timestamps.
+        """
+        return await _memory_hypothesis_explain(state, hypothesis_id)
+    registered.append("memory_hypothesis_explain")
+
+    @mcp_server.tool()
+    async def memory_hypothesis_evaluate(
+        hypothesis_id: int,
+        verdict: str,
+        notes: str = "",
+    ) -> str:
+        """Explicit human/agent verdict on a hypothesis.
+
+        Args:
+            hypothesis_id: The hypothesis to evaluate.
+            verdict: One of:
+                'confirms'          — one supporting observation toward N=3
+                'refutes'           — one refuting observation toward N=3
+                'decisive_confirm'  — directly transition to grounded
+                'decisive_refute'   — directly transition to disputed
+            notes: Optional notes captured in the audit trail.
+
+        Returns:
+            JSON: {outcome: 'recorded' | 'transitioned' | 'invalid_verdict'
+            | 'skipped', ...} with verdict-specific fields.
+
+        Use 'confirms' / 'refutes' when your confidence is one vote in
+        the accumulator (the closed-loop watcher will decide when to
+        transition). Use the decisive variants only for high-confidence
+        verdicts that should skip accumulation.
+        """
+        return await _memory_hypothesis_evaluate(
+            state, hypothesis_id, verdict, notes,
+        )
+    registered.append("memory_hypothesis_evaluate")
+
+    @mcp_server.tool()
+    async def memory_symbol_stats() -> str:
+        """Graph shape health snapshot.
+
+        Returns:
+            JSON: {nodes, nodes_archived, edges, edge_types: {type: count},
+            proposals}. Useful for spotting degeneracies like a hub
+            node accumulating too many edges, or an edge type
+            dominating the graph.
+        """
+        return await _memory_symbol_stats(state)
+    registered.append("memory_symbol_stats")
+
+    return registered
