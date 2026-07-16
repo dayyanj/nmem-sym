@@ -254,10 +254,24 @@ async def wire_into_mcp(
     # Step 5: drive tick loop (only when drives are enabled)
     drive_task: asyncio.Task | None = None
     if config.DRIVES_ENABLED:
-        interval = (
-            tick_interval if tick_interval is not None
-            else float(os.environ.get("NMEM_SYM_TICK_INTERVAL", "1.0"))
-        )
+        # Codex P2 (0.7.0 Stage C): defensively parse the interval so
+        # a bad env value can't escape the wire_into_mcp no-raise
+        # contract. On parse failure we log and fall back to 1.0s;
+        # drives still tick, they just don't respect the malformed
+        # setting.
+        try:
+            interval = (
+                tick_interval if tick_interval is not None
+                else float(os.environ.get("NMEM_SYM_TICK_INTERVAL", "1.0"))
+            )
+            if interval <= 0:
+                raise ValueError(f"tick_interval must be > 0, got {interval}")
+        except (ValueError, TypeError) as e:
+            log.warning(
+                "Invalid NMEM_SYM_TICK_INTERVAL (%s) — falling back to 1.0s",
+                e,
+            )
+            interval = 1.0
         drive_task = asyncio.create_task(
             _drive_tick_loop(bridge, interval),
             name="nmem-sym-drives",

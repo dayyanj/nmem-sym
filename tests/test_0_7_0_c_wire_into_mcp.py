@@ -195,6 +195,38 @@ class TestWireIntoMcpDegradation:
         fake_graph.close.assert_awaited()
 
     @pytest.mark.asyncio
+    async def test_invalid_tick_interval_env_defaults_to_1s(self, monkeypatch):
+        """Codex P2 regression (0.7.0 Stage C). NMEM_SYM_TICK_INTERVAL
+        set to a non-float value must NOT escape the wire_into_mcp
+        no-raise contract. Log a warning and fall back to 1.0s so
+        drives still tick."""
+        monkeypatch.setenv("NMEM_SYMBOLIC_ENABLED", "1")
+        monkeypatch.setenv("NMEM_SYM_TICK_INTERVAL", "definitely-not-a-float")
+        monkeypatch.setattr(config, "DRIVES_ENABLED", True)
+        memory = MagicMock()
+        memory._db.url = "postgresql+asyncpg://x"
+
+        fake_graph = MagicMock()
+        fake_graph.connect = AsyncMock()
+        fake_graph.close = AsyncMock()
+        fake_bridge = MagicMock()
+        fake_bridge.connect = MagicMock()
+        fake_bridge.initialize_plugins = AsyncMock()
+        fake_bridge.tick_drives = AsyncMock()
+
+        with patch("nmem_sym.SymbolGraph", return_value=fake_graph), \
+             patch("nmem_sym.bridge.SymbolBridge", return_value=fake_bridge):
+            # Must not raise despite the malformed env var
+            state = await wire_into_mcp(MagicMock(), memory)
+
+        # Wiring succeeded — drive task was created with the
+        # 1.0-second fallback
+        assert state.enabled is True
+        assert state.drive_task is not None
+        # Clean up
+        await state.close()
+
+    @pytest.mark.asyncio
     async def test_tool_registration_failure_still_returns_enabled(self, monkeypatch):
         """Tool registration failure shouldn't kill autonomous wiring.
         The MCP server just doesn't expose the symbolic tools; the

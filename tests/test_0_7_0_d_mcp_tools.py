@@ -157,6 +157,29 @@ class TestMemoryHypothesize:
         # Verify store=False was passed
         assert state.graph.hypothesize.await_args.kwargs["store"] is False
 
+    @pytest.mark.asyncio
+    async def test_store_false_does_not_call_bridge(self):
+        """Codex P2 regression (0.7.0 Stage D). The first draft
+        called bridge.hypothesize_for_query FIRST and then overwrote
+        results from graph.hypothesize(store=False). But
+        hypothesize_for_query internally calls graph.hypothesize with
+        store=True AND emits journal/curiosity side effects — so the
+        supposedly non-storing MCP request still persisted rows before
+        the dry-run replaced the return value. Branching on `store`
+        BEFORE choosing the code path is the fix."""
+        state = _wired_state()
+        state.bridge.hypothesize_for_query = AsyncMock(return_value=[])
+        state.graph.hypothesize = AsyncMock(return_value=[])
+
+        await mcp_tools._memory_hypothesize(state, "q", store=False)
+
+        # Bridge method (which stores + emits side effects) must NOT
+        # have been called
+        state.bridge.hypothesize_for_query.assert_not_called()
+        # Graph method WAS called with store=False
+        state.graph.hypothesize.assert_awaited_once()
+        assert state.graph.hypothesize.await_args.kwargs["store"] is False
+
 
 # ──────────────────────────────────────────────────────────────
 # Stage D.4 — memory_hypothesis_stats

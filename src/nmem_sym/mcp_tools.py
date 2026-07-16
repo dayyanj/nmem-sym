@@ -99,13 +99,20 @@ async def _memory_hypothesize(
     if not question:
         return _dumps({"candidates": [], "reason": "empty question"})
     try:
-        # bridge.hypothesize_for_query returns serialised dicts already
-        results = await state.bridge.hypothesize_for_query(
-            question, query_id=None, shapes=shapes,
-            max_per_shape=max_per_shape,
-        )
-        # Optional non-storing path: pass through graph.hypothesize
-        if not store:
+        # Codex P2 (0.7.0 Stage D): branch on `store` BEFORE choosing
+        # the code path. bridge.hypothesize_for_query stores + emits
+        # side effects (journal dual-write, curiosity signals); calling
+        # it and then overwriting results from a dry-run graph.hypothesize
+        # would still leak persisted rows before the dry-run replaced
+        # them. Take the correct path from the start.
+        if store:
+            # bridge.hypothesize_for_query returns serialised dicts already
+            results = await state.bridge.hypothesize_for_query(
+                question, query_id=None, shapes=shapes,
+                max_per_shape=max_per_shape,
+            )
+        else:
+            # Genuine dry-run: no bridge, no journal, no curiosity
             candidates = await state.graph.hypothesize(
                 question, shapes=shapes, max_per_shape=max_per_shape,
                 store=False,
