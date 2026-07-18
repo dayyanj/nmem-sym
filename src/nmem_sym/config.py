@@ -79,6 +79,16 @@ DREAMSTATE_SALIENCE_DECAY_FACTOR = 0.9
 DREAMSTATE_SALIENCE_FLOOR = 0.1
 DREAMSTATE_SALIENCE_STALE_DAYS = 30
 DREAMSTATE_HOLE_MIN_SIMILARITY = 0.5
+# Upper bound for structural-hole detection. Pairs at or above this
+# similarity are clustering's turf (see cluster.py::run_clustering),
+# not structural holes worth bridging. Without this cap, ≥ 0.90 pairs
+# that fell through cluster.py's dead zone (mismatched node_type or
+# temporal/event skip) get re-flagged as holes every dreamstate cycle
+# and generate unresolvable curiosity signals — the only mechanism
+# that could create the missing edge is the one that skipped it.
+# Defaults to MERGE_THRESHOLD so the two subsystems don't overlap.
+# See docs/issue-clustering-dead-zone.md.
+DREAMSTATE_HOLE_MAX_SIMILARITY = MERGE_THRESHOLD
 DREAMSTATE_HOLE_SAMPLE_MULTIPLIER = 3
 
 # Hypothesis generation

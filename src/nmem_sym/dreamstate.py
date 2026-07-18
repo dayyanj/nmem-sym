@@ -110,12 +110,28 @@ async def detect_structural_holes(
     sample_size: int = 50,
     limit: int = 20,
     min_similarity: float | None = None,
+    max_similarity: float | None = None,
 ) -> list[dict]:
     """Sample-based: find semantically similar nodes with no direct edge.
 
     Scales to 50K+ nodes — each iteration is one pgvector ANN query.
+
+    The similarity range is bounded on both sides:
+      min_similarity (default DREAMSTATE_HOLE_MIN_SIMILARITY = 0.5) —
+        below this, the nodes aren't similar enough to be an
+        interesting hole.
+      max_similarity (default DREAMSTATE_HOLE_MAX_SIMILARITY =
+        MERGE_THRESHOLD = 0.90) — at or above this, the pair is
+        clustering's turf (either a merge or an alias), not a hole
+        worth bridging. Prior to this cap, ≥ 0.90 pairs that fell
+        through cluster.py's dead zone got re-flagged as holes every
+        cycle. See docs/issue-clustering-dead-zone.md.
     """
     sim_threshold = min_similarity or config.DREAMSTATE_HOLE_MIN_SIMILARITY
+    sim_max = (
+        max_similarity if max_similarity is not None
+        else config.DREAMSTATE_HOLE_MAX_SIMILARITY
+    )
 
     # Step 1: Sample under-explored nodes
     sample = await pool.fetch(
@@ -143,6 +159,7 @@ async def detect_structural_holes(
             WHERE src.id = $1
               AND n.id != $1 AND NOT n.archived AND n.embedding IS NOT NULL
               AND 1 - (n.embedding <=> src.embedding) > $2
+              AND 1 - (n.embedding <=> src.embedding) < $3
               AND NOT EXISTS (
                   SELECT 1 FROM symbol_edges e
                   WHERE (e.source_id = $1 AND e.target_id = n.id)
@@ -153,6 +170,7 @@ async def detect_structural_holes(
             """,
             node["id"],
             sim_threshold,
+            sim_max,
         )
         for nb in neighbors:
             holes.append({
@@ -596,21 +614,30 @@ class DreamstateScheduler:
                     f"[{hole['label_b']}] ({hole['type_b']}) "
                     f"have {hole['similarity']:.2f} semantic similarity but no graph connection."
                 )
+                # Plausibility = similarity: how likely these two nodes
+                # actually are related concepts. Confidence stays as
+                # similarity (the aggregate signal strength). Pre-fix
+                # this row hardcoded plausibility=0.0 which made
+                # `uncertainty_score = 1.0 - plausibility` collapse to
+                # 1.0 for every hole hypothesis, so they all ranked
+                # identically as "maximally uncertain" regardless of
+                # merit. See docs/issue-clustering-dead-zone.md fix 3.
+                similarity = float(hole["similarity"])
                 row = await self._pool.fetchrow(
                     """
                     INSERT INTO symbol_hypotheses
                         (description, path_nodes, path_edges,
                          novelty_score, plausibility, confidence, status,
                          surprise_level, mechanism)
-                    VALUES ($1, $2::jsonb, '[]'::jsonb, $3, 0.0, $3, 'speculative',
+                    VALUES ($1, $2::jsonb, '[]'::jsonb, $3, $3, $3, 'speculative',
                             'low', $4)
                     RETURNING id
                     """,
                     description,
                     json.dumps([hole["id_a"], hole["id_b"]]),
-                    hole["similarity"],
+                    similarity,
                     f"structural hole-bridge: cosine similarity "
-                    f"{hole['similarity']:.2f} between disconnected nodes",
+                    f"{similarity:.2f} between disconnected nodes",
                 )
                 stored_ids.append(row["id"])
                 log.info("  Hole hypothesis #%d: [%s] <-> [%s] (sim=%.2f)",

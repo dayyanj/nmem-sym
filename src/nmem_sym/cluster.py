@@ -199,15 +199,39 @@ async def run_clustering(
     pairs = await find_similar_pairs(pool, alias_threshold, since=since)
     log.info(f"Found {len(pairs)} pairs above {alias_threshold} similarity")
 
-    merge_pairs = [p for p in pairs if p["similarity"] >= merge_threshold]
-    alias_pairs = [p for p in pairs if alias_threshold <= p["similarity"] < merge_threshold]
-
     # Cluster with union-find (skip temporal nodes — date embeddings are too similar)
     SKIP_MERGE_TYPES = {"temporal", "event"}
     uf = UnionFind()
-    for p in merge_pairs:
+    # Track which pairs we actually merged so the alias path can pick
+    # up everything else above the alias threshold. Bug fix for the
+    # entity-resolution dead zone (docs/issue-clustering-dead-zone.md):
+    # pre-fix a pair at similarity ≥ merge_threshold with mismatched
+    # node_type or with type in SKIP_MERGE_TYPES failed the type guard
+    # (no merge) AND was excluded from `alias_pairs` by the previous
+    # `< merge_threshold` upper bound (no alias edge either). The pair
+    # fell through both branches and no edge was ever created between
+    # the two nodes, so `detect_structural_holes` re-flagged them on
+    # every cycle, generating unresolvable curiosity signals.
+    #
+    # Fix: make the two branches exhaustive over `pairs`. Anything at
+    # or above alias_threshold that wasn't actually merged becomes an
+    # alias — even at ≥ merge_threshold — so at minimum every pair the
+    # system considered similar gets some edge between the nodes.
+    merged_keys: set[tuple[int, int]] = set()
+    for p in [pair for pair in pairs if pair["similarity"] >= merge_threshold]:
         if p["type_a"] == p["type_b"] and p["type_a"] not in SKIP_MERGE_TYPES:
             uf.union(p["id_a"], p["id_b"])
+            merged_keys.add((p["id_a"], p["id_b"]))
+
+    # Everything above alias_threshold that didn't get merged (either
+    # because it was below merge_threshold in the first place, or above
+    # it but failed the type guard / hit SKIP_MERGE_TYPES) becomes an
+    # alias edge.
+    alias_pairs = [
+        p for p in pairs
+        if p["similarity"] >= alias_threshold
+        and (p["id_a"], p["id_b"]) not in merged_keys
+    ]
 
     clusters = uf.clusters()
     log.info(f"\nMerge clusters (threshold={merge_threshold}):")
