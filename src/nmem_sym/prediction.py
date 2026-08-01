@@ -826,8 +826,12 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
             except Exception as e:
                 log.warning("Failed to fetch edge metadata for causal reasoning: %s", e)
 
-        # Call LLM
-        backends = config.VLLM_BACKENDS
+        # Call LLM. Prefer the graph's configured backends — DJ-AI sets them via
+        # SymbolGraph(vllm_backends=...), which does NOT populate the env-derived
+        # config.VLLM_BACKENDS global, so relying on that silently disables
+        # causal reasoning.
+        backends = self._graph.vllm_backends or config.VLLM_BACKENDS
+        model = self._graph.vllm_model or config.VLLM_MODEL
         if not backends:
             log.warning("No vLLM backends configured — skipping causal reasoning")
             return CausalReasoning(elapsed_ms=(time.monotonic() - t0) * 1000)
@@ -844,7 +848,7 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                 resp = await client.post(
                     f"{backends[0]}/chat/completions",
                     json={
-                        "model": config.VLLM_MODEL,
+                        "model": model,
                         "messages": [{"role": "user", "content": prompt}],
                         "temperature": 0.2,
                         "max_tokens": config.PREDICTION_MAX_TOKENS,
