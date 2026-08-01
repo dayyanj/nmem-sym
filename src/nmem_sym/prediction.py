@@ -672,7 +672,11 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
         memory entries. Returns "confirmed" / "refuted" / "unknown", or None on
         failure (caller falls back to embedding-only grounding).
         """
-        backends = config.VLLM_BACKENDS
+        # Prefer the backends the graph was actually constructed with — DJ-AI
+        # configures them via SymbolGraph(vllm_backends=...), which does NOT
+        # populate the env-derived config.VLLM_BACKENDS global.
+        backends = self._graph.vllm_backends or config.VLLM_BACKENDS
+        model = self._graph.vllm_model or config.VLLM_MODEL
         if not backends or not candidates:
             return None
         evidence = "\n".join(
@@ -686,7 +690,7 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                 resp = await client.post(
                     f"{backends[0]}/chat/completions",
                     json={
-                        "model": config.VLLM_MODEL,
+                        "model": model,
                         "messages": [{"role": "user", "content": prompt}],
                         "temperature": 0.1,
                         "max_tokens": 200,
