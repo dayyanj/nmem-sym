@@ -273,6 +273,17 @@ PREDICTION_CONFOUNDER_DETECTION = os.environ.get("NMEM_SYM_PREDICTION_CONFOUNDER
 # Deployments that explicitly set the env var are unaffected.
 PREDICTION_GROUNDING_SIMILARITY = float(os.environ.get("NMEM_SYM_PREDICTION_GROUNDING_SIMILARITY", "0.6"))
 
+# LLM-judged grounding. Abstract predicted outcome labels ("Severity 7/10")
+# rarely clear the embedding-similarity gate against concretely-worded memory
+# entries, so pure vector matching under-confirms. When enabled, grounding
+# gathers broader candidate memories (down to the lower candidate-similarity
+# floor) and asks the LLM whether the predicted outcome actually occurred.
+# Opt-in; falls back to embedding-only grounding when off or on LLM failure.
+PREDICTION_GROUNDING_LLM_ENABLED = os.environ.get("NMEM_SYM_PREDICTION_GROUNDING_LLM", "0") == "1"
+PREDICTION_GROUNDING_LLM_CANDIDATE_SIMILARITY = float(
+    os.environ.get("NMEM_SYM_PREDICTION_GROUNDING_LLM_CANDIDATE_SIMILARITY", "0.25")
+)
+
 # ── Sensory context injection ────────────────────────────────
 # When set, nmem-sym can enrich symbol node activations with
 # sensory descriptions (what a concept looks/sounds like).

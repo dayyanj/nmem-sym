@@ -98,6 +98,7 @@ class PredictionConfig:
     max_recent_actions: int = config.PREDICTION_MAX_RECENT_ACTIONS
     action_lookback_hours: int = config.PREDICTION_ACTION_LOOKBACK_HOURS
     grounding_lookback_hours: int = config.PREDICTION_GROUNDING_LOOKBACK_HOURS
+    grounding_llm_enabled: bool = config.PREDICTION_GROUNDING_LLM_ENABLED
     min_confidence_to_store: float = config.PREDICTION_MIN_CONFIDENCE_TO_STORE
     uncertain_threshold: float = config.PREDICTION_UNCERTAIN_THRESHOLD
     # Adaptive depth (R1)
@@ -635,6 +636,84 @@ Return ONLY valid JSON."""
         },
         "required": ["confounders", "conditional_edges", "adjusted_outcomes", "reasoning"],
     }
+
+    GROUNDING_JUDGE_PROMPT = """\
+You are grounding a past prediction against what actually happened, using only \
+the agent's memory entries recorded AFTER the prediction was made.
+
+PREDICTION
+  Action taken:      {action}
+  Predicted outcome: {outcome}
+
+MEMORY ENTRIES recorded after the prediction (most relevant first):
+{evidence}
+
+Judge, from the memory ONLY, whether the predicted outcome actually occurred:
+- "confirmed": the memory shows the predicted outcome did happen.
+- "refuted":   the memory shows the action happened but the outcome did NOT \
+(or the opposite occurred).
+- "unknown":   the memory does not clearly establish either way.
+
+Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
+
+    GROUNDING_JUDGE_SCHEMA = {
+        "type": "object",
+        "properties": {
+            "verdict": {"type": "string", "enum": ["confirmed", "refuted", "unknown"]},
+            "reason": {"type": "string"},
+        },
+        "required": ["verdict", "reason"],
+    }
+
+    async def _llm_judge_grounding(
+        self, action_description: str, outcome_label: str, candidates: list[dict],
+    ) -> str | None:
+        """Ask the LLM whether a predicted outcome occurred, given candidate
+        memory entries. Returns "confirmed" / "refuted" / "unknown", or None on
+        failure (caller falls back to embedding-only grounding).
+        """
+        backends = config.VLLM_BACKENDS
+        if not backends or not candidates:
+            return None
+        evidence = "\n".join(
+            f"- {str(c.get('content', ''))[:300]}" for c in candidates
+        )
+        prompt = self.GROUNDING_JUDGE_PROMPT.format(
+            action=action_description, outcome=outcome_label, evidence=evidence,
+        )
+        try:
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(
+                    f"{backends[0]}/chat/completions",
+                    json={
+                        "model": config.VLLM_MODEL,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0.1,
+                        "max_tokens": 200,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": {
+                                "name": "grounding_judgment",
+                                "schema": self.GROUNDING_JUDGE_SCHEMA,
+                            },
+                        },
+                    },
+                    timeout=self._config.llm_reasoning_timeout_ms / 1000,
+                )
+                resp.raise_for_status()
+            content = resp.json()["choices"][0]["message"].get("content", "").strip()
+            # Strip markdown fences if the model wrapped the JSON despite the
+            # response_format (mirrors _run_causal_reasoning's defensive parse).
+            if content.startswith("```"):
+                content = content.strip("`")
+                if content.startswith("json"):
+                    content = content[4:]
+            verdict = json.loads(content).get("verdict")
+            return verdict if verdict in ("confirmed", "refuted", "unknown") else None
+        except Exception as e:
+            log.warning("LLM grounding judge failed: %s", e)
+            return None
 
     async def predict_causal(
         self,
@@ -1276,21 +1355,60 @@ Return ONLY valid JSON."""
             try:
                 outcome_emb = embedder.encode(pred["outcome_label"]).tolist()
 
-                # Search for confirming LTM entries
-                confirming = await self.pool.fetch(
-                    f"""
-                    SELECT id, content,
-                           1 - (embedding <=> $1::vector) AS similarity
-                    FROM nmem_long_term_memory
-                    WHERE created_at > $2
-                      AND embedding IS NOT NULL
-                      AND 1 - (embedding <=> $1::vector) > {config.PREDICTION_GROUNDING_SIMILARITY}
-                    ORDER BY similarity DESC
-                    LIMIT 3
-                    """,
-                    json.dumps(outcome_emb),
-                    pred["created_at"],
-                )
+                # `confirming` = LTM entries that confirm the predicted outcome.
+                # Left None until resolved so we can fall back to embedding-only
+                # grounding when LLM grounding is off OR the LLM judge fails.
+                confirming = None
+                if self._config.grounding_llm_enabled:
+                    # Gather broader candidate memories (abstract predicted
+                    # outcome labels rarely clear the strict embedding gate) and
+                    # let the LLM judge whether the outcome actually occurred.
+                    candidates = await self.pool.fetch(
+                        """
+                        SELECT id, content,
+                               1 - (embedding <=> $1::vector) AS similarity
+                        FROM nmem_long_term_memory
+                        WHERE created_at > $2
+                          AND embedding IS NOT NULL
+                          AND 1 - (embedding <=> $1::vector) > $3
+                        ORDER BY similarity DESC
+                        LIMIT 6
+                        """,
+                        json.dumps(outcome_emb),
+                        pred["created_at"],
+                        config.PREDICTION_GROUNDING_LLM_CANDIDATE_SIMILARITY,
+                    )
+                    verdict = None
+                    if candidates:
+                        verdict = await self._llm_judge_grounding(
+                            pred["action_description"], pred["outcome_label"],
+                            [dict(c) for c in candidates],
+                        )
+                    if verdict == "confirmed":
+                        confirming = candidates
+                    elif verdict in ("refuted", "unknown"):
+                        # Trust the LLM's "no": skip confirmation and let the
+                        # expiry/refute branch below handle it.
+                        confirming = []
+                    # verdict is None (no candidates or LLM error) → leave
+                    # `confirming` None so we fall back to embedding grounding.
+
+                if confirming is None:
+                    # Embedding-only confirming search (default path + fallback)
+                    confirming = await self.pool.fetch(
+                        f"""
+                        SELECT id, content,
+                               1 - (embedding <=> $1::vector) AS similarity
+                        FROM nmem_long_term_memory
+                        WHERE created_at > $2
+                          AND embedding IS NOT NULL
+                          AND 1 - (embedding <=> $1::vector) > {config.PREDICTION_GROUNDING_SIMILARITY}
+                        ORDER BY similarity DESC
+                        LIMIT 3
+                        """,
+                        json.dumps(outcome_emb),
+                        pred["created_at"],
+                    )
 
                 raw_edges = pred["causal_path_edges"]
                 path_edges = (
