@@ -183,8 +183,11 @@ class TemporalAwareness:
         approaching = 0
 
         for row in rows:
-            remaining = row["remaining_seconds"] or 0
-            age = row["age_seconds"] or 0
+            # Postgres returns these as Decimal; coerce to float so downstream
+            # float arithmetic (e.g. 0.05 * (1 + overdue_factor)) doesn't raise
+            # TypeError: unsupported operand type(s) for *: 'float' and 'Decimal'.
+            remaining = float(row["remaining_seconds"] or 0)
+            age = float(row["age_seconds"] or 0)
 
             if remaining < 0:
                 # Past deadline
