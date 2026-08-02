@@ -447,6 +447,10 @@ class DreamstateScheduler:
                 (cycle_number - 1) % len(self._vllm_backends)
             ]
 
+        # The shared llm_client spans Step 5 (hypothesis generation) and the
+        # 0.6.0 Stage D shape generators below; it is closed once in the finally
+        # (even on cancellation). Closing it after Step 5 — as an earlier finally
+        # here did — made Stage D fail with "client has been closed".
         try:
             for result in all_results:
                 try:
@@ -472,50 +476,56 @@ class DreamstateScheduler:
                     stats.hypotheses_stored += len(hypotheses)
                 except Exception as e:
                     log.warning("  Hypothesis generation failed: %s", e)
+
+            # Step 6: Hypotheses for structural holes (top 5)
+            if holes:
+                try:
+                    bridged = await self._hypothesize_holes(holes[:5])
+                    stats.holes_bridged += len(bridged)
+                    stats.hypotheses_stored += len(bridged)
+                except Exception as e:
+                    log.warning("  Hole hypothesis generation failed: %s", e)
+
+            # 0.6.0 Stage D: autonomous shape generators. Both run after
+            # path_bridge so the cascade's outputs are visible to them
+            # (mechanistic in particular looks at causal edges, which
+            # path_bridge can produce).
+            if llm_client and llm_backend:
+                if config.HYPOTHESIS_MECHANISTIC_ENABLED:
+                    try:
+                        from nmem_sym.hypothesis import generate_mechanistic_hypotheses
+                        mech = await generate_mechanistic_hypotheses(
+                            self._pool,
+                            client=llm_client,
+                            backend_url=llm_backend,
+                            model=self._vllm_model,
+                            domain=self._domain,
+                        )
+                        stats.hypotheses_stored += len(mech)
+                    except Exception as e:
+                        log.warning("  Mechanistic generation failed: %s", e)
+                if config.HYPOTHESIS_COUNTERFACTUAL_ENABLED:
+                    try:
+                        from nmem_sym.hypothesis import generate_counterfactual_hypotheses
+                        counterf = await generate_counterfactual_hypotheses(
+                            self._pool,
+                            client=llm_client,
+                            backend_url=llm_backend,
+                            model=self._vllm_model,
+                            domain=self._domain,
+                        )
+                        stats.hypotheses_stored += len(counterf)
+                    except Exception as e:
+                        log.warning("  Counterfactual generation failed: %s", e)
         finally:
+            # Close the shared LLM client once all shape generators are done
+            # (Step 5 + holes + Stage D), even on cancellation. Steps 7+ below
+            # do not use it.
             if llm_client:
-                await llm_client.aclose()
-
-        # Step 6: Hypotheses for structural holes (top 5)
-        if holes:
-            try:
-                bridged = await self._hypothesize_holes(holes[:5])
-                stats.holes_bridged += len(bridged)
-                stats.hypotheses_stored += len(bridged)
-            except Exception as e:
-                log.warning("  Hole hypothesis generation failed: %s", e)
-
-        # 0.6.0 Stage D: autonomous shape generators. Both run after
-        # path_bridge so the cascade's outputs are visible to them
-        # (mechanistic in particular looks at causal edges, which
-        # path_bridge can produce).
-        if llm_client and llm_backend:
-            if config.HYPOTHESIS_MECHANISTIC_ENABLED:
                 try:
-                    from nmem_sym.hypothesis import generate_mechanistic_hypotheses
-                    mech = await generate_mechanistic_hypotheses(
-                        self._pool,
-                        client=llm_client,
-                        backend_url=llm_backend,
-                        model=self._vllm_model,
-                        domain=self._domain,
-                    )
-                    stats.hypotheses_stored += len(mech)
+                    await llm_client.aclose()
                 except Exception as e:
-                    log.warning("  Mechanistic generation failed: %s", e)
-            if config.HYPOTHESIS_COUNTERFACTUAL_ENABLED:
-                try:
-                    from nmem_sym.hypothesis import generate_counterfactual_hypotheses
-                    counterf = await generate_counterfactual_hypotheses(
-                        self._pool,
-                        client=llm_client,
-                        backend_url=llm_backend,
-                        model=self._vllm_model,
-                        domain=self._domain,
-                    )
-                    stats.hypotheses_stored += len(counterf)
-                except Exception as e:
-                    log.warning("  Counterfactual generation failed: %s", e)
+                    log.warning("  LLM client close failed: %s", e)
 
         # Step 7: Hebbian pass
         try:
