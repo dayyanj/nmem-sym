@@ -1,0 +1,356 @@
+"""
+Per-problem pressure — "Concerns" for nmem-sym.  (see .dev-notes/0.8.0)
+
+A Concern is object-bound pressure: *this specific problem* needs attention.
+Concerns sit between raw events and the global drives:
+
+    event w/ provenance ─► Concern(drive, target, pressure)   (dedups, decays)
+                               │
+    drive.total = diffuse + saturating_aggregate(its concerns)
+                               │
+    arbiter picks winning drive → then its TOP concern → action targets it
+
+When a drive fires, the highest-pressure concern for that drive names the
+specific referent the action should address — so pressure raised by problem X
+drives work on problem X, not a random or generic stand-in. Acting relieves
+that one concern (resolving it when drained), which is also what makes pressure
+relief reflect real work.
+
+Pure in-memory + arithmetic — no DB, no LLM. Constructed only when
+NMEM_SYM_CONCERNS_ENABLED=1 (which requires NMEM_SYM_DRIVES_ENABLED=1); when
+absent, drives behave exactly as in 0.7.0.
+"""
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass, field
+
+log = logging.getLogger(__name__)
+
+
+# Persistence table for native concerns (0.8.0 Phase 3 #3). Idempotent, created
+# on first load — matches how emotional_states / regulation_history / goals are
+# set up. Timestamps are wall-clock epoch seconds so away-time decay works.
+CONCERNS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS symbol_concerns (
+    key              TEXT PRIMARY KEY,
+    drive            TEXT NOT NULL,
+    target_kind      TEXT NOT NULL,
+    target_ref       JSONB NOT NULL DEFAULT '{}',
+    description      TEXT NOT NULL DEFAULT '',
+    pressure         DOUBLE PRECISION NOT NULL,
+    times_reinforced INTEGER NOT NULL DEFAULT 0,
+    times_acted      INTEGER NOT NULL DEFAULT 0,
+    created_at       DOUBLE PRECISION NOT NULL,
+    last_reinforced  DOUBLE PRECISION NOT NULL,
+    activation_hint  TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_symbol_concerns_drive ON symbol_concerns (drive);
+"""
+
+
+def _canonical(target_ref: dict) -> str:
+    """Deterministic string form of a target reference, for dedup keying."""
+    return ",".join(f"{k}={target_ref[k]}" for k in sorted(target_ref))
+
+
+def concern_key(drive: str, target_kind: str, target_ref: dict) -> str:
+    """Stable identity for a concern: same problem → same key → one concern."""
+    return f"{drive}:{target_kind}:{_canonical(target_ref)}"
+
+
+@dataclass
+class Concern:
+    """A single object-bound pressure."""
+    drive: str
+    target_kind: str          # 'hypothesis' | 'edge_pair' | 'node' | 'region' | ...
+    target_ref: dict          # {'hypothesis_id': 45} | {'node_label': 'x'} | ...
+    description: str = ""      # human-readable; names the targeted action + viz
+    pressure: float = 0.0
+    times_reinforced: int = 0
+    created_at: float = field(default_factory=time.time)
+    last_reinforced: float = field(default_factory=time.time)
+    # Mirrored concerns (pressure tracks an external score, e.g. an nmem
+    # curiosity signal) are resolved outright when acted on — a single action
+    # is "handled it, reported back" — rather than partially relieved like a
+    # native concern that may need several passes.
+    resolve_on_action: bool = False
+    # Free-form text the targeted action should act on when the target_ref is
+    # only an opaque id (e.g. a curiosity signal's summary → what to activate).
+    activation_hint: str = ""
+    # How many times a fired intent actually targeted this concern. A concern
+    # reinforced many times but never acted on (times_acted == 0) is *neglected*
+    # — the object-level analogue of drive neglect (self-model #4).
+    times_acted: int = 0
+
+    @property
+    def key(self) -> str:
+        return concern_key(self.drive, self.target_kind, self.target_ref)
+
+    def reinforce(self, amount: float, max_pressure: float) -> None:
+        self.pressure = max(0.0, min(max_pressure, self.pressure + amount))
+        self.times_reinforced += 1
+        self.last_reinforced = time.time()
+
+    def decay(self, dt: float, rate: float) -> None:
+        if self.pressure > 0:
+            self.pressure = max(0.0, self.pressure - rate * dt)
+
+    def to_dict(self) -> dict:
+        return {
+            "drive": self.drive,
+            "target_kind": self.target_kind,
+            "target_ref": self.target_ref,
+            "description": self.description,
+            "pressure": round(self.pressure, 4),
+            "times_reinforced": self.times_reinforced,
+        }
+
+    def to_row(self) -> dict:
+        """Full serialization for persistence (wall-clock timestamps)."""
+        return {
+            "key": self.key,
+            "drive": self.drive,
+            "target_kind": self.target_kind,
+            "target_ref": dict(self.target_ref),
+            "description": self.description,
+            "pressure": self.pressure,
+            "times_reinforced": self.times_reinforced,
+            "times_acted": self.times_acted,
+            "created_at": self.created_at,
+            "last_reinforced": self.last_reinforced,
+            "activation_hint": self.activation_hint,
+        }
+
+    @classmethod
+    def from_row(cls, row: dict) -> "Concern":
+        return cls(
+            drive=row["drive"],
+            target_kind=row["target_kind"],
+            target_ref=dict(row["target_ref"] or {}),
+            description=row.get("description", ""),
+            pressure=row["pressure"],
+            times_reinforced=row.get("times_reinforced", 0),
+            times_acted=row.get("times_acted", 0),
+            created_at=row["created_at"],
+            last_reinforced=row["last_reinforced"],
+            resolve_on_action=False,      # only native concerns are persisted
+            activation_hint=row.get("activation_hint", ""),
+        )
+
+
+class ConcernStore:
+    """Holds all live concerns, keyed by identity, indexed by drive."""
+
+    def __init__(self, *, floor: float, max_per_drive: int, decay_rate: float):
+        self._floor = floor
+        self._max_per_drive = max_per_drive
+        self._decay_rate = decay_rate
+        self._concerns: dict[str, Concern] = {}
+
+    @property
+    def floor(self) -> float:
+        return self._floor
+
+    @property
+    def decay_rate(self) -> float:
+        return self._decay_rate
+
+    # ── mutation ──────────────────────────────────────────────
+
+    def reinforce(
+        self,
+        drive: str,
+        target_kind: str,
+        target_ref: dict,
+        amount: float,
+        description: str,
+        max_pressure: float,
+    ) -> Concern:
+        """Create the concern or bump an existing one with the same identity."""
+        key = concern_key(drive, target_kind, target_ref)
+        c = self._concerns.get(key)
+        if c is None:
+            c = Concern(
+                drive=drive, target_kind=target_kind,
+                target_ref=dict(target_ref), description=description,
+            )
+            self._concerns[key] = c
+        elif description:
+            c.description = description  # keep the freshest phrasing
+        c.reinforce(amount, max_pressure)
+        self._enforce_cap(drive)
+        return c
+
+    def mirror(
+        self,
+        drive: str,
+        target_kind: str,
+        target_ref: dict,
+        pressure: float,
+        description: str,
+        max_pressure: float,
+        activation_hint: str = "",
+    ) -> Concern:
+        """Upsert a concern whose pressure MIRRORS an external score.
+
+        Unlike reinforce(), this *sets* pressure rather than adding, so
+        re-syncing an unchanged source (e.g. an nmem curiosity signal whose
+        composite hasn't moved) is idempotent. Mirrored concerns are flagged
+        resolve_on_action so a single targeted action clears them.
+        """
+        key = concern_key(drive, target_kind, target_ref)
+        c = self._concerns.get(key)
+        if c is None:
+            c = Concern(
+                drive=drive, target_kind=target_kind,
+                target_ref=dict(target_ref), description=description,
+                resolve_on_action=True, activation_hint=activation_hint,
+            )
+            self._concerns[key] = c
+        else:
+            if description:
+                c.description = description
+            if activation_hint:
+                c.activation_hint = activation_hint
+        c.pressure = max(0.0, min(max_pressure, pressure))
+        c.last_reinforced = time.time()
+        self._enforce_cap(drive)
+        return c
+
+    def scale_all(self, factor: float) -> None:
+        """Multiply every concern's pressure by `factor`.
+
+        Used by emotional regulation's `suppress` strategy so that object-bound
+        pressure is dampened alongside diffuse pressure — otherwise an
+        overwhelmed system could never actually calm its concerns. Concerns
+        pushed to/below the floor are evicted.
+        """
+        drained: list[str] = []
+        for key, c in self._concerns.items():
+            c.pressure = max(0.0, c.pressure * factor)
+            if c.pressure <= self._floor:
+                drained.append(key)
+        for key in drained:
+            self._concerns.pop(key, None)
+
+    def keys_of_kind(self, target_kind: str) -> set[str]:
+        """All concern keys of a given target_kind (for reconcile/eviction)."""
+        return {k for k, c in self._concerns.items() if c.target_kind == target_kind}
+
+    # ── persistence support (native concerns only) ───────────
+
+    def serialize_native(self) -> list[dict]:
+        """Rows for concerns worth persisting.
+
+        Mirrored concerns (resolve_on_action) are excluded — they are re-derived
+        from their durable source (e.g. nmem's curiosity table) on the next sync,
+        so persisting them would double-source.
+        """
+        return [c.to_row() for c in self._concerns.values() if not c.resolve_on_action]
+
+    def native_keys(self) -> set[str]:
+        return {k for k, c in self._concerns.items() if not c.resolve_on_action}
+
+    def rehydrate(self, concerns: list[Concern]) -> int:
+        """Insert already-built concerns (from persistence), skipping duplicates.
+
+        Caller is responsible for away-time decay and target validation before
+        calling. Respects the per-drive cap.
+        """
+        added = 0
+        for c in concerns:
+            if c.key in self._concerns:
+                continue
+            self._concerns[c.key] = c
+            added += 1
+        for drive in {c.drive for c in concerns}:
+            self._enforce_cap(drive)
+        return added
+
+    def relieve(self, key: str, amount: float) -> Concern | None:
+        """Reduce one concern's pressure; drop it if drained below floor.
+
+        Returns the concern if it survives, else None (resolved).
+        """
+        c = self._concerns.get(key)
+        if c is None:
+            return None
+        c.pressure = max(0.0, c.pressure - amount)
+        if c.pressure <= self._floor:
+            self._concerns.pop(key, None)
+            return None
+        return c
+
+    def resolve(self, key: str) -> Concern | None:
+        """Remove a concern outright (the problem is gone)."""
+        return self._concerns.pop(key, None)
+
+    def resolve_target(self, drive: str, target_kind: str, target_ref: dict) -> Concern | None:
+        return self.resolve(concern_key(drive, target_kind, target_ref))
+
+    def decay_all(self, dt: float) -> None:
+        """Decay every concern; evict any that fall to/below the floor."""
+        drained: list[str] = []
+        for key, c in self._concerns.items():
+            c.decay(dt, self._decay_rate)
+            if c.pressure <= self._floor:
+                drained.append(key)
+        for key in drained:
+            self._concerns.pop(key, None)
+
+    # ── queries ───────────────────────────────────────────────
+
+    def aggregate(self, drive: str, max_pressure: float) -> float:
+        """Saturating sum of a drive's concern pressures."""
+        total = sum(c.pressure for c in self._concerns.values() if c.drive == drive)
+        return min(max_pressure, total)
+
+    def top(self, drive: str) -> Concern | None:
+        """Highest-pressure concern for a drive, or None."""
+        best: Concern | None = None
+        for c in self._concerns.values():
+            if c.drive == drive and (best is None or c.pressure > best.pressure):
+                best = c
+        return best
+
+    def all(self) -> list[Concern]:
+        """Every live concern (for neglect analysis / inspection)."""
+        return list(self._concerns.values())
+
+    def boost(self, key: str, amount: float, max_pressure: float) -> Concern | None:
+        """Add pressure to a specific concern (self-model neglect correction)."""
+        c = self._concerns.get(key)
+        if c is None:
+            return None
+        c.pressure = max(0.0, min(max_pressure, c.pressure + amount))
+        return c
+
+    def count(self) -> int:
+        return len(self._concerns)
+
+    def snapshot(self, limit_per_drive: int = 5) -> dict:
+        by_drive: dict[str, list[Concern]] = {}
+        for c in self._concerns.values():
+            by_drive.setdefault(c.drive, []).append(c)
+        out: dict[str, list[dict]] = {}
+        for drive, items in by_drive.items():
+            items.sort(key=lambda c: c.pressure, reverse=True)
+            out[drive] = [c.to_dict() for c in items[:limit_per_drive]]
+        return out
+
+    # ── internal ──────────────────────────────────────────────
+
+    def _enforce_cap(self, drive: str) -> None:
+        items = [c for c in self._concerns.values() if c.drive == drive]
+        overflow = len(items) - self._max_per_drive
+        if overflow <= 0:
+            return
+        items.sort(key=lambda c: c.pressure)  # lowest pressure first
+        for c in items[:overflow]:
+            log.info(
+                "Concern cap for '%s' (%d > %d): evicting '%s' (pressure %.3f)",
+                drive, len(items), self._max_per_drive, c.key, c.pressure,
+            )
+            self._concerns.pop(c.key, None)

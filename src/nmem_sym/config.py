@@ -305,6 +305,47 @@ DRIVES_ENABLED = os.environ.get("NMEM_SYM_DRIVES_ENABLED", "0") == "1"
 # Disabled by default — enable when sensory system has enough grounded vocabulary.
 COMMUNICATION_DRIVE_ENABLED = os.environ.get("NMEM_SYM_COMMUNICATION_DRIVE", "0") == "1"
 
+# ── Per-problem pressure ("Concerns", 0.8.0) ─────────────────
+# Decompose global drive pressure into object-bound concerns so a specific
+# festering problem can dominate and get a *targeted* action, while diffuse
+# background pressure still behaves as before. Requires DRIVES_ENABLED=1.
+# When off, the concern store is never constructed and drives are byte-for-byte
+# identical to 0.7.0 (aside from the Bug-1 relief fix). See .dev-notes/0.8.0.
+CONCERNS_ENABLED = os.environ.get("NMEM_SYM_CONCERNS_ENABLED", "0") == "1"
+# Concerns below this pressure are evicted (the problem stopped mattering).
+CONCERN_FLOOR = float(os.environ.get("NMEM_SYM_CONCERN_FLOOR", "0.05"))
+# Max concerns retained per drive; lowest-pressure evicted on overflow.
+CONCERN_MAX_PER_DRIVE = int(os.environ.get("NMEM_SYM_CONCERN_MAX_PER_DRIVE", "50"))
+# Per-second decay applied to every concern each tick.
+CONCERN_DECAY = float(os.environ.get("NMEM_SYM_CONCERN_DECAY", "0.003"))
+
+# Mirror nmem's pending curiosity signals into concerns (Phase 2). Requires
+# CONCERNS_ENABLED=1 and a connected nmem. Off by default.
+CURIOSITY_CONCERNS_ENABLED = os.environ.get("NMEM_SYM_CURIOSITY_CONCERNS", "0") == "1"
+# Only signals at/above this composite_score are mirrored (skip trivia).
+CURIOSITY_CONCERN_MIN_COMPOSITE = float(os.environ.get("NMEM_SYM_CURIOSITY_MIN_COMPOSITE", "0.5"))
+# Multiplier from a signal's composite_score (0-1) to concern pressure.
+CURIOSITY_CONCERN_SCALE = float(os.environ.get("NMEM_SYM_CURIOSITY_SCALE", "1.0"))
+# Minimum seconds between curiosity→concern syncs (the sync polls nmem's DB).
+CURIOSITY_SYNC_INTERVAL = float(os.environ.get("NMEM_SYM_CURIOSITY_SYNC_INTERVAL", "30.0"))
+# Max pending signals pulled per sync.
+CURIOSITY_SYNC_LIMIT = int(os.environ.get("NMEM_SYM_CURIOSITY_SYNC_LIMIT", "20"))
+
+# Persist native concerns to symbol_concerns so a festering problem survives a
+# restart (rumination). Requires CONCERNS_ENABLED=1. Off by default. Mirrored
+# (curiosity) concerns are NOT persisted — they re-derive from nmem on sync.
+CONCERN_PERSISTENCE_ENABLED = os.environ.get("NMEM_SYM_CONCERN_PERSISTENCE", "0") == "1"
+# Minimum seconds between debounced concern flushes (concerns mutate every tick,
+# so per-mutation writes would be far too chatty).
+CONCERN_PERSIST_INTERVAL = float(os.environ.get("NMEM_SYM_CONCERN_PERSIST_INTERVAL", "60.0"))
+
+# Per-concern neglect (self-model #4): a concern reinforced this many times but
+# never acted on, older than this many seconds, is flagged neglected and boosted
+# so it can eventually win the arbiter. Analysed under SELF_MODEL_ATTENTION_PATTERNS.
+CONCERN_NEGLECT_MIN_REINFORCED = int(os.environ.get("NMEM_SYM_CONCERN_NEGLECT_MIN_REINFORCED", "8"))
+CONCERN_NEGLECT_MIN_AGE_S = float(os.environ.get("NMEM_SYM_CONCERN_NEGLECT_MIN_AGE_S", "300.0"))
+CONCERN_NEGLECT_BOOST = float(os.environ.get("NMEM_SYM_CONCERN_NEGLECT_BOOST", "0.2"))
+
 # ── Schema induction ─────────────────────────────────────────
 # Discovers recurring edge patterns and promotes them to abstract templates.
 SCHEMAS_ENABLED = os.environ.get("NMEM_SYM_SCHEMAS_ENABLED", "0") == "1"

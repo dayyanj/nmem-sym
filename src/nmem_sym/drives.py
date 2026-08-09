@@ -76,11 +76,37 @@ class Drive:
         if self.pressure > 0:
             self.pressure = max(0.0, self.pressure - self.params.decay_rate * dt)
 
-    def satisfy(self):
-        """Reduce pressure after successful action."""
-        self.pressure = max(0.0, self.pressure - self.params.satisfaction)
+    def mark_fired(self):
+        """Record that this drive fired an intent.
+
+        Starts the cooldown and bumps the trigger counter *immediately* — this
+        must happen at fire time so the drive does not re-fire every tick while
+        its action is still running. Pressure is untouched here; relief is
+        deferred to relieve() so a failed or no-op action does not discharge
+        pressure it never addressed (see .dev-notes/0.8.0, Bug 1).
+        """
         self.last_triggered = time.monotonic()
         self.times_triggered += 1
+
+    def relieve(self, amount: float | None = None):
+        """Drop pressure after an action has actually completed.
+
+        Called only once the intent handler(s) finished without raising, so
+        relief reflects real work. `amount` defaults to the drive's satisfaction
+        constant; callers (e.g. targeted concern relief) may pass a specific
+        amount.
+        """
+        drop = self.params.satisfaction if amount is None else amount
+        self.pressure = max(0.0, self.pressure - drop)
+
+    def satisfy(self):
+        """Fire + relieve in one step. Retained for backwards compatibility.
+
+        The tick loop no longer uses this — it calls mark_fired() at fire time
+        and relieve() only after the action succeeds.
+        """
+        self.mark_fired()
+        self.relieve()
 
     @property
     def ready(self) -> bool:
@@ -354,6 +380,62 @@ DRIVE_ACTIONS: dict[str, str] = {
 }
 
 
+# ── Event → concern routing (0.8.0) ──────────────────────────
+#
+# A curated subset of events carry provenance identifying a *specific* problem.
+# For those, the positive pressure is routed to an object-bound Concern instead
+# of the drive's diffuse scalar; everything else stays diffuse (0.7.0 behaviour).
+# Only meaningful when the concern store is constructed (CONCERNS_ENABLED).
+
+@dataclass(frozen=True)
+class ConcernSpec:
+    drive: str
+    target_kind: str
+    amount: float
+    ref_keys: tuple[str, ...]           # data keys required to identify the target
+    label_keys: tuple[str, ...] = ()    # data keys used to phrase the description
+
+
+EVENT_CONCERN_MAP: dict[str, ConcernSpec] = {
+    'hypothesis.disputed':            ConcernSpec('coherence', 'hypothesis', 0.15, ('hypothesis_id',), ('description',)),
+    'extraction.contradiction':       ConcernSpec('coherence', 'edge_pair', 0.15, ('new_edge_id', 'existing_edge_id'), ('subject_label', 'object_label')),
+    'temporal.prediction_overdue':    ConcernSpec('uncertainty', 'prediction', 0.15, ('prediction_id',), ()),
+    'self_model.limitation_discovered': ConcernSpec('competence', 'capability', 0.2, ('capability',), ('capability',)),
+    'self_model.capability_degraded': ConcernSpec('competence', 'capability', 0.15, ('capability',), ('capability',)),
+    'self_model.coverage_gap':        ConcernSpec('novelty', 'region', 0.1, ('region',), ('region',)),
+    'procedure.coverage_gap':         ConcernSpec('novelty', 'region', 0.15, ('region',), ('region',)),
+    'bridge.grounding_revoked':       ConcernSpec('integration', 'link', 0.1, ('cluster_id',), ()),
+    'sensory.promoted':               ConcernSpec('integration', 'sensory_cluster', 0.02, ('cluster_id',), ()),
+}
+
+# Events that resolve a concern for a specific target: (drive, target_kind, ref_keys)
+EVENT_CONCERN_RESOLVE: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    'hypothesis.confirmed':      ('coherence', 'hypothesis', ('hypothesis_id',)),
+    'bridge.grounding_confirmed': ('integration', 'link', ('cluster_id',)),
+    'sensory.grounded':          ('integration', 'sensory_cluster', ('cluster_id',)),
+}
+
+
+def _extract_ref(ref_keys: tuple[str, ...], data: dict) -> dict | None:
+    """Build a target_ref from data; None if any required key is missing/None."""
+    ref = {}
+    for k in ref_keys:
+        v = data.get(k)
+        if v is None:
+            return None
+        ref[k] = v
+    return ref
+
+
+def _concern_description(event_type: str, spec: ConcernSpec, data: dict) -> str:
+    """Human-readable phrasing for a concern, used by the targeted action + viz."""
+    labels = [str(data[k]) for k in spec.label_keys if data.get(k) is not None]
+    if labels:
+        return f"{spec.target_kind}: {' / '.join(labels)}"
+    ref = _extract_ref(spec.ref_keys, data) or {}
+    return f"{spec.target_kind} {ref}" if ref else event_type
+
+
 # ── The accumulator ──────────────────────────────────────────
 
 class DriveAccumulator:
@@ -402,8 +484,20 @@ class DriveAccumulator:
                 ),
             ))
 
+        # Per-problem pressure (0.8.0). Only constructed when enabled — when
+        # None, every code path below collapses to the 0.7.0 diffuse behaviour.
+        self.concerns = None
+        if _sym_cfg.CONCERNS_ENABLED:
+            from nmem_sym.concerns import ConcernStore
+            self.concerns = ConcernStore(
+                floor=_sym_cfg.CONCERN_FLOOR,
+                max_per_drive=_sym_cfg.CONCERN_MAX_PER_DRIVE,
+                decay_rate=_sym_cfg.CONCERN_DECAY,
+            )
+
         self._intent_handlers: list[Callable[[Intent], Awaitable[None]]] = []
         self._tick_handlers: list[Callable[[dict[str, dict]], None]] = []
+        self._concern_resolved_handlers: list[Callable[[dict], Awaitable[None]]] = []
         self._tick_count: int = 0
         self._last_viz_emit: float = 0.0
         self._running = False
@@ -418,9 +512,37 @@ class DriveAccumulator:
         event_type = event.get('type', '')
         data = event.get('data', {})
 
-        # Apply fixed pressure mappings
+        # Route provenance-bearing events to an object-bound concern (0.8.0).
+        # The positive pressure for the concern's drive is then withheld from
+        # that drive's diffuse scalar below, so it is not double-counted.
+        concern_drive: str | None = None
+        if self.concerns is not None:
+            spec = EVENT_CONCERN_MAP.get(event_type)
+            if spec is not None:
+                target_ref = _extract_ref(spec.ref_keys, data)
+                drive = self.drives.get(spec.drive)
+                if target_ref is not None and drive is not None:
+                    self.concerns.reinforce(
+                        spec.drive, spec.target_kind, target_ref,
+                        spec.amount, _concern_description(event_type, spec, data),
+                        drive.params.max_pressure,
+                    )
+                    concern_drive = spec.drive
+
+            resolve = EVENT_CONCERN_RESOLVE.get(event_type)
+            if resolve is not None:
+                rdrive, rkind, rkeys = resolve
+                rref = _extract_ref(rkeys, data)
+                if rref is not None:
+                    self.concerns.resolve_target(rdrive, rkind, rref)
+
+        # Apply fixed diffuse pressure mappings. When this event became a concern,
+        # skip the *positive* delta on that drive (it is now object-bound); relief
+        # deltas and all other drives still apply diffusely.
         adjustments = EVENT_PRESSURE_MAP.get(event_type, [])
         for drive_name, delta in adjustments:
+            if concern_drive is not None and drive_name == concern_drive and delta > 0:
+                continue
             drive = self.drives.get(drive_name)
             if drive:
                 drive.accumulate(delta)
@@ -466,6 +588,19 @@ class DriveAccumulator:
                 drive_name, amount, reason or "no reason",
                 drive.pressure, drive.params.threshold)
 
+    def _total_pressure(self, name: str, drive: "Drive") -> float:
+        """Diffuse pressure plus this drive's saturating concern aggregate.
+
+        With no concern store this returns the diffuse scalar unchanged, so the
+        arbiter behaves exactly as in 0.7.0.
+        """
+        if self.concerns is None:
+            return drive.pressure
+        return min(
+            drive.params.max_pressure,
+            drive.pressure + self.concerns.aggregate(name, drive.params.max_pressure),
+        )
+
     # ── Tick (called periodically) ────────────────────────
 
     async def tick(self, dt: float) -> list[Intent]:
@@ -475,66 +610,128 @@ class DriveAccumulator:
         """
         intents: list[Intent] = []
 
-        # Apply passive pressure accumulation + decay
+        # Apply passive pressure accumulation + decay (diffuse component)
         for name, drive in self.drives.items():
             passive = PASSIVE_PRESSURES.get(name, 0)
             if passive > 0:
                 drive.accumulate(passive * dt)
             drive.decay(dt)
 
-        # Check which drives are ready to fire
-        ready_drives = [(name, drive) for name, drive in self.drives.items() if drive.ready]
+        # Decay object-bound concerns too — unreinforced problems fade away.
+        if self.concerns is not None:
+            self.concerns.decay_all(dt)
+
+        # Total pressure = diffuse + saturating concern aggregate (== diffuse
+        # when concerns are disabled/empty, preserving 0.7.0 behaviour).
+        totals = {name: self._total_pressure(name, drive)
+                  for name, drive in self.drives.items()}
+
+        # Ready = total over threshold AND cooldown elapsed
+        now = time.monotonic()
+        ready_drives = [
+            (name, drive) for name, drive in self.drives.items()
+            if totals[name] >= drive.params.threshold
+            and (now - drive.last_triggered) >= drive.params.cooldown
+        ]
 
         if ready_drives:
-            # Arbiter: highest pressure wins (winner-take-all)
-            ready_drives.sort(key=lambda x: x[1].pressure, reverse=True)
+            # Arbiter: highest TOTAL pressure wins (winner-take-all)
+            ready_drives.sort(key=lambda x: totals[x[0]], reverse=True)
             winner_name, winner_drive = ready_drives[0]
+            winner_total = totals[winner_name]
 
             action = DRIVE_ACTIONS.get(winner_name, 'dreamstate')
+
+            # Targeting: the winner's highest-pressure concern (if any) names the
+            # specific problem the action should address.
+            top_concern = (self.concerns.top(winner_name)
+                           if self.concerns is not None else None)
+            context: dict = {
+                'competing_drives': {
+                    n: round(p, 3) for n, p in totals.items() if p > 0
+                },
+            }
+            if top_concern is not None:
+                context['target'] = {
+                    'kind': top_concern.target_kind,
+                    'ref': dict(top_concern.target_ref),
+                    'description': top_concern.description,
+                    'key': top_concern.key,
+                    'pressure': round(top_concern.pressure, 3),
+                }
+                if top_concern.activation_hint:
+                    context['target']['activation'] = top_concern.activation_hint
+                # goals.py reads context['reason'] to phrase the goal objective,
+                # so a targeted intent now yields a specific goal, not a generic
+                # "Satisfy coherence drive".
+                context['reason'] = top_concern.description
+
             intent = Intent(
                 drive_name=winner_name,
                 action=action,
-                pressure=winner_drive.pressure,
-                context={
-                    'competing_drives': {
-                        n: round(d.pressure, 3) for n, d in self.drives.items()
-                        if d.pressure > 0
-                    },
-                },
+                pressure=winner_total,
+                context=context,
             )
 
             intents.append(intent)
-            winner_drive.satisfy()
+            winner_drive.mark_fired()  # cooldown starts now; relief deferred
 
             log.info(
-                "Drive '%s' fired → action '%s' (pressure was %.3f, %d competing)",
-                winner_name, action, intent.pressure,
-                len(ready_drives) - 1,
+                "Drive '%s' fired → action '%s' (total %.3f, %d competing%s)",
+                winner_name, action, winner_total, len(ready_drives) - 1,
+                f", target='{top_concern.description}'" if top_concern else "",
             )
 
             # Emit viz event
             await viz_emit('drive.fired', {
                 'drive': winner_name,
                 'action': action,
-                'pressure': round(intent.pressure, 3),
-                'all_drives': {n: round(d.pressure, 3) for n, d in self.drives.items()},
+                'pressure': round(winner_total, 3),
+                'target': context.get('target'),
+                'all_drives': {n: round(p, 3) for n, p in totals.items()},
             })
 
-            # Notify registered handlers
+            # Notify registered handlers. Relief is deferred until at least one
+            # handler completes without raising — a failed or no-op action must
+            # not discharge pressure it never addressed (Bug 1). When no handler
+            # is registered the caller consumes the returned intent list itself
+            # and we cannot verify success, so we relieve to preserve the prior
+            # return-intents semantics. A targeted intent relieves the *specific*
+            # concern; a diffuse one relieves the drive scalar.
+            handler_succeeded = not self._intent_handlers
             for handler in self._intent_handlers:
                 try:
                     await handler(intent)
+                    handler_succeeded = True
                 except Exception:
                     log.warning("Intent handler failed for %s/%s",
                                winner_name, action, exc_info=True)
+
+            if handler_succeeded:
+                if top_concern is not None and self.concerns is not None:
+                    top_concern.times_acted += 1  # for per-concern neglect analysis
+                    if top_concern.resolve_on_action:
+                        # Mirrored concern (e.g. an nmem curiosity signal): one
+                        # targeted action handles it and reports back.
+                        self.concerns.resolve(top_concern.key)
+                        await self._emit_concern_resolved(top_concern)
+                    else:
+                        survived = self.concerns.relieve(
+                            top_concern.key, winner_drive.params.satisfaction,
+                        )
+                        if survived is None:  # drained below floor → resolved
+                            await self._emit_concern_resolved(top_concern)
+                else:
+                    winner_drive.relieve()
 
         # Periodic viz emit (every 5s) so the brain display shows drive state
         now = time.monotonic()
         if now - self._last_viz_emit >= 5.0:
             self._last_viz_emit = now
-            await viz_emit('drive.state', {
-                'drives': {n: d.to_dict() for n, d in self.drives.items()},
-            })
+            state = {'drives': {n: d.to_dict() for n, d in self.drives.items()}}
+            if self.concerns is not None:
+                state['concerns'] = self.concerns.snapshot()
+            await viz_emit('drive.state', state)
 
         # Tick handlers — notify observers of drive state (every 10th tick)
         self._tick_count += 1
@@ -560,6 +757,34 @@ class DriveAccumulator:
         """
         if handler not in self._intent_handlers:
             self._intent_handlers.append(handler)
+
+    def on_concern_resolved(self, handler: Callable[[dict], Awaitable[None]]):
+        """Register an async handler called when a concern is resolved.
+
+        Fires when a targeted action clears a concern — either a mirrored
+        concern acted on, or a native concern relieved below the floor. The
+        handler receives {drive, target_kind, target_ref, description}. The
+        SymbolBridge uses this to write resolutions back to nmem's curiosity
+        queue. Idempotent — same handler added only once.
+        """
+        if handler not in self._concern_resolved_handlers:
+            self._concern_resolved_handlers.append(handler)
+
+    async def _emit_concern_resolved(self, concern) -> None:
+        """Notify observers + viz that a concern has been resolved."""
+        info = {
+            'drive': concern.drive,
+            'target_kind': concern.target_kind,
+            'target_ref': dict(concern.target_ref),
+            'description': concern.description,
+        }
+        await viz_emit('concern.resolved', info)
+        for handler in self._concern_resolved_handlers:
+            try:
+                await handler(info)
+            except Exception:
+                log.warning("Concern-resolved handler failed for %s",
+                            concern.key, exc_info=True)
 
     def on_tick(self, handler: Callable[[dict, str | None], None]):
         """Register a synchronous handler called every 10th tick with drive state.
@@ -600,13 +825,30 @@ class DriveAccumulator:
     # ── State inspection ──────────────────────────────────
 
     def state(self) -> dict:
-        """Return current drive state for debugging / API."""
-        return {
-            name: drive.to_dict()
-            for name, drive in self.drives.items()
-        }
+        """Return current drive state for debugging / API.
+
+        Each drive reports its diffuse `pressure` plus, when concerns are
+        enabled, the derived `total` (diffuse + concern aggregate) and the
+        count of concerns riding on it. A top-level `concerns` snapshot lists
+        the highest-pressure concerns per drive.
+        """
+        out: dict = {}
+        for name, drive in self.drives.items():
+            d = drive.to_dict()
+            if self.concerns is not None:
+                d['total'] = round(self._total_pressure(name, drive), 4)
+                d['concern_pressure'] = round(
+                    self.concerns.aggregate(name, drive.params.max_pressure), 4)
+            out[name] = d
+        if self.concerns is not None:
+            out['_concerns'] = self.concerns.snapshot()
+        return out
 
     def dominant_drive(self) -> tuple[str, float]:
-        """Return the name and pressure of the currently dominant drive."""
-        best = max(self.drives.items(), key=lambda x: x[1].pressure)
-        return best[0], best[1].pressure
+        """Return the name and total pressure of the currently dominant drive."""
+        best_name, best_total = "", -1.0
+        for name, drive in self.drives.items():
+            tp = self._total_pressure(name, drive)
+            if tp > best_total:
+                best_name, best_total = name, tp
+        return best_name, best_total
