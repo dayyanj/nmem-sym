@@ -457,6 +457,35 @@ class TestConcernPersistence:
         assert len(b._graph.pool.rows) == 0           # ...but not persisted
 
 
+class TestDriveActionRelief:
+    """Codex P2 regression: a bridge drive action that raises must NOT relieve
+    pressure/concerns. _safe() isolates the crash but _handle_drive_intent
+    re-raises so the accumulator's deferred relief holds in real wiring."""
+
+    @pytest.mark.asyncio
+    async def test_failed_action_does_not_relieve_concern(self, monkeypatch):
+        monkeypatch.setattr(sym_config, "DRIVES_ENABLED", True)
+        monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", True)
+
+        graph = make_mock_graph()
+        graph.dreamstate_once = AsyncMock(side_effect=RuntimeError("boom"))
+        bridge = SymbolBridge(graph)
+        bridge.connect(MockMemory())
+
+        for _ in range(6):
+            bridge._drives.on_event({"type": "hypothesis.disputed",
+                                     "data": {"hypothesis_id": 5, "description": "A"}})
+        before = bridge._drives.concerns.top("coherence").pressure
+        errs = bridge.stats.errors
+
+        await bridge._drives.tick(0.0)  # coherence→dreamstate raises inside _safe
+
+        top = bridge._drives.concerns.top("coherence")
+        assert top is not None and top.pressure == before   # not relieved
+        assert top.times_acted == 0                          # not counted as acted
+        assert bridge.stats.errors > errs                    # failure still recorded
+
+
 class TestBridgeStats:
     @pytest.mark.asyncio
     async def test_stats_tracking(self):

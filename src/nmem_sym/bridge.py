@@ -1201,24 +1201,25 @@ class SymbolBridge:
                 action, intent.drive_name, intent.pressure,
                 f", target='{target.get('description')}'" if target else "")
 
+        ok = True
         if action == 'dreamstate':
-            await self._safe("drive_dreamstate", self._do_dreamstate(target))
+            ok = await self._safe("drive_dreamstate", self._do_dreamstate(target))
 
         elif action == 'explore':
             # Run activation with exploration params on underexplored regions
-            await self._safe("drive_explore", self._do_exploration(target))
+            ok = await self._safe("drive_explore", self._do_exploration(target))
 
         elif action == 'verify':
             # Ground speculative hypotheses via rechallenge
-            await self._safe("drive_verify", self._do_verification(target))
+            ok = await self._safe("drive_verify", self._do_verification(target))
 
         elif action == 'extract':
             # Extract triples from unprocessed LTM entries
-            await self._safe("drive_extract", self._do_extraction(target))
+            ok = await self._safe("drive_extract", self._do_extraction(target))
 
         elif action == 'ground_sensory':
             # Trigger sensory cluster grounding
-            await self._safe("drive_ground", self._do_sensory_grounding(target))
+            ok = await self._safe("drive_ground", self._do_sensory_grounding(target))
 
         elif action == 'communicate':
             # Communication drive fires (NMEM_SYM_COMMUNICATION_DRIVE=1).
@@ -1228,10 +1229,18 @@ class SymbolBridge:
             # the pressure isn't consumed silently when no host handler exists.
             log.info("Drive communicate: no built-in handler — "
                      "host application should subscribe via drives.on_intent")
-            await self._safe("drive_communicate", self._do_communicate(intent))
+            ok = await self._safe("drive_communicate", self._do_communicate(intent))
 
         else:
             log.warning("Unknown drive action: %s", action)
+
+        # Deferred relief (0.8.0 Bug 1): the accumulator only relieves pressure /
+        # resolves the concern if this handler returns without raising. _safe()
+        # isolates crashes but would otherwise mask a failed action as success,
+        # so re-raise here to keep relief honest — a dreamstate/activate/extract
+        # that actually threw must NOT discharge the pressure it never addressed.
+        if not ok:
+            raise RuntimeError(f"drive action '{action}' failed — deferring relief")
 
     async def _do_exploration(self, target: dict | None = None) -> None:
         """Drive-triggered exploration.
@@ -1344,15 +1353,18 @@ class SymbolBridge:
 
     # ── Error isolation ─────────────────────────────────────
 
-    async def _safe(self, name: str, coro) -> None:
+    async def _safe(self, name: str, coro) -> bool:
         """Run a coroutine with crash isolation. Never raises.
 
-        On failure, increments both the aggregate `errors` counter (for
-        backwards compatibility) and the per-subsystem `errors_by_subsystem`
-        bucket so callers can see which wrapper bumped it.
+        Returns True on success, False if the coroutine raised (callers that
+        need to know — e.g. drive-intent dispatch — inspect this so a swallowed
+        failure isn't mistaken for success). On failure, increments both the
+        aggregate `errors` counter (for backwards compatibility) and the
+        per-subsystem `errors_by_subsystem` bucket.
         """
         try:
             await coro
+            return True
         except Exception:
             self._stats.errors += 1
             self._stats.errors_by_subsystem[name] = (
@@ -1360,6 +1372,7 @@ class SymbolBridge:
             )
             self._stats.last_error_at = datetime.now(timezone.utc)
             log.warning("SymbolBridge.%s failed", name, exc_info=True)
+            return False
 
     # ── Event handlers ──────────────────────────────────────
 
