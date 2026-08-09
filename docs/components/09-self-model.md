@@ -84,6 +84,7 @@ Old self-assessments fade naturally via salience decay -- no explicit pruning ne
 - **dreamstate.py** (Dreamstate): self-model updates run during each cycle
 - **bridge.py** (Bridge): self-model context surfaced in search augmentation (C4)
 - **drives.py** (Drives): `self_model.capability_discovered` and `self_model.limitation_discovered` events adjust competence pressure
+- **concerns.py** (Concerns, 0.8.0): `analyze_concern_neglect` flags a specific concern reinforced often but never acted on; the reflect loop boosts it so it can win the arbiter — the object-level analogue of per-drive neglect. See [cognitive-drives.md](../cognitive-drives.md).
 - **interoception.py** (Interoception): dead-end rate and myelination ratio feed into 5D state
 
 ## Database Tables

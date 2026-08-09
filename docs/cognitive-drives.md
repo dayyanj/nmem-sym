@@ -36,6 +36,50 @@ Action completes → pressure drops → system rests
 
 **Event-driven**: Every event from nmem, nmem-sym, and sensory systems adjusts drive pressures. A failed search pushes competence by +0.15. A successful dreamstate reduces coherence by -0.4.
 
+## Concerns — per-problem pressure (0.8.0)
+
+The five drives above are *global*: every contradiction feeds the same
+`coherence` number, and when a drive fires the action re-derives a target
+generically. That answers "how unsettled am I overall?" but not "*which*
+specific problem needs attention?" — the way a person feels general anxiety yet
+still has distinct, individually-weighted worries.
+
+**Concerns** add that missing layer. A concern is object-bound pressure —
+`(drive, target, pressure)` — e.g. *coherence about the contradiction between
+hypothesis #45 and the graph*. A drive's pressure becomes two parts:
+
+```
+drive.total = diffuse  +  saturating_aggregate(its concerns)
+              ▲                    ▲
+     free-floating          "worry about X, Y, Z"
+   (passive, injected,      (one concern per specific problem,
+    provenance-less events)  deduped, decays, evicts)
+```
+
+- **Routing.** Events that carry provenance (`hypothesis.disputed`,
+  `extraction.contradiction`, `self_model.coverage_gap`,
+  `temporal.prediction_overdue`, …) send their positive pressure to a specific
+  concern instead of the global scalar. Provenance-less events, passive
+  accumulation, and injection stay diffuse — so 0.7.0 behaviour is preserved for
+  everything that has no specific target.
+- **Targeting.** The arbiter picks the winning drive, then its highest-pressure
+  concern, and the intent carries that `target`. `explore` activates the
+  concern's own node/region; `verify` rechallenges the specific hypothesis via
+  the abductive path. Acting relieves *that* concern (resolving it when drained).
+- **Curiosity loop.** With `NMEM_SYM_CURIOSITY_CONCERNS=1`, nmem's pending
+  curiosity signals are mirrored into concerns; resolving one writes back to
+  nmem so the exploration queue is actually consumed.
+- **Persistence.** With `NMEM_SYM_CONCERN_PERSISTENCE=1`, native concerns survive
+  a restart (`symbol_concerns`), with away-time decay and validate-on-load so
+  a problem solved during downtime doesn't reappear.
+- **Neglect.** A concern reinforced many times but never acted on is flagged by
+  the self-model and boosted, so a chronically out-competed problem still
+  eventually gets attention.
+
+Concerns are opt-in (`NMEM_SYM_CONCERNS_ENABLED=1`, requires drives). When off,
+the store is never built, `total == diffuse`, and the section above describes
+the system exactly.
+
 ## External Pressure Injection
 
 Humans or external systems can inject pressure to direct the system's attention:
@@ -58,6 +102,17 @@ export NMEM_SYM_DRIVES_ENABLED=1
 
 Drive parameters (thresholds, decay rates, cooldowns) are set in `DriveParams` dataclasses. Override by passing custom params to `DriveAccumulator()`.
 
+Per-problem concerns (0.8.0) are separately opt-in on top of drives:
+
+```bash
+export NMEM_SYM_CONCERNS_ENABLED=1        # the concern layer
+export NMEM_SYM_CURIOSITY_CONCERNS=1      # mirror nmem curiosity signals
+export NMEM_SYM_CONCERN_PERSISTENCE=1     # survive restarts (symbol_concerns)
+```
+
+See [configuration.md](configuration.md) for the full flag list (floor, cap,
+decay, sync cadence, neglect thresholds).
+
 ## Visualization
 
 The drive system emits two viz event types:
@@ -67,6 +122,7 @@ The drive system emits two viz event types:
 
 In nmem-viz, these could be rendered as a pulsing brainstem region at the base of the brain — the deeper motivational layer driving everything above.
 
-## File
+## Files
 
-`src/nmem_sym/drives.py`
+- `src/nmem_sym/drives.py` — drives, arbiter, event→concern routing
+- `src/nmem_sym/concerns.py` — the `Concern` / `ConcernStore` layer (0.8.0)

@@ -89,7 +89,7 @@ Drives + Somatic Markers + Self-Model + System Metrics
 |----------|--------|-----------|
 | approach | Lower thresholds 0.8x, inject novelty +0.1 | curiosity, boredom |
 | avoid | Raise thresholds 1.3x, inject coherence +0.1 | anxiety |
-| suppress | Dampen all drives 0.5x for 5 ticks | overwhelm |
+| suppress | Dampen all drives (and concerns, 0.8.0) 0.5x for 5 ticks | overwhelm |
 | reappraise | Increase hops +1, lower thresholds 0.7x | frustration |
 | seek_safety | Raise thresholds 1.5x, reduce complexity | anxiety (severe) |
 | none | No intervention | calm, satisfaction |

@@ -3,6 +3,65 @@
 All notable changes to nmem-sym are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.8.0] — 2026-08-09
+
+**Theme: per-problem pressure ("Concerns").** Until now the drive system
+accumulated pressure as 5–6 global scalars: a contradiction between A↔B and one
+between X↔Y both fed the same `coherence` number, and when a drive fired the
+action re-derived a target generically or at random — pressure raised by
+problem X routinely drove work on problem Y. This release adds an object-bound
+**Concern** layer between events and drives, so a specific festering problem
+accumulates its *own* pressure, competes, wins, and gets a **targeted** action
+that resolves it. Diffuse (free-floating) pressure still behaves exactly as
+before. Everything is opt-in and off by default — with the flags unset, drives
+are byte-for-byte 0.7.0.
+
+See [docs/cognitive-drives.md](docs/cognitive-drives.md) for the model.
+
+### Added
+
+- **Concern layer** (`concerns.py`, `NMEM_SYM_CONCERNS_ENABLED=1`). A `Concern`
+  is `(drive, target, pressure)`. A drive's total pressure is its diffuse scalar
+  plus the saturating aggregate of its concerns. Events carrying provenance
+  (`hypothesis.disputed`, `extraction.contradiction`,
+  `self_model.coverage_gap`, `temporal.prediction_overdue`, …) route their
+  positive pressure to a deduped concern instead of the global scalar; the
+  arbiter picks the winning drive **then its highest-pressure concern**, and the
+  intent carries a `target` the action addresses specifically. Concerns dedup,
+  decay, evict below `NMEM_SYM_CONCERN_FLOOR`, and cap at
+  `NMEM_SYM_CONCERN_MAX_PER_DRIVE`.
+- **Targeted actions.** `bridge._do_*` read `intent.context.target`: `explore`
+  activates the concern's own node/region (or a curiosity signal's summary text
+  via `activation_hint`); `verify` rechallenges the specific hypothesis through
+  the abductive path instead of a generic dreamstate.
+- **Curiosity ↔ concern loop** (`NMEM_SYM_CURIOSITY_CONCERNS=1`). nmem's pending
+  curiosity signals are mirrored into concerns (pull-based, idempotent,
+  rate-limited on `tick_drives`); resolving a mirrored concern writes the
+  resolution back to nmem via `cognitive.resolve_curiosity`. Trigger→drive map
+  in `bridge._CURIOSITY_TRIGGER_DRIVE`.
+- **Concern persistence** (`NMEM_SYM_CONCERN_PERSISTENCE=1`). Native concerns
+  survive a restart via `symbol_concerns` (debounced flush; wall-clock
+  timestamps; away-time decay on load; **validate-on-load** drops concerns whose
+  graph target no longer holds — e.g. a hypothesis grounded while down). Mirrored
+  concerns are not persisted (they re-derive from nmem).
+- **Per-concern neglect** (self-model). `analyze_concern_neglect` flags a
+  concern reinforced many times but never acted on (`times_acted == 0`), and the
+  reflect loop boosts it so it can win the arbiter — the object-level analogue of
+  the existing per-drive neglect feedback.
+
+### Changed
+
+- **Emotional `suppress` now dampens concerns too** (`regulation.scale_all`).
+  Previously it multiplied only diffuse `drive.pressure`, so an overwhelmed
+  system could never calm object-bound pressure.
+
+### Fixed
+
+- **Drive pressure is no longer discharged before the action runs.** `satisfy()`
+  is split into `mark_fired()` (cooldown/counter, immediate) and `relieve()`
+  (pressure drop, only after an intent handler completes without raising). A
+  failed or no-op action no longer relieves pressure it never addressed.
+
 ## [0.7.0] — 2026-07-16
 
 **Theme: MCP integration + multi-turn extraction.** Two independent
