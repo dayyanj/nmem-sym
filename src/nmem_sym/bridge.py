@@ -534,6 +534,13 @@ class SymbolBridge:
             from nmem_sym.drive_events import drive_on
             self._drives = DriveAccumulator()
             self._drives.on_intent(self._handle_drive_intent)
+            # Write concern resolutions back to nmem's curiosity queue (Phase 2).
+            self._drives.on_concern_resolved(self._on_concern_resolved)
+            self._last_curiosity_sync = 0.0
+            # Concern persistence (Phase 3 #3): load once on first tick, flush
+            # on a debounced cadence thereafter.
+            self._concerns_loaded = False
+            self._last_concern_flush = 0.0
             # Register as the drive_emit sink so events from extract.py,
             # dreamstate.py, plasticity, self_model, schema_induction, and
             # analogy reach the accumulator. Without this, EVENT_PRESSURE_MAP
@@ -893,13 +900,24 @@ class SymbolBridge:
         if not self._drives:
             return []
 
+        # Rehydrate persisted native concerns once (Phase 3 #3), before the
+        # first tick can act on them.
+        await self._safe("concern_load", self._maybe_load_concerns())
+
         # Temporal awareness: check for silence, overdue predictions, staleness
         if self._temporal:
             await self._safe("temporal_tick", self._temporal.tick(
                 self._graph.pool, self._drives,
             ))
 
+        # Mirror nmem's pending curiosity signals into concerns (Phase 2),
+        # rate-limited so we don't poll nmem's DB every tick.
+        await self._safe("curiosity_concern_sync", self._sync_curiosity_concerns())
+
         intents = await self._drives.tick(dt)
+
+        # Persist native concerns on a debounced cadence (Phase 3 #3).
+        await self._safe("concern_flush", self._maybe_flush_concerns())
 
         # Emotional processing (if enabled)
         if self._emotion:
@@ -908,6 +926,238 @@ class SymbolBridge:
             ))
 
         return intents
+
+    # ── Curiosity ↔ concern bridge (Phase 2) ──────────────────
+
+    # nmem curiosity trigger_type → nmem-sym drive whose concern it becomes.
+    _CURIOSITY_TRIGGER_DRIVE = {
+        "contradiction": "coherence",
+        "conflict": "coherence",
+        "missing_information": "novelty",
+        "gap": "novelty",
+        "unusual_pattern": "uncertainty",
+    }
+
+    async def _sync_curiosity_concerns(self) -> None:
+        """Mirror nmem's pending curiosity signals into concerns.
+
+        Pull-based and idempotent: each eligible pending signal becomes a
+        concern whose pressure *tracks* its composite_score, keyed by signal id
+        so re-syncing an unchanged signal is a no-op. Signals that fall out of
+        the eligible set have their mirrored concerns removed. Rate-limited so
+        we don't poll nmem's DB every tick.
+        """
+        drives = self._drives
+        if (
+            drives is None or drives.concerns is None
+            or not config.CURIOSITY_CONCERNS_ENABLED
+            or self._memory is None or not hasattr(self._memory, "cognitive")
+        ):
+            return
+
+        import time as _time
+        now = _time.monotonic()
+        if now - getattr(self, "_last_curiosity_sync", 0.0) < config.CURIOSITY_SYNC_INTERVAL:
+            return
+        self._last_curiosity_sync = now
+
+        try:
+            signals = await self._memory.cognitive.list_pending_curiosity(
+                min_composite=config.CURIOSITY_CONCERN_MIN_COMPOSITE,
+                limit=config.CURIOSITY_SYNC_LIMIT,
+            )
+        except Exception as e:
+            log.debug("Curiosity sync: list failed: %s", e)
+            return
+
+        store = drives.concerns
+        seen: set[str] = set()
+        for sig in signals:
+            drive_name = self._CURIOSITY_TRIGGER_DRIVE.get(sig.trigger_type, "novelty")
+            drive = drives.drives.get(drive_name)
+            if drive is None:
+                continue
+            pressure = min(
+                drive.params.max_pressure,
+                sig.composite_score * config.CURIOSITY_CONCERN_SCALE,
+            )
+            summary = sig.summary or ""
+            desc = f"curiosity[{sig.trigger_type}]: {summary[:80]}"
+            c = store.mirror(
+                drive_name, "curiosity_signal", {"curiosity_signal_id": sig.id},
+                pressure, desc, drive.params.max_pressure,
+                activation_hint=summary,
+            )
+            seen.add(c.key)
+
+        # Reconcile: drop mirrored concerns whose signal is no longer eligible
+        # (resolved elsewhere, decayed below threshold, or gone).
+        for key in store.keys_of_kind("curiosity_signal") - seen:
+            store.resolve(key)
+
+        if signals:
+            log.debug("Curiosity sync: mirrored %d pending signal(s)", len(signals))
+
+    async def _on_concern_resolved(self, info: dict) -> None:
+        """Write a resolved signal-derived concern back to nmem's queue."""
+        if info.get("target_kind") != "curiosity_signal":
+            return
+        if self._memory is None or not hasattr(self._memory, "cognitive"):
+            return
+        sid = (info.get("target_ref") or {}).get("curiosity_signal_id")
+        if sid is None:
+            return
+        try:
+            await self._memory.cognitive.resolve_curiosity(
+                sid, outcome="addressed", resolved_by="nmem-sym",
+            )
+            log.info("Curiosity signal #%s resolved by drive action", sid)
+        except Exception as e:
+            log.debug("Curiosity resolve write-back failed for #%s: %s", sid, e)
+
+    # ── Concern persistence (Phase 3 #3) ──────────────────────
+
+    async def _maybe_load_concerns(self) -> None:
+        """Rehydrate persisted native concerns once, with away-time decay and
+        validate-on-load so stale/orphaned concerns are dropped."""
+        drives = self._drives
+        if (
+            drives is None or drives.concerns is None
+            or not config.CONCERN_PERSISTENCE_ENABLED
+            or getattr(self, "_concerns_loaded", False)
+        ):
+            return
+        self._concerns_loaded = True  # attempt exactly once
+
+        import json
+        import time as _time
+        from nmem_sym.concerns import CONCERNS_TABLE_SQL, Concern
+
+        pool = self._graph.pool
+        try:
+            await pool.execute(CONCERNS_TABLE_SQL)
+            rows = await pool.fetch("SELECT * FROM symbol_concerns")
+        except Exception as e:
+            log.debug("Concern load: setup/fetch failed: %s", e)
+            return
+
+        now = _time.time()
+        store = drives.concerns
+        revived: list[Concern] = []
+        drop: list[str] = []
+        for row in rows:
+            ref = row["target_ref"]
+            if isinstance(ref, str):
+                ref = json.loads(ref)
+            # Away-time decay: a concern down for a long stretch should not wake
+            # at full pressure.
+            away = max(0.0, now - float(row["last_reinforced"]))
+            pressure = float(row["pressure"]) - store.decay_rate * away
+            if pressure <= store.floor:
+                drop.append(row["key"])
+                continue
+            if not await self._concern_target_valid(row["target_kind"], ref):
+                drop.append(row["key"])
+                continue
+            revived.append(Concern.from_row(
+                {**dict(row), "target_ref": ref, "pressure": pressure}))
+
+        added = store.rehydrate(revived)
+        if drop:
+            try:
+                await pool.execute(
+                    "DELETE FROM symbol_concerns WHERE key = ANY($1::text[])", drop)
+            except Exception as e:
+                log.debug("Concern load: prune failed: %s", e)
+        if added or drop:
+            log.info("Concern load: revived %d, dropped %d stale", added, len(drop))
+
+    async def _maybe_flush_concerns(self) -> None:
+        """Debounced upsert of native concerns + prune of departed keys."""
+        drives = self._drives
+        if (
+            drives is None or drives.concerns is None
+            or not config.CONCERN_PERSISTENCE_ENABLED
+        ):
+            return
+
+        import time as _time
+        now = _time.monotonic()
+        if now - getattr(self, "_last_concern_flush", 0.0) < config.CONCERN_PERSIST_INTERVAL:
+            return
+        self._last_concern_flush = now
+
+        import json
+        pool = self._graph.pool
+        store = drives.concerns
+        try:
+            for r in store.serialize_native():
+                await pool.execute(
+                    """
+                    INSERT INTO symbol_concerns
+                        (key, drive, target_kind, target_ref, description,
+                         pressure, times_reinforced, times_acted, created_at,
+                         last_reinforced, activation_hint)
+                    VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7,$8,$9,$10,$11)
+                    ON CONFLICT (key) DO UPDATE SET
+                        pressure = EXCLUDED.pressure,
+                        times_reinforced = EXCLUDED.times_reinforced,
+                        times_acted = EXCLUDED.times_acted,
+                        description = EXCLUDED.description,
+                        last_reinforced = EXCLUDED.last_reinforced,
+                        activation_hint = EXCLUDED.activation_hint
+                    """,
+                    r["key"], r["drive"], r["target_kind"], json.dumps(r["target_ref"]),
+                    r["description"], r["pressure"], r["times_reinforced"],
+                    r["times_acted"], r["created_at"], r["last_reinforced"],
+                    r["activation_hint"],
+                )
+            # Prune rows for concerns that have since resolved/decayed away.
+            keep = store.native_keys()
+            existing = await pool.fetch("SELECT key FROM symbol_concerns")
+            stale = [row["key"] for row in existing if row["key"] not in keep]
+            if stale:
+                await pool.execute(
+                    "DELETE FROM symbol_concerns WHERE key = ANY($1::text[])", stale)
+        except Exception as e:
+            log.debug("Concern flush failed: %s", e)
+
+    async def _concern_target_valid(self, kind: str, ref: dict) -> bool:
+        """Does this concern's target still represent an open problem?
+
+        Kinds with a clear graph anchor are validated; others (capability,
+        region, node, link, sensory_cluster) have no cheap anchor, so they are
+        kept and governed only by away-time decay.
+        """
+        pool = self._graph.pool
+        try:
+            if kind == "hypothesis":
+                hid = ref.get("hypothesis_id")
+                if hid is None:
+                    return False
+                row = await pool.fetchrow(
+                    "SELECT status FROM symbol_hypotheses WHERE id=$1", hid)
+                # open only while still speculative/disputed
+                return bool(row) and row["status"] in ("speculative", "disputed")
+            if kind == "prediction":
+                pid = ref.get("prediction_id")
+                if pid is None:
+                    return False
+                row = await pool.fetchrow(
+                    "SELECT status FROM symbol_predictions WHERE id=$1", pid)
+                return bool(row) and row["status"] == "pending"
+            if kind == "edge_pair":
+                a, b = ref.get("new_edge_id"), ref.get("existing_edge_id")
+                if a is None or b is None:
+                    return False
+                cnt = await pool.fetchval(
+                    "SELECT count(*) FROM symbol_edges WHERE id = ANY($1::bigint[])",
+                    [a, b])
+                return cnt == 2
+        except Exception as e:
+            log.debug("Concern validate (%s) failed: %s", kind, e)
+            return True  # lenient on transient errors — away-decay still applies
+        return True
 
     def emotion_state(self) -> dict | None:
         """Return the current emotional state, or None if emotion is disabled."""
@@ -945,27 +1195,30 @@ class SymbolBridge:
         maps to an existing system capability.
         """
         action = intent.action
-        log.info("Executing drive intent: %s (from drive '%s', pressure=%.3f)",
-                action, intent.drive_name, intent.pressure)
+        # 0.8.0: a targeted intent names the specific problem to act on.
+        target = (intent.context or {}).get('target')
+        log.info("Executing drive intent: %s (from drive '%s', pressure=%.3f%s)",
+                action, intent.drive_name, intent.pressure,
+                f", target='{target.get('description')}'" if target else "")
 
         if action == 'dreamstate':
-            await self._safe("drive_dreamstate", self._do_dreamstate())
+            await self._safe("drive_dreamstate", self._do_dreamstate(target))
 
         elif action == 'explore':
             # Run activation with exploration params on underexplored regions
-            await self._safe("drive_explore", self._do_exploration())
+            await self._safe("drive_explore", self._do_exploration(target))
 
         elif action == 'verify':
             # Ground speculative hypotheses via rechallenge
-            await self._safe("drive_verify", self._do_verification())
+            await self._safe("drive_verify", self._do_verification(target))
 
         elif action == 'extract':
             # Extract triples from unprocessed LTM entries
-            await self._safe("drive_extract", self._do_extraction())
+            await self._safe("drive_extract", self._do_extraction(target))
 
         elif action == 'ground_sensory':
             # Trigger sensory cluster grounding
-            await self._safe("drive_ground", self._do_sensory_grounding())
+            await self._safe("drive_ground", self._do_sensory_grounding(target))
 
         elif action == 'communicate':
             # Communication drive fires (NMEM_SYM_COMMUNICATION_DRIVE=1).
@@ -980,10 +1233,32 @@ class SymbolBridge:
         else:
             log.warning("Unknown drive action: %s", action)
 
-    async def _do_exploration(self) -> None:
-        """Drive-triggered exploration of underactivated graph regions."""
+    async def _do_exploration(self, target: dict | None = None) -> None:
+        """Drive-triggered exploration.
+
+        If the intent targets a specific region/node (0.8.0), activate *that*
+        instead of a random under-explored sample — the pressure that fired
+        came from that region, so that is what we explore.
+        """
         pool = self._graph.pool
-        # Find least-activated nodes with edges (not orphans)
+
+        if target:
+            # Region/node concerns name the label in their ref; opaque-id
+            # concerns (e.g. a curiosity signal) carry the text to activate in
+            # `activation` (the signal's summary). Either way, explore THAT.
+            ref = target.get('ref', {})
+            label = None
+            if target.get('kind') in ('region', 'node'):
+                label = ref.get('node_label') or ref.get('region') or ref.get('label')
+            label = label or target.get('activation')
+            if label:
+                log.info("Drive explore (targeted): activating '%s'", str(label)[:80])
+                await self._graph.activate(str(label))
+                self._stats.explorations_run += 1
+                self._stats.last_exploration_at = datetime.now(timezone.utc)
+                return
+
+        # Fallback: least-activated nodes (untargeted / diffuse novelty)
         rows = await pool.fetch("""
             SELECT id, label FROM symbol_nodes
             WHERE NOT archived AND activation_count <= 2
@@ -997,9 +1272,25 @@ class SymbolBridge:
         self._stats.last_exploration_at = datetime.now(timezone.utc)
         log.info("Drive exploration: activated %d underexplored nodes", len(rows))
 
-    async def _do_verification(self) -> None:
-        """Drive-triggered verification of speculative hypotheses."""
+    async def _do_verification(self, target: dict | None = None) -> None:
+        """Drive-triggered verification of speculative hypotheses.
+
+        If the intent targets a specific hypothesis (0.8.0), rechallenge *that*
+        one via the abductive machinery — the same targeted path the surprise
+        reflex uses — instead of a generic dreamstate over all low-confidence
+        hypotheses.
+        """
         pool = self._graph.pool
+
+        if target and target.get('kind') == 'hypothesis':
+            hyp_id = target.get('ref', {}).get('hypothesis_id')
+            if hyp_id is not None:
+                log.info("Drive verify (targeted): hypothesis #%s", hyp_id)
+                self._stats.verifications_run += 1
+                self._stats.last_verification_at = datetime.now(timezone.utc)
+                await self._trigger_abductive_for_disputed({'hypothesis_id': hyp_id})
+                return
+
         count = await pool.fetchval("""
             SELECT count(*) FROM symbol_hypotheses
             WHERE status = 'speculative'
@@ -1012,16 +1303,28 @@ class SymbolBridge:
             # Run dreamstate which includes hypothesis evaluation
             await self._do_dreamstate()
 
-    async def _do_extraction(self) -> None:
+    async def _do_extraction(self, target: dict | None = None) -> None:
         """Drive-triggered extraction from unprocessed LTM entries."""
+        if target and target.get('kind') == 'ltm_entry':
+            entry_id = target.get('ref', {}).get('entry_id')
+            if entry_id is not None:
+                log.info("Drive extract (targeted): LTM entry #%s", entry_id)
+                self._stats.extractions_triggered += 1
+                await self._graph.extract(entry_ids=[entry_id])
+                self._stats.extractions_completed += 1
+                self._stats.last_extraction_at = datetime.now(timezone.utc)
+                return
+
         self._stats.extractions_triggered += 1
         await self._graph.extract(limit=20)
         self._stats.extractions_completed += 1
         self._stats.last_extraction_at = datetime.now(timezone.utc)
         log.info("Drive extract: processed up to 20 LTM entries")
 
-    async def _do_sensory_grounding(self) -> None:
+    async def _do_sensory_grounding(self, target: dict | None = None) -> None:
         """Drive-triggered sensory cluster grounding."""
+        if target:
+            log.info("Drive ground_sensory (targeted): %s", target.get('description'))
         # This is a no-op if sensory DB isn't configured
         log.info("Drive ground_sensory: would trigger sensory grounding (external system)")
 
@@ -1100,7 +1403,13 @@ class SymbolBridge:
         """Run dreamstate and emit curiosity signals for hypotheses."""
         await self._safe("dreamstate", self._do_dreamstate())
 
-    async def _do_dreamstate(self) -> None:
+    async def _do_dreamstate(self, target: dict | None = None) -> None:
+        if target:
+            # 0.8.0: coherence concern targeting a specific contradiction. The
+            # dreamstate cycle already reconciles the graph; we log the specific
+            # referent so the run is attributable. (Focused reconciliation of a
+            # single edge pair is a Phase-3 refinement.)
+            log.info("Drive dreamstate (targeted): %s", target.get('description'))
         self._stats.dreamstate_runs += 1
         self._stats.last_dreamstate_at = datetime.now(timezone.utc)
         stats = await self._graph.dreamstate_once()
