@@ -140,6 +140,10 @@ class Regulator:
         if self._suppress_until > self._tick_counter:
             for drive in drives.drives.values():
                 drive.pressure = max(0.0, drive.pressure * 0.8)
+            # Object-bound pressure must be dampened too, else suppress can
+            # never calm concerns (0.8.0 Phase 3).
+            if getattr(drives, "concerns", None) is not None:
+                drives.concerns.scale_all(0.8)
 
         # Check if regulation is needed
         if (
@@ -269,6 +273,10 @@ class Regulator:
                     'from': round(old_p, 3),
                     'to': round(drive.pressure, 3),
                 }
+            # Dampen object-bound pressure too (0.8.0 Phase 3).
+            if getattr(drives, "concerns", None) is not None:
+                drives.concerns.scale_all(0.5)
+                modified['concerns_suppressed'] = True
 
         elif strategy == "reappraise":
             # Broaden context — more hops, lower thresholds (one-shot)
