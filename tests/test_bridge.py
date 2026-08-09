@@ -6,7 +6,10 @@ Uses MockMemory (no real nmem) and AsyncMock'd SymbolGraph.
 import asyncio
 import pytest
 from dataclasses import dataclass
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+
+from nmem_sym import config as sym_config
 
 from nmem_sym.bridge import SymbolBridge, BridgeConfig, BridgeStats
 from nmem_sym.dreamstate import DreamstateStats
@@ -47,10 +50,61 @@ class MockMemory:
     class _Cognitive:
         def __init__(self):
             self.signals = []
+            self.pending = []    # SimpleNamespace signals for list_pending_curiosity
+            self.resolved = []   # ids passed to resolve_curiosity
 
         async def emit_curiosity(self, **kwargs):
             self.signals.append(kwargs)
             return MagicMock(id=len(self.signals))
+
+        async def list_pending_curiosity(self, *, min_composite=0.0, limit=20):
+            return [s for s in self.pending
+                    if s.composite_score >= min_composite][:limit]
+
+        async def resolve_curiosity(self, signal_id, *, outcome="addressed",
+                                    resolved_by="nmem"):
+            self.resolved.append(signal_id)
+            return True
+
+
+class FakePool:
+    """In-memory asyncpg stand-in for symbol_concerns + hypothesis validation."""
+
+    def __init__(self):
+        self.rows: dict = {}          # key -> row dict
+        self.hypo_status: dict = {}   # hypothesis_id -> status
+
+    async def execute(self, sql, *args):
+        s = sql.strip().lower()
+        if s.startswith("create"):
+            return
+        if s.startswith("insert into symbol_concerns"):
+            self.rows[args[0]] = {
+                "key": args[0], "drive": args[1], "target_kind": args[2],
+                "target_ref": args[3], "description": args[4], "pressure": args[5],
+                "times_reinforced": args[6], "times_acted": args[7],
+                "created_at": args[8], "last_reinforced": args[9],
+                "activation_hint": args[10],
+            }
+            return
+        if s.startswith("delete from symbol_concerns"):
+            for k in (args[0] or []):
+                self.rows.pop(k, None)
+            return
+
+    async def fetch(self, sql, *args):
+        if "from symbol_concerns" in sql.lower():
+            return [dict(r) for r in self.rows.values()]
+        return []
+
+    async def fetchrow(self, sql, *args):
+        if "symbol_hypotheses" in sql.lower():
+            st = self.hypo_status.get(args[0])
+            return {"status": st} if st is not None else None
+        return None
+
+    async def fetchval(self, sql, *args):
+        return 0
 
 
 def make_mock_graph():
@@ -248,6 +302,159 @@ class TestBridgeSearch:
         result = await bridge.augment_search("test query")
         assert result == ""
         graph.activate.assert_not_awaited()
+
+
+class TestCuriosityConcernSync:
+    """Phase 2: nmem curiosity signals ↔ nmem-sym concerns."""
+
+    @pytest.mark.asyncio
+    async def test_sync_mirrors_signal_then_action_writes_back(self, monkeypatch):
+        monkeypatch.setattr(sym_config, "DRIVES_ENABLED", True)
+        monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", True)
+        monkeypatch.setattr(sym_config, "CURIOSITY_CONCERNS_ENABLED", True)
+        monkeypatch.setattr(sym_config, "CURIOSITY_SYNC_INTERVAL", 0.0)
+
+        graph = make_mock_graph()
+        mem = MockMemory()
+        mem.cognitive.pending = [SimpleNamespace(
+            id=7, trigger_type="missing_information",
+            summary="explore chemistry", composite_score=0.9,
+        )]
+
+        bridge = SymbolBridge(graph)
+        bridge.connect(mem)
+        assert bridge._drives is not None and bridge._drives.concerns is not None
+
+        # Sync mirrors the pending signal into a novelty concern.
+        await bridge._sync_curiosity_concerns()
+        c = bridge._drives.concerns.top("novelty")
+        assert c is not None
+        assert c.target_ref == {"curiosity_signal_id": 7}
+        assert c.pressure == pytest.approx(0.9)
+        assert c.resolve_on_action is True
+
+        # A tick fires novelty (0.9 ≥ 0.7), the action runs, the concern is
+        # resolved outright, and the resolution is written back to nmem.
+        intents = await bridge._drives.tick(0.0)
+        assert intents and intents[0].drive_name == "novelty"
+        # Targeted explore activates the signal's own text, not a random node.
+        assert intents[0].context["target"]["activation"] == "explore chemistry"
+        graph.activate.assert_awaited_with("explore chemistry")
+        assert bridge._drives.concerns.count() == 0
+        assert mem.cognitive.resolved == [7]
+
+    @pytest.mark.asyncio
+    async def test_sync_reconciles_removed_signals(self, monkeypatch):
+        monkeypatch.setattr(sym_config, "DRIVES_ENABLED", True)
+        monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", True)
+        monkeypatch.setattr(sym_config, "CURIOSITY_CONCERNS_ENABLED", True)
+        monkeypatch.setattr(sym_config, "CURIOSITY_SYNC_INTERVAL", 0.0)
+
+        graph = make_mock_graph()
+        mem = MockMemory()
+        mem.cognitive.pending = [SimpleNamespace(
+            id=1, trigger_type="unusual_pattern", summary="odd", composite_score=0.8)]
+
+        bridge = SymbolBridge(graph)
+        bridge.connect(mem)
+        await bridge._sync_curiosity_concerns()
+        assert bridge._drives.concerns.count() == 1
+
+        # Signal gone from nmem's pending set → mirrored concern removed on sync.
+        mem.cognitive.pending = []
+        await bridge._sync_curiosity_concerns()
+        assert bridge._drives.concerns.count() == 0
+
+    @pytest.mark.asyncio
+    async def test_sync_noop_when_disabled(self, monkeypatch):
+        monkeypatch.setattr(sym_config, "DRIVES_ENABLED", True)
+        monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", True)
+        monkeypatch.setattr(sym_config, "CURIOSITY_CONCERNS_ENABLED", False)  # off
+
+        graph = make_mock_graph()
+        mem = MockMemory()
+        mem.cognitive.pending = [SimpleNamespace(
+            id=1, trigger_type="gap", summary="x", composite_score=0.9)]
+
+        bridge = SymbolBridge(graph)
+        bridge.connect(mem)
+        await bridge._sync_curiosity_concerns()
+        assert bridge._drives.concerns.count() == 0
+
+
+class TestConcernPersistence:
+    """Phase 3 #3: persist native concerns, reload with validate-on-load."""
+
+    @staticmethod
+    def _enable(monkeypatch):
+        monkeypatch.setattr(sym_config, "DRIVES_ENABLED", True)
+        monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", True)
+        monkeypatch.setattr(sym_config, "CONCERN_PERSISTENCE_ENABLED", True)
+        monkeypatch.setattr(sym_config, "CONCERN_PERSIST_INTERVAL", 0.0)
+
+    @pytest.mark.asyncio
+    async def test_persist_then_reload_round_trip(self, monkeypatch):
+        self._enable(monkeypatch)
+        pool = FakePool()
+        pool.hypo_status[5] = "disputed"
+
+        b1 = SymbolBridge(make_mock_graph())
+        b1.connect(MockMemory())
+        b1._graph.pool = pool
+        b1._drives.on_event({"type": "hypothesis.disputed",
+                             "data": {"hypothesis_id": 5, "description": "A causes B"}})
+        assert b1._drives.concerns.count() == 1
+        await b1._maybe_flush_concerns()
+        assert len(pool.rows) == 1
+
+        # "restart": a fresh bridge over the same DB rehydrates the concern.
+        b2 = SymbolBridge(make_mock_graph())
+        b2.connect(MockMemory())
+        b2._graph.pool = pool
+        assert b2._drives.concerns.count() == 0
+        await b2._maybe_load_concerns()
+        c = b2._drives.concerns.top("coherence")
+        assert c is not None and c.target_ref == {"hypothesis_id": 5}
+
+    @pytest.mark.asyncio
+    async def test_validate_on_load_drops_resolved_hypothesis(self, monkeypatch):
+        self._enable(monkeypatch)
+        pool = FakePool()
+        pool.hypo_status[5] = "disputed"
+
+        b1 = SymbolBridge(make_mock_graph())
+        b1.connect(MockMemory())
+        b1._graph.pool = pool
+        b1._drives.on_event({"type": "hypothesis.disputed",
+                             "data": {"hypothesis_id": 5, "description": "A"}})
+        await b1._maybe_flush_concerns()
+        assert len(pool.rows) == 1
+
+        # Hypothesis got grounded while down → stale concern dropped + pruned.
+        pool.hypo_status[5] = "grounded"
+        b2 = SymbolBridge(make_mock_graph())
+        b2.connect(MockMemory())
+        b2._graph.pool = pool
+        await b2._maybe_load_concerns()
+        assert b2._drives.concerns.count() == 0
+        assert len(pool.rows) == 0
+
+    @pytest.mark.asyncio
+    async def test_mirrored_concerns_are_not_persisted(self, monkeypatch):
+        self._enable(monkeypatch)
+        monkeypatch.setattr(sym_config, "CURIOSITY_CONCERNS_ENABLED", True)
+        monkeypatch.setattr(sym_config, "CURIOSITY_SYNC_INTERVAL", 0.0)
+
+        mem = MockMemory()
+        mem.cognitive.pending = [SimpleNamespace(
+            id=1, trigger_type="gap", summary="x", composite_score=0.9)]
+        b = SymbolBridge(make_mock_graph())
+        b.connect(mem)
+        b._graph.pool = FakePool()
+        await b._sync_curiosity_concerns()
+        assert b._drives.concerns.count() == 1        # mirrored concern exists
+        await b._maybe_flush_concerns()
+        assert len(b._graph.pool.rows) == 0           # ...but not persisted
 
 
 class TestBridgeStats:

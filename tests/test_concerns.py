@@ -1,0 +1,359 @@
+"""
+Per-problem pressure — Concerns (0.8.0).
+
+Covers the ConcernStore in isolation and its integration with the
+DriveAccumulator: event→concern routing, diffuse/total split, targeted
+intents, targeted (and deferred) relief, and backward compatibility when
+concerns are disabled.
+
+See .dev-notes/0.8.0-per-problem-concerns.md.
+"""
+import pytest
+
+from nmem_sym import config
+from nmem_sym.concerns import ConcernStore, concern_key
+from nmem_sym.drives import DriveAccumulator
+
+
+def _store(floor=0.05, cap=50, decay=0.1):
+    return ConcernStore(floor=floor, max_per_drive=cap, decay_rate=decay)
+
+
+# ── ConcernStore unit ───────────────────────────────────────────
+
+def test_reinforce_dedups_same_target():
+    s = _store()
+    c1 = s.reinforce("coherence", "hypothesis", {"hypothesis_id": 1}, 0.2, "h1", 3.0)
+    c2 = s.reinforce("coherence", "hypothesis", {"hypothesis_id": 1}, 0.2, "h1", 3.0)
+    assert s.count() == 1
+    assert c1.key == c2.key == concern_key("coherence", "hypothesis", {"hypothesis_id": 1})
+    assert c2.pressure == pytest.approx(0.4)
+    assert c2.times_reinforced == 2
+
+
+def test_distinct_targets_are_separate():
+    s = _store()
+    s.reinforce("coherence", "hypothesis", {"hypothesis_id": 1}, 0.2, "", 3.0)
+    s.reinforce("coherence", "hypothesis", {"hypothesis_id": 2}, 0.2, "", 3.0)
+    assert s.count() == 2
+
+
+def test_aggregate_saturates_at_max():
+    s = _store()
+    s.reinforce("coherence", "node", {"n": "a"}, 2.0, "", 3.0)
+    s.reinforce("coherence", "node", {"n": "b"}, 2.0, "", 3.0)
+    assert s.aggregate("coherence", 3.0) == pytest.approx(3.0)  # 4.0 capped
+    assert s.aggregate("novelty", 3.0) == 0.0
+
+
+def test_top_returns_highest_pressure():
+    s = _store()
+    s.reinforce("novelty", "region", {"r": "x"}, 0.3, "", 3.0)
+    s.reinforce("novelty", "region", {"r": "y"}, 0.7, "", 3.0)
+    assert s.top("novelty").target_ref == {"r": "y"}
+    assert s.top("coherence") is None
+
+
+def test_relieve_resolves_below_floor():
+    s = _store(floor=0.05)
+    s.reinforce("coherence", "node", {"n": "a"}, 0.1, "", 3.0)
+    key = concern_key("coherence", "node", {"n": "a"})
+    assert s.relieve(key, 0.02) is not None      # 0.08 survives
+    assert s.relieve(key, 0.05) is None           # 0.03 <= floor → resolved
+    assert s.count() == 0
+
+
+def test_decay_all_evicts_drained():
+    s = _store(floor=0.05, decay=0.1)
+    s.reinforce("coherence", "node", {"n": "a"}, 0.1, "", 3.0)
+    s.decay_all(dt=1.0)                            # 0.1 - 0.1 = 0.0
+    assert s.count() == 0
+
+
+def test_cap_evicts_lowest_pressure():
+    s = _store(cap=2)
+    s.reinforce("coherence", "node", {"n": "low"}, 0.1, "", 3.0)
+    s.reinforce("coherence", "node", {"n": "mid"}, 0.2, "", 3.0)
+    s.reinforce("coherence", "node", {"n": "high"}, 0.3, "", 3.0)
+    assert s.count() == 2
+    assert s.top("coherence").target_ref == {"n": "high"}
+    remaining = {c.target_ref["n"] for c in s._concerns.values()}
+    assert remaining == {"mid", "high"}           # "low" evicted
+
+
+# ── DriveAccumulator integration ────────────────────────────────
+
+@pytest.fixture
+def acc(monkeypatch):
+    monkeypatch.setattr(config, "CONCERNS_ENABLED", True)
+    return DriveAccumulator()
+
+
+def test_disputed_event_routes_to_concern_not_diffuse(acc):
+    acc.on_event({"type": "hypothesis.disputed",
+                  "data": {"hypothesis_id": 7, "description": "X"}})
+    assert acc.concerns.count() == 1
+    top = acc.concerns.top("coherence")
+    assert top.target_ref == {"hypothesis_id": 7}
+    # coherence's positive delta went to the concern, NOT the diffuse scalar...
+    assert acc.drives["coherence"].pressure == 0.0
+    # ...but the event's other diffuse deltas still applied
+    assert acc.drives["uncertainty"].pressure == pytest.approx(0.1)
+
+
+def test_missing_provenance_falls_back_to_diffuse(acc):
+    acc.on_event({"type": "hypothesis.disputed", "data": {}})  # no hypothesis_id
+    assert acc.concerns.count() == 0
+    assert acc.drives["coherence"].pressure == pytest.approx(0.15)  # diffuse
+
+
+@pytest.mark.asyncio
+async def test_targeted_fire_and_specific_relief(acc):
+    for _ in range(6):
+        acc.on_event({"type": "hypothesis.disputed",
+                      "data": {"hypothesis_id": 7, "description": "X causes Y"}})
+    intents = await acc.tick(dt=0.0)
+    assert len(intents) == 1
+    i = intents[0]
+    assert i.drive_name == "coherence" and i.action == "dreamstate"
+    assert i.context["target"]["ref"] == {"hypothesis_id": 7}
+    assert i.context["reason"] == "hypothesis: X causes Y"
+    # h7 was 0.9 (6×0.15); relieved by coherence satisfaction 0.5 → 0.4
+    assert acc.concerns.top("coherence").pressure == pytest.approx(0.4)
+
+
+@pytest.mark.asyncio
+async def test_failed_handler_does_not_relieve_concern(acc):
+    for _ in range(6):
+        acc.on_event({"type": "hypothesis.disputed",
+                      "data": {"hypothesis_id": 7, "description": "X"}})
+
+    async def boom(_intent):
+        raise RuntimeError("action failed")
+
+    acc.on_intent(boom)
+    before = acc.concerns.top("coherence").pressure
+    await acc.tick(dt=0.0)
+    assert acc.concerns.top("coherence").pressure == before  # untouched
+
+
+def test_confirm_event_resolves_concern(acc):
+    acc.on_event({"type": "hypothesis.disputed",
+                  "data": {"hypothesis_id": 7, "description": "X"}})
+    assert acc.concerns.count() == 1
+    acc.on_event({"type": "hypothesis.confirmed", "data": {"hypothesis_id": 7}})
+    assert acc.concerns.count() == 0
+
+
+def test_concerns_disabled_is_pure_diffuse(monkeypatch):
+    monkeypatch.setattr(config, "CONCERNS_ENABLED", False)
+    acc = DriveAccumulator()
+    assert acc.concerns is None
+    acc.on_event({"type": "hypothesis.disputed",
+                  "data": {"hypothesis_id": 7, "description": "X"}})
+    # No concern layer → coherence's positive delta applies diffusely (0.7.0)
+    assert acc.drives["coherence"].pressure == pytest.approx(0.15)
+
+
+@pytest.mark.asyncio
+async def test_two_problems_compete_highest_fires(acc):
+    # Problem A (coherence) reinforced hard; problem B (novelty region) lightly.
+    for _ in range(6):
+        acc.on_event({"type": "hypothesis.disputed",
+                      "data": {"hypothesis_id": 1, "description": "A"}})
+    acc.on_event({"type": "self_model.coverage_gap", "data": {"region": "chem"}})
+
+    intents = await acc.tick(dt=0.0)
+    assert intents[0].drive_name == "coherence"          # the heavier problem wins
+    assert intents[0].context["target"]["ref"] == {"hypothesis_id": 1}
+
+
+# ── Phase 2: mirrored concerns + resolution callback ────────────
+
+def test_mirror_is_idempotent_and_flags_resolve_on_action():
+    s = _store()
+    c1 = s.mirror("novelty", "curiosity_signal", {"curiosity_signal_id": 5}, 0.6, "d", 3.0)
+    c2 = s.mirror("novelty", "curiosity_signal", {"curiosity_signal_id": 5}, 0.6, "d", 3.0)
+    assert s.count() == 1
+    assert c1.resolve_on_action is True
+    assert c2.pressure == pytest.approx(0.6)              # SET, not added
+    c3 = s.mirror("novelty", "curiosity_signal", {"curiosity_signal_id": 5}, 0.9, "d", 3.0)
+    assert c3.pressure == pytest.approx(0.9)              # tracks the external score
+
+
+def test_keys_of_kind_partitions_by_target_kind():
+    s = _store()
+    s.mirror("novelty", "curiosity_signal", {"curiosity_signal_id": 1}, 0.5, "", 3.0)
+    s.reinforce("coherence", "hypothesis", {"hypothesis_id": 2}, 0.3, "", 3.0)
+    assert len(s.keys_of_kind("curiosity_signal")) == 1
+    assert len(s.keys_of_kind("hypothesis")) == 1
+
+
+@pytest.mark.asyncio
+async def test_mirrored_concern_resolves_on_action_and_fires_callback(acc):
+    d = acc.drives["novelty"]
+    acc.concerns.mirror("novelty", "curiosity_signal", {"curiosity_signal_id": 3},
+                        0.9, "explore chem", d.params.max_pressure)
+    resolved = []
+
+    async def on_res(info):
+        resolved.append(info)
+
+    acc.on_concern_resolved(on_res)
+    intents = await acc.tick(dt=0.0)
+
+    assert intents[0].drive_name == "novelty"
+    assert acc.concerns.count() == 0                      # resolved outright
+    assert resolved and resolved[0]["target_ref"] == {"curiosity_signal_id": 3}
+
+
+@pytest.mark.asyncio
+async def test_native_concern_fires_callback_only_when_drained(monkeypatch):
+    monkeypatch.setattr(config, "CONCERNS_ENABLED", True)
+    from nmem_sym.drives import DriveParams, DriveAccumulator
+    # satisfaction big enough to drain the concern in one action
+    acc = DriveAccumulator(params={"coherence": DriveParams(
+        threshold=0.5, decay_rate=0.003, satisfaction=2.0, cooldown=60)})
+    acc.concerns.reinforce("coherence", "hypothesis", {"hypothesis_id": 1}, 0.6,
+                           "h", acc.drives["coherence"].params.max_pressure)
+    resolved = []
+
+    async def on_res(info):
+        resolved.append(info)
+
+    acc.on_concern_resolved(on_res)
+    await acc.tick(dt=0.0)
+    assert acc.concerns.count() == 0
+    assert resolved and resolved[0]["target_kind"] == "hypothesis"
+
+
+def test_scale_all_dampens_and_evicts_below_floor():
+    s = _store(floor=0.05)
+    s.reinforce("coherence", "node", {"n": "big"}, 1.0, "", 3.0)
+    s.reinforce("coherence", "node", {"n": "small"}, 0.08, "", 3.0)
+    s.scale_all(0.5)
+    assert s.top("coherence").pressure == pytest.approx(0.5)   # 1.0 → 0.5
+    # 0.08 → 0.04 ≤ floor → evicted
+    assert s.count() == 1
+
+
+@pytest.mark.asyncio
+async def test_regulation_suppress_scales_concerns():
+    """The suppress strategy must dampen object-bound pressure, not only diffuse."""
+    from nmem_sym.regulation import Regulator
+    from nmem_sym.appraisal import AppraisalResult
+    import nmem_sym.config as cfg
+
+    class _Acc:  # minimal stand-in with the attributes Regulator touches
+        def __init__(self, store):
+            self.drives = {}
+            self.concerns = store
+
+    store = _store(floor=0.05)
+    store.reinforce("coherence", "node", {"n": "x"}, 1.0, "", 3.0)
+    acc = _Acc(store)
+
+    reg = Regulator()
+    emotion = AppraisalResult(category="overwhelm", intensity=0.9,
+                              action_tendency="freeze")
+    # EMOTION_REGULATION_LEARNING off → deterministic default-strategy path
+    orig = cfg.EMOTION_REGULATION_LEARNING
+    cfg.EMOTION_REGULATION_LEARNING = False
+    try:
+        action = await reg.regulate(emotion, acc, {}, pool=None)
+    finally:
+        cfg.EMOTION_REGULATION_LEARNING = orig
+
+    assert action.strategy == "suppress"
+    assert store.top("coherence").pressure == pytest.approx(0.5)  # 1.0 × 0.5
+
+
+# ── Phase 3 #3: persistence serialization ───────────────────────
+
+def test_serialize_native_excludes_mirrored():
+    s = _store()
+    s.reinforce("coherence", "hypothesis", {"hypothesis_id": 1}, 0.7, "d", 3.0)
+    s.mirror("novelty", "curiosity_signal", {"curiosity_signal_id": 2}, 0.6, "m", 3.0)
+    rows = s.serialize_native()
+    assert len(rows) == 1
+    assert rows[0]["target_kind"] == "hypothesis"
+    assert s.native_keys() == {rows[0]["key"]}
+
+
+def test_to_row_from_row_round_trip():
+    from nmem_sym.concerns import Concern
+    c = Concern(drive="coherence", target_kind="hypothesis",
+                target_ref={"hypothesis_id": 5}, description="d",
+                pressure=0.7, times_reinforced=3,
+                created_at=100.0, last_reinforced=200.0)
+    c2 = Concern.from_row(c.to_row())
+    assert (c2.key, c2.pressure, c2.times_reinforced, c2.last_reinforced) == \
+           (c.key, 0.7, 3, 200.0)
+    assert c2.resolve_on_action is False    # persisted concerns are native
+
+
+def test_rehydrate_skips_duplicates():
+    from nmem_sym.concerns import Concern
+    s = _store()
+    s.reinforce("coherence", "hypothesis", {"hypothesis_id": 1}, 0.7, "d", 3.0)
+    dup = Concern(drive="coherence", target_kind="hypothesis",
+                  target_ref={"hypothesis_id": 1}, pressure=0.2)
+    fresh = Concern(drive="coherence", target_kind="hypothesis",
+                    target_ref={"hypothesis_id": 9}, pressure=0.5)
+    added = s.rehydrate([dup, fresh])
+    assert added == 1                        # dup skipped, fresh added
+    assert s.count() == 2
+
+
+# ── Phase 3 #4: per-concern neglect ─────────────────────────────
+
+def test_boost_adds_pressure_to_specific_concern():
+    s = _store()
+    s.reinforce("coherence", "hypothesis", {"hypothesis_id": 1}, 0.3, "", 3.0)
+    key = concern_key("coherence", "hypothesis", {"hypothesis_id": 1})
+    assert s.boost(key, 0.2, 3.0).pressure == pytest.approx(0.5)
+    assert s.boost("nonexistent", 0.2, 3.0) is None
+    assert len(s.all()) == 1
+
+
+def test_times_acted_round_trips():
+    from nmem_sym.concerns import Concern
+    c = Concern(drive="coherence", target_kind="hypothesis",
+                target_ref={"hypothesis_id": 1}, pressure=0.5,
+                created_at=1.0, last_reinforced=1.0, times_acted=2)
+    assert Concern.from_row(c.to_row()).times_acted == 2
+
+
+@pytest.mark.asyncio
+async def test_action_increments_times_acted(acc):
+    for _ in range(6):
+        acc.on_event({"type": "hypothesis.disputed",
+                      "data": {"hypothesis_id": 7, "description": "X"}})
+    await acc.tick(dt=0.0)                    # coherence fires, concern survives
+    top = acc.concerns.top("coherence")
+    assert top is not None and top.times_acted == 1
+
+
+def test_analyze_concern_neglect_flags_only_the_neglected():
+    from nmem_sym.self_model import analyze_concern_neglect
+    from nmem_sym.concerns import Concern
+    s = _store()
+    now = 10_000.0
+    neglected = Concern(drive="coherence", target_kind="hypothesis",
+                        target_ref={"hypothesis_id": 1}, description="A vs B",
+                        pressure=0.5, times_reinforced=8, times_acted=0,
+                        created_at=now - 400, last_reinforced=now - 10)
+    acted = Concern(drive="coherence", target_kind="hypothesis",
+                    target_ref={"hypothesis_id": 2}, pressure=0.5,
+                    times_reinforced=8, times_acted=1,
+                    created_at=now - 400, last_reinforced=now - 10)
+    young = Concern(drive="novelty", target_kind="region",
+                    target_ref={"region": "x"}, pressure=0.5,
+                    times_reinforced=8, times_acted=0,
+                    created_at=now - 10, last_reinforced=now - 5)
+    s.rehydrate([neglected, acted, young])
+
+    obs = analyze_concern_neglect(s, now)
+    assert len(obs) == 1
+    assert obs[0].trigger == "concern_neglect"
+    assert obs[0].data["target_ref"] == {"hypothesis_id": 1}

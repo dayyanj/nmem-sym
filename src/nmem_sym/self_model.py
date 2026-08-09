@@ -1099,6 +1099,47 @@ async def analyze_attention_patterns(pool: asyncpg.Pool) -> list[SelfObservation
     return observations
 
 
+def analyze_concern_neglect(concerns, now: float) -> list[SelfObservation]:
+    """Per-concern neglect — the object-level analogue of drive neglect.
+
+    `analyze_attention_patterns` asks "am I neglecting a whole *drive*?".
+    This asks the sharper question the drive system was built for: "is there a
+    *specific problem* that keeps recurring but that I never actually act on?".
+    A concern reinforced many times yet never targeted by a fired intent
+    (times_acted == 0), and old enough to have had the chance, is neglected.
+
+    Pure/in-memory: reads the live ConcernStore, no DB. Returns one observation
+    per neglected concern (caller boosts them so they can win the arbiter).
+    """
+    observations: list[SelfObservation] = []
+    if concerns is None:
+        return observations
+
+    for c in concerns.all():
+        age = now - c.created_at
+        if (
+            c.times_reinforced >= config.CONCERN_NEGLECT_MIN_REINFORCED
+            and c.times_acted == 0
+            and age >= config.CONCERN_NEGLECT_MIN_AGE_S
+        ):
+            observations.append(SelfObservation(
+                label=(
+                    f"I keep ignoring the {c.drive} concern "
+                    f"'{c.description}' — it recurred {c.times_reinforced} "
+                    f"times but I have never acted on it"
+                ),
+                trigger='concern_neglect',
+                data={
+                    'drive': c.drive,
+                    'key': c.key,
+                    'target_kind': c.target_kind,
+                    'target_ref': c.target_ref,
+                    'times_reinforced': c.times_reinforced,
+                },
+            ))
+    return observations
+
+
 # ── Agent perception profiling ────────────────────────────
 
 
@@ -1716,6 +1757,22 @@ class SelfModelPlugin:
                                 neglected, 0.15,
                                 f"self-model: {neglected} neglected despite pressure",
                             )
+
+            # Per-concern neglect (#4): a *specific* problem that keeps recurring
+            # but never gets acted on. Boost it so it can win the arbiter.
+            if self._drives is not None and self._drives.concerns is not None:
+                import time as _t
+                concern_obs = analyze_concern_neglect(self._drives.concerns, _t.time())
+                result.observations_recorded += len(concern_obs)
+                for obs in concern_obs:
+                    drive = self._drives.drives.get(obs.data['drive'])
+                    if drive is not None:
+                        self._drives.concerns.boost(
+                            obs.data['key'], config.CONCERN_NEGLECT_BOOST,
+                            drive.params.max_pressure,
+                        )
+                        log.info("Self-model: boosting neglected concern '%s'",
+                                 obs.data['key'])
 
         # Step 6d: Analyze agent perception (if enabled)
         if config.SELF_MODEL_AGENT_PERCEPTION:
