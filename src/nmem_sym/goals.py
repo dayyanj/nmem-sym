@@ -124,8 +124,12 @@ async def create_goal(
     source_type: str = "external",
     source_ref: dict | None = None,
     parent_id: int | None = None,
+    deadline=None,
 ) -> int:
     """Create a new goal.
+
+    `deadline` (a timezone-aware datetime) is finally wired here (0.9.0) so
+    obligation-sourced goals carry their due date.
 
     Returns the goal ID.
     """
@@ -149,8 +153,8 @@ async def create_goal(
     row = await pool.fetchrow("""
         INSERT INTO symbol_goals
             (objective, objective_embedding, priority, parent_id, depth,
-             source_type, source_ref)
-        VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+             source_type, source_ref, deadline)
+        VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
         RETURNING id
     """,
         objective,
@@ -160,6 +164,7 @@ async def create_goal(
         depth,
         source_type,
         json.dumps(source_ref or {}),
+        deadline,
     )
 
     goal_id = row["id"]

@@ -716,6 +716,102 @@ class TestObligationPersistence:
         assert len(pool.obligations) == 0            # nothing persisted
 
 
+class TestObligationGoalsUnification:
+    """0.9.0 Phase 3: obligation ↔ goal unification."""
+
+    @staticmethod
+    def _enable(monkeypatch):
+        monkeypatch.setattr(sym_config, "DRIVES_ENABLED", True)
+        monkeypatch.setattr(sym_config, "OBLIGATIONS_ENABLED", True)
+        monkeypatch.setattr(sym_config, "GOALS_ENABLED", True)
+
+    @staticmethod
+    def _goal_graph(goal_id=7):
+        graph = make_mock_graph()
+        graph._embedder = MagicMock()
+        graph._embedder.encode.return_value.tolist.return_value = [0.0] * 384
+        graph.pool.fetchrow = AsyncMock(return_value={"id": goal_id})   # create_goal INSERT
+        return graph
+
+    @pytest.mark.asyncio
+    async def test_create_goal_wires_deadline(self):
+        from nmem_sym.goals import create_goal
+        pool = AsyncMock()
+        pool.fetchrow = AsyncMock(return_value={"id": 3})
+        embedder = MagicMock()
+        embedder.encode.return_value.tolist.return_value = [0.0]
+        dl = datetime(2026, 6, 1, tzinfo=timezone.utc)
+        gid = await create_goal(pool, embedder, "obj", deadline=dl, source_type="obligation")
+        assert gid == 3
+        sql, *params = pool.fetchrow.call_args.args
+        assert "deadline" in sql and dl in params      # column + value wired
+
+    @pytest.mark.asyncio
+    async def test_impose_spawns_linked_goal(self, monkeypatch):
+        self._enable(monkeypatch)
+        b = SymbolBridge(self._goal_graph(goal_id=7))
+        b.connect(MockMemory())
+        r = await b.register_requestor("founder", authority=1.0)
+        o = await b.impose_obligation(
+            r.id, "ship", deadline=datetime.now(timezone.utc) + timedelta(days=2))
+        assert o.goal_id == 7                          # obligation linked to its goal
+
+    @pytest.mark.asyncio
+    async def test_goal_completion_fulfills_obligation(self, monkeypatch):
+        self._enable(monkeypatch)
+        graph = self._goal_graph(goal_id=7)
+        b = SymbolBridge(graph)
+        b.connect(MockMemory())
+        r = await b.register_requestor("f", authority=1.0)
+        o = await b.impose_obligation(
+            r.id, "x", deadline=datetime.now(timezone.utc) + timedelta(days=2))
+        assert o.goal_id == 7
+
+        graph.pool.fetch = AsyncMock(return_value=[
+            {"id": 7, "status": "achieved", "impasse_cycles": 0}])
+        await b._sync_obligation_goals(datetime.now(timezone.utc))
+        assert b._obligations.get(o.id).status == "fulfilled"   # satisfaction gate
+
+    @pytest.mark.asyncio
+    async def test_goal_impasse_boosts_pressure(self, monkeypatch):
+        self._enable(monkeypatch)
+        graph = self._goal_graph(goal_id=7)
+        b = SymbolBridge(graph)
+        b.connect(MockMemory())
+        r = await b.register_requestor("f", authority=1.0)
+        o = await b.impose_obligation(
+            r.id, "x", deadline=datetime.now(timezone.utc) + timedelta(days=5))
+        now = datetime.now(timezone.utc)
+        before = b._obligations.pressure(o, now)
+
+        graph.pool.fetch = AsyncMock(return_value=[
+            {"id": 7, "status": "active", "impasse_cycles": 3}])
+        await b._sync_obligation_goals(now)
+        assert o.impasse is True
+        assert b._obligations.pressure(o, now) > before   # "can't progress on what I owe"
+
+    @pytest.mark.asyncio
+    async def test_achieved_goal_fulfils_even_past_grace(self, monkeypatch):
+        """Codex P2: goal-completion is synced before the breach lifecycle, so an
+        obligation past deadline+grace whose goal already finished fulfils rather
+        than breaching (restart/downtime case)."""
+        self._enable(monkeypatch)
+        graph = self._goal_graph(goal_id=7)
+        b = SymbolBridge(graph)
+        b.connect(MockMemory())
+        r = await b.register_requestor("f", authority=1.0)
+        past = datetime.now(timezone.utc) - timedelta(hours=100)   # deadline+grace long gone
+        o = await b.impose_obligation(r.id, "x", deadline=past)
+        assert o.goal_id == 7
+        graph.pool.fetch = AsyncMock(return_value=[
+            {"id": 7, "status": "achieved", "impasse_cycles": 0}])
+
+        await b._run_meta_arbiter(1.0)                     # full cycle: sync then lifecycle
+
+        assert b._obligations.get(o.id).status == "fulfilled"   # not breached
+        assert r.obligations_missed == 0 and r.obligations_fulfilled == 1
+
+
 class TestBridgeStats:
     @pytest.mark.asyncio
     async def test_stats_tracking(self):

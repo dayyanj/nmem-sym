@@ -128,6 +128,7 @@ class Obligation:
     missed_at: datetime | None = None
     grace_until: datetime | None = None
     last_acted: datetime | None = None   # last time the meta-arbiter acted on it
+    impasse: bool = False                # linked goal is stuck (raises pressure)
 
     def to_dict(self) -> dict:
         return {
@@ -190,6 +191,7 @@ class ObligationLedger:
         conscientiousness: float | None = None,
         failure_drive: float | None = None,
         action_cooldown_s: float | None = None,
+        impasse_boost: float | None = None,
     ):
         self._base = config.OBLIGATION_BASE_PRESSURE if base_pressure is None else base_pressure
         self._max = config.OBLIGATION_MAX_PRESSURE if max_pressure is None else max_pressure
@@ -199,6 +201,8 @@ class ObligationLedger:
         self._grace = timedelta(hours=grace_h)
         self._cooldown_s = (
             config.OBLIGATION_ACTION_COOLDOWN_S if action_cooldown_s is None else action_cooldown_s)
+        self._impasse_boost = (
+            config.OBLIGATION_IMPASSE_BOOST if impasse_boost is None else impasse_boost)
         self._conscientiousness = (
             config.CONSCIENTIOUSNESS if conscientiousness is None else conscientiousness)
         self._failure_drive = (
@@ -267,6 +271,9 @@ class ObligationLedger:
         # Reliability modulation (temperament): overcompensate(+) or withdraw(-).
         r = self.reliability_of(obl.requester_id)
         mod = max(0.0, 1.0 + self._conscientiousness * self._failure_drive * (1.0 - r))
+        # Impasse stress: can't make progress on something owed → extra pressure.
+        if obl.impasse:
+            mod *= (1.0 + self._impasse_boost)
         return min(self._max, self._base * obl.authority_weight * urgency * mod)
 
     def _in_cooldown(self, obl: Obligation, now: datetime) -> bool:
@@ -363,6 +370,14 @@ class ObligationLedger:
 
     def get(self, obl_id: int) -> Obligation | None:
         return self._obligations.get(obl_id)
+
+    def live_obligations(self) -> list[Obligation]:
+        return [o for o in self._obligations.values() if o.status in _LIVE]
+
+    def set_impasse(self, obl_id: int, impasse: bool) -> None:
+        obl = self._obligations.get(obl_id)
+        if obl is not None:
+            obl.impasse = impasse
 
     def live_count(self) -> int:
         return sum(1 for o in self._obligations.values() if o.status in _LIVE)

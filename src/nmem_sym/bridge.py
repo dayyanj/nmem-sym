@@ -1202,6 +1202,12 @@ class SymbolBridge:
         obligation_wins = False
         obl_top = None
         try:
+            # Sync linked goals FIRST (achieved → fulfil; impasse → pressure
+            # boost) so a completed goal fulfils its obligation before the
+            # lifecycle can breach it — e.g. on restart, an obligation past
+            # deadline+grace whose goal already finished must record a
+            # fulfilment, not a breach + reliability hit.
+            await self._safe("obligation_goal_sync", self._sync_obligation_goals(now))
             for ev in ledger.tick(now):        # missed → grace → breach
                 await self._safe("obligation_event", self._emit_obligation_event(ev))
             obl_top = ledger.top(now)
@@ -1298,8 +1304,12 @@ class SymbolBridge:
             log.warning("Obligations not enabled — set NMEM_SYM_OBLIGATIONS_ENABLED=1")
             return None
         await self._maybe_load_obligations()
-        return self._obligations.impose(
+        obl = self._obligations.impose(
             requester_id, description, deadline, importance=importance)
+        # Unification (Phase 3): spawn a goal to plan/execute the deliverable.
+        if config.GOALS_ENABLED:
+            await self._safe("obligation_goal_create", self._create_obligation_goal(obl))
+        return obl
 
     async def confirm_obligation(self, obligation_id: int):
         """External acknowledgement that an obligation is met → fulfilled."""
@@ -1329,6 +1339,57 @@ class SymbolBridge:
         if self._obligations is None:
             return {}
         return self._obligations.state()
+
+    # ── Goals unification (Phase 3) ───────────────────────────
+
+    async def _create_obligation_goal(self, obl) -> None:
+        """Spawn a goal to plan/execute the obligation's deliverable, wiring the
+        deadline. Goal advancement then rides on the existing dreamstate
+        GoalPlugin (which the self_care_floor guarantees still runs)."""
+        from nmem_sym.goals import create_goal
+        goal_id = await create_goal(
+            self._graph.pool, self._graph._embedder,
+            objective=obl.description,
+            priority=min(1.0, obl.authority_weight),
+            source_type="obligation",
+            source_ref={"obligation_id": obl.id, "requester_id": obl.requester_id},
+            deadline=obl.deadline,
+        )
+        if goal_id and goal_id > 0:
+            obl.goal_id = goal_id
+            log.info("Obligation #%d → goal #%d", obl.id, goal_id)
+
+    async def _sync_obligation_goals(self, now) -> None:
+        """Reflect linked-goal state back onto obligations: a goal that reached
+        'achieved' fulfils its obligation (the satisfaction gate); a goal in
+        impasse flags its obligation so its pressure rises."""
+        if not config.GOALS_ENABLED:
+            return
+        ledger = self._obligations
+        goal_to_obl = {o.goal_id: o.id
+                       for o in ledger.live_obligations() if o.goal_id}
+        if not goal_to_obl:
+            return
+        try:
+            rows = await self._graph.pool.fetch(
+                "SELECT id, status, impasse_cycles FROM symbol_goals "
+                "WHERE id = ANY($1::bigint[])",
+                list(goal_to_obl.keys()))
+        except Exception as e:
+            log.debug("Obligation goal-sync failed: %s", e)
+            return
+        for row in rows:
+            obl_id = goal_to_obl.get(row["id"])
+            if obl_id is None:
+                continue
+            if row["status"] == "achieved":
+                ev = ledger.fulfill(obl_id, now)
+                if ev is not None:
+                    log.info("Obligation #%d fulfilled by goal #%d completion",
+                             obl_id, row["id"])
+                    await self._safe("obligation_event", self._emit_obligation_event(ev))
+            else:
+                ledger.set_impasse(obl_id, (row["impasse_cycles"] or 0) > 0)
 
     # ── Obligation persistence (Phase 2b) ─────────────────────
 

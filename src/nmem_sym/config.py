@@ -372,6 +372,9 @@ OBLIGATION_ACTION_COOLDOWN_S = float(os.environ.get("NMEM_SYM_OBLIGATION_ACTION_
 OBLIGATION_PERSISTENCE_ENABLED = os.environ.get("NMEM_SYM_OBLIGATION_PERSISTENCE", "0") == "1"
 # Minimum seconds between debounced obligation flushes.
 OBLIGATION_PERSIST_INTERVAL = float(os.environ.get("NMEM_SYM_OBLIGATION_PERSIST_INTERVAL", "60.0"))
+# Extra pressure multiplier when an obligation's goal is stuck in impasse
+# ("I can't make progress on something I owe" → stress). Requires GOALS_ENABLED.
+OBLIGATION_IMPASSE_BOOST = float(os.environ.get("NMEM_SYM_OBLIGATION_IMPASSE_BOOST", "0.3"))
 
 # ── Temperament (personality axes) ───────────────────────────
 # A preset seeds the four axes; individual env vars override. See §8b of the
