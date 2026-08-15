@@ -379,6 +379,25 @@ class ObligationLedger:
         if obl is not None:
             obl.impasse = impasse
 
+    def emotional_summary(self, now: datetime | None = None) -> dict:
+        """Aggregate obligation state for the emotional stack: how much is
+        pressing (→ arousal) and how reliable we've been (→ guilt when low).
+
+        Emotional load is cooldown-agnostic — an obligation still weighs on you
+        while you're acting on it — so this uses the max over *all* live
+        obligations, not top() (which skips those in action-cooldown).
+        """
+        now = now or _utcnow()
+        live = self.live_obligations()
+        pressures = [self.pressure(o, now) for o in live]
+        reliabilities = [r.reliability for r in self._requestors.values()]
+        return {
+            "obligation_pressure": round(max(pressures), 4) if pressures else 0.0,
+            "live_count": len(live),
+            "reliability": (round(sum(reliabilities) / len(reliabilities), 4)
+                            if reliabilities else 1.0),
+        }
+
     def live_count(self) -> int:
         return sum(1 for o in self._obligations.values() if o.status in _LIVE)
 

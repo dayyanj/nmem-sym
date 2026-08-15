@@ -78,6 +78,9 @@ DEFAULT_STRATEGIES: dict[str, str] = {
     "continue": "none",
     "seek": "seek_safety",
     "freeze": "suppress",
+    # Guilt (0.9.0): make amends → broaden context and put in more effort to
+    # set things right (dedicated expedite/renegotiate strategies are a follow-on).
+    "make_amends": "reappraise",
 }
 
 # Categories where no regulation is needed (low intervention threshold)

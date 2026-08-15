@@ -104,6 +104,7 @@ class Interoceptor:
         drives: "DriveAccumulator",
         pool,
         bridge_stats: Any = None,
+        obligation_summary: dict | None = None,
     ) -> InteroceptiveState:
         """Compute interoceptive state from all internal signals.
 
@@ -111,11 +112,17 @@ class Interoceptor:
             drives: The drive accumulator with current pressures.
             pool: asyncpg connection pool for DB queries.
             bridge_stats: Optional BridgeStats for error rate.
+            obligation_summary: Optional {obligation_pressure, reliability, ...}
+                from the extrinsic ledger (0.9.0) — obligation load raises
+                arousal; a reliability deficit becomes guilt in valence.
 
         Returns:
             InteroceptiveState with smoothed dimensional values.
         """
         signals = await self._collect_signals(drives, pool, bridge_stats)
+        if obligation_summary:
+            signals['obligation_pressure'] = obligation_summary.get('obligation_pressure', 0.0)
+            signals['obligation_reliability'] = obligation_summary.get('reliability', 1.0)
 
         # Compute stability from history variance (before other dimensions need it)
         stability = self._compute_stability()
@@ -261,6 +268,9 @@ class Interoceptor:
             + config.EMOTION_AROUSAL_WEIGHT_ERRORS * signals.get('error_rate', 0.0)
             + config.EMOTION_AROUSAL_WEIGHT_DEAD_ENDS * signals.get('dead_end_rate', 0.0)
             + config.EMOTION_AROUSAL_WEIGHT_INSTABILITY * (1.0 - stability)
+            # Pressing obligations are activating (0.9.0).
+            + config.EMOTION_AROUSAL_WEIGHT_OBLIGATION
+              * min(1.0, signals.get('obligation_pressure', 0.0))
         )
 
     def _compute_valence(self, signals: dict) -> float:
@@ -272,6 +282,13 @@ class Interoceptor:
             + 0.25 * signals.get('hypothesis_hit_rate', 0.2)
             - 0.2 * signals.get('error_rate', 0.0)
         )
+        # Guilt (0.9.0): letting requestors down (low reliability) drags valence
+        # down, scaled by temperament — a `detached` system (low conscientiousness)
+        # barely feels it; an `anxious_pleaser`/`burnout_prone` one feels it keenly.
+        reliability_deficit = 1.0 - signals.get('obligation_reliability', 1.0)
+        raw -= (config.EMOTION_VALENCE_WEIGHT_GUILT
+                * config.CONSCIENTIOUSNESS * config.FAILURE_VALENCE_COST
+                * reliability_deficit)
         # Center at 0.15 (neutral with default inputs), scale to [-1, +1]
         return (raw - 0.15) / 0.65  # maps ~-0.5→-1.0, ~0.8→+1.0
 

@@ -85,6 +85,16 @@ EMOTION_REGIONS: list[dict] = [
         "action": "avoid",
     },
     {
+        # Guilt (0.9.0): letting a requestor down — negative valence with only
+        # moderate arousal and low dominance (a settled sense of having failed,
+        # distinct from anxiety's high-arousal dread).
+        "name": "guilt",
+        "arousal": (0.35, 0.65),
+        "valence": (-1.0, -0.3),
+        "dominance": (0.0, 0.4),
+        "action": "make_amends",
+    },
+    {
         "name": "frustration",
         "arousal": (0.6, 1.0),
         "valence": (-1.0, -0.1),

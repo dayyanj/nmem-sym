@@ -375,6 +375,11 @@ OBLIGATION_PERSIST_INTERVAL = float(os.environ.get("NMEM_SYM_OBLIGATION_PERSIST_
 # Extra pressure multiplier when an obligation's goal is stuck in impasse
 # ("I can't make progress on something I owe" → stress). Requires GOALS_ENABLED.
 OBLIGATION_IMPASSE_BOOST = float(os.environ.get("NMEM_SYM_OBLIGATION_IMPASSE_BOOST", "0.3"))
+# Self-model reliability dimension (0.9.0): below this aggregate fulfil-rate, and
+# with at least this many resolved obligations, the system observes itself as
+# becoming unreliable.
+RELIABILITY_CONCERN_THRESHOLD = float(os.environ.get("NMEM_SYM_RELIABILITY_CONCERN_THRESHOLD", "0.6"))
+RELIABILITY_MIN_OBSERVATIONS = int(os.environ.get("NMEM_SYM_RELIABILITY_MIN_OBSERVATIONS", "3"))
 
 # ── Temperament (personality axes) ───────────────────────────
 # A preset seeds the four axes; individual env vars override. See §8b of the
@@ -548,6 +553,10 @@ EMOTION_AROUSAL_WEIGHT_DRIVES = float(os.environ.get("NMEM_SYM_EMOTION_AROUSAL_W
 EMOTION_AROUSAL_WEIGHT_ERRORS = float(os.environ.get("NMEM_SYM_EMOTION_AROUSAL_WEIGHT_ERRORS", "0.2"))
 EMOTION_AROUSAL_WEIGHT_DEAD_ENDS = float(os.environ.get("NMEM_SYM_EMOTION_AROUSAL_WEIGHT_DEAD_ENDS", "0.15"))
 EMOTION_AROUSAL_WEIGHT_INSTABILITY = float(os.environ.get("NMEM_SYM_EMOTION_AROUSAL_WEIGHT_INSTABILITY", "0.35"))
+# 0.9.0: obligation load raises arousal; the reliability deficit feeds valence
+# as guilt (further scaled by temperament conscientiousness × failure_valence_cost).
+EMOTION_AROUSAL_WEIGHT_OBLIGATION = float(os.environ.get("NMEM_SYM_EMOTION_AROUSAL_WEIGHT_OBLIGATION", "0.2"))
+EMOTION_VALENCE_WEIGHT_GUILT = float(os.environ.get("NMEM_SYM_EMOTION_VALENCE_WEIGHT_GUILT", "0.5"))
 EMOTION_INERTIA = float(os.environ.get("NMEM_SYM_EMOTION_INERTIA", "0.8"))
 EMOTION_REGULATION_LEARNING = os.environ.get("NMEM_SYM_EMOTION_REGULATION_LEARNING", "1") == "1"
 EMOTION_STATE_HISTORY_LIMIT = int(os.environ.get("NMEM_SYM_EMOTION_STATE_HISTORY", "1000"))

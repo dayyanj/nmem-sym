@@ -1140,6 +1140,40 @@ def analyze_concern_neglect(concerns, now: float) -> list[SelfObservation]:
     return observations
 
 
+async def analyze_reliability(pool) -> list[SelfObservation]:
+    """Reliability as a self-model dimension (0.9.0).
+
+    Aggregate track record with external requestors — repeatedly breaching
+    obligations is a self-observed limitation, the social analogue of a
+    capability gap.
+    """
+    observations: list[SelfObservation] = []
+    try:
+        row = await pool.fetchrow("""
+            SELECT COALESCE(SUM(obligations_fulfilled), 0) AS fulfilled,
+                   COALESCE(SUM(obligations_missed), 0)    AS missed
+            FROM symbol_requestors
+        """)
+    except Exception:
+        return observations
+    if not row:
+        return observations
+    fulfilled, missed = int(row["fulfilled"]), int(row["missed"])
+    total = fulfilled + missed
+    if total < config.RELIABILITY_MIN_OBSERVATIONS:
+        return observations
+    reliability = fulfilled / total
+    if reliability < config.RELIABILITY_CONCERN_THRESHOLD:
+        observations.append(SelfObservation(
+            label=(f"I'm becoming unreliable — {fulfilled} obligations fulfilled "
+                   f"but {missed} missed ({reliability:.0%})"),
+            trigger='low_reliability',
+            data={'fulfilled': fulfilled, 'missed': missed,
+                  'reliability': round(reliability, 3)},
+        ))
+    return observations
+
+
 # ── Agent perception profiling ────────────────────────────
 
 
@@ -1773,6 +1807,16 @@ class SelfModelPlugin:
                         )
                         log.info("Self-model: boosting neglected concern '%s'",
                                  obs.data['key'])
+
+        # Step 6c-ii: Reliability dimension (0.9.0) — chronic obligation breaches
+        # are a self-observed limitation; nudge competence to try harder.
+        if config.OBLIGATIONS_ENABLED:
+            reliability_obs = await analyze_reliability(pool)
+            result.observations_recorded += len(reliability_obs)
+            if reliability_obs and self._drives is not None:
+                self._drives.inject_pressure(
+                    'competence', 0.2,
+                    "self-model: low reliability to requestors")
 
         # Step 6d: Analyze agent perception (if enabled)
         if config.SELF_MODEL_AGENT_PERCEPTION:

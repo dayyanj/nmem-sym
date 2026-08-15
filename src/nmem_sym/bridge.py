@@ -946,7 +946,7 @@ class SymbolBridge:
         # Emotional processing (if enabled)
         if self._emotion:
             await self._safe("emotion_tick", self._emotion.tick(
-                self._drives, self._stats, intents,
+                self._drives, self._stats, intents, self._obligations,
             ))
 
         return intents
@@ -2345,7 +2345,7 @@ class _EmotionFacade:
             await self.setup()
             self._setup_done = True
 
-    async def tick(self, drives, bridge_stats, intents):
+    async def tick(self, drives, bridge_stats, intents, obligations=None):
         """Run the full emotional pipeline once.
 
         1. Interoception: sense internal state
@@ -2358,8 +2358,10 @@ class _EmotionFacade:
 
         await self._ensure_setup()
 
-        # 1. Sense
-        state = await self._interoceptor.sense(drives, self._pool, bridge_stats)
+        # 1. Sense (obligation load → arousal; reliability deficit → guilt, 0.9.0)
+        obl_summary = obligations.emotional_summary() if obligations is not None else None
+        state = await self._interoceptor.sense(
+            drives, self._pool, bridge_stats, obl_summary)
 
         # 2. Appraise
         emotion = self._appraiser.appraise(state, intents)
