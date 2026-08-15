@@ -346,6 +346,56 @@ CONCERN_NEGLECT_MIN_REINFORCED = int(os.environ.get("NMEM_SYM_CONCERN_NEGLECT_MI
 CONCERN_NEGLECT_MIN_AGE_S = float(os.environ.get("NMEM_SYM_CONCERN_NEGLECT_MIN_AGE_S", "300.0"))
 CONCERN_NEGLECT_BOOST = float(os.environ.get("NMEM_SYM_CONCERN_NEGLECT_BOOST", "0.2"))
 
+# ── Extrinsic motivation: Obligations (0.9.0) ────────────────
+# The first EXTRINSIC driver: commitments to external requestors, with
+# deadline-driven pressure that competes with the intrinsic drives via a
+# meta-arbiter. Requires DRIVES_ENABLED=1. Off by default. See
+# .dev-notes/0.9.0-obligation-extrinsic-motivation.md.
+OBLIGATIONS_ENABLED = os.environ.get("NMEM_SYM_OBLIGATIONS_ENABLED", "0") == "1"
+# Meta-arbiter weight for obligation pressure vs intrinsic drive pressure.
+EXTRINSIC_WEIGHT = float(os.environ.get("NMEM_SYM_EXTRINSIC_WEIGHT", "1.0"))
+# Base obligation pressure (scaled by authority × urgency × reliability).
+OBLIGATION_BASE_PRESSURE = float(os.environ.get("NMEM_SYM_OBLIGATION_BASE_PRESSURE", "1.0"))
+OBLIGATION_MAX_PRESSURE = float(os.environ.get("NMEM_SYM_OBLIGATION_MAX_PRESSURE", "3.0"))
+# Pressure-curve time constant (hours): urgency = exp(-remaining/τ). Smaller τ
+# ⇒ the ramp starts later and is steeper.
+OBLIGATION_TAU_HOURS = float(os.environ.get("NMEM_SYM_OBLIGATION_TAU_HOURS", "48.0"))
+# An obligation at/above this pressure preempts intrinsic drives entirely.
+OBLIGATION_CRITICAL = float(os.environ.get("NMEM_SYM_OBLIGATION_CRITICAL", "0.9"))
+# Grace window (hours) after a missed deadline before it breaches.
+OBLIGATION_GRACE_HOURS = float(os.environ.get("NMEM_SYM_OBLIGATION_GRACE_HOURS", "24.0"))
+# Minimum seconds between actions on the *same* obligation (so a winning
+# obligation doesn't re-fire every tick while its goal is still in progress).
+OBLIGATION_ACTION_COOLDOWN_S = float(os.environ.get("NMEM_SYM_OBLIGATION_ACTION_COOLDOWN_S", "60.0"))
+
+# ── Temperament (personality axes) ───────────────────────────
+# A preset seeds the four axes; individual env vars override. See §8b of the
+# 0.9.0 dev-note. Governs how reliability feeds back into obligation pressure
+# and how much attention self-maintenance is guaranteed.
+_TEMPERAMENT_PRESETS = {
+    "detached":       {"conscientiousness": 0.2, "failure_valence_cost": 0.1, "failure_drive": 0.0,  "self_care_floor": 0.7},
+    "conscientious":  {"conscientiousness": 0.8, "failure_valence_cost": 0.3, "failure_drive": 0.3,  "self_care_floor": 0.4},
+    "anxious_pleaser":{"conscientiousness": 0.9, "failure_valence_cost": 0.8, "failure_drive": 1.0,  "self_care_floor": 0.1},
+    "burnout_prone":  {"conscientiousness": 0.9, "failure_valence_cost": 0.9, "failure_drive": -0.8, "self_care_floor": 0.1},
+}
+TEMPERAMENT = os.environ.get("NMEM_SYM_TEMPERAMENT", "conscientious")
+_temperament_base = _TEMPERAMENT_PRESETS.get(TEMPERAMENT, _TEMPERAMENT_PRESETS["conscientious"])
+
+
+def _temperament_axis(env_var: str, key: str) -> float:
+    v = os.environ.get(env_var)
+    return float(v) if v is not None else _temperament_base[key]
+
+
+# 0..1: how strongly reliability history modulates obligation pressure at all.
+CONSCIENTIOUSNESS = _temperament_axis("NMEM_SYM_CONSCIENTIOUSNESS", "conscientiousness")
+# 0..1: how much a missed obligation hurts (negative valence / shame).
+FAILURE_VALENCE_COST = _temperament_axis("NMEM_SYM_FAILURE_VALENCE_COST", "failure_valence_cost")
+# -1..+1: response to accumulated failure — overcompensate(+) vs withdraw(-).
+FAILURE_DRIVE = _temperament_axis("NMEM_SYM_FAILURE_DRIVE", "failure_drive")
+# 0..1: share of attention the meta-arbiter must reserve for intrinsic drives.
+SELF_CARE_FLOOR = _temperament_axis("NMEM_SYM_SELF_CARE_FLOOR", "self_care_floor")
+
 # ── Schema induction ─────────────────────────────────────────
 # Discovers recurring edge patterns and promotes them to abstract templates.
 SCHEMAS_ENABLED = os.environ.get("NMEM_SYM_SCHEMAS_ENABLED", "0") == "1"

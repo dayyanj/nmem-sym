@@ -6,6 +6,7 @@ Uses MockMemory (no real nmem) and AsyncMock'd SymbolGraph.
 import asyncio
 import pytest
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -484,6 +485,115 @@ class TestDriveActionRelief:
         assert top is not None and top.pressure == before   # not relieved
         assert top.times_acted == 0                          # not counted as acted
         assert bridge.stats.errors > errs                    # failure still recorded
+
+
+class TestObligationMetaArbiter:
+    """0.9.0 Phase 2: extrinsic obligations competing with the intrinsic drives."""
+
+    @staticmethod
+    def _enable(monkeypatch):
+        monkeypatch.setattr(sym_config, "DRIVES_ENABLED", True)
+        monkeypatch.setattr(sym_config, "OBLIGATIONS_ENABLED", True)
+
+    @staticmethod
+    def _soon():
+        return datetime.now(timezone.utc) + timedelta(hours=1)
+
+    @pytest.mark.asyncio
+    async def test_critical_obligation_preempts_intrinsic(self, monkeypatch):
+        self._enable(monkeypatch)
+        b = SymbolBridge(make_mock_graph())
+        b.connect(MockMemory())
+        acted = []
+
+        async def h(intent):
+            acted.append(intent.obligation.id)
+
+        b.on_obligation(h)
+        r = b.register_requestor("founder", authority=1.0)
+        o = b.impose_obligation(r.id, "ship", deadline=self._soon())
+
+        intents = await b.tick_drives(1.0)
+        assert acted == [o.id]          # obligation acted...
+        assert intents == []            # ...and the intrinsic drives did NOT fire
+
+    @pytest.mark.asyncio
+    async def test_weak_obligation_yields_to_intrinsic(self, monkeypatch):
+        self._enable(monkeypatch)
+        b = SymbolBridge(make_mock_graph())
+        b.connect(MockMemory())
+        acted = []
+
+        async def h(intent):
+            acted.append(intent.obligation.id)
+
+        b.on_obligation(h)
+        r = b.register_requestor("random", authority=0.3)
+        b.impose_obligation(r.id, "someday",
+                            deadline=datetime.now(timezone.utc) + timedelta(days=30))
+        b._drives.drives["coherence"].pressure = 2.0   # a strong intrinsic drive
+
+        intents = await b.tick_drives(1.0)
+        assert acted == []                              # far-off obligation is too weak
+        assert len(intents) == 1 and intents[0].drive_name == "coherence"
+
+    @pytest.mark.asyncio
+    async def test_self_care_floor_protects_intrinsic(self, monkeypatch):
+        self._enable(monkeypatch)
+        monkeypatch.setattr(sym_config, "SELF_CARE_FLOOR", 0.9)
+        b = SymbolBridge(make_mock_graph())
+        b.connect(MockMemory())
+        acted = []
+
+        async def h(intent):
+            acted.append(intent.obligation.id)
+
+        b.on_obligation(h)
+        r = b.register_requestor("founder", authority=1.0)
+        b.impose_obligation(r.id, "ship", deadline=self._soon())
+        for _ in range(10):             # obligation has been dominating recently
+            b._winners.append(False)
+
+        await b.tick_drives(1.0)
+        assert acted == []              # floor forces a self-maintenance cycle
+
+    @pytest.mark.asyncio
+    async def test_action_cooldown_prevents_immediate_refire(self, monkeypatch):
+        self._enable(monkeypatch)
+        b = SymbolBridge(make_mock_graph())
+        b.connect(MockMemory())
+        acted = []
+
+        async def h(intent):
+            acted.append(intent.obligation.id)
+
+        b.on_obligation(h)
+        r = b.register_requestor("founder", authority=1.0)
+        b.impose_obligation(r.id, "ship", deadline=self._soon())
+
+        await b.tick_drives(1.0)        # acts → cooldown
+        await b.tick_drives(1.0)        # excluded by cooldown
+        assert acted == [1]             # exactly once
+
+    @pytest.mark.asyncio
+    async def test_confirm_fulfills_obligation(self, monkeypatch):
+        self._enable(monkeypatch)
+        b = SymbolBridge(make_mock_graph())
+        b.connect(MockMemory())
+        r = b.register_requestor("r", authority=1.0)
+        o = b.impose_obligation(r.id, "x", deadline=self._soon())
+        assert b._obligations.live_count() == 1
+        b.confirm_obligation(o.id)
+        assert b._obligations.live_count() == 0
+
+    def test_api_noop_without_obligations_enabled(self, monkeypatch):
+        monkeypatch.setattr(sym_config, "DRIVES_ENABLED", True)
+        monkeypatch.setattr(sym_config, "OBLIGATIONS_ENABLED", False)
+        b = SymbolBridge(make_mock_graph())
+        b.connect(MockMemory())
+        assert b._obligations is None
+        assert b.register_requestor("x") is None
+        assert b.obligation_state() == {}
 
 
 class TestBridgeStats:

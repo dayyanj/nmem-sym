@@ -232,6 +232,9 @@ class SymbolBridge:
         self._stats = BridgeStats()
         self._post_dreamstate_hooks: list[tuple[str, Any, str | None]] = []
         self._drives: DriveAccumulator | None = None
+        self._obligations: Any = None  # ObligationLedger when OBLIGATIONS_ENABLED
+        self._obligation_handlers: list = []      # host handlers for obligation intents
+        self._winners: Any = None                 # deque of recent meta-arbiter winners
         self._emotion: Any = None  # _EmotionFacade when EMOTION_ENABLED
         self._temporal: Any = None  # TemporalAwareness when enabled
         self._activation_params: dict = {}  # mutable — emotion regulation modifies this
@@ -541,6 +544,18 @@ class SymbolBridge:
             # on a debounced cadence thereafter.
             self._concerns_loaded = False
             self._last_concern_flush = 0.0
+
+            # Extrinsic motivation (0.9.0): the obligation ledger competes with
+            # the intrinsic drives via a meta-arbiter in tick_drives.
+            if config.OBLIGATIONS_ENABLED:
+                from collections import deque
+                from nmem_sym.extrinsic import ObligationLedger
+                self._obligations = ObligationLedger()
+                # Rolling record of who won each meta-arbiter cycle
+                # (True = intrinsic), for the self_care_floor guarantee.
+                self._winners = deque(maxlen=20)
+                log.info("Extrinsic obligations enabled (temperament=%s)",
+                         config.TEMPERAMENT)
             # Register as the drive_emit sink so events from extract.py,
             # dreamstate.py, plasticity, self_model, schema_induction, and
             # analogy reach the accumulator. Without this, EVENT_PRESSURE_MAP
@@ -914,7 +929,13 @@ class SymbolBridge:
         # rate-limited so we don't poll nmem's DB every tick.
         await self._safe("curiosity_concern_sync", self._sync_curiosity_concerns())
 
-        intents = await self._drives.tick(dt)
+        # ── Meta-arbiter (0.9.0): intrinsic drives vs extrinsic obligations ──
+        # An obligation can win the single action slot this cycle; if it does,
+        # the intrinsic drives still advance (accumulate/decay) but don't fire.
+        if self._obligations is not None:
+            intents = await self._run_meta_arbiter(dt)
+        else:
+            intents = await self._drives.tick(dt)
 
         # Persist native concerns on a debounced cadence (Phase 3 #3).
         await self._safe("concern_flush", self._maybe_flush_concerns())
@@ -1158,6 +1179,137 @@ class SymbolBridge:
             log.debug("Concern validate (%s) failed: %s", kind, e)
             return True  # lenient on transient errors — away-decay still applies
         return True
+
+    # ── Extrinsic meta-arbiter (0.9.0) ────────────────────────
+
+    async def _run_meta_arbiter(self, dt: float) -> list:
+        """Weigh the intrinsic drives against the top obligation, fire one.
+
+        drives.tick() runs exactly once (firing or not), so intrinsic pressures
+        always advance. Obligation lifecycle + action are crash-isolated so they
+        can never cost the intrinsic tick.
+        """
+        ledger = self._obligations
+        now = datetime.now(timezone.utc)
+
+        obligation_wins = False
+        obl_top = None
+        try:
+            for ev in ledger.tick(now):        # missed → grace → breach
+                await self._safe("obligation_event", self._emit_obligation_event(ev))
+            obl_top = ledger.top(now)
+            obligation_wins = self._obligation_wins(obl_top, self._drives.peek_ready())
+        except Exception:
+            self._stats.errors += 1
+            log.warning("Meta-arbiter decision failed; using intrinsic", exc_info=True)
+            obligation_wins = False
+
+        if obligation_wins:
+            intents = await self._drives.tick(dt, allow_fire=False)
+            self._winners.append(False)
+            await self._safe("obligation_action",
+                             self._handle_obligation_intent(obl_top, now))
+        else:
+            intents = await self._drives.tick(dt)
+            self._winners.append(True)
+        return intents
+
+    def _intrinsic_share(self) -> float:
+        """Fraction of recent meta-arbiter cycles the intrinsic drives won.
+        Empty ⇒ 1.0 (nothing to protect yet)."""
+        if not self._winners:
+            return 1.0
+        return sum(1 for w in self._winners if w) / len(self._winners)
+
+    def _obligation_wins(self, obl_top, intrinsic_peek) -> bool:
+        """Meta-arbiter policy: obligation vs intrinsic for this cycle's action."""
+        if obl_top is None:
+            return False
+        _obl, obl_p = obl_top
+        # Self-care floor: guarantee the intrinsic drives a minimum share of
+        # cycles (rest / curiosity / consolidation), even under obligation load.
+        if self._intrinsic_share() < config.SELF_CARE_FLOOR:
+            return False
+        # A critical obligation preempts the intrinsic drives outright.
+        if obl_p >= config.OBLIGATION_CRITICAL:
+            return True
+        # Otherwise compete on weighted pressure.
+        intr_p = intrinsic_peek[1] if intrinsic_peek else 0.0
+        return obl_p * config.EXTRINSIC_WEIGHT > intr_p
+
+    async def _emit_obligation_event(self, ev) -> None:
+        """Surface a lifecycle transition (missed/breached/fulfilled). Emotional
+        colouring of these is Phase 4."""
+        await viz_emit(f"obligation.{ev.kind}", {
+            "id": ev.obligation.id,
+            "description": ev.obligation.description,
+            "requester_id": ev.obligation.requester_id,
+            **ev.meta,
+        })
+
+    async def _handle_obligation_intent(self, obl_top, now) -> None:
+        """Act on the winning obligation. Marks its action-cooldown, then hands
+        an ObligationIntent to host handlers (Phase 3 will advance its goal)."""
+        from nmem_sym.extrinsic import ObligationIntent
+        obl, pressure = obl_top
+        self._obligations.mark_acted(obl.id, now)
+        intent = ObligationIntent(obligation=obl, pressure=pressure,
+                                  context={"requester_id": obl.requester_id})
+        log.info("Obligation #%d acting: '%s' (pressure=%.3f, status=%s)",
+                 obl.id, obl.description[:50], pressure, obl.status)
+        await viz_emit("obligation.acting", {
+            "id": obl.id, "description": obl.description,
+            "pressure": round(pressure, 3), "status": obl.status,
+        })
+        for handler in self._obligation_handlers:
+            try:
+                await handler(intent)
+            except Exception:
+                log.warning("Obligation handler failed for #%d", obl.id, exc_info=True)
+
+    # ── Obligation API ────────────────────────────────────────
+
+    def register_requestor(self, name: str, authority: float = 0.5):
+        """Register an external requestor (only registered requestors can impose)."""
+        if self._obligations is None:
+            log.warning("Obligations not enabled — set NMEM_SYM_OBLIGATIONS_ENABLED=1")
+            return None
+        return self._obligations.register_requestor(name, authority)
+
+    def impose_obligation(self, requester_id: int, description: str,
+                          deadline, importance: float = 1.0):
+        """Impose an external obligation with a deadline."""
+        if self._obligations is None:
+            log.warning("Obligations not enabled — set NMEM_SYM_OBLIGATIONS_ENABLED=1")
+            return None
+        return self._obligations.impose(
+            requester_id, description, deadline, importance=importance)
+
+    def confirm_obligation(self, obligation_id: int):
+        """External acknowledgement that an obligation is met → fulfilled."""
+        if self._obligations is None:
+            return None
+        return self._obligations.fulfill(obligation_id)
+
+    def renegotiate_obligation(self, obligation_id: int, new_deadline):
+        if self._obligations is None:
+            return None
+        return self._obligations.renegotiate(obligation_id, new_deadline)
+
+    def abandon_obligation(self, obligation_id: int):
+        if self._obligations is None:
+            return None
+        return self._obligations.abandon(obligation_id)
+
+    def on_obligation(self, handler) -> None:
+        """Register a host handler that advances an obligation's deliverable."""
+        if handler not in self._obligation_handlers:
+            self._obligation_handlers.append(handler)
+
+    def obligation_state(self) -> dict:
+        if self._obligations is None:
+            return {}
+        return self._obligations.state()
 
     def emotion_state(self) -> dict | None:
         """Return the current emotional state, or None if emotion is disabled."""

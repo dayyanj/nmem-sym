@@ -603,10 +603,14 @@ class DriveAccumulator:
 
     # ── Tick (called periodically) ────────────────────────
 
-    async def tick(self, dt: float) -> list[Intent]:
+    async def tick(self, dt: float, allow_fire: bool = True) -> list[Intent]:
         """Advance all drives by dt seconds. Returns intents for any drives that fired.
 
         Call this from your main loop (e.g., every 1-5 seconds).
+
+        `allow_fire=False` still applies passive accumulation, decay, and viz, but
+        the arbiter does not fire — used by the extrinsic meta-arbiter (0.9.0) when
+        an obligation preempts the intrinsic drives for this cycle.
         """
         intents: list[Intent] = []
 
@@ -634,7 +638,7 @@ class DriveAccumulator:
             and (now - drive.last_triggered) >= drive.params.cooldown
         ]
 
-        if ready_drives:
+        if allow_fire and ready_drives:
             # Arbiter: highest TOTAL pressure wins (winner-take-all)
             ready_drives.sort(key=lambda x: totals[x[0]], reverse=True)
             winner_name, winner_drive = ready_drives[0]
@@ -737,7 +741,7 @@ class DriveAccumulator:
         self._tick_count += 1
         if self._tick_count % 10 == 0 and self._tick_handlers:
             tick_state = {n: d.to_dict() for n, d in self.drives.items()}
-            fired_drive = ready_drives[0][0] if ready_drives else None
+            fired_drive = ready_drives[0][0] if (allow_fire and ready_drives) else None
             for handler in self._tick_handlers:
                 try:
                     handler(tick_state, fired_drive)
@@ -852,3 +856,22 @@ class DriveAccumulator:
             if tp > best_total:
                 best_name, best_total = name, tp
         return best_name, best_total
+
+    def peek_ready(self) -> tuple[str, float] | None:
+        """The drive that WOULD win this tick — highest total pressure among
+        those over threshold and off cooldown — without firing it.
+
+        Used by the extrinsic meta-arbiter (0.9.0) to weigh the top intrinsic
+        drive against the top obligation before deciding who acts. This reads
+        current pressures; the subsequent tick() re-applies passive/decay, so
+        it is an estimate, which is all the meta-arbiter needs.
+        """
+        now = time.monotonic()
+        best_name, best_total = None, 0.0
+        for name, drive in self.drives.items():
+            tp = self._total_pressure(name, drive)
+            if (tp >= drive.params.threshold
+                    and (now - drive.last_triggered) >= drive.params.cooldown
+                    and tp > best_total):
+                best_name, best_total = name, tp
+        return (best_name, best_total) if best_name is not None else None
