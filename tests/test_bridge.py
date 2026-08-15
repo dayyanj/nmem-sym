@@ -510,8 +510,8 @@ class TestObligationMetaArbiter:
             acted.append(intent.obligation.id)
 
         b.on_obligation(h)
-        r = b.register_requestor("founder", authority=1.0)
-        o = b.impose_obligation(r.id, "ship", deadline=self._soon())
+        r = await b.register_requestor("founder", authority=1.0)
+        o = await b.impose_obligation(r.id, "ship", deadline=self._soon())
 
         intents = await b.tick_drives(1.0)
         assert acted == [o.id]          # obligation acted...
@@ -528,8 +528,8 @@ class TestObligationMetaArbiter:
             acted.append(intent.obligation.id)
 
         b.on_obligation(h)
-        r = b.register_requestor("random", authority=0.3)
-        b.impose_obligation(r.id, "someday",
+        r = await b.register_requestor("random", authority=0.3)
+        await b.impose_obligation(r.id, "someday",
                             deadline=datetime.now(timezone.utc) + timedelta(days=30))
         b._drives.drives["coherence"].pressure = 2.0   # a strong intrinsic drive
 
@@ -549,8 +549,8 @@ class TestObligationMetaArbiter:
             acted.append(intent.obligation.id)
 
         b.on_obligation(h)
-        r = b.register_requestor("founder", authority=1.0)
-        b.impose_obligation(r.id, "ship", deadline=self._soon())
+        r = await b.register_requestor("founder", authority=1.0)
+        await b.impose_obligation(r.id, "ship", deadline=self._soon())
         for _ in range(10):             # obligation has been dominating recently
             b._winners.append(False)
 
@@ -568,8 +568,8 @@ class TestObligationMetaArbiter:
             acted.append(intent.obligation.id)
 
         b.on_obligation(h)
-        r = b.register_requestor("founder", authority=1.0)
-        b.impose_obligation(r.id, "ship", deadline=self._soon())
+        r = await b.register_requestor("founder", authority=1.0)
+        await b.impose_obligation(r.id, "ship", deadline=self._soon())
 
         await b.tick_drives(1.0)        # acts → cooldown
         await b.tick_drives(1.0)        # excluded by cooldown
@@ -580,20 +580,140 @@ class TestObligationMetaArbiter:
         self._enable(monkeypatch)
         b = SymbolBridge(make_mock_graph())
         b.connect(MockMemory())
-        r = b.register_requestor("r", authority=1.0)
-        o = b.impose_obligation(r.id, "x", deadline=self._soon())
+        r = await b.register_requestor("r", authority=1.0)
+        o = await b.impose_obligation(r.id, "x", deadline=self._soon())
         assert b._obligations.live_count() == 1
-        b.confirm_obligation(o.id)
+        await b.confirm_obligation(o.id)
         assert b._obligations.live_count() == 0
 
-    def test_api_noop_without_obligations_enabled(self, monkeypatch):
+    @pytest.mark.asyncio
+    async def test_api_noop_without_obligations_enabled(self, monkeypatch):
         monkeypatch.setattr(sym_config, "DRIVES_ENABLED", True)
         monkeypatch.setattr(sym_config, "OBLIGATIONS_ENABLED", False)
         b = SymbolBridge(make_mock_graph())
         b.connect(MockMemory())
         assert b._obligations is None
-        assert b.register_requestor("x") is None
+        assert await b.register_requestor("x") is None
         assert b.obligation_state() == {}
+
+
+class ObligationFakePool:
+    """In-memory asyncpg stand-in for symbol_requestors + symbol_obligations."""
+
+    def __init__(self):
+        self.requestors: dict = {}
+        self.obligations: dict = {}
+
+    async def execute(self, sql, *args):
+        s = sql.strip().lower()
+        if s.startswith("create"):
+            return
+        if s.startswith("insert into symbol_requestors"):
+            self.requestors[args[0]] = {
+                "id": args[0], "name": args[1], "authority": args[2],
+                "obligations_fulfilled": args[3], "obligations_missed": args[4]}
+            return
+        if s.startswith("insert into symbol_obligations"):
+            cols = ["id", "requester_id", "description", "deadline",
+                    "authority_weight", "status", "goal_id", "created_at",
+                    "fulfilled_at", "missed_at", "grace_until", "last_acted"]
+            self.obligations[args[0]] = dict(zip(cols, args))
+            return
+
+    async def fetch(self, sql, *args):
+        s = sql.lower()
+        if "from symbol_requestors" in s:
+            return [dict(r) for r in self.requestors.values()]
+        if "from symbol_obligations" in s:
+            return [dict(o) for o in self.obligations.values()]
+        return []
+
+    async def fetchrow(self, sql, *args):
+        return None
+
+    async def fetchval(self, sql, *args):
+        return 0
+
+
+class TestObligationPersistence:
+    """0.9.0 Phase 2b: commitments + track record survive a restart."""
+
+    @staticmethod
+    def _enable(monkeypatch):
+        monkeypatch.setattr(sym_config, "DRIVES_ENABLED", True)
+        monkeypatch.setattr(sym_config, "OBLIGATIONS_ENABLED", True)
+        monkeypatch.setattr(sym_config, "OBLIGATION_PERSISTENCE_ENABLED", True)
+        monkeypatch.setattr(sym_config, "OBLIGATION_PERSIST_INTERVAL", 0.0)
+
+    @pytest.mark.asyncio
+    async def test_persist_then_reload_round_trip(self, monkeypatch):
+        self._enable(monkeypatch)
+        pool = ObligationFakePool()
+
+        b1 = SymbolBridge(make_mock_graph())
+        b1.connect(MockMemory())
+        b1._graph.pool = pool
+        r = await b1.register_requestor("founder", authority=0.9)
+        o = await b1.impose_obligation(
+            r.id, "ship", deadline=datetime.now(timezone.utc) + timedelta(days=2))
+        r.obligations_missed = 1                    # a prior miss on record
+        await b1._maybe_flush_obligations()
+        assert len(pool.obligations) == 1 and len(pool.requestors) == 1
+
+        # "restart": fresh bridge over the same DB
+        b2 = SymbolBridge(make_mock_graph())
+        b2.connect(MockMemory())
+        b2._graph.pool = pool
+        await b2._maybe_load_obligations()
+
+        assert b2._obligations.live_count() == 1
+        loaded = b2._obligations.get(o.id)
+        assert loaded is not None and loaded.description == "ship"
+        assert b2._obligations.reliability_of(r.id) < 1.0      # the miss survived
+        # a newly imposed obligation doesn't collide with the loaded id
+        o2 = await b2.impose_obligation(
+            r.id, "again", deadline=datetime.now(timezone.utc) + timedelta(days=3))
+        assert o2.id > o.id
+
+    @pytest.mark.asyncio
+    async def test_impose_before_first_tick_not_clobbered_by_load(self, monkeypatch):
+        """Codex P2: the async API ensure-loads, so an impose before the first
+        tick restores the id counter first and doesn't collide with a persisted id."""
+        self._enable(monkeypatch)
+        pool = ObligationFakePool()
+        dl = datetime.now(timezone.utc) + timedelta(days=5)
+        pool.requestors[1] = {"id": 1, "name": "old", "authority": 0.5,
+                              "obligations_fulfilled": 0, "obligations_missed": 0}
+        pool.obligations[1] = {
+            "id": 1, "requester_id": 1, "description": "prior", "deadline": dl,
+            "authority_weight": 0.5, "status": "active", "goal_id": None,
+            "created_at": dl, "fulfilled_at": None, "missed_at": None,
+            "grace_until": None, "last_acted": None}
+
+        b = SymbolBridge(make_mock_graph())
+        b.connect(MockMemory())
+        b._graph.pool = pool
+        # impose BEFORE any tick — must ensure-load first
+        r = await b.register_requestor("new", authority=1.0)
+        o = await b.impose_obligation(r.id, "fresh", deadline=dl)
+
+        assert b._obligations.get(1).description == "prior"   # persisted one survives
+        assert o.id != 1 and o.description == "fresh"          # new one got a fresh id
+        assert b._obligations.live_count() == 2
+
+    @pytest.mark.asyncio
+    async def test_flush_noop_when_persistence_disabled(self, monkeypatch):
+        monkeypatch.setattr(sym_config, "DRIVES_ENABLED", True)
+        monkeypatch.setattr(sym_config, "OBLIGATIONS_ENABLED", True)
+        monkeypatch.setattr(sym_config, "OBLIGATION_PERSISTENCE_ENABLED", False)
+        pool = ObligationFakePool()
+        b = SymbolBridge(make_mock_graph())
+        b.connect(MockMemory())
+        b._graph.pool = pool
+        r = await b.register_requestor("r", authority=1.0)
+        await b.impose_obligation(r.id, "x", deadline=datetime.now(timezone.utc) + timedelta(days=1))
+        await b._maybe_flush_obligations()
+        assert len(pool.obligations) == 0            # nothing persisted
 
 
 class TestBridgeStats:

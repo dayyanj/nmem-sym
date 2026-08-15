@@ -554,6 +554,9 @@ class SymbolBridge:
                 # Rolling record of who won each meta-arbiter cycle
                 # (True = intrinsic), for the self_care_floor guarantee.
                 self._winners = deque(maxlen=20)
+                # Persistence (Phase 2b): load once on first tick, flush debounced.
+                self._obligations_loaded = False
+                self._last_obligation_flush = 0.0
                 log.info("Extrinsic obligations enabled (temperament=%s)",
                          config.TEMPERAMENT)
             # Register as the drive_emit sink so events from extract.py,
@@ -1192,6 +1195,10 @@ class SymbolBridge:
         ledger = self._obligations
         now = datetime.now(timezone.utc)
 
+        # Rehydrate persisted obligations once (Phase 2b), before the first
+        # arbitration can act on them.
+        await self._safe("obligation_load", self._maybe_load_obligations())
+
         obligation_wins = False
         obl_top = None
         try:
@@ -1212,6 +1219,9 @@ class SymbolBridge:
         else:
             intents = await self._drives.tick(dt)
             self._winners.append(True)
+
+        # Persist the ledger on a debounced cadence (Phase 2b).
+        await self._safe("obligation_flush", self._maybe_flush_obligations())
         return intents
 
     def _intrinsic_share(self) -> float:
@@ -1269,36 +1279,45 @@ class SymbolBridge:
 
     # ── Obligation API ────────────────────────────────────────
 
-    def register_requestor(self, name: str, authority: float = 0.5):
+    # The API is async and ensure-loaded: persisted state (and the id counters)
+    # must be rehydrated before any id is allocated, otherwise an impose before
+    # the first tick would reuse a persisted id and be clobbered on load.
+
+    async def register_requestor(self, name: str, authority: float = 0.5):
         """Register an external requestor (only registered requestors can impose)."""
         if self._obligations is None:
             log.warning("Obligations not enabled — set NMEM_SYM_OBLIGATIONS_ENABLED=1")
             return None
+        await self._maybe_load_obligations()
         return self._obligations.register_requestor(name, authority)
 
-    def impose_obligation(self, requester_id: int, description: str,
-                          deadline, importance: float = 1.0):
+    async def impose_obligation(self, requester_id: int, description: str,
+                                deadline, importance: float = 1.0):
         """Impose an external obligation with a deadline."""
         if self._obligations is None:
             log.warning("Obligations not enabled — set NMEM_SYM_OBLIGATIONS_ENABLED=1")
             return None
+        await self._maybe_load_obligations()
         return self._obligations.impose(
             requester_id, description, deadline, importance=importance)
 
-    def confirm_obligation(self, obligation_id: int):
+    async def confirm_obligation(self, obligation_id: int):
         """External acknowledgement that an obligation is met → fulfilled."""
         if self._obligations is None:
             return None
+        await self._maybe_load_obligations()
         return self._obligations.fulfill(obligation_id)
 
-    def renegotiate_obligation(self, obligation_id: int, new_deadline):
+    async def renegotiate_obligation(self, obligation_id: int, new_deadline):
         if self._obligations is None:
             return None
+        await self._maybe_load_obligations()
         return self._obligations.renegotiate(obligation_id, new_deadline)
 
-    def abandon_obligation(self, obligation_id: int):
+    async def abandon_obligation(self, obligation_id: int):
         if self._obligations is None:
             return None
+        await self._maybe_load_obligations()
         return self._obligations.abandon(obligation_id)
 
     def on_obligation(self, handler) -> None:
@@ -1310,6 +1329,86 @@ class SymbolBridge:
         if self._obligations is None:
             return {}
         return self._obligations.state()
+
+    # ── Obligation persistence (Phase 2b) ─────────────────────
+
+    async def _maybe_load_obligations(self) -> None:
+        """Rehydrate requestors + obligations once."""
+        if (self._obligations is None
+                or not config.OBLIGATION_PERSISTENCE_ENABLED
+                or getattr(self, "_obligations_loaded", False)):
+            return
+        self._obligations_loaded = True
+
+        from nmem_sym.extrinsic import OBLIGATIONS_TABLE_SQL
+        pool = self._graph.pool
+        try:
+            await pool.execute(OBLIGATIONS_TABLE_SQL)
+            req_rows = await pool.fetch("SELECT * FROM symbol_requestors")
+            obl_rows = await pool.fetch("SELECT * FROM symbol_obligations")
+        except Exception as e:
+            log.debug("Obligation load: setup/fetch failed: %s", e)
+            return
+
+        self._obligations.load([dict(r) for r in req_rows],
+                               [dict(o) for o in obl_rows])
+        if req_rows or obl_rows:
+            log.info("Obligation load: %d requestors, %d obligations",
+                     len(req_rows), len(obl_rows))
+
+    async def _maybe_flush_obligations(self) -> None:
+        """Debounced upsert of the whole ledger (closed obligations included)."""
+        if self._obligations is None or not config.OBLIGATION_PERSISTENCE_ENABLED:
+            return
+
+        import time as _time
+        now = _time.monotonic()
+        if now - getattr(self, "_last_obligation_flush", 0.0) < config.OBLIGATION_PERSIST_INTERVAL:
+            return
+        self._last_obligation_flush = now
+
+        pool = self._graph.pool
+        req_rows, obl_rows = self._obligations.serialize()
+        try:
+            for r in req_rows:
+                await pool.execute(
+                    """
+                    INSERT INTO symbol_requestors
+                        (id, name, authority, obligations_fulfilled, obligations_missed)
+                    VALUES ($1,$2,$3,$4,$5)
+                    ON CONFLICT (id) DO UPDATE SET
+                        name = EXCLUDED.name, authority = EXCLUDED.authority,
+                        obligations_fulfilled = EXCLUDED.obligations_fulfilled,
+                        obligations_missed = EXCLUDED.obligations_missed
+                    """,
+                    r["id"], r["name"], r["authority"],
+                    r["obligations_fulfilled"], r["obligations_missed"],
+                )
+            for o in obl_rows:
+                await pool.execute(
+                    """
+                    INSERT INTO symbol_obligations
+                        (id, requester_id, description, deadline, authority_weight,
+                         status, goal_id, created_at, fulfilled_at, missed_at,
+                         grace_until, last_acted)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+                    ON CONFLICT (id) DO UPDATE SET
+                        description = EXCLUDED.description,
+                        deadline = EXCLUDED.deadline,
+                        authority_weight = EXCLUDED.authority_weight,
+                        status = EXCLUDED.status, goal_id = EXCLUDED.goal_id,
+                        fulfilled_at = EXCLUDED.fulfilled_at,
+                        missed_at = EXCLUDED.missed_at,
+                        grace_until = EXCLUDED.grace_until,
+                        last_acted = EXCLUDED.last_acted
+                    """,
+                    o["id"], o["requester_id"], o["description"], o["deadline"],
+                    o["authority_weight"], o["status"], o["goal_id"],
+                    o["created_at"], o["fulfilled_at"], o["missed_at"],
+                    o["grace_until"], o["last_acted"],
+                )
+        except Exception as e:
+            log.debug("Obligation flush failed: %s", e)
 
     def emotion_state(self) -> dict | None:
         """Return the current emotional state, or None if emotion is disabled."""

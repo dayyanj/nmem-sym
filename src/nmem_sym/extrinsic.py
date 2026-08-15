@@ -37,6 +37,33 @@ log = logging.getLogger(__name__)
 _LIVE = ("active", "renegotiated", "missed")
 _CLOSED = ("fulfilled", "breached", "abandoned")
 
+# Persistence (0.9.0 Phase 2b) — commitments and track record survive restart.
+# Ids are the ledger's own counters (stable across restart), not BIGSERIAL.
+OBLIGATIONS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS symbol_requestors (
+    id                    BIGINT PRIMARY KEY,
+    name                  TEXT NOT NULL,
+    authority             DOUBLE PRECISION NOT NULL DEFAULT 0.5,
+    obligations_fulfilled INTEGER NOT NULL DEFAULT 0,
+    obligations_missed    INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS symbol_obligations (
+    id               BIGINT PRIMARY KEY,
+    requester_id     BIGINT NOT NULL,
+    description      TEXT NOT NULL,
+    deadline         TIMESTAMPTZ NOT NULL,
+    authority_weight DOUBLE PRECISION NOT NULL,
+    status           TEXT NOT NULL,
+    goal_id          BIGINT,
+    created_at       TIMESTAMPTZ NOT NULL,
+    fulfilled_at     TIMESTAMPTZ,
+    missed_at        TIMESTAMPTZ,
+    grace_until      TIMESTAMPTZ,
+    last_acted       TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_obligations_status ON symbol_obligations (status);
+"""
+
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
@@ -70,6 +97,21 @@ class Requestor:
             "missed": self.obligations_missed,
         }
 
+    def to_row(self) -> dict:
+        return {
+            "id": self.id, "name": self.name, "authority": self.authority,
+            "obligations_fulfilled": self.obligations_fulfilled,
+            "obligations_missed": self.obligations_missed,
+        }
+
+    @classmethod
+    def from_row(cls, row: dict) -> "Requestor":
+        return cls(
+            id=row["id"], name=row["name"], authority=row["authority"],
+            obligations_fulfilled=row["obligations_fulfilled"],
+            obligations_missed=row["obligations_missed"],
+        )
+
 
 @dataclass
 class Obligation:
@@ -95,6 +137,27 @@ class Obligation:
             "authority_weight": round(self.authority_weight, 3),
             "status": self.status, "goal_id": self.goal_id,
         }
+
+    def to_row(self) -> dict:
+        return {
+            "id": self.id, "requester_id": self.requester_id,
+            "description": self.description, "deadline": self.deadline,
+            "authority_weight": self.authority_weight, "status": self.status,
+            "goal_id": self.goal_id, "created_at": self.created_at,
+            "fulfilled_at": self.fulfilled_at, "missed_at": self.missed_at,
+            "grace_until": self.grace_until, "last_acted": self.last_acted,
+        }
+
+    @classmethod
+    def from_row(cls, row: dict) -> "Obligation":
+        return cls(
+            id=row["id"], requester_id=row["requester_id"],
+            description=row["description"], deadline=row["deadline"],
+            authority_weight=row["authority_weight"], status=row["status"],
+            goal_id=row.get("goal_id"), created_at=row["created_at"],
+            fulfilled_at=row.get("fulfilled_at"), missed_at=row.get("missed_at"),
+            grace_until=row.get("grace_until"), last_acted=row.get("last_acted"),
+        )
 
 
 @dataclass
@@ -315,3 +378,27 @@ class ObligationLedger:
             ],
             "top": {"id": top[0].id, "pressure": round(top[1], 4)} if top else None,
         }
+
+    # ── persistence (Phase 2b) ────────────────────────────────
+
+    def serialize(self) -> tuple[list[dict], list[dict]]:
+        """Rows for (requestors, obligations) — the whole ledger, closed
+        obligations included (they're the commitment record)."""
+        return (
+            [r.to_row() for r in self._requestors.values()],
+            [o.to_row() for o in self._obligations.values()],
+        )
+
+    def load(self, requestor_rows: list[dict], obligation_rows: list[dict]) -> None:
+        """Rehydrate from persistence and restore the id counters so freshly
+        imposed ids never collide with loaded ones."""
+        for row in requestor_rows:
+            r = Requestor.from_row(row)
+            self._requestors[r.id] = r
+        for row in obligation_rows:
+            o = Obligation.from_row(row)
+            self._obligations[o.id] = o
+        if self._requestors:
+            self._next_req_id = max(self._requestors) + 1
+        if self._obligations:
+            self._next_obl_id = max(self._obligations) + 1
