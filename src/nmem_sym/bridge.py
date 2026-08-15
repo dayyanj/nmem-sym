@@ -1335,9 +1335,10 @@ class SymbolBridge:
         if handler not in self._obligation_handlers:
             self._obligation_handlers.append(handler)
 
-    def obligation_state(self) -> dict:
+    async def obligation_state(self) -> dict:
         if self._obligations is None:
             return {}
+        await self._maybe_load_obligations()   # don't report stale-empty after restart
         return self._obligations.state()
 
     # ── Goals unification (Phase 3) ───────────────────────────
@@ -1394,12 +1395,11 @@ class SymbolBridge:
     # ── Obligation persistence (Phase 2b) ─────────────────────
 
     async def _maybe_load_obligations(self) -> None:
-        """Rehydrate requestors + obligations once."""
+        """Rehydrate requestors + obligations once (on the first success)."""
         if (self._obligations is None
                 or not config.OBLIGATION_PERSISTENCE_ENABLED
                 or getattr(self, "_obligations_loaded", False)):
             return
-        self._obligations_loaded = True
 
         from nmem_sym.extrinsic import OBLIGATIONS_TABLE_SQL
         pool = self._graph.pool
@@ -1408,9 +1408,13 @@ class SymbolBridge:
             req_rows = await pool.fetch("SELECT * FROM symbol_requestors")
             obl_rows = await pool.fetch("SELECT * FROM symbol_obligations")
         except Exception as e:
-            log.debug("Obligation load: setup/fetch failed: %s", e)
+            # Do NOT mark loaded — a transient failure must retry, otherwise the
+            # ledger stays empty for the process and fresh imposes could collide
+            # with persisted ids.
+            log.debug("Obligation load: setup/fetch failed (will retry): %s", e)
             return
 
+        self._obligations_loaded = True
         self._obligations.load([dict(r) for r in req_rows],
                                [dict(o) for o in obl_rows])
         if req_rows or obl_rows:

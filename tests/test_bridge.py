@@ -594,7 +594,7 @@ class TestObligationMetaArbiter:
         b.connect(MockMemory())
         assert b._obligations is None
         assert await b.register_requestor("x") is None
-        assert b.obligation_state() == {}
+        assert await b.obligation_state() == {}
 
 
 class ObligationFakePool:
@@ -700,6 +700,53 @@ class TestObligationPersistence:
         assert b._obligations.get(1).description == "prior"   # persisted one survives
         assert o.id != 1 and o.description == "fresh"          # new one got a fresh id
         assert b._obligations.live_count() == 2
+
+    @staticmethod
+    def _seed_pool(pool):
+        dl = datetime.now(timezone.utc) + timedelta(days=2)
+        pool.requestors[1] = {"id": 1, "name": "r", "authority": 1.0,
+                              "obligations_fulfilled": 0, "obligations_missed": 0}
+        pool.obligations[1] = {
+            "id": 1, "requester_id": 1, "description": "prior", "deadline": dl,
+            "authority_weight": 1.0, "status": "active", "goal_id": None,
+            "created_at": dl, "fulfilled_at": None, "missed_at": None,
+            "grace_until": None, "last_acted": None}
+
+    @pytest.mark.asyncio
+    async def test_load_retries_after_transient_failure(self, monkeypatch):
+        """Codex P2: a transient load failure must not permanently skip loading."""
+        self._enable(monkeypatch)
+        pool = ObligationFakePool()
+        self._seed_pool(pool)
+        b = SymbolBridge(make_mock_graph())
+        b.connect(MockMemory())
+
+        # first attempt: DB down
+        b._graph.pool = AsyncMock()
+        b._graph.pool.execute = AsyncMock(side_effect=RuntimeError("db down"))
+        await b._maybe_load_obligations()
+        assert b._obligations.live_count() == 0
+        assert b._obligations_loaded is False          # not marked → will retry
+
+        # DB recovers → retry loads
+        b._graph.pool = pool
+        await b._maybe_load_obligations()
+        assert b._obligations_loaded is True
+        assert b._obligations.get(1) is not None
+
+    @pytest.mark.asyncio
+    async def test_obligation_state_loads_after_restart(self, monkeypatch):
+        """Codex P2: obligation_state() ensure-loads, so it never reports
+        stale-empty before the first tick."""
+        self._enable(monkeypatch)
+        pool = ObligationFakePool()
+        self._seed_pool(pool)
+        b = SymbolBridge(make_mock_graph())
+        b.connect(MockMemory())
+        b._graph.pool = pool
+
+        state = await b.obligation_state()             # before any tick
+        assert len(state["obligations"]) == 1
 
     @pytest.mark.asyncio
     async def test_flush_noop_when_persistence_disabled(self, monkeypatch):
