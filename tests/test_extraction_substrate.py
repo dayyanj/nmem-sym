@@ -292,13 +292,16 @@ class TestConcurrencyGuard:
         import weakref
         monkeypatch.setattr(extract, "_extract_semaphores", weakref.WeakKeyDictionary())
 
-        seen_ids: list[int] = []
+        # Hold strong references to the semaphores (not their id()): a GC'd
+        # object's id() can be reused by the next allocation, which made this
+        # assertion flaky depending on test ordering / memory layout.
+        seen: list = []
 
         async def grab():
             sem = extract._get_extract_semaphore()
             assert sem is not None
             async with sem:
-                seen_ids.append(id(sem))
+                seen.append(sem)
 
         # Two separate asyncio.run() calls = two distinct loops.
         # Pre-codex-fix: the second call would hit the global semaphore
@@ -306,8 +309,8 @@ class TestConcurrencyGuard:
         asyncio.run(grab())
         asyncio.run(grab())
 
-        assert len(seen_ids) == 2
-        assert seen_ids[0] != seen_ids[1], (
+        assert len(seen) == 2
+        assert seen[0] is not seen[1], (
             "the same Semaphore object was reused across event loops — "
             "the per-loop cache isn't working"
         )
