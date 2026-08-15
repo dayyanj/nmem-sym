@@ -109,6 +109,41 @@ curiosity loop and persistence require concerns.
 | `NMEM_SYM_CONCERN_NEGLECT_MIN_AGE_S` | `300.0` | Minimum concern age (s) to qualify as neglected |
 | `NMEM_SYM_CONCERN_NEGLECT_BOOST` | `0.2` | Pressure boost applied to a neglected concern |
 
+### Extrinsic motivation: Obligations (0.9.0)
+
+The first extrinsic driver — deadline-driven commitments to external requestors,
+competing with the intrinsic drives via a meta-arbiter. Requires
+`DRIVES_ENABLED=1`; all off by default.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `NMEM_SYM_OBLIGATIONS_ENABLED` | `0` | Enable the obligation ledger + meta-arbiter |
+| `NMEM_SYM_EXTRINSIC_WEIGHT` | `1.0` | Meta-arbiter weight: obligation vs intrinsic pressure |
+| `NMEM_SYM_OBLIGATION_BASE_PRESSURE` | `1.0` | Base obligation pressure (× authority × urgency × reliability) |
+| `NMEM_SYM_OBLIGATION_MAX_PRESSURE` | `3.0` | Cap on obligation pressure |
+| `NMEM_SYM_OBLIGATION_TAU_HOURS` | `48.0` | Pressure-curve time constant: `urgency = exp(−remaining/τ)` |
+| `NMEM_SYM_OBLIGATION_CRITICAL` | `0.9` | At/above this pressure an obligation preempts the intrinsic drives |
+| `NMEM_SYM_OBLIGATION_GRACE_HOURS` | `24.0` | Grace window after a missed deadline before breach |
+| `NMEM_SYM_OBLIGATION_ACTION_COOLDOWN_S` | `60.0` | Min seconds between actions on the same obligation |
+| `NMEM_SYM_OBLIGATION_IMPASSE_BOOST` | `0.3` | Extra pressure when the linked goal is in impasse |
+| `NMEM_SYM_OBLIGATION_PERSISTENCE` | `0` | Persist requestors + obligations across restart |
+| `NMEM_SYM_OBLIGATION_PERSIST_INTERVAL` | `60.0` | Min seconds between debounced obligation flushes |
+
+**Temperament** — personality as configuration. A preset seeds the four axes;
+individual vars override.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `NMEM_SYM_TEMPERAMENT` | `conscientious` | `detached` / `conscientious` / `anxious_pleaser` / `burnout_prone` |
+| `NMEM_SYM_CONSCIENTIOUSNESS` | `0.8` | 0–1: how strongly reliability modulates pressure |
+| `NMEM_SYM_FAILURE_VALENCE_COST` | `0.3` | 0–1: how much a miss hurts (guilt) |
+| `NMEM_SYM_FAILURE_DRIVE` | `0.3` | −1..+1: over-compensate(+) vs withdraw(−) on failure |
+| `NMEM_SYM_SELF_CARE_FLOOR` | `0.4` | 0–1: attention the meta-arbiter reserves for intrinsic drives |
+| `NMEM_SYM_EMOTION_AROUSAL_WEIGHT_OBLIGATION` | `0.2` | Obligation load → arousal weight |
+| `NMEM_SYM_EMOTION_VALENCE_WEIGHT_GUILT` | `0.5` | Reliability-deficit → guilt (valence) weight |
+| `NMEM_SYM_RELIABILITY_CONCERN_THRESHOLD` | `0.6` | Below this fulfil-rate, self-model flags low reliability |
+| `NMEM_SYM_RELIABILITY_MIN_OBSERVATIONS` | `3` | Min resolved obligations before the reliability check applies |
+
 ## Activation tuning
 
 These are module-level constants in `nmem_sym.config`. Override by importing and modifying before use, or submit a PR to make them configurable:

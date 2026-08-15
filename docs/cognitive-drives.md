@@ -80,6 +80,44 @@ Concerns are opt-in (`NMEM_SYM_CONCERNS_ENABLED=1`, requires drives). When off,
 the store is never built, `total == diffuse`, and the section above describes
 the system exactly.
 
+## Obligation — the extrinsic driver (0.9.0)
+
+The drives above (and their concerns) are all **intrinsic / homeostatic**:
+pressure from the system's *own* state, satisfied by restoring its *own*
+equilibrium. **Obligation** is the first **extrinsic** driver — an *allostatic,
+social* commitment to an external requestor. It lives in its own subsystem
+(`extrinsic.py`) and competes with the intrinsic drives through a **meta-arbiter**
+rather than being one of them, so the category can evolve independently.
+
+```
+Requestor (who, authority)  ── imposes ──►  Obligation (what, by when)
+        ▲                                        │
+   reliability                pressure = base × authority × urgency × reliability
+   track record                        urgency = exp(−remaining/τ)   (exponential near deadline)
+        │                                        │
+   fulfilled / breached  ◄── missed → grace → breach ──┘
+
+  meta-arbiter each tick:  max intrinsic drive   vs   top obligation × EXTRINSIC_WEIGHT
+     · critical obligation preempts the drives
+     · self_care_floor guarantees intrinsic (rest/curiosity) cycles regardless of load
+```
+
+- **Deadline-driven**: pressure is near-flat until the deadline looms, then rises
+  steeply — deadline dread.
+- **Goals unification**: imposing an obligation spawns a linked goal (finally
+  wiring `symbol_goals.deadline`); goal completion **auto-fulfils** the
+  obligation, and a goal in impasse **boosts** its pressure. Advancement rides on
+  the existing dreamstate goal machinery.
+- **Temperament**: how reliability feeds back is a **personality** (config axes +
+  presets `detached` / `conscientious` / `anxious_pleaser` / `burnout_prone`).
+- **Felt**: obligation load raises arousal; letting requestors down becomes
+  **guilt** (temperament-scaled); reliability is a self-model dimension.
+- **Persistent**: commitments + track record survive restart.
+
+Enable with `NMEM_SYM_OBLIGATIONS_ENABLED=1` (requires drives). See
+[configuration.md](configuration.md) for the full flag + temperament reference,
+and `.dev-notes/0.9.0-obligation-extrinsic-motivation.md` for the design.
+
 ## External Pressure Injection
 
 Humans or external systems can inject pressure to direct the system's attention:
@@ -126,3 +164,4 @@ In nmem-viz, these could be rendered as a pulsing brainstem region at the base o
 
 - `src/nmem_sym/drives.py` — drives, arbiter, event→concern routing
 - `src/nmem_sym/concerns.py` — the `Concern` / `ConcernStore` layer (0.8.0)
+- `src/nmem_sym/extrinsic.py` — obligations, requestors, temperament, the ledger (0.9.0)

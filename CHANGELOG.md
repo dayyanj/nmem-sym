@@ -3,6 +3,58 @@
 All notable changes to nmem-sym are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.9.0] — 2026-08-09
+
+**Theme: obligation — the first EXTRINSIC driver.** Every driver so far has been
+intrinsic/homeostatic: pressure from the system's own internal state, satisfied
+by restoring its own equilibrium. This release adds **obligation** — an
+*allostatic, social* driver representing a commitment to an external requestor,
+with deadline-driven pressure that competes with the intrinsic drives through a
+meta-arbiter. It's a new *category* (extrinsic motivation), housed in its own
+subsystem so it can evolve independently. Opt-in and off by default.
+
+See [.dev-notes/0.9.0-obligation-extrinsic-motivation.md] and
+[docs/cognitive-drives.md](docs/cognitive-drives.md).
+
+### Added
+
+- **Obligation ledger** (`extrinsic.py`, `NMEM_SYM_OBLIGATIONS_ENABLED=1`).
+  Requestors (with an authority weight and a fulfilment track record) impose
+  Obligations (what, by when). Pressure = `base × authority × urgency ×
+  reliability`, where **urgency rises exponentially as the deadline nears**
+  (`exp(−remaining/τ)`). A missed deadline follows a **spike → grace → breach**
+  lifecycle (grace anchored to the deadline); breach records a reliability hit.
+- **Meta-arbiter** (bridge). Obligations compete with the intrinsic drives for
+  the single action slot each tick: critical obligations **preempt** the drives,
+  but a **`self_care_floor`** guarantees intrinsic cycles (rest / curiosity /
+  consolidation) can never be starved. Per-obligation action cooldown.
+- **Temperament** — personality as configuration (`NMEM_SYM_TEMPERAMENT`
+  preset + axes). `conscientiousness`, `failure_valence_cost`, `failure_drive`
+  (over-compensate ↔ withdraw), and `self_care_floor` reshape how reliability
+  feeds back. Presets: `detached`, `conscientious` (default), `anxious_pleaser`,
+  `burnout_prone`.
+- **Goals unification.** `create_goal()` finally wires the long-dead
+  `symbol_goals.deadline` column. Imposing an obligation spawns a linked goal;
+  goal **completion auto-fulfils** the obligation (the satisfaction gate); a goal
+  in **impasse boosts** the obligation's pressure. Goal advancement rides on the
+  existing dreamstate GoalPlugin (which the self-care floor keeps running).
+- **Emotional character.** Obligation load raises **arousal**; a reliability
+  deficit becomes **guilt** in valence, scaled by temperament; a distinct
+  **`guilt`** emotion region (make-amends → reappraise). **Reliability is a new
+  self-model dimension** — chronic breaches register as a self-observed limitation.
+- **Persistence** (`NMEM_SYM_OBLIGATION_PERSISTENCE=1`): `symbol_requestors` +
+  `symbol_obligations` tables so commitments and track record survive a restart.
+- Public API on the bridge: `register_requestor`, `impose_obligation`,
+  `confirm_obligation`, `renegotiate_obligation`, `abandon_obligation`,
+  `obligation_state` (async; ensure-loaded before allocating ids).
+
+### Notes
+
+- All of the above is inert unless `NMEM_SYM_OBLIGATIONS_ENABLED=1` (which
+  requires `DRIVES_ENABLED=1`); with it off, 0.8.0 behaviour is unchanged.
+- Dedicated obligation regulation strategies (expedite / renegotiate / seek-help)
+  and reliability *feeding back* into the arbiter as drift are noted follow-ons.
+
 ## [0.8.0] — 2026-08-09
 
 **Theme: per-problem pressure ("Concerns").** Until now the drive system
