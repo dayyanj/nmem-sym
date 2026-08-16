@@ -216,6 +216,15 @@ class ObligationLedger:
     # ── requestors ────────────────────────────────────────────
 
     def register_requestor(self, name: str, authority: float = 0.5) -> Requestor:
+        # Dedup by name: repeated commitments from the same requestor share one
+        # reliability track record, and nmem's name→id cache stays valid across
+        # restarts (nmem-sym reloads requestors by id; re-registering by name
+        # returns the loaded one rather than creating a duplicate). Pick the
+        # lowest id so the choice is deterministic even if legacy persisted data
+        # already contains duplicate names (load order isn't guaranteed).
+        matches = [r for r in self._requestors.values() if r.name == name]
+        if matches:
+            return min(matches, key=lambda r: r.id)
         r = Requestor(id=self._next_req_id, name=name,
                       authority=max(0.0, min(1.0, authority)))
         self._requestors[r.id] = r

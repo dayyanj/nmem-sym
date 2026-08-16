@@ -170,6 +170,26 @@ def test_abandon_has_no_reliability_cost():
 
 # ── top() arbiter helper ────────────────────────────────────────
 
+def test_register_requestor_dedups_by_name():
+    """Repeated commitments from the same requestor share one requestor (and
+    thus one reliability track record)."""
+    L = _ledger()
+    a = L.register_requestor("founder", authority=1.0)
+    b = L.register_requestor("founder", authority=0.5)   # same name
+    assert a.id == b.id
+    assert a.authority == 1.0                             # first registration wins
+
+
+def test_register_requestor_dedup_is_deterministic_with_legacy_duplicates():
+    """Codex P2: if persisted data already has duplicate names, dedup must pick
+    deterministically (lowest id), not rely on dict/load order."""
+    from nmem_sym.extrinsic import Requestor
+    L = _ledger()
+    L._requestors[5] = Requestor(id=5, name="founder", authority=0.5)
+    L._requestors[2] = Requestor(id=2, name="founder", authority=0.9)
+    assert L.register_requestor("founder").id == 2
+
+
 def test_impose_rejects_unknown_requestor():
     """Codex P2: only registered requestors can impose (safety §11)."""
     L = _ledger()

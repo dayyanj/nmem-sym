@@ -27,6 +27,14 @@ class MockMemory:
         self._nightly_steps: list = []
         self.consolidation = self._Consolidation(self)
         self.cognitive = self._Cognitive()
+        self.cognitive_backend = None       # set by register_cognitive_backend
+        self.obligation_events: list = []    # reverse-channel calls
+
+    def register_cognitive_backend(self, backend):
+        self.cognitive_backend = backend
+
+    async def record_obligation_event(self, kind, sym_obligation_id, data=None):
+        self.obligation_events.append((kind, sym_obligation_id, data))
 
     def on(self, event: str):
         def decorator(fn):
@@ -576,6 +584,18 @@ class TestObligationMetaArbiter:
         assert acted == [1]             # exactly once
 
     @pytest.mark.asyncio
+    async def test_acting_relays_to_nmem(self, monkeypatch):
+        self._enable(monkeypatch)
+        mem = MockMemory()
+        b = SymbolBridge(make_mock_graph())
+        b.connect(mem)
+        r = await b.register_requestor("founder", authority=1.0)
+        o = await b.impose_obligation(r.id, "ship", deadline=self._soon())
+        await b.tick_drives(1.0)                 # obligation preempts + acts
+        assert ("acting" in [e[0] for e in mem.obligation_events]
+                and mem.obligation_events[-1][1] == o.id)
+
+    @pytest.mark.asyncio
     async def test_confirm_fulfills_obligation(self, monkeypatch):
         self._enable(monkeypatch)
         b = SymbolBridge(make_mock_graph())
@@ -857,6 +877,39 @@ class TestObligationGoalsUnification:
 
         assert b._obligations.get(o.id).status == "fulfilled"   # not breached
         assert r.obligations_missed == 0 and r.obligations_fulfilled == 1
+
+
+class TestCognitiveBackendRegistration:
+    """nmem-sym registers as nmem's cognitive backend; reports lifecycle back."""
+
+    def test_bridge_registers_itself_as_backend_on_connect(self):
+        mem = MockMemory()
+        bridge = SymbolBridge(make_mock_graph())
+        bridge.connect(mem)
+        assert mem.cognitive_backend is bridge
+
+    def test_connect_still_works_without_the_hook(self, monkeypatch):
+        # older nmem without register_cognitive_backend must not break connect
+        mem = MockMemory()
+        monkeypatch.delattr(type(mem), "register_cognitive_backend", raising=False)
+        bridge = SymbolBridge(make_mock_graph())
+        bridge.connect(mem)                     # should not raise
+        assert bridge._connected and mem.cognitive_backend is None
+
+    @pytest.mark.asyncio
+    async def test_obligation_event_reports_up_to_nmem(self, monkeypatch):
+        monkeypatch.setattr(sym_config, "DRIVES_ENABLED", True)
+        monkeypatch.setattr(sym_config, "OBLIGATIONS_ENABLED", True)
+        mem = MockMemory()
+        bridge = SymbolBridge(make_mock_graph())
+        bridge.connect(mem)
+
+        from nmem_sym.extrinsic import Obligation, ObligationEvent
+        obl = Obligation(id=7, requester_id=1, description="x",
+                         deadline=datetime.now(timezone.utc), authority_weight=1.0)
+        await bridge._emit_obligation_event(ObligationEvent("breached", obl))
+
+        assert mem.obligation_events == [("breached", 7, {"description": "x"})]
 
 
 class TestBridgeStats:
