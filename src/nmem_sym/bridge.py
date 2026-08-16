@@ -510,12 +510,6 @@ class SymbolBridge:
 
         self._memory = memory
 
-        # Register as nmem's cognitive backend (0.9.x): the host imposes
-        # obligations through nmem — the conscious front door — and nmem forwards
-        # them to us. Guarded so older nmem (without the hook) still works.
-        if hasattr(memory, "register_cognitive_backend"):
-            memory.register_cognitive_backend(self)
-
         # Register event handlers
         if self._config.extract_on_ltm_saved:
             @memory.on("ltm.saved")
@@ -623,6 +617,15 @@ class SymbolBridge:
             config.DRIVES_ENABLED,
             config.EMOTION_ENABLED and config.DRIVES_ENABLED,
         )
+
+        # Register as nmem's cognitive backend (0.9.x): the host imposes
+        # obligations through nmem — the conscious front door — and nmem forwards
+        # them to us. Done LAST, after the obligation subsystem is initialized, so
+        # a backend that flushes its queued commitments on attach can't drive
+        # register_requestor/impose_obligation before the ledger exists. Guarded
+        # so older nmem (without the hook) still works.
+        if hasattr(memory, "register_cognitive_backend"):
+            memory.register_cognitive_backend(self)
 
     # ── Plugin auto-wiring (0.4.2) ──────────────────────────
 
@@ -1282,11 +1285,9 @@ class SymbolBridge:
         })
         # Report up to nmem. Guarded — obligations also work without a connected
         # nmem (e.g. a direct-API deployment).
-        if self._memory is not None and hasattr(self._memory, "record_obligation_event"):
-            await self._safe("obligation_reverse_channel",
-                             self._memory.record_obligation_event(
-                                 ev.kind, ev.obligation.id,
-                                 {"description": ev.obligation.description}))
+        await self._relay_to_memory(
+            "obligation_reverse_channel", ev.kind, ev.obligation.id,
+            {"description": ev.obligation.description})
 
     async def _handle_obligation_intent(self, obl_top, now) -> None:
         """Act on the winning obligation. Marks its action-cooldown, then hands
@@ -1304,13 +1305,12 @@ class SymbolBridge:
         })
         # Relay 'acting' up to nmem (the conscious layer) so the host executes the
         # deliverable by subscribing on mem.on('commitment.acting') — the single
-        # interface. Direct on_obligation handlers remain for direct-API deployments.
-        if self._memory is not None and hasattr(self._memory, "record_obligation_event"):
-            await self._safe("obligation_acting_relay",
-                             self._memory.record_obligation_event(
-                                 "acting", obl.id,
-                                 {"description": obl.description,
-                                  "pressure": round(pressure, 3)}))
+        # interface. Direct on_obligation handlers below remain for direct-API
+        # deployments; a host should wire ONE execution path, not both, to avoid
+        # running the deliverable twice.
+        await self._relay_to_memory(
+            "obligation_acting_relay", "acting", obl.id,
+            {"description": obl.description, "pressure": round(pressure, 3)})
         for handler in self._obligation_handlers:
             try:
                 await handler(intent)
@@ -1723,6 +1723,27 @@ class SymbolBridge:
             self._stats.last_error_at = datetime.now(timezone.utc)
             log.warning("SymbolBridge.%s failed", name, exc_info=True)
             return False
+
+    async def _relay_to_memory(self, name: str, kind: str, obl_id: int,
+                               data: dict) -> None:
+        """Relay an obligation lifecycle/execution event up to nmem, if attached.
+
+        Unlike ``_safe(name, coro)``, this constructs the call *inside* the
+        try, so even a host whose ``record_obligation_event`` raises
+        synchronously (not just from the awaited coroutine) can't break the
+        tick loop. No-op when no memory is attached or it lacks the hook.
+        """
+        if self._memory is None or not hasattr(self._memory, "record_obligation_event"):
+            return
+        try:
+            await self._memory.record_obligation_event(kind, obl_id, data)
+        except Exception:
+            self._stats.errors += 1
+            self._stats.errors_by_subsystem[name] = (
+                self._stats.errors_by_subsystem.get(name, 0) + 1
+            )
+            self._stats.last_error_at = datetime.now(timezone.utc)
+            log.warning("SymbolBridge.%s failed", name, exc_info=True)
 
     # ── Event handlers ──────────────────────────────────────
 
