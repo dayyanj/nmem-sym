@@ -1302,6 +1302,15 @@ class SymbolBridge:
             "id": obl.id, "description": obl.description,
             "pressure": round(pressure, 3), "status": obl.status,
         })
+        # Relay 'acting' up to nmem (the conscious layer) so the host executes the
+        # deliverable by subscribing on mem.on('commitment.acting') — the single
+        # interface. Direct on_obligation handlers remain for direct-API deployments.
+        if self._memory is not None and hasattr(self._memory, "record_obligation_event"):
+            await self._safe("obligation_acting_relay",
+                             self._memory.record_obligation_event(
+                                 "acting", obl.id,
+                                 {"description": obl.description,
+                                  "pressure": round(pressure, 3)}))
         for handler in self._obligation_handlers:
             try:
                 await handler(intent)

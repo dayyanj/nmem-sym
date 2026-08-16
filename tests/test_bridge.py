@@ -584,6 +584,18 @@ class TestObligationMetaArbiter:
         assert acted == [1]             # exactly once
 
     @pytest.mark.asyncio
+    async def test_acting_relays_to_nmem(self, monkeypatch):
+        self._enable(monkeypatch)
+        mem = MockMemory()
+        b = SymbolBridge(make_mock_graph())
+        b.connect(mem)
+        r = await b.register_requestor("founder", authority=1.0)
+        o = await b.impose_obligation(r.id, "ship", deadline=self._soon())
+        await b.tick_drives(1.0)                 # obligation preempts + acts
+        assert ("acting" in [e[0] for e in mem.obligation_events]
+                and mem.obligation_events[-1][1] == o.id)
+
+    @pytest.mark.asyncio
     async def test_confirm_fulfills_obligation(self, monkeypatch):
         self._enable(monkeypatch)
         b = SymbolBridge(make_mock_graph())
