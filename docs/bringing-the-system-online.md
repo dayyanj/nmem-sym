@@ -306,7 +306,11 @@ rest run inside dreamstate cycles or on demand.
 
 ## Bridge API quick reference
 
-- `connect(mem)` — wire up nmem event hooks (call once after `__init__`)
+- `connect(mem)` — wire up nmem event hooks (call once after `__init__`). As of
+  0.9.1 this also **self-registers the bridge as nmem's cognitive backend**, so
+  obligations imposed on nmem (`mem.commitments.impose(...)`) flow here
+  automatically. Host apps should drive obligations through nmem — see the nmem
+  repo's `docs/upgrading-0.9.md` for the full host-integration flow.
 - `feed_event(event)` — push an event into drives + temporal tracker
 - `tick_drives(dt)` — advance drives, fire intents, run emotion/temporal
 - `inject_pressure(drive_name, amount, reason)` — external pressure
