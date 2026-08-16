@@ -3,6 +3,35 @@
 All notable changes to nmem-sym are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.9.1] — 2026-08-16
+
+**Theme: subconscious to nmem's conscious layer.** 0.9.0 gave nmem-sym its
+obligation subsystem; this release makes it register itself with nmem (the
+conscious interface) instead of expecting the host to wire it directly. The
+obligation ledger, deadline pressure, meta-arbiter and temperament are unchanged
+— what changes is that lifecycle and execution events now flow up through nmem.
+
+### Added
+
+- **Self-registration as a cognitive backend.** On `bridge.connect(memory)`, if
+  the memory exposes `register_cognitive_backend`, the bridge plugs itself in
+  (`memory.register_cognitive_backend(self)`). Hosts that use the direct API and
+  a memory without the hook are unaffected — registration is skipped.
+- **Reverse channel to nmem.** Obligation lifecycle events (`missed`, `breached`,
+  `fulfilled`, …) are relayed up via `memory.record_obligation_event(kind,
+  obligation_id, data)`, guarded so a memory without the method is fine.
+- **Execution relay.** When an obligation wins the meta-arbiter, the bridge
+  relays an `acting` event to nmem so the host executes the deliverable by
+  subscribing on `mem.on('commitment.acting')` — the single conscious interface.
+  Direct `bridge.on_obligation(...)` handlers remain for direct-API deployments.
+- Queued commitments imposed on nmem before the backend attached are flushed on
+  the bridge's first meta-arbiter tick.
+
+### Fixed
+
+- `register_requestor` deduplicates by name deterministically (lowest existing
+  id) so re-registering the same requestor can't fork the ledger.
+
 ## [0.9.0] — 2026-08-09
 
 **Theme: obligation — the first EXTRINSIC driver.** Every driver so far has been
