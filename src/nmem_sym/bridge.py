@@ -510,6 +510,12 @@ class SymbolBridge:
 
         self._memory = memory
 
+        # Register as nmem's cognitive backend (0.9.x): the host imposes
+        # obligations through nmem — the conscious front door — and nmem forwards
+        # them to us. Guarded so older nmem (without the hook) still works.
+        if hasattr(memory, "register_cognitive_backend"):
+            memory.register_cognitive_backend(self)
+
         # Register event handlers
         if self._config.extract_on_ltm_saved:
             @memory.on("ltm.saved")
@@ -557,6 +563,8 @@ class SymbolBridge:
                 # Persistence (Phase 2b): load once on first tick, flush debounced.
                 self._obligations_loaded = False
                 self._last_obligation_flush = 0.0
+                # Flush nmem's pre-attach commitment queue once, on first tick.
+                self._commitments_flushed = False
                 log.info("Extrinsic obligations enabled (temperament=%s)",
                          config.TEMPERAMENT)
             # Register as the drive_emit sink so events from extract.py,
@@ -1199,6 +1207,15 @@ class SymbolBridge:
         # arbitration can act on them.
         await self._safe("obligation_load", self._maybe_load_obligations())
 
+        # Mirror any commitments nmem queued before we attached (belt-and-suspenders
+        # for a connect() that ran without a live event loop, so nmem's own
+        # scheduled flush couldn't fire). Once, on the first tick.
+        if not getattr(self, "_commitments_flushed", True):
+            self._commitments_flushed = True
+            mem = self._memory
+            if mem is not None and hasattr(mem, "commitments"):
+                await self._safe("commitment_flush", mem.commitments.flush_pending())
+
         obligation_wins = False
         obl_top = None
         try:
@@ -1254,14 +1271,22 @@ class SymbolBridge:
         return obl_p * config.EXTRINSIC_WEIGHT > intr_p
 
     async def _emit_obligation_event(self, ev) -> None:
-        """Surface a lifecycle transition (missed/breached/fulfilled). Emotional
-        colouring of these is Phase 4."""
+        """Surface a lifecycle transition (missed/breached/fulfilled) to viz and,
+        via the reverse channel, up to nmem (the conscious layer) so it can update
+        the commitment record and notify the host."""
         await viz_emit(f"obligation.{ev.kind}", {
             "id": ev.obligation.id,
             "description": ev.obligation.description,
             "requester_id": ev.obligation.requester_id,
             **ev.meta,
         })
+        # Report up to nmem. Guarded — obligations also work without a connected
+        # nmem (e.g. a direct-API deployment).
+        if self._memory is not None and hasattr(self._memory, "record_obligation_event"):
+            await self._safe("obligation_reverse_channel",
+                             self._memory.record_obligation_event(
+                                 ev.kind, ev.obligation.id,
+                                 {"description": ev.obligation.description}))
 
     async def _handle_obligation_intent(self, obl_top, now) -> None:
         """Act on the winning obligation. Marks its action-cooldown, then hands
