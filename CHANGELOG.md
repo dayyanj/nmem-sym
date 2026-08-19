@@ -3,6 +3,31 @@
 All notable changes to nmem-sym are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.10.0] — 2026-08-19
+
+**Theme: backing nmem's conscious skills + amplifying its autonomous retrieve.**
+Pairs with nmem 0.10.0. nmem-sym becomes the cognitive backend for nmem's new
+skills interface and can proactively ask nmem to recall.
+
+### Added
+
+- **Skill backend methods** on `SymbolBridge` (the skill analogs of the
+  obligation API): `register_skill` mirrors an nmem skill into
+  `symbol_procedures` (structural graph columns take their defaults; the row is
+  tagged `metadata.source="nmem_skill"` so it stays distinguishable from
+  dreamstate-compiled procedures), `reinforce_skill` drives the existing
+  LTP/LTD plasticity path, and `supersede_skill` / `abandon_skill` set status.
+  All no-ops unless `NMEM_SYM_PROCEDURES_ENABLED`.
+- **Recall drive** (`NMEM_SYM_RECALL_DRIVE_ENABLED`, off by default): a
+  conservative drive that, when it wins the meta-arbiter, reaches back into the
+  connected nmem via `request_surface()` to proactively surface relevant memory.
+  Retrieval stays in nmem (the conscious layer) — nmem-sym only decides *when*
+  to ask. Follows the deferred-relief contract (pressure isn't discharged for a
+  no-op). Fires on recall pressure that carries a target.
+- **Drive guard**: `search.executed` events tagged `source="autonomy"` are
+  ignored by the drive accumulator, so a nmem-initiated proactive search can't
+  feed back as intrinsic pressure and storm.
+
 ## [0.9.1] — 2026-08-16
 
 **Theme: subconscious to nmem's conscious layer.** 0.9.0 gave nmem-sym its
