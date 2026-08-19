@@ -512,6 +512,12 @@ class DriveAccumulator:
         event_type = event.get('type', '')
         data = event.get('data', {})
 
+        # A nmem-initiated (autonomous/proactive) retrieve must not feed back as
+        # an intrinsic signal — otherwise a recall driven by competence pressure
+        # would raise competence pressure again and storm. Ignore it entirely.
+        if event_type == 'search.executed' and data.get('source') == 'autonomy':
+            return
+
         # Route provenance-bearing events to an object-bound concern (0.8.0).
         # The positive pressure for the concern's drive is then withheld from
         # that drive's diffuse scalar below, so it is not double-counted.
