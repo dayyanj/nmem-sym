@@ -1657,6 +1657,11 @@ class SymbolBridge:
             # Trigger sensory cluster grounding
             ok = await self._safe("drive_ground", self._do_sensory_grounding(target))
 
+        elif action == 'recall':
+            # Retrieval belongs to nmem (the conscious layer). Reach back via
+            # request_surface; nmem decides what to surface and emits the event.
+            ok = await self._safe("drive_recall", self._do_recall(target))
+
         elif action == 'communicate':
             # Communication drive fires (NMEM_SYM_COMMUNICATION_DRIVE=1).
             # Actual speech production lives in the host application —
@@ -1677,6 +1682,32 @@ class SymbolBridge:
         # that actually threw must NOT discharge the pressure it never addressed.
         if not ok:
             raise RuntimeError(f"drive action '{action}' failed — deferring relief")
+
+    async def _do_recall(self, target: dict | None = None) -> None:
+        """Ask the connected nmem to proactively surface memory/skills for the
+        concern that fired this drive. nmem owns retrieval; we only decide when
+        to ask. Raises on a no-op so the deferred-relief contract keeps the
+        pressure (we haven't actually recalled anything yet)."""
+        mem = self._memory
+        if mem is None or not hasattr(mem, "request_surface"):
+            raise RuntimeError("recall: no memory attached (or too old to surface)")
+        # Derive a query from the targeted concern: its description or the text
+        # the pressure came from.
+        query = ""
+        if target:
+            ref = target.get('ref', {}) or {}
+            query = (target.get('description')
+                     or target.get('activation')
+                     or ref.get('region') or ref.get('node_label') or ref.get('label')
+                     or "")
+        query = (query or "").strip()
+        if not query:
+            raise RuntimeError("recall: no query to surface")
+        offered = await mem.request_surface(
+            query, config.RECALL_AGENT_ID, reason="recall_drive")
+        if not offered:
+            # Nothing surfaced — don't discharge the pressure for a no-op.
+            raise RuntimeError("recall: nothing surfaced")
 
     async def _do_exploration(self, target: dict | None = None) -> None:
         """Drive-triggered exploration.

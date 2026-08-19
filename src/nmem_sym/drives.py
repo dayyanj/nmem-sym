@@ -377,6 +377,7 @@ DRIVE_ACTIONS: dict[str, str] = {
     'competence': 'extract',         # extract more triples from unprocessed LTM
     'integration': 'ground_sensory', # ground sensory clusters to symbol nodes
     'communication': 'communicate',  # produce speech about known concepts
+    'recall': 'recall',              # ask nmem to proactively surface memory/skills
 }
 
 
@@ -481,6 +482,22 @@ class DriveAccumulator:
             self.drives['communication'] = Drive('communication', params=defaults.get(
                 'communication', DriveParams(
                     threshold=0.8, decay_rate=0.002, satisfaction=0.4, cooldown=30,
+                ),
+            ))
+
+        # Recall drive: amplifies nmem's autonomous retrieve. Conservative params
+        # (high threshold, low satisfaction) so it never dominates intrinsic
+        # drives — it just occasionally asks nmem to surface relevant memory.
+        # Off by default; inert without a connected nmem exposing request_surface.
+        # It fires on recall pressure that carries a TARGET (a concern/description
+        # to surface for) — injected by the host via inject_pressure() or a
+        # recall-routed concern. It is deliberately not wired to diffuse,
+        # target-less pressure: with no query there is nothing to surface, and
+        # deferred relief would keep re-firing it (see _do_recall).
+        if _sym_cfg.RECALL_DRIVE_ENABLED:
+            self.drives['recall'] = Drive('recall', params=defaults.get(
+                'recall', DriveParams(
+                    threshold=0.9, decay_rate=0.004, satisfaction=0.3, cooldown=60,
                 ),
             ))
 

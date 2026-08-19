@@ -305,6 +305,17 @@ DRIVES_ENABLED = os.environ.get("NMEM_SYM_DRIVES_ENABLED", "0") == "1"
 # Disabled by default — enable when sensory system has enough grounded vocabulary.
 COMMUNICATION_DRIVE_ENABLED = os.environ.get("NMEM_SYM_COMMUNICATION_DRIVE", "0") == "1"
 
+# ── Recall drive (amplifies nmem's autonomous retrieve) ──────
+# When enabled, a 'recall' drive competes in the meta-arbiter; on firing it
+# reaches back into the connected nmem via request_surface() to proactively
+# surface relevant memory/skills. Retrieval belongs to nmem (the conscious
+# layer) — nmem-sym only decides *when* to ask. Off by default; inert without a
+# connected nmem that exposes request_surface.
+RECALL_DRIVE_ENABLED = os.environ.get("NMEM_SYM_RECALL_DRIVE", "0") == "1"
+# Agent id used for the surface request (nmem retrieval is per-agent; the
+# symbolic substrate is agent-agnostic, so a single configured id is used).
+RECALL_AGENT_ID = os.environ.get("NMEM_SYM_RECALL_AGENT_ID", "default")
+
 # ── Per-problem pressure ("Concerns", 0.8.0) ─────────────────
 # Decompose global drive pressure into object-bound concerns so a specific
 # festering problem can dominate and get a *targeted* action, while diffuse
