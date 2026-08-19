@@ -1369,6 +1369,92 @@ class SymbolBridge:
         if handler not in self._obligation_handlers:
             self._obligation_handlers.append(handler)
 
+    # ── Skills API (cognitive backend for nmem's conscious skills) ─────────
+    #
+    # nmem records a conscious skill ("a process that worked / one that
+    # didn't") and mirrors it here into the live plasticity-scored procedure
+    # store (`symbol_procedures`), Option-B ownership linked by the returned id.
+    # These are the skill analogs of impose_obligation/confirm/abandon above.
+    # All are no-ops (return None) when procedures are disabled, so nmem simply
+    # keeps the skill unmirrored and standalone.
+
+    async def register_skill(self, name: str, what: str, outcome: str, *,
+                             worked: bool = True, success_count: int = 0,
+                             trial_count: int = 0):
+        """Mirror an nmem skill into `symbol_procedures`. Returns the new
+        procedure id (nmem links its skill row to it), or None if disabled.
+
+        A conscious skill has no graph activation path, so the structural
+        columns (edge/node sequences, preconditions) take their table defaults
+        and the row is tagged `metadata.source='nmem_skill'` to keep it
+        distinguishable from dreamstate-compiled procedures.
+        """
+        if not config.PROCEDURES_ENABLED:
+            log.warning("Procedures not enabled — set NMEM_SYM_PROCEDURES_ENABLED=1")
+            return None
+        try:
+            import json
+            pool = self._graph.pool
+            trigger_desc = what or ""
+            trigger_embedding = None
+            if trigger_desc:
+                trigger_embedding = self._graph._embedder.encode(trigger_desc).tolist()
+            avg_conf = (success_count / trial_count) if trial_count > 0 else 0.0
+            ltp = 0.1 if worked else 0.0
+            ltd = 0.0 if worked else 0.1
+            row = await pool.fetchrow("""
+                INSERT INTO symbol_procedures
+                    (name, description, trigger_embedding, trigger_description,
+                     expected_outcome, success_count, trial_count, avg_confidence,
+                     ltp_score, ltd_score, metadata)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
+                RETURNING id
+            """,
+                name or (trigger_desc[:80] if trigger_desc else "skill"),
+                trigger_desc,
+                json.dumps(trigger_embedding) if trigger_embedding else None,
+                trigger_desc,
+                outcome or "",
+                int(success_count), int(trial_count), float(avg_conf),
+                float(ltp), float(ltd),
+                json.dumps({"source": "nmem_skill"}),
+            )
+            return row["id"] if row else None
+        except Exception as e:
+            log.warning("register_skill failed: %s", e, exc_info=True)
+            return None
+
+    async def reinforce_skill(self, sym_procedure_id: int, success: bool) -> None:
+        """Apply LTP/LTD to a mirrored procedure (existing plasticity path)."""
+        if not config.PROCEDURES_ENABLED:
+            return None
+        try:
+            from nmem_sym.procedural import reinforce_procedure
+            await reinforce_procedure(self._graph.pool, sym_procedure_id, success)
+        except Exception as e:
+            log.warning("reinforce_skill failed: %s", e, exc_info=True)
+
+    async def supersede_skill(self, sym_procedure_id: int) -> None:
+        """Retire a mirrored procedure that a newer skill has superseded."""
+        await self._set_procedure_status(sym_procedure_id, "superseded")
+
+    async def abandon_skill(self, sym_procedure_id: int) -> None:
+        """Retire a mirrored procedure whose skill was abandoned."""
+        await self._set_procedure_status(sym_procedure_id, "retired")
+
+    async def _set_procedure_status(self, sym_procedure_id: int, status: str) -> None:
+        if not config.PROCEDURES_ENABLED:
+            return None
+        try:
+            await self._graph.pool.execute(
+                "UPDATE symbol_procedures SET status = $2, updated_at = NOW() "
+                "WHERE id = $1",
+                sym_procedure_id, status,
+            )
+        except Exception as e:
+            log.warning("set procedure #%s status=%s failed: %s",
+                        sym_procedure_id, status, e, exc_info=True)
+
     async def obligation_state(self) -> dict:
         if self._obligations is None:
             return {}
