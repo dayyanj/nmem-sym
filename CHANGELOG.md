@@ -3,6 +3,26 @@
 All notable changes to nmem-sym are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.10.1] — 2026-08-20
+
+**Fix: `activation_traces` never converged on pre-migration-runner databases.**
+
+The `activation_traces` DDL had been retrofitted into `001_initial_schema.sql`,
+but `migrate_bootstrap.bootstrap_existing()` marks 001 "applied" for any
+pre-runner database using a single sentinel (`symbol_nodes` exists) — it never
+checks `activation_traces`. So every database that predates the runner (e.g. the
+shared spwig_refinery DB) had 001 marked applied but was **missing
+`activation_traces`**, and the nightly dreamstate procedure-compile
+(`_scan_activation_traces`) failed with `UndefinedTableError` every cycle.
+
+### Fixed
+
+- Added `011_activation_traces.sql` — a **forward** migration that creates
+  `activation_traces` (+ its index) with `CREATE TABLE IF NOT EXISTS`. It
+  converges every database on next connect (a no-op where 001 already created
+  the table), regardless of bootstrap state. Its header documents the bug so new
+  tables are never again retrofitted into an existing migration.
+
 ## [0.10.0] — 2026-08-19
 
 **Theme: backing nmem's conscious skills + amplifying its autonomous retrieve.**
