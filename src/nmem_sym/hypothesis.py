@@ -22,6 +22,15 @@ from nmem_sym import config
 
 log = logging.getLogger(__name__)
 
+
+def _naive(dt):
+    """Strip tzinfo from an aware datetime so it compares against nmem's naive
+    TIMESTAMP columns (nmem_long_term_memory.created_at). asyncpg rejects a
+    naive-vs-aware comparison, and symbol_* tables are TIMESTAMPTZ (aware) while
+    nmem's LTM is TIMESTAMP (naive) — see nmem's 0.9.2 fix for the same class.
+    Leaves naive datetimes, strings (test mocks), and None untouched."""
+    return dt.replace(tzinfo=None) if getattr(dt, "tzinfo", None) is not None else dt
+
 # 0.5.1: rewritten from path-validator to path-conditioned speculator.
 # The pre-0.5.1 prompt asked "is there a plausible direct relationship
 # between A and B?" given a path — the LLM rated graph structure rather
@@ -1155,7 +1164,10 @@ async def _check_ltm_observation(
         ORDER BY similarity DESC
         LIMIT 10
         """,
-        json.dumps(emb), row["created_at"],
+        # nmem_long_term_memory.created_at is naive (TIMESTAMP); this row's
+        # created_at is aware (symbol_* is TIMESTAMPTZ). Strip tz so asyncpg
+        # doesn't reject a naive-vs-aware comparison. (nmem's 0.9.2 bug class.)
+        json.dumps(emb), _naive(row["created_at"]),
     )
 
     confirming_ids: list[int] = []
@@ -1275,7 +1287,8 @@ async def _check_via_fuzzy_fallback(
         ORDER BY 1 - (embedding <=> $2::vector) DESC
         LIMIT 3
         """,
-        row["created_at"], json.dumps(emb),
+        # Strip tz: naive LTM.created_at vs aware symbol_* created_at (see above).
+        _naive(row["created_at"]), json.dumps(emb),
     )
     if not matches:
         return 0, 0, []

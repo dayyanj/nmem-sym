@@ -3,6 +3,28 @@
 All notable changes to nmem-sym are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.10.2] — 2026-08-20
+
+**Fix: grounding crashed on naive-vs-aware datetime comparison.**
+
+`nmem_long_term_memory.created_at` is naive (`TIMESTAMP`), but
+`symbol_hypotheses` / `symbol_predictions.created_at` are aware (`TIMESTAMPTZ`).
+Grounding binds the aware symbol timestamp as a parameter into
+`… FROM nmem_long_term_memory WHERE created_at > $N`, so asyncpg raised
+"can't subtract offset-naive and offset-aware datetimes" on **every** LTM-based
+hypothesis grounding and **all** prediction grounding. (The `symbol_edges`
+watcher — aware vs aware — was unaffected, so edge-appearance hypotheses still
+grounded.) Same bug class nmem itself fixed in 0.9.2. It surfaced loudly only now
+because the 0.10.1 `activation_traces` fix let the dreamstate cycle run far enough
+to reach grounding.
+
+### Fixed
+
+- A `_naive()` helper strips tz from the bound `created_at` at the 5 LTM query
+  sites (hypothesis.py, prediction.py) so it matches nmem's naive-UTC column.
+  Guarded — it only strips *aware* datetimes and leaves naive datetimes, strings,
+  and None untouched. The aware-vs-aware `symbol_edges` binding is left aware.
+
 ## [0.10.1] — 2026-08-20
 
 **Fix: `activation_traces` never converged on pre-migration-runner databases.**

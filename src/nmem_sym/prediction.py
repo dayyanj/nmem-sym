@@ -49,6 +49,15 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
+def _naive(dt):
+    """Strip tzinfo from an aware datetime so it compares against nmem's naive
+    TIMESTAMP columns (nmem_long_term_memory.created_at). asyncpg rejects a
+    naive-vs-aware comparison, and symbol_* tables are TIMESTAMPTZ (aware) while
+    nmem's LTM is TIMESTAMP (naive) — see nmem's 0.9.2 fix for the same class.
+    Leaves naive datetimes, strings (test mocks), and None untouched."""
+    return dt.replace(tzinfo=None) if getattr(dt, "tzinfo", None) is not None else dt
+
+
 # ── Constants ──────────────────────────────────────────────
 
 CAUSAL_EDGE_TYPES = frozenset({
@@ -1383,7 +1392,8 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                         LIMIT 6
                         """,
                         json.dumps(outcome_emb),
-                        pred["created_at"],
+                        # naive LTM.created_at vs aware pred.created_at → strip tz.
+                        _naive(pred["created_at"]),
                         config.PREDICTION_GROUNDING_LLM_CANDIDATE_SIMILARITY,
                     )
                     verdict = None
@@ -1415,7 +1425,8 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                         LIMIT 3
                         """,
                         json.dumps(outcome_emb),
-                        pred["created_at"],
+                        # naive LTM.created_at vs aware pred.created_at → strip tz.
+                        _naive(pred["created_at"]),
                     )
 
                 raw_edges = pred["causal_path_edges"]
@@ -1483,7 +1494,8 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                               AND 1 - (embedding <=> $1::vector) > 0.6
                             """,
                             json.dumps(action_emb),
-                            pred["created_at"],
+                            # naive LTM.created_at vs aware pred.created_at → strip tz.
+                            _naive(pred["created_at"]),
                         )
 
                         if action_mentioned and action_mentioned > 0:
