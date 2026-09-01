@@ -79,7 +79,13 @@ class SymbolGraph:
 
     async def connect(self):
         """Initialize connection pool, run migrations, and load embedding model."""
-        self._pool = await asyncpg.create_pool(self.db_dsn)
+        # Bounded pool: asyncpg defaults to min=max=10, which (across nmem-sym's
+        # main pool + the per-run extraction pool + nmem/immune pools, on two
+        # services sharing one Postgres) oversubscribed max_connections. This
+        # long-lived graph pool needs only a handful of connections.
+        self._pool = await asyncpg.create_pool(
+            self.db_dsn, min_size=2, max_size=5,
+        )
 
         # Run database migrations
         await self._run_migrations()

@@ -897,7 +897,12 @@ async def run_extraction(
     if not dsn:
         raise ValueError("db_dsn required — set NMEM_SYM_DB_DSN or pass explicitly")
 
-    pool = await asyncpg.create_pool(dsn)
+    # Bounded pool: each run_extraction opens its own pool, so the asyncpg
+    # default (min=max=10) meant every extraction eagerly grabbed 10 connections
+    # — across two services at startup that collided with Postgres
+    # max_connections. Extraction only needs a handful of concurrent connections
+    # (see EXTRACT_MAX_PARALLEL); cap it so bursts stay bounded.
+    pool = await asyncpg.create_pool(dsn, min_size=1, max_size=4)
     embedder = SentenceTransformer(config.EMBED_MODEL, device="cpu")
     backend_list = backends or config.VLLM_BACKENDS
     types = (edge_types or set()) | config.DEFAULT_EDGE_TYPES
