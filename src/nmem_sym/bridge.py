@@ -2280,9 +2280,10 @@ class SymbolBridge:
             )
 
             # ── C1: surface hypotheses overlapping activated nodes ──
-            hypothesis_context = await self._surface_hypotheses(result.activated_nodes)
-            if hypothesis_context:
-                context = f"{context}\n\n{hypothesis_context}" if context else hypothesis_context
+            if config.HYPOTHESES_ENABLED:
+                hypothesis_context = await self._surface_hypotheses(result.activated_nodes)
+                if hypothesis_context:
+                    context = f"{context}\n\n{hypothesis_context}" if context else hypothesis_context
 
             # ── C2: surface structural patterns (schemas) ──
             if config.SCHEMAS_ENABLED:
@@ -2449,21 +2450,35 @@ class SymbolBridge:
             return ""
 
         pool = self._graph.pool
+        # jsonb ?| takes a text[]; the activated node ids are bigints.
+        node_ids_text = [str(i) for i in node_ids]
         try:
             rows = await pool.fetch(
                 """
-                WITH scored AS (
+                WITH candidates AS (
+                    -- GIN-indexed prefilter (idx_symbol_hypotheses_path_nodes):
+                    -- keep only hypotheses whose path_nodes overlap the activated
+                    -- set BEFORE computing overlap_ratio. Without ?| the ratio
+                    -- subquery expands jsonb_array_elements over EVERY
+                    -- speculative/grounded hypothesis (250k+ rows) on every turn
+                    -- — the dominant per-turn cost (~750ms-1s). The ?| operator
+                    -- is satisfiable from the partial GIN index, so this scans
+                    -- only the handful of genuinely overlapping rows.
+                    SELECT id, description, plausibility, confidence, status, path_nodes
+                    FROM symbol_hypotheses
+                    WHERE status IN ('speculative', 'grounded')
+                      AND jsonb_array_length(path_nodes) > 0
+                      AND path_nodes ?| $2::text[]
+                ),
+                scored AS (
                     SELECT
-                        id, description, plausibility, confidence, novelty_score,
-                        status, path_nodes,
+                        id, description, plausibility, confidence, status,
                         (
                             SELECT COUNT(*)::float / GREATEST(jsonb_array_length(path_nodes), 1)
                             FROM jsonb_array_elements_text(path_nodes) elem
                             WHERE elem::bigint = ANY($1::bigint[])
                         ) AS overlap_ratio
-                    FROM symbol_hypotheses
-                    WHERE status IN ('speculative', 'grounded')
-                      AND jsonb_array_length(path_nodes) > 0
+                    FROM candidates
                 )
                 SELECT id, description, plausibility, confidence, status, overlap_ratio
                 FROM scored
@@ -2472,6 +2487,7 @@ class SymbolBridge:
                 LIMIT 5
                 """,
                 node_ids,
+                node_ids_text,
             )
         except Exception as e:
             log.debug("Hypothesis surfacing failed: %s", e)

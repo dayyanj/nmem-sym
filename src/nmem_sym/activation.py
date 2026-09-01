@@ -91,26 +91,45 @@ async def find_seed_nodes(pool: asyncpg.Pool, query_embedding: list[float], top_
     """Find initial nodes via vector similarity, weighted by relative groundedness.
 
     Composite score: similarity * (1 + ln(groundedness) / ln(max_groundedness))
+
+    Two-stage so the ANN (HNSW) index is usable: stage 1 is a pure
+    nearest-neighbour prefilter (ORDER BY embedding <=> q LIMIT n — the only
+    form pgvector can serve from the index); stage 2 re-ranks that candidate
+    pool by the groundedness-weighted composite. A composite ORDER BY forces a
+    full-table embedding seq scan (all ~22k vectors every call), so we never
+    order the base table by it. The groundedness factor only mildly reperturbs
+    the pure-similarity order (1..2x), so top_k * SEED_CANDIDATE_MULT candidates
+    comfortably recover the true weighted top_k.
     """
     top_k = top_k or config.SEED_TOP_K
+    candidate_pool = max(top_k * config.SEED_CANDIDATE_MULT, top_k)
     rows = await pool.fetch(
         """
         WITH graph_stats AS (
             SELECT GREATEST(MAX(groundedness), 2) AS max_g
             FROM symbol_nodes
             WHERE NOT archived
+        ),
+        candidates AS (
+            -- Stage 1: ANN prefilter — HNSW-usable (ORDER BY embedding <=> q).
+            SELECT n.id, n.label, n.node_type, n.firing_threshold, n.salience,
+                   n.groundedness, n.embedding <=> $1::vector AS cos_dist
+            FROM symbol_nodes n
+            WHERE NOT n.archived AND n.embedding IS NOT NULL
+            ORDER BY n.embedding <=> $1::vector
+            LIMIT $3
         )
-        SELECT n.id, n.label, n.node_type, n.firing_threshold, n.salience, n.groundedness,
-               1 - (n.embedding <=> $1::vector) AS similarity,
-               (1 - (n.embedding <=> $1::vector))
-                 * (1.0 + ln(GREATEST(n.groundedness, 1)) / ln(gs.max_g)) AS weighted_score
-        FROM symbol_nodes n, graph_stats gs
-        WHERE NOT n.archived AND n.embedding IS NOT NULL
+        SELECT c.id, c.label, c.node_type, c.firing_threshold, c.salience, c.groundedness,
+               1 - c.cos_dist AS similarity,
+               (1 - c.cos_dist)
+                 * (1.0 + ln(GREATEST(c.groundedness, 1)) / ln(gs.max_g)) AS weighted_score
+        FROM candidates c, graph_stats gs
         ORDER BY weighted_score DESC
         LIMIT $2
         """,
         json.dumps(query_embedding),
         top_k,
+        candidate_pool,
     )
     return [
         {**dict(r), "similarity": r["weighted_score"]}

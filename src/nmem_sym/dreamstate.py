@@ -55,6 +55,7 @@ class DreamstateStats:
     hypotheses_disputed: int = 0  # 0.6.0: auto-disputed count per cycle
     hebbian_shortcuts_created: int = 0
     salience_decayed: int = 0
+    rows_pruned: int = 0  # 0.11.0: retention across hypotheses/predictions/analogies/coactivations
     predictions_explored: int = 0
     predictions_grounded: int = 0
     predictions_imagined: int = 0
@@ -236,6 +237,111 @@ async def decay_salience(pool: asyncpg.Pool) -> int:
     if count:
         log.info(f"  Salience decayed: {count} nodes")
     return count
+
+
+# ── Generative-output retention ─────────────────────────────
+
+async def _delete_batched(pool, table: str, where_sql: str, params: list, batch: int) -> int:
+    """DELETE rows matching where_sql in bounded ctid batches.
+
+    Keeps the first (backlog) cleanup off a single long-locking statement and
+    from bursting WAL. table/where_sql are internal constants (no user input);
+    all value predicates are parameterized. Returns total rows deleted.
+    """
+    total = 0
+    while True:
+        result = await pool.execute(
+            f"DELETE FROM {table} WHERE ctid IN "
+            f"(SELECT ctid FROM {table} WHERE {where_sql} LIMIT {int(batch)})",
+            *params,
+        )
+        n = int(result.split()[-1]) if result else 0
+        total += n
+        if n < batch:
+            break
+    return total
+
+
+async def run_retention(pool) -> dict:
+    """Prune unbounded generative-cycle output (nightly TTL cleanup).
+
+    The graph's generative subsystems — hypotheses, causal predictions,
+    analogies, coactivations — grow without bound; on the shared refinery/DJ-AI
+    DB this reached 250k-780k rows/table and dominated per-turn surfacing cost.
+    Retention is status/deadline-aware: grounded knowledge and confirmed rows
+    survive far longer than raw speculative/candidate output. Thresholds come
+    from config.RETENTION_* (env-overridable, "conservative" defaults). No-op
+    when RETENTION_ENABLED is false; deletes are batched (RETENTION_BATCH).
+
+    Returns a per-table breakdown dict (plus 'total'); the totals are logged.
+    """
+    if not config.RETENTION_ENABLED:
+        return {"total": 0}
+
+    b = config.RETENTION_BATCH
+    counts: dict[str, int] = {}
+
+    # ── Hypotheses: expire raw speculation, drop already-superseded, keep
+    #    grounded knowledge far longer (but not forever). ──
+    counts["hyp_speculative"] = await _delete_batched(
+        pool, "symbol_hypotheses",
+        "status = 'speculative' AND created_at < NOW() - make_interval(days => $1)",
+        [config.RETENTION_SPECULATIVE_TTL_DAYS], b,
+    )
+    counts["hyp_superseded"] = await _delete_batched(
+        pool, "symbol_hypotheses",
+        "status IN ('superseded', 'disputed') AND created_at < NOW() - make_interval(days => $1)",
+        [config.RETENTION_SUPERSEDED_TTL_DAYS], b,
+    )
+    counts["hyp_grounded"] = await _delete_batched(
+        pool, "symbol_hypotheses",
+        "status = 'grounded' AND created_at < NOW() - make_interval(days => $1)",
+        [config.RETENTION_GROUNDED_TTL_DAYS], b,
+    )
+
+    # ── Predictions: outcome already known, or the prediction's own deadline
+    #    passed unresolved (+ grace); deadline-less pending fall back to an age TTL. ──
+    counts["pred_resolved"] = await _delete_batched(
+        pool, "symbol_predictions",
+        "status IN ('confirmed', 'refuted', 'expired') AND created_at < NOW() - make_interval(days => $1)",
+        [config.RETENTION_PREDICTION_RESOLVED_TTL_DAYS], b,
+    )
+    counts["pred_pending_pastdue"] = await _delete_batched(
+        pool, "symbol_predictions",
+        "status = 'pending' AND expected_by IS NOT NULL "
+        "AND expected_by < NOW() - make_interval(days => $1)",
+        [config.RETENTION_PREDICTION_PENDING_GRACE_DAYS], b,
+    )
+    counts["pred_pending_stale"] = await _delete_batched(
+        pool, "symbol_predictions",
+        "status = 'pending' AND expected_by IS NULL "
+        "AND created_at < NOW() - make_interval(days => $1)",
+        [config.RETENTION_PREDICTION_PENDING_TTL_DAYS], b,
+    )
+
+    # ── Analogies: unconfirmed candidates age out; confirmed are kept. ──
+    counts["analogy_candidate"] = await _delete_batched(
+        pool, "symbol_analogies",
+        "status = 'candidate' AND created_at < NOW() - make_interval(days => $1)",
+        [config.RETENTION_ANALOGY_TTL_DAYS], b,
+    )
+
+    # ── Coactivations below the hebbian shortcut threshold that haven't fired
+    #    recently will never create an edge — inert weight. ──
+    counts["coactivations"] = await _delete_batched(
+        pool, "symbol_coactivations",
+        "count < $1 AND last_seen < NOW() - make_interval(days => $2)",
+        [config.HEBBIAN_MIN_COACTIVATIONS, config.RETENTION_COACT_STALE_DAYS], b,
+    )
+
+    total = sum(counts.values())
+    if total:
+        log.info(
+            "  Retention pruned %d rows: %s", total,
+            ", ".join(f"{k}={v}" for k, v in counts.items() if v),
+        )
+    counts["total"] = total
+    return counts
 
 
 # ── Scheduler ───────────────────────────────────────────────
@@ -565,11 +671,20 @@ class DreamstateScheduler:
             except Exception as e:
                 log.warning("  Hypothesis auto-grounding failed: %s", e)
 
-        # Step 9: Archive stale hypotheses (TTL cleanup)
+        # Step 9: Retention — prune unbounded generative output (TTL cleanup).
+        # Supersedes the old blanket archive_stale_hypotheses (which deleted
+        # every status at one 30d TTL): run_retention is status/deadline-aware
+        # across hypotheses, predictions, analogies, and coactivations.
         try:
-            stats.hypotheses_archived = await archive_stale_hypotheses(self._pool)
+            pruned = await run_retention(self._pool)
+            stats.rows_pruned = pruned.get("total", 0)
+            stats.hypotheses_archived = (
+                pruned.get("hyp_speculative", 0)
+                + pruned.get("hyp_superseded", 0)
+                + pruned.get("hyp_grounded", 0)
+            )
         except Exception as e:
-            log.warning("  Hypothesis archival failed: %s", e)
+            log.warning("  Retention pruning failed: %s", e)
 
         stats.duration_seconds = time.monotonic() - t0
         self._update_diminishing_returns(stats)

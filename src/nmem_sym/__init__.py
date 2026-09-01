@@ -7,7 +7,7 @@ would not find from unstructured context alone.
 
 Domain-agnostic: supply your own edge types and domain hint.
 """
-__version__ = "0.10.2"
+__version__ = "0.11.0"
 
 from nmem_sym.api import SymbolGraph
 from nmem_sym.activation import ActivatedNode, ActivationResult, ActivationParams

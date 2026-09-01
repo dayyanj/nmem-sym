@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "nmem-sym"
-version = "0.10.2"
+version = "0.11.0"
 description = "Symbolic Cognition — Associative reasoning layer for nmem"
 readme = "README.md"
 license = {file = "LICENSE"}

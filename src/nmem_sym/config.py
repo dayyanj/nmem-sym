@@ -38,6 +38,11 @@ MAX_HOPS = 3
 TIMEOUT_MS = 100
 DECAY_FACTOR = 0.6
 SEED_TOP_K = 10
+# find_seed_nodes pulls top_k * SEED_CANDIDATE_MULT nearest neighbours via the
+# ANN index (HNSW), then re-ranks that pool by the groundedness-weighted score.
+# The composite score can't use the vector index directly, so this candidate
+# pool is what keeps seed lookup off a full-table embedding seq scan.
+SEED_CANDIDATE_MULT = int(os.environ.get("NMEM_SYM_SEED_CANDIDATE_MULT", "5"))
 MIN_SEED_SIMILARITY = 0.05
 
 # Activation trace persistence
@@ -78,6 +83,33 @@ DREAMSTATE_EMPTY_CYCLE_PATIENCE = 5
 DREAMSTATE_SALIENCE_DECAY_FACTOR = 0.9
 DREAMSTATE_SALIENCE_FLOOR = 0.1
 DREAMSTATE_SALIENCE_STALE_DAYS = 30
+
+# ── Retention / pruning (nightly, see dreamstate.run_retention) ───────
+# The generative cycle (hypotheses, causal predictions, analogies,
+# coactivations) grows unbounded without this. Rules are status/deadline-aware
+# — grounded hypotheses and confirmed rows are kept far longer than raw
+# speculative/candidate output. Defaults are the "conservative" profile;
+# override per-install via env. Deletes run batched (RETENTION_BATCH) so the
+# first backlog cleanup doesn't take a long lock or bloat WAL.
+RETENTION_ENABLED = os.environ.get("NMEM_SYM_RETENTION_ENABLED", "1") == "1"
+RETENTION_BATCH = int(os.environ.get("NMEM_SYM_RETENTION_BATCH", "5000"))
+# Hypotheses: keep grounded knowledge long; expire raw speculation and
+# already-superseded/disputed rows sooner.
+RETENTION_SPECULATIVE_TTL_DAYS = int(os.environ.get("NMEM_SYM_RETENTION_SPECULATIVE_TTL_DAYS", "21"))
+RETENTION_SUPERSEDED_TTL_DAYS = int(os.environ.get("NMEM_SYM_RETENTION_SUPERSEDED_TTL_DAYS", "14"))
+RETENTION_GROUNDED_TTL_DAYS = int(os.environ.get("NMEM_SYM_RETENTION_GROUNDED_TTL_DAYS", "90"))
+# Predictions: drop resolved (outcome known) after a TTL, and pending rows
+# whose own deadline (expected_by) has passed unresolved plus a grace period.
+# Deadline-less pending rows fall back to a created_at TTL.
+RETENTION_PREDICTION_RESOLVED_TTL_DAYS = int(os.environ.get("NMEM_SYM_RETENTION_PREDICTION_RESOLVED_TTL_DAYS", "21"))
+RETENTION_PREDICTION_PENDING_GRACE_DAYS = int(os.environ.get("NMEM_SYM_RETENTION_PREDICTION_PENDING_GRACE_DAYS", "7"))
+RETENTION_PREDICTION_PENDING_TTL_DAYS = int(os.environ.get("NMEM_SYM_RETENTION_PREDICTION_PENDING_TTL_DAYS", "30"))
+# Analogies: all sit at 'candidate' until (rarely) confirmed; expire old
+# candidates. Confirmed analogies are kept (no TTL here).
+RETENTION_ANALOGY_TTL_DAYS = int(os.environ.get("NMEM_SYM_RETENTION_ANALOGY_TTL_DAYS", "21"))
+# Coactivations below the hebbian shortcut threshold that haven't fired
+# recently will never create an edge — safe to drop.
+RETENTION_COACT_STALE_DAYS = int(os.environ.get("NMEM_SYM_RETENTION_COACT_STALE_DAYS", "30"))
 DREAMSTATE_HOLE_MIN_SIMILARITY = 0.5
 # Upper bound for structural-hole detection. Pairs at or above this
 # similarity are clustering's turf (see cluster.py::run_clustering),
@@ -419,6 +451,13 @@ FAILURE_VALENCE_COST = _temperament_axis("NMEM_SYM_FAILURE_VALENCE_COST", "failu
 FAILURE_DRIVE = _temperament_axis("NMEM_SYM_FAILURE_DRIVE", "failure_drive")
 # 0..1: share of attention the meta-arbiter must reserve for intrinsic drives.
 SELF_CARE_FLOOR = _temperament_axis("NMEM_SYM_SELF_CARE_FLOOR", "self_care_floor")
+
+# ── Hypothesis surfacing (search augmentation C1) ────────────
+# Appends speculative/grounded graph hypotheses whose path_nodes overlap the
+# activated subgraph. Unlike C2-C6 this defaults ON (it long ran ungated), but
+# is now flag-guarded so installs can disable it. The query is GIN-indexed on
+# path_nodes (idx_symbol_hypotheses_path_nodes); see migration 012.
+HYPOTHESES_ENABLED = os.environ.get("NMEM_SYM_HYPOTHESES_ENABLED", "1") == "1"
 
 # ── Schema induction ─────────────────────────────────────────
 # Discovers recurring edge patterns and promotes them to abstract templates.
