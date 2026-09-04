@@ -110,6 +110,13 @@ RETENTION_ANALOGY_TTL_DAYS = int(os.environ.get("NMEM_SYM_RETENTION_ANALOGY_TTL_
 # Coactivations below the hebbian shortcut threshold that haven't fired
 # recently will never create an edge — safe to drop.
 RETENTION_COACT_STALE_DAYS = int(os.environ.get("NMEM_SYM_RETENTION_COACT_STALE_DAYS", "30"))
+# Pending utterances (desire-to-communicate): an undelivered candidate past this TTL was
+# never worth saying at the right moment → flipped to 'dropped' (shorter, like the orphan-
+# hypothesis signal). Delivered/dropped history is hard-pruned after the longer TTL.
+RETENTION_PENDING_UTTERANCE_TTL_DAYS = int(
+    os.environ.get("NMEM_SYM_RETENTION_PENDING_UTTERANCE_TTL_DAYS", "14"))
+RETENTION_PENDING_UTTERANCE_DELIVERED_TTL_DAYS = int(
+    os.environ.get("NMEM_SYM_RETENTION_PENDING_UTTERANCE_DELIVERED_TTL_DAYS", "30"))
 DREAMSTATE_HOLE_MIN_SIMILARITY = 0.5
 # Upper bound for structural-hole detection. Pairs at or above this
 # similarity are clustering's turf (see cluster.py::run_clustering),

@@ -334,6 +334,26 @@ async def run_retention(pool) -> dict:
         [config.HEBBIAN_MIN_COACTIVATIONS, config.RETENTION_COACT_STALE_DAYS], b,
     )
 
+    # ── Pending utterances (desire-to-communicate): a candidate never delivered within its
+    #    TTL was never worth saying at the right moment → flip to 'dropped' (auditable, why
+    #    the queue drained); a SHORTER TTL than delivered, like the orphan-hypothesis signal.
+    #    Then hard-prune old delivered/dropped history. Best-effort: skip if the table
+    #    doesn't exist (feature disabled → never created). ──
+    try:
+        res = await pool.execute(
+            "UPDATE symbol_pending_utterances SET status = 'dropped' "
+            "WHERE status = 'pending' AND created_at < NOW() - make_interval(days => $1)",
+            config.RETENTION_PENDING_UTTERANCE_TTL_DAYS,
+        )
+        counts["utterance_pending_dropped"] = int(res.split()[-1]) if res else 0
+        counts["utterance_pruned"] = await _delete_batched(
+            pool, "symbol_pending_utterances",
+            "status IN ('delivered', 'dropped') AND created_at < NOW() - make_interval(days => $1)",
+            [config.RETENTION_PENDING_UTTERANCE_DELIVERED_TTL_DAYS], b,
+        )
+    except Exception as e:
+        log.debug("Retention: pending-utterance sweep skipped (%s)", e)
+
     total = sum(counts.values())
     if total:
         log.info(
