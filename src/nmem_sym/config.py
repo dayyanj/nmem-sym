@@ -418,6 +418,21 @@ OUTCOME_SURPRISE_FLOOR = float(os.environ.get("NMEM_SYM_OUTCOME_SURPRISE_FLOOR",
 # surprise magnitude to fire — "surprising FOR THIS drive/action", not a global constant.
 OUTCOME_SURPRISE_Z = float(os.environ.get("NMEM_SYM_OUTCOME_SURPRISE_Z", "2.0"))
 
+# ── Pending utterances (the "worth saying" CONSUMER) ─────────
+# Stage ② of desire-to-communicate: turn an endogenous `outcome.surprising` event into a
+# stored CANDIDATE UTTERANCE — the thing the system has decided is worth saying, held until
+# the right moment/recipient (Stages ③/④, not yet built). When on, a dedicated drive-event
+# subscriber renders a templated utterance from the surprise payload, runs it through a
+# relevance gate, and persists it to `symbol_pending_utterances` (status='pending'). Off by
+# default → no subscriber, no table, no behaviour change. Deliberately decoupled from the
+# abductive surprise path (HYPOTHESIS_ABDUCTIVE_ENABLED) — different consumer, own switch.
+PENDING_UTTERANCES_ENABLED = os.environ.get("NMEM_SYM_PENDING_UTTERANCES", "0") == "1"
+# Minimum relevance for a surprise to be worth storing as an utterance. The relevance term
+# (`relevance_to_you`) is a STUB today (returns 1.0 — the seam where the recipient model
+# plugs in), so the default 0.0 stores every surprise; raise once relevance is real.
+PENDING_UTTERANCE_MIN_RELEVANCE = float(
+    os.environ.get("NMEM_SYM_PENDING_UTTERANCE_MIN_RELEVANCE", "0.0"))
+
 # ── Recall drive (amplifies nmem's autonomous retrieve) ──────
 # When enabled, a 'recall' drive competes in the meta-arbiter; on firing it
 # reaches back into the connected nmem via request_surface() to proactively

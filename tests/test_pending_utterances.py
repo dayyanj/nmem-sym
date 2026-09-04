@@ -1,0 +1,182 @@
+"""Pending utterances — the "worth saying" consumer (Stage ②).
+
+Proves the consumer from docs/design/desire-to-communicate.md: an `outcome.surprising`
+payload becomes a rendered candidate utterance, gated on relevance, and stored in
+`symbol_pending_utterances`. Includes an end-to-end check that a payload produced by the
+real surprise generator (surprise.appraise_outcome) is consumed and stored.
+"""
+import pytest
+
+from nmem_sym import config as sym_config
+from nmem_sym import pending
+from nmem_sym.pending import render_utterance, relevance_of, consider_utterance
+from nmem_sym.surprise import appraise_outcome
+
+
+# ── stateful fake pool ───────────────────────────────────────────
+
+class FakePool:
+    """Records inserted utterance rows so we can assert on them."""
+
+    def __init__(self):
+        self.rows: list[tuple] = []
+        self._id = 0
+
+    async def execute(self, sql, *args):
+        pass  # CREATE TABLE IF NOT EXISTS — no-op
+
+    async def fetchval(self, sql, *args):
+        self._id += 1
+        self.rows.append(args)     # the INSERT column values, in order
+        return self._id
+
+
+class SurpriseFakePool:
+    """Minimal pool for surprise.appraise_outcome (holds the expectation row)."""
+
+    def __init__(self):
+        self.exp: dict[tuple[str, str], dict] = {}
+
+    async def fetchrow(self, sql, *args):
+        if "symbol_outcome_expectations" in sql and "SELECT" in sql:
+            row = self.exp.get((args[0], args[1]))
+            return dict(row) if row else None
+        return None
+
+    async def execute(self, sql, *args):
+        if "INSERT INTO symbol_outcome_expectations" in sql:
+            self.exp[(args[0], args[1])] = {
+                "n": 1, "pred_ewma": args[2], "surprise_ewma": 0.0}
+        elif "UPDATE symbol_outcome_expectations" in sql:
+            row = self.exp.get((args[0], args[1]))
+            if row:
+                row["n"] += 1
+                row["pred_ewma"] = args[2]
+                row["surprise_ewma"] = args[3]
+
+
+@pytest.fixture
+def relevance_default(monkeypatch):
+    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_MIN_RELEVANCE", 0.0)
+
+
+def _payload(**over):
+    p = {"source": "drive:competence", "action_type": "recall", "valence": "negative",
+         "predicted": 0.9, "actual": 0.0, "delta": -0.9, "magnitude": 0.9,
+         "proposal_id": "pX"}
+    p.update(over)
+    return p
+
+
+# ── rendering ────────────────────────────────────────────────────
+
+def test_render_negative_names_drive_and_gap():
+    text = render_utterance(_payload(valence="negative"))
+    assert "Heads-up" in text
+    assert "recall" in text and "drive:competence" in text
+    assert "Worse than usual" in text
+
+
+def test_render_positive():
+    text = render_utterance(_payload(valence="positive", actual=0.95, predicted=0.2,
+                                     delta=0.75))
+    assert "better than I expected" in text
+    assert "recall" in text
+
+
+def test_render_neutral_fallback():
+    text = render_utterance(_payload(valence=""))
+    assert "Noticed something" in text
+
+
+def test_relevance_stub_is_one():
+    # The seam: relevance is a placeholder until the recipient model exists.
+    assert relevance_of(_payload()) == 1.0
+
+
+# ── consider_utterance (store) ───────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_consider_stores_pending_row(relevance_default):
+    pool = FakePool()
+    r = await consider_utterance(pool, _payload())
+    assert r["stored"] is True
+    assert r["id"] == 1
+    assert r["valence"] == "negative"
+    assert "Heads-up" in r["text"]
+    assert len(pool.rows) == 1
+    # column order: source, action_type, valence, predicted, actual, delta, magnitude,
+    #               proposal_id, text, relevance
+    args = pool.rows[0]
+    assert args[0] == "drive:competence"
+    assert args[1] == "recall"
+    assert args[2] == "negative"
+    assert args[7] == "pX"                 # proposal_id provenance carried through
+    assert args[9] == pytest.approx(1.0)   # relevance (stub)
+
+
+@pytest.mark.asyncio
+async def test_below_min_relevance_is_dropped_not_stored(monkeypatch):
+    # Relevance gate above the stub's 1.0 → nothing worth saying → not written.
+    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_MIN_RELEVANCE", 1.5)
+    pool = FakePool()
+    r = await consider_utterance(pool, _payload())
+    assert r["stored"] is False
+    assert r["id"] is None
+    assert pool.rows == []                 # dropped, not recorded
+
+
+@pytest.mark.asyncio
+async def test_relevance_seam_gates_when_stub_replaced(monkeypatch):
+    # Simulate a real recipient model scoring this surprise as irrelevant.
+    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_MIN_RELEVANCE", 0.5)
+    monkeypatch.setattr(pending, "relevance_of", lambda payload: 0.1)
+    pool = FakePool()
+    r = await consider_utterance(pool, _payload())
+    assert r["stored"] is False
+    assert pool.rows == []
+
+
+@pytest.mark.asyncio
+async def test_insert_failure_returns_none(relevance_default):
+    class BadPool(FakePool):
+        async def fetchval(self, sql, *args):
+            raise RuntimeError("db down")
+    r = await consider_utterance(BadPool(), _payload())
+    assert r is None
+
+
+# ── end-to-end: real surprise payload → stored utterance ─────────
+
+@pytest.mark.asyncio
+async def test_real_surprise_payload_becomes_stored_utterance(monkeypatch, relevance_default):
+    """Drive the actual generator to emit a surprise, then feed that exact payload to the
+    consumer — proving the producer→consumer contract on real event data."""
+    monkeypatch.setattr(sym_config, "OUTCOME_SURPRISE_ENABLED", True)
+    monkeypatch.setattr(sym_config, "OUTCOME_SURPRISE_MIN_SAMPLES", 3)
+    monkeypatch.setattr(sym_config, "OUTCOME_SURPRISE_FLOOR", 0.15)
+    monkeypatch.setattr(sym_config, "OUTCOME_SURPRISE_Z", 2.0)
+    monkeypatch.setattr(sym_config, "OUTCOME_SURPRISE_ALPHA", 0.3)
+
+    src, act = "drive:coherence", "verify"
+    spool = SurpriseFakePool()
+    # Build a settled expectation around 0.9, then a letdown that fires surprise.
+    for _ in range(5):
+        await appraise_outcome(spool, source=src, action_type=act, actual_strength=0.9,
+                               emit=False)
+    fired = await appraise_outcome(spool, source=src, action_type=act, actual_strength=0.0,
+                                   emit=False)
+    assert fired["surprising"] is True
+
+    # The generator's emit payload (surprise.py) has exactly these keys:
+    payload = {"source": src, "action_type": act, "proposal_id": "p-real",
+               "predicted": fired["predicted"], "actual": fired["actual"],
+               "delta": fired["signed"], "magnitude": fired["magnitude"],
+               "valence": fired["valence"]}
+
+    upool = FakePool()
+    r = await consider_utterance(upool, payload)
+    assert r["stored"] is True
+    assert r["valence"] == "negative"
+    assert "verify" in r["text"] and "drive:coherence" in r["text"]
+    assert len(upool.rows) == 1

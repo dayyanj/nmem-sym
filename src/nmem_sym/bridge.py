@@ -586,6 +586,14 @@ class SymbolBridge:
             drive_on(self._on_surprise_event)
             log.info("Abductive generator wired to surprise events")
 
+        # desire-to-communicate Stage ②: a dedicated consumer of outcome.surprising that
+        # turns a surprise into a stored candidate utterance. Own switch — deliberately
+        # NOT gated on the abductive flag above (different consumer of the same event).
+        if config.PENDING_UTTERANCES_ENABLED:
+            from nmem_sym.drive_events import drive_on
+            drive_on(self._on_pending_utterance_event)
+            log.info("Pending-utterance consumer wired to outcome.surprising")
+
         # Initialize emotion system if enabled (requires drives)
         if config.EMOTION_ENABLED and config.DRIVES_ENABLED:
             from nmem_sym.interoception import Interoceptor
@@ -757,6 +765,24 @@ class SymbolBridge:
             return self._safe("abductive_extraction_contradiction",
                               self._trigger_abductive_for_contradiction(data))
         return None
+
+    def _on_pending_utterance_event(self, event_type: str, data: dict):
+        """desire-to-communicate Stage ②: consume `outcome.surprising` into a stored
+        candidate utterance. Returns an awaitable for that one event type so drive_emit's
+        scheduler creates a task; None for everything else (ignored by the scheduler)."""
+        if not config.PENDING_UTTERANCES_ENABLED:
+            return None
+        if event_type == "outcome.surprising":
+            return self._safe("pending_utterance", self._store_pending_utterance(data))
+        return None
+
+    async def _store_pending_utterance(self, data: dict) -> None:
+        """Render + relevance-gate + persist the candidate utterance (see pending.py).
+        Best-effort; a failure here never affects the surprise producer."""
+        if self._graph is None:
+            return
+        from .pending import consider_utterance
+        await consider_utterance(self._graph.pool, data)
 
     async def _trigger_abductive_for_disputed(self, data: dict) -> None:
         """Fetch the disputed hypothesis, run causal activation from it,
