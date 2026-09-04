@@ -386,6 +386,32 @@ UTILITY_REWARD_ALPHA = float(os.environ.get("NMEM_SYM_UTILITY_REWARD_ALPHA", "0.
 # Disabled by default — enable when sensory system has enough grounded vocabulary.
 COMMUNICATION_DRIVE_ENABLED = os.environ.get("NMEM_SYM_COMMUNICATION_DRIVE", "0") == "1"
 
+# ── Outcome surprise (endogenous prediction-error on actions) ─
+# The "something worth saying" generator (see docs/design/desire-to-communicate.md).
+# The drive loop discharges pressure by ACHIEVED outcome strength but holds no
+# EXPECTED value to be surprised against. When on, each recorded action outcome is
+# appraised against a per-(source, action_type) EWMA of past achieved strength: the
+# signed gap `actual − expected` is the surprise. A gap that clears both an absolute
+# floor and a per-key z-threshold emits an endogenous `outcome.surprising` drive
+# event — no timer, no injection. Off by default → record_action_outcome is
+# byte-identical to pre-surprise. Both better- and worse-than-expected fire (the
+# event carries signed delta + valence); the threshold is on magnitude.
+OUTCOME_SURPRISE_ENABLED = os.environ.get("NMEM_SYM_OUTCOME_SURPRISE", "0") == "1"
+# EWMA smoothing for the expectation + surprise-magnitude baselines (0..1; higher =
+# faster tracking, shorter memory of "what I expected here").
+OUTCOME_SURPRISE_ALPHA = float(os.environ.get("NMEM_SYM_OUTCOME_SURPRISE_ALPHA", "0.3"))
+# Minimum prior observations for a (source, action_type) key before it can fire — an
+# expectation formed from <N samples is noise, not a prediction worth being surprised
+# against. The first N outcomes only train the baseline.
+OUTCOME_SURPRISE_MIN_SAMPLES = int(os.environ.get("NMEM_SYM_OUTCOME_SURPRISE_MIN_SAMPLES", "3"))
+# Absolute magnitude floor: a gap smaller than this never fires, however collapsed the
+# key's variance (mirrors appraisal.py's 0.15 arousal-deviation floor). Keeps the grain
+# meaningful — no "worth saying" over trivial deltas.
+OUTCOME_SURPRISE_FLOOR = float(os.environ.get("NMEM_SYM_OUTCOME_SURPRISE_FLOOR", "0.15"))
+# Per-key z-threshold: the gap must exceed this many times the key's own running mean
+# surprise magnitude to fire — "surprising FOR THIS drive/action", not a global constant.
+OUTCOME_SURPRISE_Z = float(os.environ.get("NMEM_SYM_OUTCOME_SURPRISE_Z", "2.0"))
+
 # ── Recall drive (amplifies nmem's autonomous retrieve) ──────
 # When enabled, a 'recall' drive competes in the meta-arbiter; on firing it
 # reaches back into the connected nmem via request_surface() to proactively

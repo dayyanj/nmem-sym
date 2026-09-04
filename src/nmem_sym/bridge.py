@@ -1709,6 +1709,9 @@ class SymbolBridge:
         if not getattr(self, "_episodes_ready", False):
             try:
                 await self._graph.pool.execute(EPISODES_TABLE_SQL)
+                if config.OUTCOME_SURPRISE_ENABLED:
+                    from .surprise import OUTCOME_EXPECTATIONS_TABLE_SQL
+                    await self._graph.pool.execute(OUTCOME_EXPECTATIONS_TABLE_SQL)
                 self._episodes_ready = True
             except Exception as e:
                 log.warning("episodes table ensure failed: %s", e)

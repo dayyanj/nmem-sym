@@ -60,6 +60,7 @@ async def record_action_outcome(
     confidence_after: float = 0.0,
     procedure_ids: list[int] | None = None,
     lessons: str = "",
+    outcome_strength: float | None = None,
 ) -> int | None:
     """Persist a first-class action -> outcome Episode and feed its achieved utility
     into procedure plasticity (A2).
@@ -70,6 +71,14 @@ async def record_action_outcome(
     is enabled, the procedures the action used are credited (on success) or recorded
     as a failed trial (otherwise), so real-world outcomes reinforce the procedures
     that produced them. Best-effort; returns the episode id, or None on failure.
+
+    When ``config.OUTCOME_SURPRISE_ENABLED``, the achieved outcome strength is also
+    appraised against this ``(source, action_type)`` key's learned expectation (see
+    surprise.appraise_outcome): a gap large enough emits an endogenous
+    ``outcome.surprising`` drive event — the "worth saying" generator. ``actual``
+    strength is ``outcome_strength`` when the caller supplies it (the same scalar it
+    used for discharge), else derived from the outcome: ``task_success`` on success,
+    ``0.0`` otherwise (a failure where success was expected IS the surprise).
     """
     util = utility or {}
     pids = procedure_ids or []
@@ -112,5 +121,21 @@ async def record_action_outcome(
     except Exception as e:
         log.warning("record_action_outcome: post-persist step failed for %s: %s",
                     proposal_id, e)
+
+    # Endogenous surprise appraisal (the "worth saying" generator). Isolated in its
+    # own best-effort block so a surprise failure never affects episode persistence.
+    if config.OUTCOME_SURPRISE_ENABLED and source:
+        actual = outcome_strength if outcome_strength is not None else (
+            float(util.get("task_success", 1.0)) if status == "success" else 0.0
+        )
+        try:
+            from .surprise import appraise_outcome
+            await appraise_outcome(
+                pool, source=source, action_type=action_type,
+                actual_strength=actual, proposal_id=proposal_id,
+            )
+        except Exception as e:
+            log.warning("record_action_outcome: surprise appraisal failed for %s: %s",
+                        proposal_id, e)
 
     return episode_id
