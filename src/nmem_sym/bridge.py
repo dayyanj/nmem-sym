@@ -920,6 +920,21 @@ class SymbolBridge:
                 len(stored), observation.get("kind"),
             )
 
+    def min_maintenance_interval(self, default: float = 300.0) -> float:
+        """The shortest cadence of the time-based maintenance :meth:`tick_drives` also
+        performs — temporal awareness, curiosity mirroring, concern persistence. An
+        event-mode driver loop must cap its sleep at this so that maintenance isn't
+        starved during quiet periods. Returns ``default`` when none is enabled."""
+        caps = [default]
+        if self._temporal is not None:
+            caps.append(config.TEMPORAL_CHECK_INTERVAL_S)
+        concerns_on = self._drives is not None and self._drives.concerns is not None
+        if concerns_on and config.CURIOSITY_CONCERNS_ENABLED:
+            caps.append(config.CURIOSITY_SYNC_INTERVAL)
+        if concerns_on and config.CONCERN_PERSISTENCE_ENABLED:
+            caps.append(config.CONCERN_PERSIST_INTERVAL)
+        return min(caps)
+
     async def tick_drives(self, dt: float) -> list:
         """Advance drives by dt seconds. Returns any intents that fired.
 
@@ -947,7 +962,11 @@ class SymbolBridge:
         # An obligation can win the single action slot this cycle; if it does,
         # the intrinsic drives still advance (accumulate/decay) but don't fire.
         if self._obligations is not None:
+            # Meta-arbiter path stays timer-stepped for now; event-mode lazy settle
+            # applies to the pure-drive path below (event-mode + obligations is a follow-up).
             intents = await self._run_meta_arbiter(dt)
+        elif config.DRIVES_WAKE_MODE == "event":
+            intents = await self._drives.evaluate(self._drives._clock())
         else:
             intents = await self._drives.tick(dt)
 

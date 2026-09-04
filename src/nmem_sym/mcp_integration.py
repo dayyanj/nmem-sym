@@ -318,15 +318,41 @@ async def _drive_tick_loop(bridge: Any, interval: float) -> None:
         continues. A one-off tick failure shouldn't kill the whole
         drive system for the remainder of the MCP process's life.
     """
+    acc = getattr(bridge, "_drives", None)
+    # Event-wake only when obligations are absent: the obligation/meta-arbiter path in
+    # tick_drives stays timer-stepped, so with obligations enabled we keep the fixed
+    # cadence (ledger.tick / deadline + breach handling must run every interval).
+    has_obligations = getattr(bridge, "_obligations", None) is not None
+    event_mode = (config.DRIVES_WAKE_MODE == "event"
+                  and acc is not None and not has_obligations)
+    if config.DRIVES_WAKE_MODE == "event" and has_obligations:
+        log.info("drive wake mode 'event' requested but obligations are enabled — keeping "
+                 "fixed-interval ticks so obligation cadence is preserved")
+        if acc is not None:
+            # The loop is timer-paced here, so the accumulator must apply drift on ticks
+            # ONLY — force timer semantics so on_event/inject_pressure don't ALSO settle
+            # lazily (double-applying decay/drift alongside the meta-arbiter's tick).
+            acc._wake_mode = "timer"
+    # In event mode, still wake often enough to service the time-based maintenance that
+    # tick_drives also runs (temporal awareness, curiosity mirroring, concern persistence)
+    # — else a quiet period could delay those by minutes. The bridge reports the shortest
+    # such cadence; sleeping longer than it would starve that maintenance.
+    event_cap = (bridge.min_maintenance_interval()
+                 if hasattr(bridge, "min_maintenance_interval") else 300.0)
     while True:
         try:
-            await bridge.tick_drives(dt=interval)
+            await bridge.tick_drives(dt=interval)   # event mode: lazy settle + arbiter
         except asyncio.CancelledError:
             raise
         except Exception:
             log.debug("bridge.tick_drives raised", exc_info=True)
         try:
-            await asyncio.sleep(interval)
+            if event_mode:
+                # Sleep until the next projected threshold-crossing or a pressure event —
+                # need-driven, not a fixed cadence; capped so bundled maintenance is serviced.
+                await acc.wait_next(max_sleep=event_cap)
+            else:
+                await asyncio.sleep(interval)
         except asyncio.CancelledError:
             raise
 

@@ -343,6 +343,13 @@ SENSORY_CONTEXT_ENABLED = os.environ.get("NMEM_SYM_SENSORY_CONTEXT", "0") == "1"
 # internal state rather than timers.
 DRIVES_ENABLED = os.environ.get("NMEM_SYM_DRIVES_ENABLED", "0") == "1"
 
+# Pressure-driven heartbeat — how the driver loop decides WHEN to evaluate. "timer"
+# (default) = the fixed ~1s poll (byte-identical to prior behaviour). "event" = wake on
+# accumulated pressure: sleep until a drive is projected to cross threshold (or an event
+# raises one), using lazy compute-on-read decay. See docs/design/pressure-driven-heartbeat.md.
+# Requires DRIVES_ENABLED=1; only the host driver loop reads it.
+DRIVES_WAKE_MODE = os.environ.get("NMEM_SYM_DRIVES_WAKE_MODE", "timer")
+
 # A1 — honest, outcome-gated discharge. When on: (a) the drive accumulator
 # interprets each intent handler's return value as an outcome_strength in [0, 1]
 # and scales pressure relief by it (None → 1.0 = fully handled); and (b) the

@@ -64,6 +64,10 @@ class Drive:
     params: DriveParams = field(default_factory=DriveParams)
     last_triggered: float = 0.0  # timestamp of last intent emission
     times_triggered: int = 0
+    # Event-mode (pressure-driven heartbeat) lazy-decay bookkeeping. Untouched in the
+    # default timer mode, so that path stays byte-identical.
+    last_updated: float = 0.0    # monotonic stamp of the last settle(); 0 = unset
+    passive_rate: float = 0.0    # passive pressure drift per second (from PASSIVE_PRESSURES)
 
     def accumulate(self, amount: float):
         """Add pressure. Positive = more urgent, negative = relief."""
@@ -76,6 +80,27 @@ class Drive:
         """Natural pressure decay over time."""
         if self.pressure > 0:
             self.pressure = max(0.0, self.pressure - self.params.decay_rate * dt)
+
+    def effective_pressure(self, now: float) -> float:
+        """Pressure as of ``now`` — folds passive drift + decay since ``last_updated``
+        WITHOUT mutating. This is the continuous closed form of the per-tick
+        accumulate(passive·dt)+decay(dt) loop: in the unsaturated range it equals the
+        summed fixed-tick value (a monotonic constant-rate trajectory hits a clamp at
+        most once, so clamp-once == clamp-each-step). Returns the stored pressure
+        unchanged when never settled (``last_updated == 0``, e.g. timer mode)."""
+        if self.last_updated <= 0.0:
+            return self.pressure
+        dt = now - self.last_updated
+        if dt <= 0.0:
+            return self.pressure
+        drifted = self.pressure + (self.passive_rate - self.params.decay_rate) * dt
+        return max(0.0, min(self.params.max_pressure, drifted))
+
+    def settle(self, now: float) -> None:
+        """Fold elapsed drift + decay into the stored pressure and stamp ``last_updated``
+        — the lazy (event-mode) equivalent of the tick loop's per-step drift."""
+        self.pressure = self.effective_pressure(now)
+        self.last_updated = now
 
     def mark_fired(self):
         """Record that this drive fired an intent.
@@ -546,13 +571,32 @@ class DriveAccumulator:
         self._last_viz_emit: float = 0.0
         self._running = False
 
+        # Event-mode (pressure-driven heartbeat) bookkeeping. Seed each drive's passive
+        # drift so effective_pressure()/next_deadline() are self-contained; _last_settle
+        # is the concern lazy-decay baseline. All inert in the default timer mode.
+        for _name, _drive in self.drives.items():
+            _drive.passive_rate = PASSIVE_PRESSURES.get(_name, 0.0)
+        self._last_settle: float = 0.0
+        self._wake_mode: str = _sym_cfg.DRIVES_WAKE_MODE
+        self._clock = time.monotonic     # injectable (tests / host clock control)
+        self._pressure_event = asyncio.Event()   # event-mode: set to wake the loop early
+
     # ── Event ingestion ───────────────────────────────────
+
+    def _settle_for_event(self) -> None:
+        """In event wake mode, fold elapsed drift into stored pressure BEFORE an incoming
+        event/injection adds its delta — otherwise a later settle would retro-decay the
+        fresh delta over the whole idle interval (a long-idle drive whose decay overshoots
+        0 could swallow it entirely). No-op in the default timer mode. (Codex P2.)"""
+        if self._wake_mode == "event":
+            self.settle_all(self._clock())
 
     def on_event(self, event: dict):
         """Process an incoming event and adjust drive pressures.
 
         This is the primary input. Call for every nmem/nmem-sym/sensory event.
         """
+        self._settle_for_event()
         event_type = event.get('type', '')
         data = event.get('data', {})
 
@@ -613,6 +657,8 @@ class DriveAccumulator:
             if data.get('total_nodes', 0) > 0 and data.get('hops', 0) <= 1:
                 self.drives['coherence'].accumulate(0.03)    # shallow activation = poor connectivity
 
+        self._request_wake()
+
     # ── External pressure injection ───────────────────────
 
     def inject_pressure(self, drive_name: str, amount: float, reason: str = ""):
@@ -633,7 +679,9 @@ class DriveAccumulator:
                        drive_name, list(self.drives.keys()))
             return
 
+        self._settle_for_event()             # settle stale drift before the fresh delta
         drive.accumulate(amount)
+        self._request_wake()
         log.info("External pressure injected: %s += %.2f (%s). Now: %.3f / %.3f",
                 drive_name, amount, reason or "no reason",
                 drive.pressure, drive.params.threshold)
@@ -905,14 +953,24 @@ class DriveAccumulator:
     async def run(self, interval: float = 2.0):
         """Run the drive accumulator as an autonomous loop.
 
-        This replaces all scheduled triggers. The loop ticks every `interval`
-        seconds, checking drive pressures and emitting intents.
-
-        Call this as an asyncio.create_task() alongside your main application.
+        Timer mode (default): tick every `interval` seconds. Event mode
+        (NMEM_SYM_DRIVES_WAKE_MODE=event): sleep until the next drive is projected to
+        cross threshold, or until an event raises pressure — no fixed cadence. Either
+        way, run this as an asyncio.create_task() alongside your main application.
         """
         self._running = True
-        log.info("Drive accumulator started (tick every %.1fs)", interval)
 
+        if self._wake_mode == "event":
+            log.info("Drive accumulator started (event wake mode)")
+            while self._running:
+                try:
+                    await self.evaluate(self._clock())
+                except Exception:
+                    log.warning("Drive evaluate failed", exc_info=True)
+                await self.wait_next()
+            return
+
+        log.info("Drive accumulator started (tick every %.1fs)", interval)
         while self._running:
             try:
                 await self.tick(interval)
@@ -923,6 +981,7 @@ class DriveAccumulator:
     def stop(self):
         """Stop the autonomous tick loop."""
         self._running = False
+        self._pressure_event.set()   # wake an event-mode wait_next so it exits promptly
         log.info("Drive accumulator stopped")
 
     # ── State inspection ──────────────────────────────────
@@ -974,3 +1033,66 @@ class DriveAccumulator:
                     and tp > best_total):
                 best_name, best_total = name, tp
         return (best_name, best_total) if best_name is not None else None
+
+    # ── Pressure-driven heartbeat (event-mode wake) ───────────
+
+    def settle_all(self, now: float) -> None:
+        """Fold elapsed drift into every drive + the concern store, lazily, up to ``now``
+        — the event-mode counterpart to a timer tick's drift step (idempotent for a
+        repeated ``now``)."""
+        for drive in self.drives.values():
+            drive.settle(now)
+        if self.concerns is not None and self._last_settle > 0.0:
+            elapsed = now - self._last_settle
+            if elapsed > 0.0:
+                self.concerns.decay_all(elapsed)
+        self._last_settle = now
+
+    async def evaluate(self, now: float, allow_fire: bool = True) -> list["Intent"]:
+        """Event-mode counterpart to :meth:`tick`: fold elapsed drift lazily to ``now``,
+        then run the arbiter. Implemented as settle + a no-op-drift ``tick(0.0)`` so the
+        arbiter logic is shared verbatim with the timer path (no duplication)."""
+        self.settle_all(now)
+        return await self.tick(0.0, allow_fire=allow_fire)
+
+    def next_deadline(self, now: float, max_sleep: float = 300.0) -> float:
+        """Seconds from ``now`` until the next wake is warranted — call AFTER
+        ``settle_all(now)`` so pressures reflect ``now``. Returns the soonest a drive
+        crosses threshold (diffuse drift − decay) or a cooling over-threshold drive's
+        cooldown expires, capped at ``max_sleep`` (so a scheduling error degrades to slow,
+        never never-wakes; the cap also covers concern-driven readiness, which crosses up
+        only via events and otherwise decays down)."""
+        deadlines = [max(1e-3, max_sleep)]
+        for name, drive in self.drives.items():
+            total = self._total_pressure(name, drive)
+            thr = drive.params.threshold
+            cd_left = max(0.0, drive.params.cooldown - (now - drive.last_triggered))
+            if total >= thr:
+                deadlines.append(cd_left)             # ready once cooldown clears
+            else:
+                net = drive.passive_rate - drive.params.decay_rate
+                if net > 0.0:                          # diffuse rising toward threshold
+                    # Cross against TOTAL (diffuse + concern aggregate), not diffuse alone,
+                    # so concern pressure doesn't make us oversleep. Concerns only decay
+                    # down, so using current total under-estimates the time (safe: an early
+                    # wake just re-evaluates), never over-estimates it.
+                    t_cross = (thr - total) / net
+                    deadlines.append(max(t_cross, cd_left))
+                # else decaying/flat below threshold → won't self-cross → skip
+        return max(0.0, min(deadlines))
+
+    def _request_wake(self) -> None:
+        """Wake the event-mode loop after a pressure mutation so it re-evaluates and
+        reschedules — the design's 'never miss a wake'. No-op in timer mode."""
+        if self._wake_mode == "event":
+            self._pressure_event.set()
+
+    async def wait_next(self, max_sleep: float = 300.0) -> None:
+        """Event-mode: sleep until the next projected deadline (call after a settle /
+        evaluate) or until a pressure event wakes us early; then clear the wake flag."""
+        timeout = self.next_deadline(self._clock(), max_sleep=max_sleep)
+        try:
+            await asyncio.wait_for(self._pressure_event.wait(), timeout=max(1e-3, timeout))
+        except asyncio.TimeoutError:
+            pass
+        self._pressure_event.clear()
