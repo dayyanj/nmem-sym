@@ -1675,6 +1675,32 @@ class SymbolBridge:
             log.warning("inject_goal failed: %s", e)
             return None
 
+    async def record_action_outcome(self, **kwargs) -> int | None:
+        """Persist a first-class action Episode and feed its achieved utility into
+        procedure plasticity (A2) — the loop's return path (Slice C). A host executor
+        calls this after running an action (e.g. wired as a ReferenceRunner
+        outcome_sink). Delegates to episodes.record_action_outcome; ensures the
+        episodes table exists first so it works even on a standalone graph that hasn't
+        run the migration runner. See episodes.record_action_outcome for the accepted
+        keyword arguments (proposal_id, status, action_type, source, goal_id, utility,
+        procedure_ids, ...)."""
+        if self._graph is None:
+            return None
+        from .episodes import EPISODES_TABLE_SQL, record_action_outcome
+        if not getattr(self, "_episodes_ready", False):
+            try:
+                await self._graph.pool.execute(EPISODES_TABLE_SQL)
+                self._episodes_ready = True
+            except Exception as e:
+                log.warning("episodes table ensure failed: %s", e)
+        # Fail open at the bridge boundary (crash-safe contract): a malformed payload
+        # from an external outcome_sink must not propagate out of SymbolBridge.
+        try:
+            return await record_action_outcome(self._graph.pool, **kwargs)
+        except Exception as e:
+            log.warning("record_action_outcome failed: %s", e)
+            return None
+
     async def _maybe_create_goal_from_intent(self, intent) -> None:
         """A5: turn a persistent, TARGETED drive intent into a durable goal so the
         pressure gets a decomposable objective (and A2's goal-achievement reward can

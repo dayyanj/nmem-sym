@@ -506,3 +506,30 @@ CREATE INDEX IF NOT EXISTS idx_regulation_history_created
     ON regulation_history (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_regulation_history_strategy
     ON regulation_history (strategy, emotion_category);
+
+
+-- ============================================================
+-- EPISODES: first-class action -> outcome -> attribution records
+-- (Slice C). record_action_outcome (episodes.py) writes these and
+-- feeds achieved utility into procedure plasticity (A2).
+-- Kept in sync with migrations/015_symbol_episodes.sql.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS symbol_episodes (
+    id                BIGSERIAL PRIMARY KEY,
+    proposal_id       TEXT NOT NULL,
+    source            TEXT NOT NULL DEFAULT '',   -- e.g. 'drive:coherence' / 'goal:42'
+    action_type       TEXT NOT NULL DEFAULT '',
+    status            TEXT NOT NULL,              -- success | failure | blocked | error
+    goal_id           BIGINT,
+    predicted_outcome TEXT NOT NULL DEFAULT '',
+    actual_outcome    TEXT NOT NULL DEFAULT '',
+    utility           JSONB NOT NULL DEFAULT '{}'::jsonb,
+    confidence_before FLOAT NOT NULL DEFAULT 0.0,
+    confidence_after  FLOAT NOT NULL DEFAULT 0.0,
+    procedure_ids     JSONB NOT NULL DEFAULT '[]'::jsonb,
+    lessons           TEXT NOT NULL DEFAULT '',
+    created_at        TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_episodes_created ON symbol_episodes (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_episodes_source ON symbol_episodes (source);
