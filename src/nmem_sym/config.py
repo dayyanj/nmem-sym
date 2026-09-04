@@ -381,6 +381,12 @@ UTILITY_PLASTICITY_ENABLED = os.environ.get("NMEM_SYM_UTILITY_PLASTICITY", "0") 
 # EWMA smoothing for the procedure reward signal (0..1; higher = faster tracking).
 UTILITY_REWARD_ALPHA = float(os.environ.get("NMEM_SYM_UTILITY_REWARD_ALPHA", "0.3"))
 
+# Episode consolidation (Slice D). When on, consolidate_episodes() sweeps unconsolidated
+# symbol_episodes into a per-situation ledger (symbol_consolidated_patterns) distilling
+# recurring strategies (what works) and failure memory (what keeps failing). Off by
+# default → no table, no behaviour change. See consolidation.py.
+CONSOLIDATION_ENABLED = os.environ.get("NMEM_SYM_CONSOLIDATION_ENABLED", "0") == "1"
+
 # Communication drive: intrinsic motivation to express grounded concepts
 # Only meaningful when nmem-sym-sensor is connected and has learned sound units.
 # Disabled by default — enable when sensory system has enough grounded vocabulary.
