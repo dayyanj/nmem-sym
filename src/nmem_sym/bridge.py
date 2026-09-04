@@ -933,6 +933,10 @@ class SymbolBridge:
             caps.append(config.CURIOSITY_SYNC_INTERVAL)
         if concerns_on and config.CONCERN_PERSISTENCE_ENABLED:
             caps.append(config.CONCERN_PERSIST_INTERVAL)
+        if self._obligations is not None:
+            # The obligation ledger must be tick()'d periodically to catch deadlines /
+            # grace / breaches, so the event loop can't sleep longer than this.
+            caps.append(getattr(config, "OBLIGATION_CHECK_INTERVAL", 30.0))
         return min(caps)
 
     async def tick_drives(self, dt: float) -> list:
@@ -1225,6 +1229,16 @@ class SymbolBridge:
         ledger = self._obligations
         now = datetime.now(timezone.utc)
 
+        # Event wake mode: settle intrinsic pressures to 'now' up front so peek_ready()
+        # and the arbiter reflect current pressure (the loop may have slept a variable
+        # interval); the tick() calls below then use dt=0 to avoid double-applying drift.
+        # Timer mode is unchanged (dt-stepped). The obligation ledger uses wall-clock
+        # 'now', not dt, so it stays correct either way — it just needs the loop to wake
+        # on cadence (bridge.min_maintenance_interval caps the event sleep for that).
+        event_mode = config.DRIVES_WAKE_MODE == "event"
+        if event_mode:
+            self._drives.settle_all(self._drives._clock())
+
         # Rehydrate persisted obligations once (Phase 2b), before the first
         # arbitration can act on them.
         await self._safe("obligation_load", self._maybe_load_obligations())
@@ -1256,13 +1270,14 @@ class SymbolBridge:
             log.warning("Meta-arbiter decision failed; using intrinsic", exc_info=True)
             obligation_wins = False
 
+        drive_dt = 0.0 if event_mode else dt   # event: drift already settled above
         if obligation_wins:
-            intents = await self._drives.tick(dt, allow_fire=False)
+            intents = await self._drives.tick(drive_dt, allow_fire=False)
             self._winners.append(False)
             await self._safe("obligation_action",
                              self._handle_obligation_intent(obl_top, now))
         else:
-            intents = await self._drives.tick(dt)
+            intents = await self._drives.tick(drive_dt)
             self._winners.append(True)
 
         # Persist the ledger on a debounced cadence (Phase 2b).
@@ -1350,6 +1365,12 @@ class SymbolBridge:
         await self._maybe_load_obligations()
         return self._obligations.register_requestor(name, authority)
 
+    def _wake_drives(self) -> None:
+        """Wake the event-mode drive loop so a changed obligation is reconsidered promptly
+        (not delayed to the maintenance cap). No-op in timer mode / when drives absent."""
+        if self._drives is not None:
+            self._drives._request_wake()
+
     async def impose_obligation(self, requester_id: int, description: str,
                                 deadline, importance: float = 1.0):
         """Impose an external obligation with a deadline."""
@@ -1362,6 +1383,7 @@ class SymbolBridge:
         # Unification (Phase 3): spawn a goal to plan/execute the deliverable.
         if config.GOALS_ENABLED:
             await self._safe("obligation_goal_create", self._create_obligation_goal(obl))
+        self._wake_drives()          # event mode: consider the new obligation now, not at the cap
         return obl
 
     async def confirm_obligation(self, obligation_id: int):
@@ -1369,19 +1391,25 @@ class SymbolBridge:
         if self._obligations is None:
             return None
         await self._maybe_load_obligations()
-        return self._obligations.fulfill(obligation_id)
+        result = self._obligations.fulfill(obligation_id)
+        self._wake_drives()
+        return result
 
     async def renegotiate_obligation(self, obligation_id: int, new_deadline):
         if self._obligations is None:
             return None
         await self._maybe_load_obligations()
-        return self._obligations.renegotiate(obligation_id, new_deadline)
+        result = self._obligations.renegotiate(obligation_id, new_deadline)
+        self._wake_drives()
+        return result
 
     async def abandon_obligation(self, obligation_id: int):
         if self._obligations is None:
             return None
         await self._maybe_load_obligations()
-        return self._obligations.abandon(obligation_id)
+        result = self._obligations.abandon(obligation_id)
+        self._wake_drives()
+        return result
 
     def on_obligation(self, handler) -> None:
         """Register a host handler that advances an obligation's deliverable."""
