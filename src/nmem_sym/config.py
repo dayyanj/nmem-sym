@@ -451,6 +451,19 @@ RECIPIENT_INTERESTS = [s.strip() for s in
 # gate at delivery time (worth_contacting = magnitude·relevance − interrupt_cost).
 RECIPIENT_INTERRUPT_COST = float(os.environ.get("NMEM_SYM_RECIPIENT_INTERRUPT_COST", "0.5"))
 
+# ── Utterance dispatch (deliver at the opportune moment — Stages ③+④) ─
+# The host calls dispatch_pending(pool, deliver) — typically when a recipient becomes
+# reachable (e.g. a live channel opens) — to deliver stored utterances that are worth the
+# interruption NOW. A pending utterance delivers only when its addressee is registered and
+# `present_now`, and its social-cost score clears the threshold:
+#   worth = magnitude·relevance − interrupt_cost ≥ PENDING_UTTERANCE_WORTH_THRESHOLD
+# Presence-triggered, not timed — endogenous. Delivery itself is an injected callable so
+# nmem-sym never depends on a channel (dj-twin/Teams live in the host).
+PENDING_UTTERANCE_WORTH_THRESHOLD = float(
+    os.environ.get("NMEM_SYM_PENDING_UTTERANCE_WORTH_THRESHOLD", "0.0"))
+# Max pending utterances considered per dispatch call.
+PENDING_DISPATCH_BATCH = int(os.environ.get("NMEM_SYM_PENDING_DISPATCH_BATCH", "20"))
+
 # ── Recall drive (amplifies nmem's autonomous retrieve) ──────
 # When enabled, a 'recall' drive competes in the meta-arbiter; on firing it
 # reaches back into the connected nmem via request_surface() to proactively

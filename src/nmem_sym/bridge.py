@@ -784,6 +784,17 @@ class SymbolBridge:
         from .pending import consider_utterance
         await consider_utterance(self._graph.pool, data)
 
+    async def dispatch_pending_utterances(self, deliver, **kwargs) -> list[dict]:
+        """Host entry point (Stages ③+④): deliver stored utterances worth interrupting a
+        now-present recipient for. Call this when a recipient becomes reachable (presence-
+        triggered, not timed). ``deliver(utterance, recipient) -> bool`` is host-supplied so
+        nmem-sym stays channel-agnostic. Returns the delivered utterances; no-op without a
+        graph. See dispatch.dispatch_pending."""
+        if self._graph is None:
+            return []
+        from .dispatch import dispatch_pending
+        return await dispatch_pending(self._graph.pool, deliver, **kwargs)
+
     async def _trigger_abductive_for_disputed(self, data: dict) -> None:
         """Fetch the disputed hypothesis, run causal activation from it,
         generate abductive hypotheses about why the disputed claim

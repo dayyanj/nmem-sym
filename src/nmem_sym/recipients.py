@@ -123,11 +123,17 @@ def relevance(payload: dict, recipient: Recipient) -> float:
     return best
 
 
-def worth_contacting(payload: dict, recipient: Recipient, magnitude: float) -> float:
+def worth_score(magnitude: float, rel: float, interrupt_cost: float) -> float:
     """The social-cost judgement: `magnitude·relevance − interrupt_cost`. Positive → worth
-    interrupting this person. Used by the delivery gate (Stage ③/④); not yet wired to a
-    delivery path. `magnitude` is the surprise's `surprise_to_me`."""
-    return magnitude * relevance(payload, recipient) - recipient.interrupt_cost
+    interrupting. Single definition of the formula, shared by worth_contacting (from a live
+    payload) and the dispatch gate (from a stored utterance's magnitude/relevance)."""
+    return magnitude * rel - interrupt_cost
+
+
+def worth_contacting(payload: dict, recipient: Recipient, magnitude: float) -> float:
+    """Worth of interrupting `recipient` about this surprise now. `magnitude` is the
+    surprise's `surprise_to_me`; relevance is scored live from the payload."""
+    return worth_score(magnitude, relevance(payload, recipient), recipient.interrupt_cost)
 
 
 def best_match(payload: dict) -> tuple[str, float]:

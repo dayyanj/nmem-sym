@@ -42,8 +42,9 @@ CREATE TABLE IF NOT EXISTS symbol_pending_utterances (
     proposal_id  TEXT NOT NULL DEFAULT '',    -- provenance back to the episode
     text         TEXT NOT NULL DEFAULT '',    -- the rendered candidate utterance
     relevance    FLOAT8 NOT NULL DEFAULT 0.0,
-    addressee    TEXT NOT NULL DEFAULT '',    -- Stage ④ recipient; blank until modelled
-    status       TEXT NOT NULL DEFAULT 'pending'  -- pending | delivered | dropped
+    addressee    TEXT NOT NULL DEFAULT '',    -- chosen recipient (recipients.best_match)
+    status       TEXT NOT NULL DEFAULT 'pending',  -- pending | delivered | dropped
+    delivered_at TIMESTAMPTZ                   -- set when dispatch delivers it
 );
 CREATE INDEX IF NOT EXISTS idx_pending_utterances_status
     ON symbol_pending_utterances (status, created_at DESC);
