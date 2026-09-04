@@ -327,3 +327,93 @@ async def test_bridge_outward_stub_none_when_flag_off(monkeypatch):
         intent = Intent(drive_name="integration", action=action, pressure=1.0)
         result = await bridge._handle_drive_intent(intent)
         assert result is None, f"{action} must be byte-identical (None) with flag off"
+
+
+# ── host-facing discharge: drive → REAL host work → honest discharge ─────────
+# The counterpart to the bridge outward stubs above: with the stub retaining pressure,
+# the ONLY real relief comes from a host reporting the work it actually did (e.g. DJ-AI
+# runs a real web_research for the integration/ground_sensory drive → discharge).
+
+@pytest.mark.asyncio
+async def test_discharge_diffuse_relieves_proportionally(monkeypatch):
+    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", False)
+    acc = DriveAccumulator()
+    d = acc.drives["integration"]                      # → ground_sensory
+    d.pressure = 1.0
+    sat = d.params.satisfaction
+    assert await acc.discharge("integration", outcome_strength=1.0) is True
+    assert d.pressure == pytest.approx(max(0.0, 1.0 - sat), abs=1e-6)
+
+
+@pytest.mark.asyncio
+async def test_discharge_scales_and_zero_is_noop(monkeypatch):
+    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", False)
+    acc = DriveAccumulator()
+    d = acc.drives["integration"]
+    sat = d.params.satisfaction
+    d.pressure = 1.0
+    await acc.discharge("integration", outcome_strength=0.5)   # half credit
+    assert d.pressure == pytest.approx(1.0 - sat * 0.5, abs=1e-6)
+    d.pressure = 1.0
+    await acc.discharge("integration", outcome_strength=0.0)   # fired-at, not met → no relief
+    assert d.pressure == pytest.approx(1.0, abs=1e-6)
+
+
+@pytest.mark.asyncio
+async def test_discharge_unknown_drive_false(monkeypatch):
+    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", False)
+    acc = DriveAccumulator()
+    assert await acc.discharge("does_not_exist", outcome_strength=1.0) is False
+
+
+@pytest.mark.asyncio
+async def test_discharge_relieves_concern_backed_drive(monkeypatch):
+    """Codex P2: a drive that fired from CONCERN pressure must have its concern relieved
+    by host discharge — else the concern aggregate stays in _total_pressure and the
+    targeted intent just re-fires after cooldown. Mirrors the intent-handler path."""
+    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", True)
+    acc = DriveAccumulator()
+    drive = acc.drives["integration"]
+    acc.concerns.reinforce("integration", "cluster", {"id": 1},
+                           2.0, "ungrounded cluster", drive.params.max_pressure)
+    before = acc.concerns.top("integration").pressure
+    assert await acc.discharge("integration", outcome_strength=1.0) is True
+    top = acc.concerns.top("integration")
+    assert top is not None and top.pressure < before   # the CONCERN was relieved, not just diffuse
+    assert top.times_acted == 1
+
+
+@pytest.mark.asyncio
+async def test_discharge_zero_outcome_keeps_concern(monkeypatch):
+    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", True)
+    acc = DriveAccumulator()
+    drive = acc.drives["integration"]
+    acc.concerns.reinforce("integration", "cluster", {"id": 1},
+                           2.0, "ungrounded cluster", drive.params.max_pressure)
+    await acc.discharge("integration", outcome_strength=0.0)   # nothing achieved
+    top = acc.concerns.top("integration")
+    assert top is not None and top.pressure == pytest.approx(2.0)   # NOT relieved
+    assert top.times_acted == 1                                     # ...but attempt counted
+
+
+@pytest.mark.asyncio
+async def test_discharge_resolves_mirrored_concern_on_full_outcome(monkeypatch):
+    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", True)
+    acc = DriveAccumulator()
+    drive = acc.drives["integration"]
+    acc.concerns.mirror("integration", "curiosity", {"id": 1}, 2.0, "c1",
+                        drive.params.max_pressure)
+    assert await acc.discharge("integration", outcome_strength=1.0) is True
+    assert acc.concerns.top("integration") is None     # fully resolved (resolve_on_action)
+
+
+@pytest.mark.asyncio
+async def test_bridge_discharge_drive_delegates_and_none_safe(monkeypatch):
+    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", False)
+    bridge = SymbolBridge(make_mock_graph())
+    bridge._drives = DriveAccumulator()
+    bridge._drives.drives["integration"].pressure = 1.0
+    assert await bridge.discharge_drive("integration", outcome_strength=1.0) is True
+    assert bridge._drives.drives["integration"].pressure < 1.0
+    bridge._drives = None
+    assert await bridge.discharge_drive("integration") is False   # no drive system → False

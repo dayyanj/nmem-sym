@@ -686,6 +686,55 @@ class DriveAccumulator:
                 drive_name, amount, reason or "no reason",
                 drive.pressure, drive.params.threshold)
 
+    async def discharge(self, drive_name: str, outcome_strength: float = 1.0,
+                        amount: float | None = None) -> bool:
+        """Host-facing A1 honest discharge: report that the host performed the REAL
+        outward work a drive was pressing for (e.g. DJ-AI actually ran a web_research
+        for the integration/ground_sensory drive), so the drive drops proportionally to
+        what was achieved.
+
+        This is the counterpart to the bridge's built-in outward-intent handlers, which
+        report strength=0.0 under NMEM_SYM_DRIVES_HONEST_DISCHARGE: with honest discharge
+        on, the stub retains the pressure and the ONLY real relief comes from the host
+        that did the work, reported here by drive name. `amount` defaults to the drive's
+        satisfaction constant (see Drive.relieve); `outcome_strength` in [0,1] scales it.
+
+        Mirrors the intent-handler relief path: when the drive fired from object-bound
+        CONCERN pressure, it relieves/resolves the drive's top concern (otherwise the
+        concern aggregate stays in `_total_pressure` and the targeted intent just
+        re-fires after cooldown); a diffuse drive relieves its pressure directly.
+
+        Returns True if the drive exists and was relieved. Reducing pressure creates no
+        new urgency, so — unlike inject_pressure — this does NOT request a wake.
+        """
+        drive = self.drives.get(drive_name)
+        if not drive:
+            log.warning("discharge: unknown drive '%s' — available: %s",
+                       drive_name, list(self.drives.keys()))
+            return False
+        self._settle_for_event()             # fold in lazy drift so we relieve current pressure
+        top_concern = self.concerns.top(drive_name) if self.concerns is not None else None
+        if top_concern is not None:
+            # Concern-backed: relieve/resolve the concern so _total_pressure actually
+            # drops (mirrors the winner-drive concern branch in tick()).
+            base = drive.params.satisfaction if amount is None else amount
+            top_concern.times_acted += 1
+            if outcome_strength > 0.0:
+                if top_concern.resolve_on_action and outcome_strength >= 1.0:
+                    self.concerns.resolve(top_concern.key)
+                    await self._emit_concern_resolved(top_concern)
+                else:
+                    survived = self.concerns.relieve(
+                        top_concern.key, base * max(0.0, min(1.0, outcome_strength)))
+                    if survived is None:          # drained below floor → resolved
+                        await self._emit_concern_resolved(top_concern)
+        else:
+            drive.relieve(amount=amount, outcome_strength=outcome_strength)
+        log.info("Drive discharged by host work: %s (strength=%.2f, concern=%s). Now: %.3f / %.3f",
+                drive_name, outcome_strength, top_concern is not None,
+                drive.pressure, drive.params.threshold)
+        return True
+
     def _total_pressure(self, name: str, drive: "Drive") -> float:
         """Diffuse pressure plus this drive's saturating concern aggregate.
 
