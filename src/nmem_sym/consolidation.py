@@ -199,3 +199,102 @@ async def consolidate_episodes(pool, *, agent_id: str = "", batch_limit: int = 1
     log.info("consolidated %d episodes → %d patterns (%d strategy, %d failure)",
              result["episodes"], result["patterns"], result["strategies"], result["failures"])
     return result
+
+
+# ── Consumption side ──────────────────────────────────────────────────────────
+# The write side above is only half the loop: distilling episodes into a ledger
+# changes nothing until a proposer READS it before acting. These queries are that
+# read side — surface a situation's track record so the caller can reuse what works
+# (strategies) and steer away from what keeps failing (failure memory).
+#
+# Both are best-effort and fail-open: they return empty ([]/None) if consolidation
+# is disabled or the table doesn't exist yet, so a proposer can call them
+# unconditionally without a cycle-breaking dependency on the ledger being populated.
+
+# Whitelisted ORDER BY clauses — keyed by a safe name so the SQL is never built
+# from caller-supplied text (no injection surface). "experience" = most-established
+# first; "success" = best strategies first; "failure" = worst offenders first.
+_ORDERINGS = {
+    "experience": "episodes_seen DESC, updated_at DESC",
+    "success": "mean_task_success DESC, success_count DESC, episodes_seen DESC",
+    "failure": "failure_count DESC, mean_task_success ASC, episodes_seen DESC",
+}
+
+_FETCH_COLS = ("situation_key, action_type, goal_id, kind, success_count, "
+               "failure_count, mean_task_success, episodes_seen, description")
+
+
+def _row_to_pattern(row) -> Pattern:
+    return Pattern(
+        situation_key=row["situation_key"],
+        action_type=row["action_type"] or "",
+        goal_id=row["goal_id"],
+        kind=row["kind"],
+        success_count=row["success_count"],
+        failure_count=row["failure_count"],
+        mean_task_success=float(row["mean_task_success"]),
+        episodes_seen=row["episodes_seen"],
+        description=row["description"] or "",
+    )
+
+
+async def fetch_patterns(
+    pool,
+    *,
+    agent_id: str = "",
+    kinds: tuple[str, ...] | None = None,
+    min_episodes: int = 2,
+    order: str = "experience",
+    limit: int = 12,
+) -> list[Pattern]:
+    """Read distilled per-situation patterns for a proposer to consult before acting.
+
+    ``kinds`` filters to e.g. ``("strategy",)`` or ``("failure",)`` (None = all).
+    ``min_episodes`` drops one-off situations so a single fluke isn't surfaced as a
+    "strategy". ``order`` is a whitelisted key into :data:`_ORDERINGS`. Best-effort:
+    returns ``[]`` if consolidation is disabled, the table is missing, or on any error.
+
+    Note: consolidation currently writes the ledger under ``agent_id=""`` (the
+    dreamstate trigger's default), so a per-host reader should keep the default.
+    """
+    if not getattr(config, "CONSOLIDATION_ENABLED", False):
+        return []
+    order_by = _ORDERINGS.get(order, _ORDERINGS["experience"])
+    sql = (
+        f"SELECT {_FETCH_COLS} FROM symbol_consolidated_patterns "
+        "WHERE agent_id = $1 AND episodes_seen >= $2 "
+        "AND ($3::text[] IS NULL OR kind = ANY($3::text[])) "
+        f"ORDER BY {order_by} LIMIT $4"
+    )
+    try:
+        # None ⇒ all kinds (NULL branch); an (even empty) tuple ⇒ filter to exactly
+        # those kinds, so kinds=() correctly matches nothing rather than everything.
+        kinds_arg = None if kinds is None else list(kinds)
+        rows = await pool.fetch(sql, agent_id, min_episodes, kinds_arg, limit)
+        return [_row_to_pattern(r) for r in rows]
+    except Exception as e:  # noqa: BLE001 — additive read, never a cycle-breaker
+        log.debug("fetch_patterns failed (fail-open to empty): %s", e)
+        return []
+
+
+async def lookup_pattern(
+    pool,
+    action_type: str,
+    goal_id: int | None,
+    *,
+    agent_id: str = "",
+) -> Pattern | None:
+    """Targeted lookup of the ONE ledger row for a specific ``(action_type, goal_id)``
+    situation — for a dispatch-time check on the exact action about to fire ("this
+    situation has failed N/N times"). Best-effort: returns ``None`` if disabled,
+    missing, or on error."""
+    if not getattr(config, "CONSOLIDATION_ENABLED", False):
+        return None
+    sql = (f"SELECT {_FETCH_COLS} FROM symbol_consolidated_patterns "
+           "WHERE agent_id = $1 AND situation_key = $2 LIMIT 1")
+    try:
+        row = await pool.fetchrow(sql, agent_id, _situation_key(action_type, goal_id))
+        return _row_to_pattern(row) if row else None
+    except Exception as e:  # noqa: BLE001
+        log.debug("lookup_pattern failed (fail-open to None): %s", e)
+        return None

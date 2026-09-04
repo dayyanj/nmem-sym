@@ -1,12 +1,19 @@
 """Episode consolidation (Slice D) — distil episodes into strategy + failure patterns.
 
 Pure mining tests + mock-pool tests (house style). Opt-in; default off is a no-op.
+Also covers the consumption side (fetch_patterns / lookup_pattern) that reads the
+ledger back for a proposer.
 """
 import pytest
 
 from nmem_sym import config as sym_config
 from nmem_sym import consolidation
-from nmem_sym.consolidation import _mine_patterns, consolidate_episodes
+from nmem_sym.consolidation import (
+    _mine_patterns,
+    consolidate_episodes,
+    fetch_patterns,
+    lookup_pattern,
+)
 
 
 def _ep(id, action_type, status, goal_id=None, task=1.0):
@@ -135,3 +142,105 @@ async def test_consolidate_empty_makes_no_writes(monkeypatch):
     out = await consolidate_episodes(pool)
     assert out["episodes"] == 0 and out["patterns"] == 0
     assert not any("INSERT INTO symbol_consolidated_patterns" in s for s in _sqls(pool))
+
+
+# ── consumption side: fetch_patterns / lookup_pattern (mock pool) ──────────────
+
+def _pat_row(situation_key="search|7", action_type="search", goal_id=7, kind="strategy",
+             success=3, failure=1, mean=0.8, seen=4, desc="search for goal 7"):
+    return {"situation_key": situation_key, "action_type": action_type, "goal_id": goal_id,
+            "kind": kind, "success_count": success, "failure_count": failure,
+            "mean_task_success": mean, "episodes_seen": seen, "description": desc}
+
+
+class _ReadPool:
+    """Records the sql/args of the last fetch/fetchrow and replays canned rows.
+    ``raises`` forces the fail-open path."""
+    def __init__(self, rows=None, row=None, raises=False):
+        self._rows = rows or []
+        self._row = row
+        self._raises = raises
+        self.fetch_sql = self.fetch_args = None
+        self.row_sql = self.row_args = None
+
+    async def fetch(self, sql, *args):
+        if self._raises:
+            raise RuntimeError("relation does not exist")
+        self.fetch_sql, self.fetch_args = sql, args
+        return self._rows
+
+    async def fetchrow(self, sql, *args):
+        if self._raises:
+            raise RuntimeError("relation does not exist")
+        self.row_sql, self.row_args = sql, args
+        return self._row
+
+
+@pytest.mark.asyncio
+async def test_fetch_patterns_disabled_returns_empty_without_querying(monkeypatch):
+    monkeypatch.setattr(sym_config, "CONSOLIDATION_ENABLED", False)
+    pool = _ReadPool(rows=[_pat_row()])
+    assert await fetch_patterns(pool) == []
+    assert pool.fetch_sql is None                       # gated BEFORE touching the DB
+
+
+@pytest.mark.asyncio
+async def test_fetch_patterns_maps_rows_and_passes_args(monkeypatch):
+    monkeypatch.setattr(sym_config, "CONSOLIDATION_ENABLED", True)
+    pool = _ReadPool(rows=[_pat_row(), _pat_row(situation_key="post|", action_type="post",
+                                                goal_id=None, kind="failure")])
+    out = await fetch_patterns(pool, agent_id="", kinds=("strategy", "failure"),
+                               min_episodes=2, limit=5)
+    assert [p.situation_key for p in out] == ["search|7", "post|"]
+    assert out[0].kind == "strategy" and out[1].goal_id is None
+    # agent_id, min_episodes, kinds-as-list, limit — in order
+    assert pool.fetch_args == ("", 2, ["strategy", "failure"], 5)
+    assert "episodes_seen >= $2" in pool.fetch_sql and "kind = ANY($3::text[])" in pool.fetch_sql
+
+
+@pytest.mark.asyncio
+async def test_fetch_patterns_kinds_none_vs_empty(monkeypatch):
+    monkeypatch.setattr(sym_config, "CONSOLIDATION_ENABLED", True)
+    pool = _ReadPool(rows=[])
+    await fetch_patterns(pool, kinds=None)
+    assert pool.fetch_args[2] is None                   # None ⇒ NULL ⇒ "all kinds"
+    await fetch_patterns(pool, kinds=())
+    assert pool.fetch_args[2] == []                     # empty tuple ⇒ [] ⇒ matches nothing
+
+
+@pytest.mark.asyncio
+async def test_fetch_patterns_order_is_whitelisted(monkeypatch):
+    monkeypatch.setattr(sym_config, "CONSOLIDATION_ENABLED", True)
+    pool = _ReadPool(rows=[])
+    await fetch_patterns(pool, order="failure")
+    assert "failure_count DESC" in pool.fetch_sql
+    # an unknown/injection order silently falls back to the safe default
+    await fetch_patterns(pool, order="; DROP TABLE symbol_episodes; --")
+    assert "DROP TABLE" not in pool.fetch_sql
+    assert consolidation._ORDERINGS["experience"] in pool.fetch_sql
+
+
+@pytest.mark.asyncio
+async def test_fetch_patterns_fail_open_on_error(monkeypatch):
+    monkeypatch.setattr(sym_config, "CONSOLIDATION_ENABLED", True)
+    assert await fetch_patterns(_ReadPool(raises=True)) == []   # missing table ⇒ [], no raise
+
+
+@pytest.mark.asyncio
+async def test_lookup_pattern_hit_and_situation_key(monkeypatch):
+    monkeypatch.setattr(sym_config, "CONSOLIDATION_ENABLED", True)
+    pool = _ReadPool(row=_pat_row())
+    p = await lookup_pattern(pool, "search", 7)
+    assert p is not None and p.kind == "strategy"
+    assert pool.row_args == ("", "search|7")            # builds situation_key from (type, goal)
+
+
+@pytest.mark.asyncio
+async def test_lookup_pattern_miss_and_disabled_and_fail_open(monkeypatch):
+    monkeypatch.setattr(sym_config, "CONSOLIDATION_ENABLED", True)
+    assert await lookup_pattern(_ReadPool(row=None), "search", 7) is None   # miss → None
+    assert await lookup_pattern(_ReadPool(raises=True), "search", 7) is None  # error → None
+    monkeypatch.setattr(sym_config, "CONSOLIDATION_ENABLED", False)
+    pool = _ReadPool(row=_pat_row())
+    assert await lookup_pattern(pool, "search", 7) is None                  # gated
+    assert pool.row_sql is None
