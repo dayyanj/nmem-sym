@@ -332,6 +332,29 @@ SENSORY_CONTEXT_ENABLED = os.environ.get("NMEM_SYM_SENSORY_CONTEXT", "0") == "1"
 # internal state rather than timers.
 DRIVES_ENABLED = os.environ.get("NMEM_SYM_DRIVES_ENABLED", "0") == "1"
 
+# A1 — honest, outcome-gated discharge. When on: (a) the drive accumulator
+# interprets each intent handler's return value as an outcome_strength in [0, 1]
+# and scales pressure relief by it (None → 1.0 = fully handled); and (b) the
+# bridge's built-in stub handlers for outward intents (communicate,
+# ground_sensory) report 0.0 instead of silently succeeding, so a drive is only
+# relieved to the extent a real handler (e.g. a host speech/actuator handler
+# registered via drives.on_intent) actually satisfied it. Off by default →
+# handler return values are IGNORED and any non-raising handler fully discharges,
+# byte-identical to the pre-A1 behaviour. Requires DRIVES_ENABLED=1.
+DRIVES_HONEST_DISCHARGE = os.environ.get("NMEM_SYM_DRIVES_HONEST_DISCHARGE", "0") == "1"
+
+# ── A2 — utility-weighted plasticity ─────────────────────────
+# When on, achieving a goal reinforces the procedures that achieved it by the
+# ACHIEVED UTILITY (the goal's progress) — not just by prediction-correctness:
+# each such procedure gets a successful trial and the utility is blended into a
+# `reward` EWMA (smoothed achieved value, mirroring the somatic_marker EWMA on
+# edges), and procedure retrieval (find_matching_procedures) factors reward into
+# ranking. Off by default → goal achievement performs no plasticity and ranking
+# ignores reward, byte-identical to pre-A2. Meaningful with GOALS enabled.
+UTILITY_PLASTICITY_ENABLED = os.environ.get("NMEM_SYM_UTILITY_PLASTICITY", "0") == "1"
+# EWMA smoothing for the procedure reward signal (0..1; higher = faster tracking).
+UTILITY_REWARD_ALPHA = float(os.environ.get("NMEM_SYM_UTILITY_REWARD_ALPHA", "0.3"))
+
 # Communication drive: intrinsic motivation to express grounded concepts
 # Only meaningful when nmem-sym-sensor is connected and has learned sound units.
 # Disabled by default — enable when sensory system has enough grounded vocabulary.

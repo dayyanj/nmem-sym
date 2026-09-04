@@ -28,6 +28,7 @@ Drives:
 """
 import asyncio
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Awaitable, Optional, Any
@@ -88,15 +89,22 @@ class Drive:
         self.last_triggered = time.monotonic()
         self.times_triggered += 1
 
-    def relieve(self, amount: float | None = None):
+    def relieve(self, amount: float | None = None, outcome_strength: float = 1.0):
         """Drop pressure after an action has actually completed.
 
         Called only once the intent handler(s) finished without raising, so
         relief reflects real work. `amount` defaults to the drive's satisfaction
         constant; callers (e.g. targeted concern relief) may pass a specific
         amount.
+
+        `outcome_strength` in [0, 1] scales the drop by how much the action
+        actually achieved (A1 — honest, outcome-gated discharge). It defaults to
+        1.0, so a handler that reports nothing relieves exactly as before; a
+        partial strength discharges proportionally, and 0.0 discharges nothing
+        (the need was fired at but not met).
         """
-        drop = self.params.satisfaction if amount is None else amount
+        base = self.params.satisfaction if amount is None else amount
+        drop = base * max(0.0, min(1.0, outcome_strength))
         self.pressure = max(0.0, self.pressure - drop)
 
     def satisfy(self):
@@ -437,6 +445,25 @@ def _concern_description(event_type: str, spec: ConcernSpec, data: dict) -> str:
     return f"{spec.target_kind} {ref}" if ref else event_type
 
 
+def _coerce_outcome_strength(result: Any) -> float | None:
+    """Coerce an intent handler's return into an outcome_strength in [0, 1].
+
+    A *finite* number is clamped to [0, 1]. Anything else — a non-numeric type,
+    or a non-finite float (NaN / ±inf, which slip through `max(0, min(1, x))`
+    because NaN comparisons are all False) — returns None, signalling an invalid
+    / unmeasurable outcome that the caller treats as 0.0 (ran, but achieved
+    nothing) rather than a silent full discharge. A `None` handler return means
+    "fully handled" and is the caller's responsibility, so it must not reach here.
+    """
+    try:
+        value = float(result)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value):
+        return None
+    return max(0.0, min(1.0, value))
+
+
 # ── The accumulator ──────────────────────────────────────────
 
 class DriveAccumulator:
@@ -512,7 +539,7 @@ class DriveAccumulator:
                 decay_rate=_sym_cfg.CONCERN_DECAY,
             )
 
-        self._intent_handlers: list[Callable[[Intent], Awaitable[None]]] = []
+        self._intent_handlers: list[Callable[[Intent], Awaitable[float | None]]] = []
         self._tick_handlers: list[Callable[[dict[str, dict]], None]] = []
         self._concern_resolved_handlers: list[Callable[[dict], Awaitable[None]]] = []
         self._tick_count: int = 0
@@ -725,31 +752,72 @@ class DriveAccumulator:
             # and we cannot verify success, so we relieve to preserve the prior
             # return-intents semantics. A targeted intent relieves the *specific*
             # concern; a diffuse one relieves the drive scalar.
+            #
+            # A1 (honest, outcome-gated discharge): when enabled, a handler may
+            # return an outcome_strength in [0, 1] reporting how much it actually
+            # achieved. None means "fully handled" (1.0). We take the max across
+            # handlers — if any handler genuinely satisfied the need the pressure
+            # is relieved — and scale the discharge by it; a strength of 0.0 (e.g.
+            # a bridge stub that only logs, with no host handler doing the real
+            # work) discharges nothing, so the need survives and re-fires after
+            # cooldown. When the flag is OFF the return value is IGNORED and any
+            # non-raising handler fully discharges (1.0) — byte-identical to the
+            # pre-A1 contract, even for handlers that return False/0/a status.
+            honest = config.DRIVES_HONEST_DISCHARGE
             handler_succeeded = not self._intent_handlers
+            strengths: list[float] = []
             for handler in self._intent_handlers:
+                # The handler call and the outcome parse are separated: a handler
+                # that RAISES defers relief (handler_succeeded stays False for it),
+                # but a handler that RAN and merely returned an uninterpretable
+                # value must not fall back to full relief — under honest discharge
+                # that counts as "no measurable outcome" (0.0), never a silent
+                # discharge.
                 try:
-                    await handler(intent)
-                    handler_succeeded = True
+                    result = await handler(intent)
                 except Exception:
                     log.warning("Intent handler failed for %s/%s",
                                winner_name, action, exc_info=True)
+                    continue
+                handler_succeeded = True
+                if not honest or result is None:
+                    strengths.append(1.0)
+                    continue
+                strength = _coerce_outcome_strength(result)
+                if strength is None:
+                    log.warning(
+                        "Intent handler for %s/%s returned an invalid "
+                        "outcome_strength %r; treating as 0.0",
+                        winner_name, action, result)
+                    strengths.append(0.0)
+                else:
+                    strengths.append(strength)
+            outcome_strength = max(strengths) if strengths else 1.0
 
             if handler_succeeded:
                 if top_concern is not None and self.concerns is not None:
                     top_concern.times_acted += 1  # for per-concern neglect analysis
-                    if top_concern.resolve_on_action:
-                        # Mirrored concern (e.g. an nmem curiosity signal): one
-                        # targeted action handles it and reports back.
-                        self.concerns.resolve(top_concern.key)
-                        await self._emit_concern_resolved(top_concern)
-                    else:
-                        survived = self.concerns.relieve(
-                            top_concern.key, winner_drive.params.satisfaction,
-                        )
-                        if survived is None:  # drained below floor → resolved
+                    if outcome_strength > 0.0:
+                        if top_concern.resolve_on_action and outcome_strength >= 1.0:
+                            # Mirrored concern (e.g. an nmem curiosity signal),
+                            # FULLY handled: one complete targeted action resolves
+                            # it (the pre-A1 contract; with the flag off strength is
+                            # always 1.0, so this stays byte-identical).
+                            self.concerns.resolve(top_concern.key)
                             await self._emit_concern_resolved(top_concern)
-                else:
-                    winner_drive.relieve()
+                        else:
+                            # Native concern, OR a mirrored concern only PARTIALLY
+                            # handled under honest discharge: relieve proportionally
+                            # so a weak action can't fully clear it; resolves only if
+                            # it drains below the floor.
+                            survived = self.concerns.relieve(
+                                top_concern.key,
+                                winner_drive.params.satisfaction * outcome_strength,
+                            )
+                            if survived is None:  # drained below floor → resolved
+                                await self._emit_concern_resolved(top_concern)
+                elif outcome_strength > 0.0:
+                    winner_drive.relieve(outcome_strength=outcome_strength)
 
         # Periodic viz emit (every 5s) so the brain display shows drive state
         now = time.monotonic()
@@ -775,12 +843,20 @@ class DriveAccumulator:
 
     # ── Intent handler registration ───────────────────────
 
-    def on_intent(self, handler: Callable[[Intent], Awaitable[None]]):
+    def on_intent(self, handler: Callable[[Intent], Awaitable[float | None]]):
         """Register a handler called when any drive fires an intent.
 
         The handler receives an Intent object and should perform the action.
         Multiple handlers can be registered. Idempotent — same handler
         added only once.
+
+        When honest, outcome-gated discharge is enabled
+        (NMEM_SYM_DRIVES_HONEST_DISCHARGE=1), a handler may return an
+        outcome_strength in [0, 1] reporting how much it actually achieved:
+        None/1.0 fully discharges the drive, a partial value discharges
+        proportionally, and 0.0 discharges nothing. With the flag off the return
+        value is ignored and any non-raising handler fully discharges (the
+        historical contract). Raising still defers relief entirely.
         """
         if handler not in self._intent_handlers:
             self._intent_handlers.append(handler)

@@ -365,11 +365,22 @@ async def resolve_goal(
             "goal_id": goal_id,
             "procedure_ids": procedure_ids or [],
         })
+        # A2 — utility-weighted plasticity: credit the procedures that achieved
+        # this goal (success, utility = progress). Off by default (byte-identical);
+        # never lets a plasticity error break resolution.
+        if config.UTILITY_PLASTICITY_ENABLED:
+            await _reward_goal_procedures(pool, goal_id, success=True)
     elif status == "abandoned":
         await viz_emit("goal.abandoned", {
             "goal_id": goal_id,
             "reason": "priority_below_threshold",
         })
+        # A2 — record the failed trial for the procedures pursued toward an
+        # abandoned goal (success=False, utility=0). This is what makes `reward`
+        # track the achieved-utility RATE rather than cumulative credit, so greedy
+        # retrieval can't lock onto a procedure that merely got lucky once.
+        if config.UTILITY_PLASTICITY_ENABLED:
+            await _reward_goal_procedures(pool, goal_id, success=False)
 
     # Propagate to parent
     parent_id = await pool.fetchval(
@@ -377,6 +388,37 @@ async def resolve_goal(
     )
     if parent_id is not None:
         await update_goal_progress(pool, parent_id)
+
+
+async def _reward_goal_procedures(pool, goal_id: int, *, success: bool) -> None:
+    """Record a goal OUTCOME for the procedures pursued toward it (A2).
+
+    On achievement (``success=True``) the achieved utility is the goal's
+    ``progress`` (defaulting to full credit for a directly-achieved goal with no
+    sub-goal accounting); on abandonment (``success=False``) it is 0.0, marking a
+    failed trial so ``reward`` tracks the achieved-utility RATE. Best-effort — a
+    plasticity failure never breaks goal resolution.
+    """
+    try:
+        row = await pool.fetchrow(
+            "SELECT procedure_ids, progress FROM symbol_goals WHERE id = $1",
+            goal_id,
+        )
+        if row is None:
+            return
+        raw = row["procedure_ids"]
+        pids = json.loads(raw) if isinstance(raw, str) else (raw or [])
+        if not pids:
+            return
+        if success:
+            progress = row["progress"] or 0.0
+            utility = progress if progress > 0 else 1.0
+        else:
+            utility = 0.0
+        from .procedural import reward_procedures  # lazy: avoid import cycle
+        await reward_procedures(pool, pids, utility, success=success)
+    except Exception as e:
+        log.warning("utility reinforcement for goal #%s failed: %s", goal_id, e)
 
 
 async def abandon_stale_goals(pool, max_impasse_cycles: int | None = None) -> int:

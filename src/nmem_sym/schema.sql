@@ -403,6 +403,7 @@ CREATE TABLE IF NOT EXISTS symbol_procedures (
     avg_confidence        FLOAT NOT NULL DEFAULT 0.0,
     ltp_score             FLOAT NOT NULL DEFAULT 0.0,
     ltd_score             FLOAT NOT NULL DEFAULT 0.0,
+    reward                FLOAT NOT NULL DEFAULT 0.0,
     myelinated            BOOLEAN NOT NULL DEFAULT FALSE,
     source_trace_ids      JSONB NOT NULL DEFAULT '[]',
     source_prediction_ids JSONB NOT NULL DEFAULT '[]',

@@ -1624,11 +1624,18 @@ class SymbolBridge:
             return self._drives.state()
         return {}
 
-    async def _handle_drive_intent(self, intent) -> None:
+    async def _handle_drive_intent(self, intent) -> float | None:
         """Execute an intent emitted by the drive system.
 
         This is where drive pressure becomes action. Each intent type
         maps to an existing system capability.
+
+        Returns an outcome_strength in [0, 1] for the accumulator's honest,
+        outcome-gated discharge (A1): None means "fully handled" (the internal
+        cognitive ops own their outcome), while outward intents whose real work
+        belongs to a host handler report 0.0 so the drive is discharged only to
+        the extent a host-registered handler actually satisfied it. Raising still
+        defers relief entirely.
         """
         action = intent.action
         # 0.8.0: a targeted intent names the specific problem to act on.
@@ -1638,6 +1645,12 @@ class SymbolBridge:
                 f", target='{target.get('description')}'" if target else "")
 
         ok = True
+        # A1: outward intents whose real work belongs to a host handler report a
+        # 0.0 outcome strength (when honest discharge is on) so the drive is only
+        # discharged to the extent a host-registered handler actually satisfied it
+        # (the accumulator takes the max across handlers). None means "fully
+        # handled" — the internal cognitive ops below own their own outcome.
+        strength: float | None = None
         if action == 'dreamstate':
             ok = await self._safe("drive_dreamstate", self._do_dreamstate(target))
 
@@ -1656,6 +1669,9 @@ class SymbolBridge:
         elif action == 'ground_sensory':
             # Trigger sensory cluster grounding
             ok = await self._safe("drive_ground", self._do_sensory_grounding(target))
+            if config.DRIVES_HONEST_DISCHARGE:
+                strength = 0.0  # bridge stub does no real grounding; a host
+                                # sensory-grounding handler must do the work
 
         elif action == 'recall':
             # Retrieval belongs to nmem (the conscious layer). Reach back via
@@ -1671,6 +1687,8 @@ class SymbolBridge:
             log.info("Drive communicate: no built-in handler — "
                      "host application should subscribe via drives.on_intent")
             ok = await self._safe("drive_communicate", self._do_communicate(intent))
+            if config.DRIVES_HONEST_DISCHARGE:
+                strength = 0.0  # bridge only emits viz; real speech is host's job
 
         else:
             log.warning("Unknown drive action: %s", action)
@@ -1682,6 +1700,9 @@ class SymbolBridge:
         # that actually threw must NOT discharge the pressure it never addressed.
         if not ok:
             raise RuntimeError(f"drive action '{action}' failed — deferring relief")
+
+        # A1: report how much was actually achieved (None → fully handled → 1.0).
+        return strength
 
     async def _do_recall(self, target: dict | None = None) -> None:
         """Ask the connected nmem to proactively surface memory/skills for the

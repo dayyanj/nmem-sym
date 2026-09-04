@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS symbol_procedures (
     avg_confidence        FLOAT NOT NULL DEFAULT 0.0,
     ltp_score             FLOAT NOT NULL DEFAULT 0.0,
     ltd_score             FLOAT NOT NULL DEFAULT 0.0,
+    reward                FLOAT NOT NULL DEFAULT 0.0,
     myelinated            BOOLEAN NOT NULL DEFAULT FALSE,
     source_trace_ids      JSONB NOT NULL DEFAULT '[]',
     source_prediction_ids JSONB NOT NULL DEFAULT '[]',
@@ -704,6 +705,63 @@ async def _promote_to_procedure(
     return "compiled"
 
 
+# ── Utility-weighted reinforcement (A2) ────────────────────
+
+
+async def reward_procedures(
+    pool, procedure_ids: list[int], utility: float,
+    *, success: bool = True, alpha: float | None = None,
+) -> None:
+    """Record a goal OUTCOME for procedures (A2 — utility-weighted plasticity).
+
+    Called when a goal resolves: the procedures that were pursued toward it record
+    a *trial*, and the achieved ``utility`` in [0, 1] blends into a ``reward`` EWMA.
+    Critically this fires on BOTH outcomes — ``success=True, utility>0`` on
+    achievement and ``success=False, utility=0`` on abandonment/failure — so the
+    reward tracks the achieved-utility *RATE* over a procedure's goal outcomes, not
+    cumulative credit. (Positive-only credit is non-discriminative: greedy
+    retrieval would lock onto the first procedure ever rewarded, with no failure
+    signal to correct it — this is what the A2 benchmark surfaced.) ``success_count``
+    increments only on success; ``trial_count`` always increments. Procedure
+    retrieval ranks by ``reward`` when ``UTILITY_PLASTICITY_ENABLED``. This *utility*
+    signal complements the *epistemic* (prediction-correctness) reinforcement done
+    at compile time.
+
+    Best-effort and no-op on empty input. The caller gates on
+    ``config.UTILITY_PLASTICITY_ENABLED``; ``alpha`` defaults to
+    ``config.UTILITY_REWARD_ALPHA``. Inputs are clamped to [0, 1].
+    """
+    if not procedure_ids:
+        return
+    a = config.UTILITY_REWARD_ALPHA if alpha is None else alpha
+    a = max(0.0, min(1.0, a))
+    u = max(0.0, min(1.0, utility))
+    success_inc = 1 if success else 0
+    try:
+        await pool.execute(
+            """
+            UPDATE symbol_procedures
+            SET success_count = success_count + $4,
+                trial_count = trial_count + 1,
+                -- Explicit float8 casts: without them Postgres infers $2/$3 as
+                -- int4 from the `1 - $2` context and truncates alpha 0.3 -> 0, so
+                -- the EWMA degenerates to `reward` (never moves). Only a live DB
+                -- surfaces this — mock-pool tests don't execute SQL.
+                reward = (1.0 - $2::float8) * reward + $2::float8 * $3::float8,
+                updated_at = NOW()
+            WHERE id = ANY($1) AND status = 'active'
+            """,
+            procedure_ids, a, u, success_inc,
+        )
+        await viz_emit("procedure.rewarded", {
+            "procedure_ids": procedure_ids,
+            "utility": round(u, 3),
+            "success": success,
+        })
+    except Exception as e:
+        log.warning("reward_procedures failed for %s: %s", procedure_ids, e)
+
+
 # ── Retrieval ──────────────────────────────────────────────
 
 
@@ -711,7 +769,25 @@ async def find_matching_procedures(
     pool, query_embedding: list[float], *, limit: int = 3
 ) -> list[Procedure]:
     """Find procedures matching a query by trigger embedding similarity."""
-    rows = await pool.fetch("""
+    # A2: when utility-weighted plasticity is on, prefer higher-`reward`
+    # procedures (those that have actually helped achieve goals). CRITICAL: in
+    # this mode the similarity threshold is applied in SQL *before* LIMIT, so
+    # reward-ordering can never fill the result set with sub-threshold rows that
+    # the Python filter below would then discard — which would drop valid matches
+    # the pre-A2 query returned (codex A2 review, P2). Off → the original
+    # similarity-ordered query, byte-identical. The interpolated fragments are
+    # fixed constants chosen by a bool (no user input) — no injection surface.
+    if config.UTILITY_PLASTICITY_ENABLED:
+        where_extra = "AND (1 - (trigger_embedding <=> $1::vector)) >= $3"
+        order_clause = ("myelinated DESC, reward DESC, "
+                        "(1 - (trigger_embedding <=> $1::vector)) DESC")
+        query_args = (json.dumps(query_embedding), limit,
+                      config.PROCEDURE_SIMILARITY_THRESHOLD)
+    else:
+        where_extra = ""
+        order_clause = "myelinated DESC, (1 - (trigger_embedding <=> $1::vector)) DESC"
+        query_args = (json.dumps(query_embedding), limit)
+    rows = await pool.fetch(f"""
         SELECT id, name, description, edge_type_sequence, node_type_sequence,
                preconditions, expected_outcome, success_count, trial_count,
                avg_confidence, ltp_score, ltd_score, myelinated, status,
@@ -720,11 +796,10 @@ async def find_matching_procedures(
         FROM symbol_procedures
         WHERE status = 'active'
           AND trigger_embedding IS NOT NULL
-        ORDER BY
-            myelinated DESC,
-            (1 - (trigger_embedding <=> $1::vector)) DESC
+          {where_extra}
+        ORDER BY {order_clause}
         LIMIT $2
-    """, json.dumps(query_embedding), limit)
+    """, *query_args)
 
     result = []
     for r in rows:
@@ -890,6 +965,15 @@ ALTER TABLE symbol_procedures ADD COLUMN IF NOT EXISTS
     prerequisite_ids JSONB NOT NULL DEFAULT '[]';
 ALTER TABLE symbol_procedures ADD COLUMN IF NOT EXISTS
     depth INTEGER NOT NULL DEFAULT 0;
+"""
+
+# A2 — utility-weighted plasticity: standalone-safe `reward` column (mirrors
+# migration 013). CREATE TABLE IF NOT EXISTS won't add a column to an already-
+# created table, so setup() applies this idempotent ALTER for standalone
+# deployments that don't run the nmem.migrate runner.
+REWARD_MIGRATION_SQL = """\
+ALTER TABLE symbol_procedures ADD COLUMN IF NOT EXISTS
+    reward FLOAT NOT NULL DEFAULT 0.0;
 """
 
 
@@ -1108,6 +1192,7 @@ class ProceduralPlugin:
         """Create tables and run migrations if needed (idempotent)."""
         await self._graph.pool.execute(PROCEDURES_TABLE_SQL)
         await self._graph.pool.execute(COMPOSABILITY_MIGRATION_SQL)
+        await self._graph.pool.execute(REWARD_MIGRATION_SQL)
         log.info("Procedural memory: tables ready (with composability)")
 
     def register_dreamstate(self, bridge: "SymbolBridge"):
