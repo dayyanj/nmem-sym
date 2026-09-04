@@ -1624,6 +1624,88 @@ class SymbolBridge:
             return self._drives.state()
         return {}
 
+    def dominant_drive(self) -> tuple[str, float] | None:
+        """The currently dominant drive (name, total pressure), or None when drives
+        are disabled. Read-only — surfaces what the system is 'motivated' toward
+        without firing or mutating anything (A3)."""
+        if self._drives:
+            return self._drives.dominant_drive()
+        return None
+
+    def peek_ready(self) -> tuple[str, float] | None:
+        """The drive that WOULD fire this tick — highest total pressure among those
+        over threshold and off cooldown — or None. Read-only; does not fire (A3)."""
+        if self._drives:
+            return self._drives.peek_ready()
+        return None
+
+    def on_drive_intent(self, handler) -> None:
+        """Register a host handler to receive fired drive intents (A3).
+
+        This is the clean, public channel by which a host "executor" consumes the
+        self-initiated intents the arbiter produces — the same channel the bridge's
+        own _handle_drive_intent uses. Handlers may return an outcome_strength in
+        [0, 1] (A1) to report how much they actually achieved, which scales the
+        drive's discharge. No-op (with a warning) when drives are disabled.
+        """
+        if self._drives:
+            self._drives.on_intent(handler)
+        else:
+            log.warning("Drives not enabled — set NMEM_SYM_DRIVES_ENABLED=1")
+
+    async def inject_goal(
+        self, objective: str, *, priority: float = 0.5,
+        source_type: str = "external", source_ref: dict | None = None,
+        deadline=None,
+    ) -> int | None:
+        """Create a goal on the symbol graph (A5 — fills the bridge.inject_goal()
+        referenced by goals.py). Returns the new goal id, or None if the graph is
+        unavailable. This is how a host or subsystem injects a durable objective the
+        goal system will decompose and pursue."""
+        if self._graph is None:
+            return None
+        try:
+            from .goals import create_goal
+            return await create_goal(
+                self._graph.pool, self._graph._embedder,
+                objective=objective, priority=priority,
+                source_type=source_type, source_ref=source_ref, deadline=deadline,
+            )
+        except Exception as e:
+            log.warning("inject_goal failed: %s", e)
+            return None
+
+    async def _maybe_create_goal_from_intent(self, intent) -> None:
+        """A5: turn a persistent, TARGETED drive intent into a durable goal so the
+        pressure gets a decomposable objective (and A2's goal-achievement reward can
+        later close on it). Gated by DRIVES_CREATE_GOALS; only targeted intents (a
+        specific festering concern) qualify — diffuse pressure keeps discharging into
+        internal ops — and goals are deduped per concern so a recurring concern
+        doesn't spawn duplicates. Requires an initialized goals subsystem
+        (GOALS_ENABLED): without it nothing decomposes/pursues the goal and the
+        symbol_goals table may be absent, so it would be an orphan row."""
+        if not config.DRIVES_CREATE_GOALS or not config.GOALS_ENABLED:
+            return
+        target = (intent.context or {}).get("target")
+        key = target.get("key") if target else None
+        if not key:
+            return
+        pool = self._graph.pool
+        existing = await pool.fetchval(
+            """
+            SELECT 1 FROM symbol_goals
+            WHERE source_type = 'drive_intent'
+              AND status NOT IN ('achieved', 'failed', 'abandoned')
+              AND source_ref->>'target_key' = $1
+            LIMIT 1
+            """,
+            key,
+        )
+        if existing:
+            return
+        from .goals import create_goal_from_intent
+        await create_goal_from_intent(pool, self._graph._embedder, intent)
+
     async def _handle_drive_intent(self, intent) -> float | None:
         """Execute an intent emitted by the drive system.
 
@@ -1643,6 +1725,12 @@ class SymbolBridge:
         log.info("Executing drive intent: %s (from drive '%s', pressure=%.3f%s)",
                 action, intent.drive_name, intent.pressure,
                 f", target='{target.get('description')}'" if target else "")
+
+        # A5: a persistent, targeted intent can spawn a durable goal (gated + deduped).
+        # Isolated via _safe so a goal-creation failure never affects the action or
+        # its deferred relief.
+        await self._safe("drive_create_goal",
+                         self._maybe_create_goal_from_intent(intent))
 
         ok = True
         # A1: outward intents whose real work belongs to a host handler report a

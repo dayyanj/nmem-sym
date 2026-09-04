@@ -12,6 +12,7 @@ is incurred only for genuinely novel multi-hop connections.
 import itertools
 import json
 import logging
+import math
 import time
 from dataclasses import dataclass, field
 
@@ -1053,6 +1054,14 @@ async def auto_ground_hypotheses(
                     row["id"], new_confirming, new_refuting,
                     confirm_threshold, refute_threshold,
                 )
+
+            # A4: re-normalise the posterior over this row's competing set AFTER the
+            # status transition + supersession, so it reflects the final state — a
+            # softmax over the still-speculative members, with resolved (grounded/
+            # disputed/superseded) members cleared to NULL so stale probabilities
+            # never surface. Off by default (byte-identical); best-effort.
+            if config.HYPOTHESIS_POSTERIOR_ENABLED:
+                await renormalize_competitor_posteriors(pool, row["id"])
         except Exception as e:
             log.warning("auto_ground_hypotheses: row %s failed: %s",
                         row.get("id"), e)
@@ -2350,6 +2359,81 @@ async def generate_analogical_hypotheses(
         await store_hypotheses(pool, scored)
     log.info("analogical_completion: stored %d hypotheses", len(scored))
     return scored
+
+
+# ── A4: Joint posterior over competing hypotheses ───────────
+
+
+def _softmax(scores: dict[int, float], temperature: float = 1.0) -> dict[int, float]:
+    """Numerically-stable softmax over {id: evidence_score}. Returns {id: posterior}
+    summing to ~1.0. Empty input → {}. Non-positive temperature falls back to 1.0."""
+    if not scores:
+        return {}
+    t = temperature if temperature > 0 else 1.0
+    m = max(scores.values())
+    exps = {i: math.exp((s - m) / t) for i, s in scores.items()}
+    z = sum(exps.values()) or 1.0
+    return {i: e / z for i, e in exps.items()}
+
+
+async def renormalize_competitor_posteriors(
+    pool, hypothesis_id: int, *, temperature: float | None = None,
+) -> None:
+    """Re-normalise the posterior over a hypothesis's competing set (A4).
+
+    The competing set is ``{hypothesis_id} ∪ competes_with``. The posterior is a
+    LIVE distribution over the still-``speculative`` members: each speculative
+    member's ``posterior`` becomes ``softmax(evidence_score)`` over the speculative
+    subset, so competitors hold a shared distribution that all shift when any one
+    gets evidence. Members that have resolved (grounded / disputed / superseded /
+    archived) are cleared to NULL so a stale probability never surfaces for a
+    hypothesis no longer in the race. A hypothesis with no competitors has its
+    posterior cleared to NULL. Best-effort — never blocks grounding.
+    """
+    try:
+        row = await pool.fetchrow(
+            "SELECT competes_with FROM symbol_hypotheses WHERE id = $1",
+            hypothesis_id,
+        )
+        if row is None:
+            return
+        raw = row["competes_with"]
+        competitors = json.loads(raw) if isinstance(raw, str) else (raw or [])
+        if not competitors:
+            # No competition — clear any stale posterior so it can't mislead.
+            await pool.execute(
+                "UPDATE symbol_hypotheses SET posterior = NULL WHERE id = $1",
+                hypothesis_id,
+            )
+            return
+        ids = list({int(hypothesis_id), *(int(c) for c in competitors)})
+        rows = await pool.fetch(
+            "SELECT id, status, evidence_score FROM symbol_hypotheses "
+            "WHERE id = ANY($1)",
+            ids,
+        )
+        if not rows:
+            return
+        live = {r["id"]: float(r["evidence_score"] or 0.0)
+                for r in rows if r["status"] == "speculative"}
+        resolved = [r["id"] for r in rows if r["status"] != "speculative"]
+        # Resolved members are out of the race — clear their posterior.
+        if resolved:
+            await pool.execute(
+                "UPDATE symbol_hypotheses SET posterior = NULL WHERE id = ANY($1)",
+                resolved,
+            )
+        if live:
+            t = (config.HYPOTHESIS_POSTERIOR_TEMPERATURE
+                 if temperature is None else temperature)
+            for hid, p in _softmax(live, t).items():
+                await pool.execute(
+                    "UPDATE symbol_hypotheses SET posterior = $2 WHERE id = $1",
+                    hid, p,
+                )
+    except Exception as e:
+        log.warning("posterior renormalisation for hypothesis #%s failed: %s",
+                    hypothesis_id, e)
 
 
 # ── 0.6.0 Stage F: Competition + supersession ───────────────

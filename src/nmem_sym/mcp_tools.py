@@ -166,7 +166,7 @@ async def _memory_hypothesis_list(
             f"""
             SELECT id, hypothesis_type, description, mechanism,
                    status, novelty_score, plausibility, confidence,
-                   surprise_level, evidence_score,
+                   surprise_level, evidence_score, posterior,
                    evidence_confirming, evidence_refuting,
                    seed_query, created_at, evaluated_at
             FROM symbol_hypotheses
@@ -198,7 +198,7 @@ async def _memory_hypothesis_explain(state: Any, hypothesis_id: int) -> str:
                    surprise_level, evidence_score,
                    evidence_confirming, evidence_refuting,
                    evidence_ids, grounded_by,
-                   competes_with, superseded_by,
+                   competes_with, posterior, superseded_by,
                    surprise_source, seed_query, seed_node_ids,
                    path_nodes, path_edges,
                    journal_entry_id, journal_consolidation_tier,
@@ -285,6 +285,33 @@ async def _memory_hypothesis_evaluate(
     except Exception as e:
         log.exception("memory_hypothesis_evaluate failed")
         return _dumps({"outcome": "error", "error": str(e)})
+
+
+async def _memory_drive_state(state: Any) -> str:
+    """Read-only snapshot of the drive / attention landscape: per-drive pressure
+    (plus object-bound concerns when enabled), the dominant drive, and the drive
+    that would fire next. Lets an agent introspect what the system is currently
+    'motivated' to do. Empty when the drive system is off."""
+    if not state or not state.enabled or state.bridge is None:
+        return _dumps({"drives": {}, "reason": "nmem-sym not wired"})
+    try:
+        bridge = state.bridge
+        drives = bridge.drive_state()
+        if not drives:
+            return _dumps({"drives": {}, "reason": "drives disabled"})
+        dominant = bridge.dominant_drive()
+        ready = bridge.peek_ready()
+        out = {
+            "drives": drives,
+            "dominant": ({"drive": dominant[0], "pressure": round(dominant[1], 4)}
+                         if dominant else None),
+            "ready": ({"drive": ready[0], "pressure": round(ready[1], 4)}
+                      if ready else None),
+        }
+    except Exception as e:
+        log.exception("memory_drive_state failed")
+        return _dumps({"drives": {}, "error": str(e)})
+    return _dumps(out)
 
 
 async def _memory_symbol_stats(state: Any) -> str:
@@ -497,5 +524,22 @@ def register(mcp_server: Any, state: Any) -> list[str]:
         """
         return await _memory_symbol_stats(state)
     registered.append("memory_symbol_stats")
+
+    @mcp_server.tool()
+    async def memory_drive_state() -> str:
+        """Read-only snapshot of the drive / attention landscape (A3).
+
+        Surfaces what the system is currently 'motivated' to do — the drive
+        pressures that would otherwise only be visible as viz telemetry.
+
+        Returns:
+            JSON: {drives: {name: {pressure, threshold, ready, times_triggered,
+            ...}}, dominant: {drive, pressure} | null, ready: {drive, pressure} |
+            null}. `dominant` is the highest-pressure drive; `ready` is the one
+            that would fire next (over threshold, off cooldown). Returns
+            {drives: {}, reason: 'drives disabled'} when NMEM_SYM_DRIVES_ENABLED=0.
+        """
+        return await _memory_drive_state(state)
+    registered.append("memory_drive_state")
 
     return registered

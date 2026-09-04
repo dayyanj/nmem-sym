@@ -186,18 +186,29 @@ async def create_goal(
 async def create_goal_from_intent(
     pool, embedder, intent: "Intent",
 ) -> int:
-    """Create a goal from a drive intent."""
-    objective = f"Satisfy {intent.drive_name} drive: {intent.context.get('reason', intent.action)}"
+    """Create a goal from a drive intent (A5 — reconnects the drives->goals edge).
+
+    Revived from dead code: the arbiter now calls this (gated by
+    DRIVES_CREATE_GOALS) so a persistent, targeted drive becomes a durable goal.
+    When the intent carries a targeting concern, its key is stored in ``source_ref``
+    so callers can dedup goals per concern.
+    """
+    context = intent.context or {}
+    objective = f"Satisfy {intent.drive_name} drive: {context.get('reason', intent.action)}"
+    source_ref = {
+        "drive": intent.drive_name,
+        "action": intent.action,
+        "pressure": intent.pressure,
+    }
+    target = context.get("target")
+    if target and target.get("key"):
+        source_ref["target_key"] = target["key"]
     return await create_goal(
         pool, embedder,
         objective=objective,
         priority=intent.pressure,
         source_type="drive_intent",
-        source_ref={
-            "drive": intent.drive_name,
-            "action": intent.action,
-            "pressure": intent.pressure,
-        },
+        source_ref=source_ref,
     )
 
 

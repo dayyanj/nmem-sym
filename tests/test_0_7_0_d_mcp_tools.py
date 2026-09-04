@@ -432,9 +432,9 @@ class TestMemorySymbolStats:
 
 class TestRegistration:
 
-    def test_registers_seven_tools(self):
-        """The seven tools land on the FastMCP instance via
-        @mcp.tool() decorators, and register() returns their names."""
+    def test_registers_expected_tools(self):
+        """The tools land on the FastMCP instance via @mcp.tool() decorators,
+        and register() returns their names (7 from 0.7.0 + memory_drive_state A3)."""
         mcp = MagicMock()
         # mcp.tool() must return a decorator that returns the fn
         def tool_decorator():
@@ -453,8 +453,9 @@ class TestRegistration:
             "memory_hypothesis_explain",
             "memory_hypothesis_evaluate",
             "memory_symbol_stats",
+            "memory_drive_state",
         }
-        assert len(names) == 7
+        assert len(names) == 8
 
     def test_registered_tool_names_use_memory_prefix(self):
         """User-locked Q3 — blended memory_* namespace, not

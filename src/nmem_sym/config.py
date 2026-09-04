@@ -142,6 +142,17 @@ HYPOTHESIS_MAX_PER_ACTIVATION = 10 # cap hypotheses per activate() call
 # similarity.
 HYPOTHESIS_AUTO_GROUND = os.environ.get(
     "NMEM_SYM_HYPOTHESIS_AUTO_GROUND", "1") == "1"
+# A4 — joint hypothesis posterior. When on, whenever a hypothesis's evidence
+# changes during auto-grounding the posterior over its competing set is
+# re-normalised (softmax of evidence_score), so competitors hold a shared
+# distribution (A=.54/B=.31/C=.15) rather than independent scores — the substrate
+# for experiment-selection-by-discrimination. Off by default → posterior stays NULL
+# and no extra queries run (byte-identical).
+HYPOTHESIS_POSTERIOR_ENABLED = os.environ.get(
+    "NMEM_SYM_HYPOTHESIS_POSTERIOR", "0") == "1"
+# Softmax temperature for the posterior (>0; higher = flatter distribution).
+HYPOTHESIS_POSTERIOR_TEMPERATURE = float(
+    os.environ.get("NMEM_SYM_HYPOTHESIS_POSTERIOR_TEMPERATURE", "1.0"))
 # Cosine similarity threshold for matching pending hypotheses to LTM
 # entries. Same shape as the 0.5.3 prediction default — 0.6 is a
 # sensible compromise between coverage and false-positive rate.
@@ -342,6 +353,14 @@ DRIVES_ENABLED = os.environ.get("NMEM_SYM_DRIVES_ENABLED", "0") == "1"
 # handler return values are IGNORED and any non-raising handler fully discharges,
 # byte-identical to the pre-A1 behaviour. Requires DRIVES_ENABLED=1.
 DRIVES_HONEST_DISCHARGE = os.environ.get("NMEM_SYM_DRIVES_HONEST_DISCHARGE", "0") == "1"
+
+# A5 — revive drives -> goals. When on, a fired drive intent that carries a
+# specific (targeted) concern becomes a durable, decomposable goal
+# (source_type='drive_intent'), deduped per concern, so persistent pressure gets a
+# goal-shaped objective the goal system pursues — and A2's goal-achievement reward
+# then closes on it. Requires GOALS_ENABLED (only meaningful when the goals
+# subsystem runs to pursue them). Off by default → no goals created (byte-identical).
+DRIVES_CREATE_GOALS = os.environ.get("NMEM_SYM_DRIVES_CREATE_GOALS", "0") == "1"
 
 # ── A2 — utility-weighted plasticity ─────────────────────────
 # When on, achieving a goal reinforces the procedures that achieved it by the

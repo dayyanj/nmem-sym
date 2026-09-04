@@ -155,6 +155,7 @@ CREATE TABLE IF NOT EXISTS symbol_hypotheses (
     evidence_refuting          INT   NOT NULL DEFAULT 0,
     evidence_ids               JSONB NOT NULL DEFAULT '[]'::jsonb,
     competes_with              JSONB,
+    posterior                  FLOAT,   -- A4: normalised P over the competes_with set (NULL = no competition)
     superseded_by              BIGINT,
     journal_entry_id           BIGINT,
     journal_consolidation_tier TEXT,
