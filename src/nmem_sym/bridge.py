@@ -1803,10 +1803,36 @@ class SymbolBridge:
         # Fail open at the bridge boundary (crash-safe contract): a malformed payload
         # from an external outcome_sink must not propagate out of SymbolBridge.
         try:
-            return await record_action_outcome(self._graph.pool, **kwargs)
+            episode_id = await record_action_outcome(self._graph.pool, **kwargs)
         except Exception as e:
             log.warning("record_action_outcome failed: %s", e)
             return None
+        # Structured failure memory (Slice D+): distil a FAILING outcome into an
+        # analogically-retrievable lesson (symbol_failures). Flag-gated + best-effort;
+        # kept out of the off-state path so behaviour is byte-identical when disabled.
+        if config.FAILURE_MEMORY_ENABLED and kwargs.get("status") in ("failure", "error"):
+            await self._record_failure_from_outcome(kwargs)
+        return episode_id
+
+    async def _record_failure_from_outcome(self, kwargs: dict) -> None:
+        """Build a failure signature from a failing outcome and distil it into
+        symbol_failures. Best-effort — the underlying record_failure is flag-gated and
+        never raises; recovery_action/preventative_rule are left for later distillation."""
+        embedder = getattr(self._graph, "embedder", None) or getattr(self._graph, "_embedder", None)
+        if embedder is None:
+            return
+        action_type = kwargs.get("action_type") or ""
+        goal_id = kwargs.get("goal_id")
+        outcome = (kwargs.get("actual_outcome") or "").strip()
+        signature = (f"{action_type or 'action'}"
+                     + (f" for goal {goal_id}" if goal_id is not None else "")
+                     + (f": {outcome}" if outcome else " failed"))
+        from .failures import record_failure
+        await record_failure(
+            self._graph.pool, embedder,
+            action_type=action_type, goal_id=goal_id,
+            failure_signature=signature, attempted_strategy=action_type,
+            reason_failed=outcome)
 
     async def _maybe_create_goal_from_intent(self, intent) -> None:
         """A5: turn a persistent, TARGETED drive intent into a durable goal so the
@@ -2579,12 +2605,42 @@ class SymbolBridge:
                 if goal_context:
                     context = f"{context}\n\n{goal_context}" if context else goal_context
 
+            # ── C7: surface analogous prior failures (Slice D+, negative transfer) ──
+            if config.FAILURE_MEMORY_ENABLED:
+                failure_context = await self._surface_analogous_failures(query)
+                if failure_context:
+                    context = f"{context}\n\n{failure_context}" if context else failure_context
+
             self._stats.search_augmentations += 1
             self._stats.last_search_augment_at = datetime.now(timezone.utc)
             return context
         except Exception:
             log.warning("Bridge: search augmentation failed", exc_info=True)
             return ""
+
+    async def _surface_analogous_failures(self, query: str) -> str:
+        """Surface prior failures analogous to the query — negative-transfer protection:
+        'this looks like something that failed before; here's why / how to recover / avoid'.
+        Best-effort: '' if the graph has no embedder, the store is empty, or on error."""
+        embedder = getattr(self._graph, "embedder", None) or getattr(self._graph, "_embedder", None)
+        if embedder is None:
+            return ""
+        try:
+            from nmem_sym.failures import find_analogous_failures
+            failures = await find_analogous_failures(self._graph.pool, embedder, query)
+        except Exception:  # noqa: BLE001 — additive context, never a blocker
+            return ""
+        if not failures:
+            return ""
+        lines = ["## Analogous past failures (avoid repeating / recover)"]
+        for f in failures:
+            line = f"- ⚠️ {f.failure_signature} (seen {f.seen_count}x)"
+            if f.recovery_action:
+                line += f" → recover: {f.recovery_action}"
+            elif f.preventative_rule:
+                line += f" → avoid: {f.preventative_rule}"
+            lines.append(line)
+        return "\n".join(lines)
 
     async def _surface_self_model(self, activated_nodes) -> str:
         """Return self-model assessments relevant to the activated subgraph."""

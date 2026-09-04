@@ -394,6 +394,12 @@ UTILITY_REWARD_ALPHA = float(os.environ.get("NMEM_SYM_UTILITY_REWARD_ALPHA", "0.
 # default → no table, no behaviour change. See consolidation.py.
 CONSOLIDATION_ENABLED = os.environ.get("NMEM_SYM_CONSOLIDATION_ENABLED", "0") == "1"
 
+# Structured failure memory (Slice D+). When on, failing outcomes are distilled into
+# symbol_failures (a per-situation lesson with a semantic signature) and analogous prior
+# failures are surfaced by similarity before acting — negative-transfer protection. Off by
+# default → no table, no recording, no surfacing (byte-identical). See failures.py.
+FAILURE_MEMORY_ENABLED = os.environ.get("NMEM_SYM_FAILURE_MEMORY", "0") == "1"
+
 # Communication drive: intrinsic motivation to express grounded concepts
 # Only meaningful when nmem-sym-sensor is connected and has learned sound units.
 # Disabled by default — enable when sensory system has enough grounded vocabulary.
