@@ -795,6 +795,7 @@ class SymbolBridge:
         if self._graph is None:
             return []
         from .dispatch import dispatch_pending
+        kwargs.setdefault("embedder", getattr(self._graph, "_embedder", None))
         return await dispatch_pending(self._graph.pool, deliver, **kwargs)
 
     async def _trigger_abductive_for_disputed(self, data: dict) -> None:
@@ -978,7 +979,7 @@ class SymbolBridge:
             caps.append(getattr(config, "OBLIGATION_CHECK_INTERVAL", 30.0))
         return min(caps)
 
-    def discharge_drive(self, drive_name: str, outcome_strength: float = 1.0) -> bool:
+    async def discharge_drive(self, drive_name: str, outcome_strength: float = 1.0) -> bool:
         """Host-facing A1 honest discharge: report that the host performed the REAL
         outward work a drive was pressing for (e.g. DJ-AI ran a real web_research for the
         integration/ground_sensory drive) so the drive discharges proportionally to what
@@ -987,10 +988,10 @@ class SymbolBridge:
         report is the ONLY real relief — closing drive → real action → honest discharge.
 
         No-op returning False if the drive system isn't running or the drive is unknown.
-        See DriveAccumulator.discharge for the semantics."""
+        See DriveAccumulator.discharge for the semantics (incl. concern-backed relief)."""
         if self._drives is None:
             return False
-        return self._drives.discharge(drive_name, outcome_strength=outcome_strength)
+        return await self._drives.discharge(drive_name, outcome_strength=outcome_strength)
 
     async def tick_drives(self, dt: float) -> list:
         """Advance drives by dt seconds. Returns any intents that fired.

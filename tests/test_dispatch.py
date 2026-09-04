@@ -27,7 +27,7 @@ class DispatchFakePool:
 
     async def fetch(self, sql, *args):
         pend = [r for r in self.rows if r["status"] == "pending"]
-        limit = args[0] if args else None
+        limit = args[-1] if args else None      # dispatch passes (..., lim) — limit is last
         return pend[:limit] if limit is not None else pend
 
     async def execute(self, sql, *args):
@@ -38,11 +38,20 @@ class DispatchFakePool:
                     r["status"] = "delivered"
 
 
-def _row(rid=1, magnitude=0.9, relevance=1.0, addressee="dj", status="pending"):
+def _row(rid=1, magnitude=0.9, relevance=1.0, addressee="dj", status="pending",
+         ctx_sim=None):
     return {"id": rid, "source": "drive:coherence", "action_type": "verify",
             "valence": "negative", "predicted": 0.9, "actual": 0.0, "delta": -0.9,
             "magnitude": magnitude, "relevance": relevance, "addressee": addressee,
-            "text": "Heads-up — my verify came out worse than usual.", "status": status}
+            "text": "Heads-up — my verify came out worse than usual.", "status": status,
+            "ctx_sim": ctx_sim}
+
+
+class _E:
+    """Trivial embedder so dispatch computes a non-null context vector (the fake pool then
+    supplies ctx_sim on rows directly — the SQL cosine is exercised live, not here)."""
+    def encode(self, text):
+        return [1.0, 0.0]
 
 
 def _collector():
@@ -139,6 +148,50 @@ async def test_threshold_override():
     deliver, calls = _collector()
     out = await dispatch_pending(pool, deliver, worth_threshold=0.6)  # raise the bar
     assert out == []                             # 0.4 < 0.6 → held
+
+
+# ── opportune-recall context boost (R3) ─────────────────────────
+
+@pytest.mark.asyncio
+async def test_on_topic_boost_lifts_over_interrupt_cost(monkeypatch):
+    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_CONTEXT_BOOST", 1.0)
+    # Base worth = 0.9·1.0 − 0.95 = −0.05 → would be HELD on presence alone.
+    recipients.register_recipient(Recipient(id="dj", interests=["verify"],
+                                            interrupt_cost=0.95))
+    recipients.set_present("dj", True)
+    pool = DispatchFakePool([_row(ctx_sim=0.8)])   # strongly on-topic
+    deliver, calls = _collector()
+    out = await dispatch_pending(pool, deliver, embedder=_E(), context="verify regression")
+    # boosted worth = 0.9·1.0·(1 + 1.0·0.8) − 0.95 = 1.62 − 0.95 = 0.67 ≥ 0 → delivered
+    assert len(out) == 1
+    assert out[0]["ctx_sim"] == 0.8
+    assert pool.rows[0]["status"] == "delivered"
+
+
+@pytest.mark.asyncio
+async def test_off_topic_no_boost_still_held(monkeypatch):
+    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_CONTEXT_BOOST", 1.0)
+    recipients.register_recipient(Recipient(id="dj", interests=["verify"],
+                                            interrupt_cost=0.95))
+    recipients.set_present("dj", True)
+    pool = DispatchFakePool([_row(ctx_sim=0.0)])   # not on-topic → boost factor 1.0
+    deliver, calls = _collector()
+    out = await dispatch_pending(pool, deliver, embedder=_E(), context="something else")
+    assert out == []                               # base worth −0.05 < 0 → held
+    assert pool.rows[0]["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_no_context_is_base_worth_unchanged():
+    # No context/embedder → ctx_sim None → boost 1.0 → identical to pre-R3 behaviour.
+    recipients.register_recipient(Recipient(id="dj", interests=["verify"],
+                                            interrupt_cost=0.5))
+    recipients.set_present("dj", True)
+    pool = DispatchFakePool([_row()])              # ctx_sim None
+    deliver, calls = _collector()
+    out = await dispatch_pending(pool, deliver)    # worth = 0.9 − 0.5 = 0.4 → delivered
+    assert len(out) == 1
+    assert out[0]["ctx_sim"] is None
 
 
 @pytest.mark.asyncio

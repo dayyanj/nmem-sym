@@ -20,6 +20,7 @@ SymbolBridge wires a dedicated `outcome.surprising` subscriber when it is set.
 """
 from __future__ import annotations
 
+import json
 import logging
 
 from nmem_sym import config, recipients
@@ -44,11 +45,18 @@ CREATE TABLE IF NOT EXISTS symbol_pending_utterances (
     relevance    FLOAT8 NOT NULL DEFAULT 0.0,
     addressee    TEXT NOT NULL DEFAULT '',    -- chosen recipient (recipients.best_match)
     status       TEXT NOT NULL DEFAULT 'pending',  -- pending | delivered | dropped
-    delivered_at TIMESTAMPTZ                   -- set when dispatch delivers it
+    delivered_at TIMESTAMPTZ,                  -- set when dispatch delivers it
+    trigger_embedding vector(384)              -- utterance-text embedding for opportune recall
 );
 CREATE INDEX IF NOT EXISTS idx_pending_utterances_status
     ON symbol_pending_utterances (status, created_at DESC);
 """
+
+# Idempotent add for tables created before the embedding column existed.
+_PENDING_UTTERANCES_MIGRATE_SQL = (
+    "ALTER TABLE symbol_pending_utterances "
+    "ADD COLUMN IF NOT EXISTS trigger_embedding vector(384)"
+)
 
 _table_ready = False
 
@@ -89,6 +97,7 @@ async def _ensure_table(pool) -> bool:
         return True
     try:
         await pool.execute(PENDING_UTTERANCES_TABLE_SQL)
+        await pool.execute(_PENDING_UTTERANCES_MIGRATE_SQL)   # add embedding col to old tables
         _table_ready = True
     except Exception as e:
         log.warning("pending_utterances table ensure failed: %s", e)
@@ -130,19 +139,26 @@ async def consider_utterance(pool, payload: dict, *, emit: bool = True,
         # Not worth saying to this recipient (per the relevance term) — drop, don't store.
         return result
 
+    # Embed the utterance text for opportune context-recall at dispatch (null if no embedder).
+    trig_emb = None
+    if embedder is not None:
+        vec = recipients._embed(embedder, text)
+        if vec is not None:
+            trig_emb = json.dumps(vec)
+
     try:
         uid = await pool.fetchval(
             """
             INSERT INTO symbol_pending_utterances
                 (source, action_type, valence, predicted, actual, delta, magnitude,
-                 proposal_id, text, relevance, addressee, status)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'pending')
+                 proposal_id, text, relevance, addressee, trigger_embedding, status)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::vector, 'pending')
             RETURNING id
             """,
             payload.get("source", ""), payload.get("action_type", ""), valence,
             _f(payload.get("predicted")), _f(payload.get("actual")),
             _f(payload.get("delta")), _f(payload.get("magnitude")),
-            payload.get("proposal_id", ""), text, relevance, addressee,
+            payload.get("proposal_id", ""), text, relevance, addressee, trig_emb,
         )
     except Exception as e:
         log.warning("consider_utterance: insert failed for (%s, %s): %s",

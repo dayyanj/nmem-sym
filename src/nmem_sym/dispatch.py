@@ -17,11 +17,12 @@ keeping this package agent-agnostic (same discipline as the recipient model and 
 """
 from __future__ import annotations
 
+import json
 import logging
 from typing import Awaitable, Callable
 
 from nmem_sym import config, recipients
-from nmem_sym.recipients import Recipient, worth_score
+from nmem_sym.recipients import Recipient, worth_score, _embed
 from nmem_sym.viz_events import viz_emit
 
 log = logging.getLogger(__name__)
@@ -36,30 +37,46 @@ async def dispatch_pending(
     *,
     limit: int | None = None,
     worth_threshold: float | None = None,
+    embedder=None,
+    context: str | None = None,
 ) -> list[dict]:
     """Consider pending utterances for delivery NOW and deliver the ones worth it.
 
     A row delivers only when its addressee is a **registered, `present_now`** recipient and
-    `worth = magnitude·relevance − interrupt_cost ≥ worth_threshold`. Delivered rows are
-    marked `status='delivered'` (with `delivered_at`); everything else is left `pending` for
-    a future moment. Returns the list of delivered utterances (dicts). Best-effort: a
-    `deliver` that raises or returns falsy leaves the row pending.
+    `worth ≥ worth_threshold`. Base worth is `magnitude·relevance − interrupt_cost`; when a
+    live `context` (the current conversation topic) and an `embedder` are supplied, an
+    on-topic utterance is BOOSTED — `worth = magnitude·relevance·(1 + BOOST·ctx_sim) −
+    interrupt_cost` — where `ctx_sim ∈ [0,1]` is cosine of the context against the utterance's
+    stored embedding (clamped ≥0 so it only ever boosts, never suppresses; the "boost, don't
+    gate" choice). No context/embedding → base worth, unchanged. Delivered rows are marked
+    `status='delivered'`; the rest stay `pending`. Best-effort: a `deliver` that raises or
+    returns falsy leaves the row pending.
     """
     threshold = (config.PENDING_UTTERANCE_WORTH_THRESHOLD
                  if worth_threshold is None else worth_threshold)
     lim = limit if limit is not None else config.PENDING_DISPATCH_BATCH
+    boost_w = config.PENDING_UTTERANCE_CONTEXT_BOOST
+
+    ctx_emb = None
+    if embedder is not None and context:
+        vec = _embed(embedder, context)
+        if vec is not None:
+            ctx_emb = json.dumps(vec)
 
     try:
         rows = await pool.fetch(
             """
             SELECT id, source, action_type, valence, predicted, actual, delta, magnitude,
-                   relevance, addressee, text
+                   relevance, addressee, text,
+                   CASE WHEN $1::vector IS NOT NULL AND trigger_embedding IS NOT NULL
+                        THEN GREATEST(0.0, 1.0 - (trigger_embedding <=> $1::vector))
+                        ELSE NULL END AS ctx_sim
             FROM symbol_pending_utterances
             WHERE status = 'pending'
             ORDER BY created_at
-            LIMIT $1
+            LIMIT $2
             """,
-            lim,
+            ctx_emb, lim,
         )
     except Exception as e:
         log.warning("dispatch_pending: load failed: %s", e)
@@ -74,15 +91,18 @@ async def dispatch_pending(
         # Can only deliver to a known recipient who is reachable right now.
         if recipient is None or not recipient.present_now:
             continue
-        worth = worth_score(float(row["magnitude"]), float(row["relevance"]),
-                            recipient.interrupt_cost)
+        ctx_sim = row.get("ctx_sim")
+        boost = 1.0 + boost_w * ctx_sim if ctx_sim is not None else 1.0
+        worth = (float(row["magnitude"]) * float(row["relevance"]) * boost
+                 - recipient.interrupt_cost)
         if worth < threshold:
-            continue  # not worth the interruption at this recipient's cost
+            continue  # not worth the interruption at this recipient's cost (even boosted)
 
         utterance = {
             "id": row["id"], "text": row["text"], "valence": row["valence"],
             "source": row["source"], "action_type": row["action_type"],
             "magnitude": float(row["magnitude"]), "relevance": float(row["relevance"]),
+            "ctx_sim": round(ctx_sim, 4) if ctx_sim is not None else None,
             "worth": round(worth, 4), "addressee": addressee,
         }
         try:

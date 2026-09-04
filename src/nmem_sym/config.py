@@ -469,6 +469,12 @@ PENDING_UTTERANCE_WORTH_THRESHOLD = float(
     os.environ.get("NMEM_SYM_PENDING_UTTERANCE_WORTH_THRESHOLD", "0.0"))
 # Max pending utterances considered per dispatch call.
 PENDING_DISPATCH_BATCH = int(os.environ.get("NMEM_SYM_PENDING_DISPATCH_BATCH", "20"))
+# Opportune-recall context boost: when dispatch is given the live conversation topic (+ an
+# embedder), an on-topic utterance's worth is scaled by (1 + BOOST·ctx_sim), ctx_sim∈[0,1]
+# cosine of topic vs the utterance's stored embedding. 0 → presence-only (no topic effect);
+# higher → more eager to surface on-topic. Clamped ≥0 so it only ever boosts, never suppresses.
+PENDING_UTTERANCE_CONTEXT_BOOST = float(
+    os.environ.get("NMEM_SYM_PENDING_UTTERANCE_CONTEXT_BOOST", "1.0"))
 
 # ── Recall drive (amplifies nmem's autonomous retrieve) ──────
 # When enabled, a 'recall' drive competes in the meta-arbiter; on firing it
