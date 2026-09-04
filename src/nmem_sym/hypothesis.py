@@ -2436,6 +2436,73 @@ async def renormalize_competitor_posteriors(
                     hypothesis_id, e)
 
 
+async def select_discriminating_experiment(pool) -> int | None:
+    """Info-gain experiment selection (Slice C): among competing hypothesis sets, pick the
+    ONE hypothesis whose verification would most reduce uncertainty.
+
+    Optimal-experiment-design over the A4 posterior: the competing set with the highest
+    posterior *entropy* is the least discriminated (closest to uniform), so a test there
+    yields the most information; within it, challenging the current front-runner (highest
+    posterior) is the highest-value discriminating experiment — confirming it collapses the
+    set, refuting it sharply redistributes it.
+
+    Returns the hypothesis id to verify, or None when no genuine competition with posteriors
+    exists. Self-gating: posteriors are NULL unless ``HYPOTHESIS_POSTERIOR_ENABLED`` (A4), so
+    with that off this always returns None and the caller keeps its default verification.
+    Best-effort; never raises.
+    """
+    try:
+        rows = await pool.fetch(
+            """
+            SELECT id, posterior, competes_with
+            FROM symbol_hypotheses
+            WHERE status = 'speculative'
+              AND posterior IS NOT NULL
+              AND competes_with IS NOT NULL
+              AND jsonb_array_length(competes_with) > 0
+            """
+        )
+    except Exception as e:  # noqa: BLE001 — selection is advisory, never a blocker
+        log.debug("select_discriminating_experiment query failed: %s", e)
+        return None
+    if not rows:
+        return None
+
+    post: dict[int, float] = {}
+    competes: dict[int, list[int]] = {}
+    for r in rows:
+        raw = r["competes_with"]
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except (ValueError, TypeError):
+                raw = []
+        post[r["id"]] = float(r["posterior"])
+        competes[r["id"]] = list(raw or [])
+
+    # Build unique competing sets (canonical frozenset key), score each by the Shannon
+    # entropy of its speculative members' posteriors, and keep the max-entropy set.
+    best_set: frozenset | None = None
+    best_entropy = -1.0
+    seen: set = set()
+    for hid in post:
+        members = frozenset([hid, *competes.get(hid, [])])
+        if members in seen:
+            continue
+        seen.add(members)
+        ps = [post[m] for m in members if m in post]     # speculative members with a posterior
+        if len(ps) < 2:
+            continue                                      # not a live competition
+        entropy = -sum(p * math.log(p) for p in ps if p > 0.0)
+        if entropy > best_entropy:
+            best_entropy, best_set = entropy, members
+
+    if best_set is None:
+        return None
+    # Challenge the front-runner of the least-discriminated set.
+    return max((m for m in best_set if m in post), key=lambda m: post[m])
+
+
 # ── 0.6.0 Stage F: Competition + supersession ───────────────
 
 

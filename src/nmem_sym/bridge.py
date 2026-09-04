@@ -2009,6 +2009,24 @@ class SymbolBridge:
                 await self._trigger_abductive_for_disputed({'hypothesis_id': hyp_id})
                 return
 
+        # Info-gain experiment selection (Slice C): ONLY for a DIFFUSE verify (no target)
+        # and ONLY when A4 posteriors are enabled. Gating on `target is None` keeps a
+        # targeted verify (e.g. a prediction-overdue concern) on its own path — this must
+        # not "handle" and relieve it with an unrelated hypothesis; the config gate keeps
+        # the off-state byte-identical (no stale-posterior behaviour after A4 is disabled).
+        # When on, challenge the ONE competing hypothesis that most reduces uncertainty
+        # (front-runner of the highest-entropy set) instead of a generic low-confidence sweep.
+        if target is None and config.HYPOTHESIS_POSTERIOR_ENABLED:
+            from .hypothesis import select_discriminating_experiment
+            chosen = await select_discriminating_experiment(pool)
+            if chosen is not None:
+                log.info("Drive verify (info-gain): challenging hypothesis #%s — the "
+                         "most-discriminating experiment among competing sets", chosen)
+                self._stats.verifications_run += 1
+                self._stats.last_verification_at = datetime.now(timezone.utc)
+                await self._trigger_abductive_for_disputed({'hypothesis_id': chosen})
+                return
+
         count = await pool.fetchval("""
             SELECT count(*) FROM symbol_hypotheses
             WHERE status = 'speculative'

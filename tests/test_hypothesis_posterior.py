@@ -7,9 +7,19 @@ competing set, re-normalised whenever any member gets evidence — the A=.54/B=.
 C=.15 distribution that experiment-selection-by-discrimination (Slice C) needs.
 Gated by NMEM_SYM_HYPOTHESIS_POSTERIOR (off → posterior stays NULL, no extra queries).
 """
+from unittest.mock import AsyncMock
+
 import pytest
 
-from nmem_sym.hypothesis import _softmax, renormalize_competitor_posteriors
+from nmem_sym import config as sym_config
+from nmem_sym import hypothesis as _hyp_mod
+from nmem_sym.bridge import SymbolBridge
+from nmem_sym.hypothesis import (
+    _softmax,
+    renormalize_competitor_posteriors,
+    select_discriminating_experiment,
+)
+from tests.test_bridge import make_mock_graph
 
 
 # ── _softmax: pure, numerically stable ───────────────────────────
@@ -132,3 +142,94 @@ async def test_renormalize_parses_json_string_competes_with():
     )
     await renormalize_competitor_posteriors(pool, 1, temperature=1.0)
     assert set(dict(pool.updates)) == {1, 2}
+
+
+# ── select_discriminating_experiment: info-gain selection (Slice C) ──────────
+# Among competing hypothesis sets, verify the one that most reduces uncertainty: the
+# front-runner of the highest-entropy (least-discriminated) competing set.
+
+class _FetchPool:
+    def __init__(self, rows=None, raises=False):
+        self._rows = rows or []
+        self._raises = raises
+
+    async def fetch(self, sql, *args):
+        if self._raises:
+            raise RuntimeError("query boom")
+        return self._rows
+
+
+@pytest.mark.asyncio
+async def test_select_experiment_none_when_no_competition():
+    assert await select_discriminating_experiment(_FetchPool([])) is None
+
+
+@pytest.mark.asyncio
+async def test_select_experiment_picks_frontrunner_of_max_entropy_set():
+    rows = [
+        # set A {1,2}: near-uniform → HIGH entropy (0.69); front-runner = 1
+        {"id": 1, "posterior": 0.55, "competes_with": [2]},
+        {"id": 2, "posterior": 0.45, "competes_with": [1]},
+        # set B {3,4}: skewed → LOW entropy (0.33) → not chosen
+        {"id": 3, "posterior": 0.9, "competes_with": [4]},
+        {"id": 4, "posterior": 0.1, "competes_with": [3]},
+    ]
+    assert await select_discriminating_experiment(_FetchPool(rows)) == 1
+
+
+@pytest.mark.asyncio
+async def test_select_experiment_skips_sets_without_two_live_members():
+    # competitor 99 is resolved (absent → no posterior) → only one live member → skip
+    rows = [{"id": 5, "posterior": 1.0, "competes_with": [99]}]
+    assert await select_discriminating_experiment(_FetchPool(rows)) is None
+
+
+@pytest.mark.asyncio
+async def test_select_experiment_parses_json_string_competes_with():
+    rows = [{"id": 1, "posterior": 0.6, "competes_with": "[2]"},   # asyncpg may hand back str
+            {"id": 2, "posterior": 0.4, "competes_with": "[1]"}]
+    assert await select_discriminating_experiment(_FetchPool(rows)) == 1
+
+
+@pytest.mark.asyncio
+async def test_select_experiment_fail_open_on_error():
+    assert await select_discriminating_experiment(_FetchPool(raises=True)) is None
+
+
+# ── _do_verification gating: info-gain only for DIFFUSE verifies with A4 on ──
+
+def _verify_bridge(monkeypatch, *, chosen):
+    bridge = SymbolBridge(make_mock_graph())
+    bridge._graph.pool.fetchval = AsyncMock(return_value=0)     # generic fallback: no low-conf
+    monkeypatch.setattr(_hyp_mod, "select_discriminating_experiment",
+                        AsyncMock(return_value=chosen))
+    bridge._trigger_abductive_for_disputed = AsyncMock()
+    bridge._do_dreamstate = AsyncMock()
+    return bridge
+
+
+@pytest.mark.asyncio
+async def test_do_verification_infogain_on_diffuse_when_enabled(monkeypatch):
+    monkeypatch.setattr(sym_config, "HYPOTHESIS_POSTERIOR_ENABLED", True)
+    bridge = _verify_bridge(monkeypatch, chosen=7)
+    await bridge._do_verification(None)
+    bridge._trigger_abductive_for_disputed.assert_awaited_once_with({'hypothesis_id': 7})
+    bridge._do_dreamstate.assert_not_awaited()                  # info-gain path returned early
+
+
+@pytest.mark.asyncio
+async def test_do_verification_skips_infogain_when_flag_off(monkeypatch):
+    monkeypatch.setattr(sym_config, "HYPOTHESIS_POSTERIOR_ENABLED", False)
+    bridge = _verify_bridge(monkeypatch, chosen=7)
+    await bridge._do_verification(None)
+    bridge._trigger_abductive_for_disputed.assert_not_awaited()  # gated off → generic path
+
+
+@pytest.mark.asyncio
+async def test_do_verification_skips_infogain_for_non_hypothesis_target(monkeypatch):
+    """Codex P2: a non-hypothesis target (e.g. a prediction concern) must NOT be
+    'handled'/relieved by an unrelated info-gain hypothesis."""
+    monkeypatch.setattr(sym_config, "HYPOTHESIS_POSTERIOR_ENABLED", True)
+    bridge = _verify_bridge(monkeypatch, chosen=7)
+    await bridge._do_verification({'kind': 'prediction', 'ref': {'prediction_id': 5}})
+    bridge._trigger_abductive_for_disputed.assert_not_awaited()  # target preserved, not hijacked
