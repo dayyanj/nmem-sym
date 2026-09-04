@@ -27,6 +27,7 @@ class RetentionFakePool:
 @pytest.mark.asyncio
 async def test_pending_utterance_decay_sweeps(monkeypatch):
     monkeypatch.setattr(sym_config, "RETENTION_ENABLED", True)
+    monkeypatch.setattr(sym_config, "PENDING_UTTERANCES_ENABLED", True)
     monkeypatch.setattr(sym_config, "RETENTION_PENDING_UTTERANCE_TTL_DAYS", 14)
     monkeypatch.setattr(sym_config, "RETENTION_PENDING_UTTERANCE_DELIVERED_TTL_DAYS", 30)
     pool = RetentionFakePool()
@@ -58,10 +59,22 @@ async def test_retention_disabled_is_a_noop(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_missing_table_is_contained(monkeypatch):
-    """If the utterances table doesn't exist (feature never enabled), the sweep is skipped,
-    not fatal — the rest of retention still runs."""
+async def test_sweep_skipped_when_feature_disabled(monkeypatch):
+    # Retention on, but the utterance feature off → don't run the (doomed) sweep at all.
     monkeypatch.setattr(sym_config, "RETENTION_ENABLED", True)
+    monkeypatch.setattr(sym_config, "PENDING_UTTERANCES_ENABLED", False)
+    pool = RetentionFakePool()
+    counts = await run_retention(pool)
+    assert "utterance_pending_dropped" not in counts
+    assert not any("symbol_pending_utterances" in s for s, _ in pool.calls)
+
+
+@pytest.mark.asyncio
+async def test_missing_table_is_contained(monkeypatch):
+    """Feature enabled but the table not yet created (no utterance stored) → the sweep's
+    exception is contained, not fatal — the rest of retention still runs."""
+    monkeypatch.setattr(sym_config, "RETENTION_ENABLED", True)
+    monkeypatch.setattr(sym_config, "PENDING_UTTERANCES_ENABLED", True)
 
     class BadOnUtterance(RetentionFakePool):
         async def execute(self, sql, *args):

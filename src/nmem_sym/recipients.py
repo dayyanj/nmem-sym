@@ -151,32 +151,38 @@ def _relevance_tokens(payload: dict, recipient: Recipient) -> float:
     return best
 
 
-def _relevance_embedding(payload: dict, recipient: Recipient, embedder) -> float:
-    subj = _subject_text(payload)
-    if not subj or not recipient.interests:
+def _relevance_embedding(payload: dict, recipient: Recipient, embedder,
+                         subject_emb: list[float] | None = None) -> float:
+    if not recipient.interests:
         return 0.0
-    subj_emb = _embed(embedder, subj)
-    if subj_emb is None:                       # embedder failed → token fallback
+    if subject_emb is None:                    # not precomputed by best_match → compute here
+        subj = _subject_text(payload)
+        if not subj:
+            return 0.0
+        subject_emb = _embed(embedder, subj)
+    if subject_emb is None:                    # embedder failed → token fallback
         return _relevance_tokens(payload, recipient)
     best = 0.0
     for interest in recipient.interests:
         iemb = _interest_emb(recipient, interest, embedder)
         if iemb is None:
             continue
-        best = max(best, _cosine(subj_emb, iemb))
+        best = max(best, _cosine(subject_emb, iemb))
     return max(0.0, best)                       # cosine can be negative; clamp to [0,1]
 
 
-def relevance(payload: dict, recipient: Recipient, *, embedder=None) -> float:
+def relevance(payload: dict, recipient: Recipient, *, embedder=None,
+              subject_emb: list[float] | None = None) -> float:
     """How much this surprise bears on what `recipient` cares about, in [0, 1].
 
     Two paths, same shape (best-matching interest): token overlap by default, or embedding
     cosine when an `embedder` is supplied AND `PENDING_UTTERANCE_EMBEDDING_RELEVANCE` is on —
     semantic match ("a bug in production" ≈ interest "code regression"). No embedder / flag
     off → token overlap, preserving the generic/standalone contract. A recipient with no
-    interests scores 0 (nothing is their concern)."""
+    interests scores 0 (nothing is their concern). `subject_emb` lets best_match embed the
+    (recipient-independent) subject once and reuse it across recipients."""
     if embedder is not None and config.PENDING_UTTERANCE_EMBEDDING_RELEVANCE:
-        return _relevance_embedding(payload, recipient, embedder)
+        return _relevance_embedding(payload, recipient, embedder, subject_emb=subject_emb)
     return _relevance_tokens(payload, recipient)
 
 
@@ -203,9 +209,14 @@ def best_match(payload: dict, *, embedder=None) -> tuple[str, float]:
     recs = get_recipients()
     if not recs:
         return ("", 1.0)
+    # Embed the (recipient-independent) subject ONCE, not once per recipient.
+    subject_emb = None
+    if embedder is not None and config.PENDING_UTTERANCE_EMBEDDING_RELEVANCE:
+        subj = _subject_text(payload)
+        subject_emb = _embed(embedder, subj) if subj else None
     best_r, best_score = recs[0], -1.0
     for r in recs:
-        s = relevance(payload, r, embedder=embedder)
+        s = relevance(payload, r, embedder=embedder, subject_emb=subject_emb)
         if s > best_score:
             best_score, best_r = s, r
     return (best_r.id, best_score)

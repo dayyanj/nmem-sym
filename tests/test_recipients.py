@@ -156,6 +156,16 @@ def test_best_match_uses_embedder(embedding_on):
     assert score > 0.5
 
 
+def test_best_match_embeds_subject_once_across_recipients(embedding_on):
+    register_recipient(Recipient(id="a", interests=["recall"]))
+    register_recipient(Recipient(id="b", interests=["memory"]))
+    emb = StubEmbedder()
+    p = {"source": "", "action_type": "recall", "text": "recall memory event"}
+    best_match(p, embedder=emb)
+    subject = "recall recall memory event"          # _subject_text(source+action+text)
+    assert emb.calls.count(subject) == 1            # embedded once, not once per recipient
+
+
 def test_env_seed_when_configured(monkeypatch):
     # Default config is empty → no recipient (nmem-sym stays generic).
     clear_recipients()

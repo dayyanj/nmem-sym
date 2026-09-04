@@ -104,25 +104,51 @@ def _phrasing_prompt(payload: dict, template: str) -> str:
     )
 
 
+def _sanitize_utterance(s: str) -> str:
+    """The LLM output goes straight to the twin's voice — keep it to a single clean spoken
+    line: first non-empty line only (drop multi-line / echoed prompt), strip wrapping quotes,
+    cap length. Empty → '' so the caller falls back to the template."""
+    s = (s or "").strip()
+    if not s:
+        return ""
+    s = next((ln.strip() for ln in s.splitlines() if ln.strip()), "")
+    if len(s) >= 2 and s[0] in "\"'“”" and s[-1] in "\"'“”":
+        s = s[1:-1].strip()
+    return s[:300]
+
+
+async def _llm_post(payload: dict, template: str, backends: list[str], model: str) -> str:
+    """The raw vLLM chat call (mirrors the prediction.py grounding-judge call)."""
+    async with httpx.AsyncClient() as client:
+        resp = await client.post(
+            f"{backends[0]}/chat/completions",
+            json={
+                "model": model,
+                "messages": [{"role": "user", "content": _phrasing_prompt(payload, template)}],
+                "temperature": 0.7,
+                "max_tokens": 120,
+                "chat_template_kwargs": {"enable_thinking": False},
+            },
+            timeout=config.PENDING_UTTERANCE_LLM_TIMEOUT_MS / 1000,
+        )
+        resp.raise_for_status()
+    return resp.json()["choices"][0]["message"].get("content", "")
+
+
 async def _llm_phrase(payload: dict, template: str, backends: list[str], model: str) -> str | None:
-    """One short vLLM chat call to phrase the utterance naturally (mirrors the
-    prediction.py grounding-judge call). Returns the phrasing, or None on any failure."""
+    """Phrase the utterance naturally via one short vLLM call, concurrency-bounded by the
+    shared extraction semaphore (None when EXTRACT_MAX_PARALLEL<=0 → unbounded, like extract)
+    so a burst of surprises can't fan out unbounded vLLM posts. Returns sanitized phrasing,
+    or None on any failure / empty output."""
     try:
-        async with httpx.AsyncClient() as client:
-            resp = await client.post(
-                f"{backends[0]}/chat/completions",
-                json={
-                    "model": model,
-                    "messages": [{"role": "user", "content": _phrasing_prompt(payload, template)}],
-                    "temperature": 0.7,
-                    "max_tokens": 120,
-                    "chat_template_kwargs": {"enable_thinking": False},
-                },
-                timeout=config.PENDING_UTTERANCE_LLM_TIMEOUT_MS / 1000,
-            )
-            resp.raise_for_status()
-        content = resp.json()["choices"][0]["message"].get("content", "").strip()
-        return content or None
+        from nmem_sym.extract import _get_extract_semaphore
+        sem = _get_extract_semaphore()
+        if sem is not None:
+            async with sem:
+                raw = await _llm_post(payload, template, backends, model)
+        else:
+            raw = await _llm_post(payload, template, backends, model)
+        return _sanitize_utterance(raw) or None
     except Exception as e:
         log.warning("render_utterance LLM phrasing failed (fallback to template): %s", e)
         return None
@@ -192,9 +218,10 @@ async def consider_utterance(pool, payload: dict, *, emit: bool = True,
         # Not worth saying to this recipient (per the relevance term) — drop, don't store.
         return result
 
-    # Embed the utterance text for opportune context-recall at dispatch (null if no embedder).
+    # Embed the utterance text for opportune context-recall at dispatch — only when the
+    # context-boost feature is on (else the vector is never read; don't pay to compute/store it).
     trig_emb = None
-    if embedder is not None:
+    if embedder is not None and config.PENDING_UTTERANCE_CONTEXT_BOOST > 0:
         vec = recipients._embed(embedder, text)
         if vec is not None:
             trig_emb = json.dumps(vec)

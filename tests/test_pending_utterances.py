@@ -143,6 +143,26 @@ async def test_llm_empty_backends_uses_template(monkeypatch):
     assert "Heads-up" in text                      # no backends → template
 
 
+def test_sanitize_utterance_first_line_unquote_cap():
+    from nmem_sym.pending import _sanitize_utterance
+    assert _sanitize_utterance('"Huh, recall tanked."\nreasoning: ...') == "Huh, recall tanked."
+    assert _sanitize_utterance("\n\n  Line one  \n line two") == "Line one"
+    assert _sanitize_utterance("") == ""
+    assert len(_sanitize_utterance("a" * 500)) == 300
+
+
+@pytest.mark.asyncio
+async def test_llm_output_is_sanitized_before_use(monkeypatch):
+    # Exercises _llm_phrase → semaphore → _llm_post (faked) → _sanitize: a multi-line,
+    # quoted model response becomes a single clean spoken line.
+    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_LLM_PHRASING", True)
+    async def fake_post(payload, template, backends, model):
+        return '"Huh — my recall just tanked."\nHere is my reasoning: blah blah.'
+    monkeypatch.setattr(pending, "_llm_post", fake_post)
+    text = await render_utterance(_payload(), llm=(["http://b"], "m"))
+    assert text == "Huh — my recall just tanked."
+
+
 # ── consider_utterance (store) ───────────────────────────────────
 
 @pytest.mark.asyncio

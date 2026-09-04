@@ -58,8 +58,8 @@ async def dispatch_pending(
     boost_w = config.PENDING_UTTERANCE_CONTEXT_BOOST
 
     ctx_emb = None
-    if embedder is not None and context:
-        vec = _embed(embedder, context)
+    if embedder is not None and context and boost_w > 0:
+        vec = _embed(embedder, context)          # skip the embed + SQL cosine when boost is off
         if vec is not None:
             ctx_emb = json.dumps(vec)
 
