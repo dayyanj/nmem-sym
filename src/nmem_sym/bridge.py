@@ -2079,6 +2079,10 @@ class SymbolBridge:
 
         if stats.hypotheses_stored > 0 and self._config.emit_curiosity_for_hypotheses:
             await self._emit_hypothesis_curiosity()
+        # NB: episode consolidation (Slice D) runs inside the dreamstate scheduler cycle
+        # (dreamstate.py), which self._graph.dreamstate_once() above already invokes — so
+        # the coherence→dreamstate drive path is the pressure-driven trigger without a
+        # second sweep here.
 
         # 0.6.0 Stage A: dual-write journal entries for new hypotheses,
         # then refresh consolidation tier on the existing pending set.

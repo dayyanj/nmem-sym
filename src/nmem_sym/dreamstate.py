@@ -462,6 +462,23 @@ class DreamstateScheduler:
         t0 = time.monotonic()
         stats = DreamstateStats(cycle_number=cycle_number)
 
+        # Slice D (nightly + pressure-driven trigger): distil accumulated action episodes
+        # into strategy + failure memory. Runs FIRST — independent of the graph-exploration
+        # budget, so it still consolidates when the graph is empty/small (the budget==0
+        # early return below must not skip it). Self-gating: a no-op unless
+        # NMEM_SYM_CONSOLIDATION_ENABLED. This one call serves both triggers — the nightly
+        # scheduler and the coherence→dreamstate drive both route through here.
+        try:
+            from nmem_sym.consolidation import consolidate_episodes
+            cons = await consolidate_episodes(self._pool)
+            if cons.get("episodes"):
+                log.info("  Episode consolidation: %d episodes → %d patterns "
+                         "(%d strategy, %d failure)",
+                         cons["episodes"], cons["patterns"],
+                         cons.get("strategies", 0), cons.get("failures", 0))
+        except Exception as e:
+            log.warning("  Episode consolidation failed: %s", e)
+
         # Step 1: Compute budget
         budget = await compute_budget(self._pool)
         stats.targets_budget = budget
