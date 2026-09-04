@@ -784,7 +784,10 @@ class SymbolBridge:
             return
         from .pending import consider_utterance
         embedder = getattr(self._graph, "_embedder", None)
-        await consider_utterance(self._graph.pool, data, embedder=embedder)
+        backends = getattr(self._graph, "vllm_backends", None) or config.VLLM_BACKENDS
+        model = getattr(self._graph, "vllm_model", None) or config.VLLM_MODEL
+        await consider_utterance(self._graph.pool, data, embedder=embedder,
+                                 llm=(backends, model))
 
     async def dispatch_pending_utterances(self, deliver, **kwargs) -> list[dict]:
         """Host entry point (Stages ③+④): deliver stored utterances worth interrupting a

@@ -432,6 +432,13 @@ PENDING_UTTERANCES_ENABLED = os.environ.get("NMEM_SYM_PENDING_UTTERANCES", "0") 
 # plugs in), so the default 0.0 stores every surprise; raise once relevance is real.
 PENDING_UTTERANCE_MIN_RELEVANCE = float(
     os.environ.get("NMEM_SYM_PENDING_UTTERANCE_MIN_RELEVANCE", "0.0"))
+# LLM phrasing: when on AND an LLM (backends+model) is available, render_utterance rephrases
+# the candidate utterance naturally via one short vLLM call; any failure / empty backends →
+# the deterministic template. Off → template (cheap, deterministic).
+PENDING_UTTERANCE_LLM_PHRASING = os.environ.get(
+    "NMEM_SYM_PENDING_UTTERANCE_LLM_PHRASING", "0") == "1"
+PENDING_UTTERANCE_LLM_TIMEOUT_MS = int(
+    os.environ.get("NMEM_SYM_PENDING_UTTERANCE_LLM_TIMEOUT_MS", "4000"))
 
 # ── Recipient model ("model of the other" — relevance_to_you) ─
 # The pending-utterance consumer scores each surprise's relevance to a RECIPIENT: who they

@@ -78,25 +78,69 @@ def _payload(**over):
     return p
 
 
-# ── rendering ────────────────────────────────────────────────────
+# ── rendering (template) ─────────────────────────────────────────
 
-def test_render_negative_names_drive_and_gap():
-    text = render_utterance(_payload(valence="negative"))
+@pytest.mark.asyncio
+async def test_render_negative_names_drive_and_gap():
+    text = await render_utterance(_payload(valence="negative"))
     assert "Heads-up" in text
     assert "recall" in text and "drive:competence" in text
     assert "Worse than usual" in text
 
 
-def test_render_positive():
-    text = render_utterance(_payload(valence="positive", actual=0.95, predicted=0.2,
-                                     delta=0.75))
+@pytest.mark.asyncio
+async def test_render_positive():
+    text = await render_utterance(_payload(valence="positive", actual=0.95, predicted=0.2,
+                                           delta=0.75))
     assert "better than I expected" in text
     assert "recall" in text
 
 
-def test_render_neutral_fallback():
-    text = render_utterance(_payload(valence=""))
+@pytest.mark.asyncio
+async def test_render_neutral_fallback():
+    text = await render_utterance(_payload(valence=""))
     assert "Noticed something" in text
+
+
+# ── LLM phrasing (R1) ────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_llm_phrasing_used_when_enabled(monkeypatch):
+    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_LLM_PHRASING", True)
+    async def fake(payload, template, backends, model):
+        return "Huh — my recall just tanked, way below what I'm used to."
+    monkeypatch.setattr(pending, "_llm_phrase", fake)
+    text = await render_utterance(_payload(), llm=(["http://b"], "m"))
+    assert text == "Huh — my recall just tanked, way below what I'm used to."
+
+
+@pytest.mark.asyncio
+async def test_llm_failure_falls_back_to_template(monkeypatch):
+    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_LLM_PHRASING", True)
+    async def fake(payload, template, backends, model):
+        return None                                # LLM errored / empty
+    monkeypatch.setattr(pending, "_llm_phrase", fake)
+    text = await render_utterance(_payload(valence="negative"), llm=(["http://b"], "m"))
+    assert "Heads-up" in text                      # template fallback
+
+
+@pytest.mark.asyncio
+async def test_llm_off_uses_template(monkeypatch):
+    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_LLM_PHRASING", False)
+    called = []
+    async def fake(*a, **k):
+        called.append(1); return "should not be used"
+    monkeypatch.setattr(pending, "_llm_phrase", fake)
+    text = await render_utterance(_payload(valence="negative"), llm=(["http://b"], "m"))
+    assert "Heads-up" in text
+    assert called == []                            # LLM not called when flag off
+
+
+@pytest.mark.asyncio
+async def test_llm_empty_backends_uses_template(monkeypatch):
+    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_LLM_PHRASING", True)
+    text = await render_utterance(_payload(valence="negative"), llm=([], "m"))
+    assert "Heads-up" in text                      # no backends → template
 
 
 # ── consider_utterance (store) ───────────────────────────────────

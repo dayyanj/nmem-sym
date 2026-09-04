@@ -23,6 +23,8 @@ from __future__ import annotations
 import json
 import logging
 
+import httpx
+
 from nmem_sym import config, recipients
 from nmem_sym.viz_events import viz_emit
 
@@ -68,10 +70,9 @@ def _f(x, default=0.0) -> float:
         return default
 
 
-def render_utterance(payload: dict) -> str:
-    """Render a templated candidate utterance from a surprise payload. Deterministic
-    (no LLM) for v1 — testable and cheap; LLM phrasing is a later refinement. The grain
-    is deliberately high-level: it names the drive/action that surprised, not internals."""
+def _template_utterance(payload: dict) -> str:
+    """Deterministic templated phrasing — cheap, testable, and the fallback for the LLM path.
+    High-level grain: names the drive/action that surprised, not internals."""
     source = payload.get("source", "") or "something"
     action = payload.get("action_type", "") or "an action"
     valence = payload.get("valence", "")
@@ -87,6 +88,58 @@ def render_utterance(payload: dict) -> str:
                 f"{actual:.2f} versus {predicted:.2f} (Δ{delta:+.2f}).")
     return (f"Noticed something with my {action} for {source}: {actual:.2f} versus an "
             f"expected {predicted:.2f} (Δ{delta:+.2f}).")
+
+
+def _phrasing_prompt(payload: dict, template: str) -> str:
+    return (
+        "You are an AI agent telling a colleague, in ONE brief natural sentence, about "
+        "something that just surprised you while working. First person, casual, no preamble, "
+        "no quotes. Facts:\n"
+        f"- what: {payload.get('action_type', '') or 'an action'} for "
+        f"{payload.get('source', '') or 'something'}\n"
+        f"- it went {payload.get('valence', '') or 'notably'} versus what you'd learned to expect "
+        f"(expected ~{_f(payload.get('predicted')):.2f}, got ~{_f(payload.get('actual')):.2f})\n"
+        f'A plain version: "{template}"\n'
+        "Rephrase it naturally in one sentence:"
+    )
+
+
+async def _llm_phrase(payload: dict, template: str, backends: list[str], model: str) -> str | None:
+    """One short vLLM chat call to phrase the utterance naturally (mirrors the
+    prediction.py grounding-judge call). Returns the phrasing, or None on any failure."""
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.post(
+                f"{backends[0]}/chat/completions",
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": _phrasing_prompt(payload, template)}],
+                    "temperature": 0.7,
+                    "max_tokens": 120,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                },
+                timeout=config.PENDING_UTTERANCE_LLM_TIMEOUT_MS / 1000,
+            )
+            resp.raise_for_status()
+        content = resp.json()["choices"][0]["message"].get("content", "").strip()
+        return content or None
+    except Exception as e:
+        log.warning("render_utterance LLM phrasing failed (fallback to template): %s", e)
+        return None
+
+
+async def render_utterance(payload: dict, *, llm=None) -> str:
+    """Phrase a candidate utterance. Deterministic template by default; when an `llm`
+    (backends, model) is supplied AND `PENDING_UTTERANCE_LLM_PHRASING` is on, an LLM rephrases
+    it naturally, falling back to the template on any failure / empty backends. Async because
+    the LLM path is; the fire-and-forget surprise handler already isolates it from the loop."""
+    template = _template_utterance(payload)
+    if not (llm and config.PENDING_UTTERANCE_LLM_PHRASING):
+        return template
+    backends, model = llm
+    if not backends or not model:
+        return template
+    return (await _llm_phrase(payload, template, backends, model)) or template
 
 
 async def _ensure_table(pool) -> bool:
@@ -106,7 +159,7 @@ async def _ensure_table(pool) -> bool:
 
 
 async def consider_utterance(pool, payload: dict, *, emit: bool = True,
-                             embedder=None) -> dict | None:
+                             embedder=None, llm=None) -> dict | None:
     """Consider one `outcome.surprising` payload for utterance: render it, gate on
     relevance, and (if it clears the gate) persist a `status='pending'` row.
 
@@ -118,7 +171,7 @@ async def consider_utterance(pool, payload: dict, *, emit: bool = True,
     if not await _ensure_table(pool):
         return None
 
-    text = render_utterance(payload)
+    text = await render_utterance(payload, llm=llm)
     # relevance_to_you + addressee, from the recipient model. Pass the rendered text so the
     # matcher sees the full subject, not just source/action_type.
     addressee, relevance = recipients.best_match({**payload, "text": text}, embedder=embedder)
