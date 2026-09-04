@@ -8,9 +8,19 @@ real surprise generator (surprise.appraise_outcome) is consumed and stored.
 import pytest
 
 from nmem_sym import config as sym_config
-from nmem_sym import pending
-from nmem_sym.pending import render_utterance, relevance_of, consider_utterance
+from nmem_sym import pending, recipients
+from nmem_sym.pending import render_utterance, consider_utterance
+from nmem_sym.recipients import Recipient
 from nmem_sym.surprise import appraise_outcome
+
+
+@pytest.fixture(autouse=True)
+def _clean_recipients():
+    """Each test starts with an empty registry (best_match → permissive fallback) unless it
+    registers its own recipient."""
+    recipients.clear_recipients()
+    yield
+    recipients.clear_recipients()
 
 
 # ── stateful fake pool ───────────────────────────────────────────
@@ -89,35 +99,33 @@ def test_render_neutral_fallback():
     assert "Noticed something" in text
 
 
-def test_relevance_stub_is_one():
-    # The seam: relevance is a placeholder until the recipient model exists.
-    assert relevance_of(_payload()) == 1.0
-
-
 # ── consider_utterance (store) ───────────────────────────────────
 
 @pytest.mark.asyncio
 async def test_consider_stores_pending_row(relevance_default):
+    # Empty registry (autouse) → permissive fallback: relevance 1.0, no addressee.
     pool = FakePool()
     r = await consider_utterance(pool, _payload())
     assert r["stored"] is True
     assert r["id"] == 1
     assert r["valence"] == "negative"
     assert "Heads-up" in r["text"]
+    assert r["addressee"] == ""            # no recipient registered
     assert len(pool.rows) == 1
     # column order: source, action_type, valence, predicted, actual, delta, magnitude,
-    #               proposal_id, text, relevance
+    #               proposal_id, text, relevance, addressee
     args = pool.rows[0]
     assert args[0] == "drive:competence"
     assert args[1] == "recall"
     assert args[2] == "negative"
     assert args[7] == "pX"                 # proposal_id provenance carried through
-    assert args[9] == pytest.approx(1.0)   # relevance (stub)
+    assert args[9] == pytest.approx(1.0)   # relevance (permissive fallback)
+    assert args[10] == ""                  # addressee
 
 
 @pytest.mark.asyncio
 async def test_below_min_relevance_is_dropped_not_stored(monkeypatch):
-    # Relevance gate above the stub's 1.0 → nothing worth saying → not written.
+    # Gate above the permissive fallback 1.0 → nothing worth saying → not written.
     monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_MIN_RELEVANCE", 1.5)
     pool = FakePool()
     r = await consider_utterance(pool, _payload())
@@ -127,14 +135,27 @@ async def test_below_min_relevance_is_dropped_not_stored(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_relevance_seam_gates_when_stub_replaced(monkeypatch):
-    # Simulate a real recipient model scoring this surprise as irrelevant.
+async def test_irrelevant_to_recipient_is_dropped(monkeypatch):
+    # A real recipient who cares about nothing in this surprise → relevance 0 → dropped.
     monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_MIN_RELEVANCE", 0.5)
-    monkeypatch.setattr(pending, "relevance_of", lambda payload: 0.1)
+    recipients.register_recipient(Recipient(id="dj", interests=["marketing", "sales"]))
     pool = FakePool()
-    r = await consider_utterance(pool, _payload())
+    r = await consider_utterance(pool, _payload())   # about recall/competence — no overlap
     assert r["stored"] is False
     assert pool.rows == []
+
+
+@pytest.mark.asyncio
+async def test_relevant_to_recipient_is_addressed(monkeypatch):
+    # A recipient who cares about recall → relevance clears the gate → stored, addressed.
+    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_MIN_RELEVANCE", 0.5)
+    recipients.register_recipient(Recipient(id="dj", interests=["recall", "memory"]))
+    pool = FakePool()
+    r = await consider_utterance(pool, _payload(action_type="recall"))
+    assert r["stored"] is True
+    assert r["addressee"] == "dj"
+    assert r["relevance"] >= 0.5
+    assert pool.rows[0][10] == "dj"        # addressee column persisted
 
 
 @pytest.mark.asyncio

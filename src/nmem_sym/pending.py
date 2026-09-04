@@ -9,10 +9,10 @@ system has decided is worth saying — and holds it in `symbol_pending_utterance
 the right moment and recipient (Stages ③ recall / ④ deliver, not yet built).
 
 `worth_saying = surprise_to_me × relevance_to_you`. The generator supplied
-`surprise_to_me`; here `relevance_to_you` is a deliberate STUB (`relevance_of` → 1.0),
-marking exactly where the recipient model plugs in. Until then the gate is inert
-(default min-relevance 0.0), so every surprise becomes a pending utterance — which is
-the right v1 for watching the stream, not the final behaviour.
+`surprise_to_me`; the `relevance_to_you` half now comes from the recipient model
+(recipients.py) — `best_match` scores the surprise against the registered recipients and
+returns the best addressee + its relevance. With no recipient registered the model is
+permissive (relevance 1.0, no addressee), so the consumer still works standalone.
 
 Decoupling mirrors surprise.py/episodes.py: pure `(pool, dict)` in, a dict out, no import
 of the executor or any host. Opt-in via `config.PENDING_UTTERANCES_ENABLED`; the
@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import logging
 
-from nmem_sym import config
+from nmem_sym import config, recipients
 from nmem_sym.viz_events import viz_emit
 
 log = logging.getLogger(__name__)
@@ -80,15 +80,6 @@ def render_utterance(payload: dict) -> str:
             f"expected {predicted:.2f} (Δ{delta:+.2f}).")
 
 
-def relevance_of(payload: dict) -> float:
-    """`relevance_to_you` — STUB. Returns 1.0 (everything is relevant) so the pipeline is
-    exercised end-to-end while the surprise stream is observed. This is THE seam where the
-    recipient / "model of the other" model plugs in: it should score how much this surprise
-    bears on what a specific addressee cares about. Until then, do not read anything into a
-    high relevance — it is a placeholder, not a judgement."""
-    return 1.0
-
-
 async def _ensure_table(pool) -> bool:
     """Idempotent lazy DDL so direct/standalone callers work without the migration runner.
     Best-effort."""
@@ -117,7 +108,9 @@ async def consider_utterance(pool, payload: dict, *, emit: bool = True) -> dict 
         return None
 
     text = render_utterance(payload)
-    relevance = relevance_of(payload)
+    # relevance_to_you + addressee, from the recipient model. Pass the rendered text so the
+    # matcher sees the full subject, not just source/action_type.
+    addressee, relevance = recipients.best_match({**payload, "text": text})
     valence = payload.get("valence", "") or "neutral"
 
     result = {
@@ -125,13 +118,14 @@ async def consider_utterance(pool, payload: dict, *, emit: bool = True) -> dict 
         "action_type": payload.get("action_type", ""),
         "valence": valence,
         "text": text,
+        "addressee": addressee,
         "relevance": round(relevance, 4),
         "stored": False,
         "id": None,
     }
 
     if relevance < config.PENDING_UTTERANCE_MIN_RELEVANCE:
-        # Not worth saying to anyone (per the relevance term) — drop, don't store.
+        # Not worth saying to this recipient (per the relevance term) — drop, don't store.
         return result
 
     try:
@@ -139,14 +133,14 @@ async def consider_utterance(pool, payload: dict, *, emit: bool = True) -> dict 
             """
             INSERT INTO symbol_pending_utterances
                 (source, action_type, valence, predicted, actual, delta, magnitude,
-                 proposal_id, text, relevance, status)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'pending')
+                 proposal_id, text, relevance, addressee, status)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'pending')
             RETURNING id
             """,
             payload.get("source", ""), payload.get("action_type", ""), valence,
             _f(payload.get("predicted")), _f(payload.get("actual")),
             _f(payload.get("delta")), _f(payload.get("magnitude")),
-            payload.get("proposal_id", ""), text, relevance,
+            payload.get("proposal_id", ""), text, relevance, addressee,
         )
     except Exception as e:
         log.warning("consider_utterance: insert failed for (%s, %s): %s",
@@ -158,8 +152,9 @@ async def consider_utterance(pool, payload: dict, *, emit: bool = True) -> dict 
     if emit:
         await viz_emit("utterance.pending", {
             "id": uid, "text": text, "valence": valence,
-            "relevance": result["relevance"],
+            "relevance": result["relevance"], "addressee": addressee,
             "source": result["source"], "action_type": result["action_type"],
         })
-        log.info("utterance.pending #%s (%s): %s", uid, valence, text)
+        log.info("utterance.pending #%s (%s → %s): %s", uid, valence,
+                 addressee or "—", text)
     return result

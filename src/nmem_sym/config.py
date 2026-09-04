@@ -433,6 +433,24 @@ PENDING_UTTERANCES_ENABLED = os.environ.get("NMEM_SYM_PENDING_UTTERANCES", "0") 
 PENDING_UTTERANCE_MIN_RELEVANCE = float(
     os.environ.get("NMEM_SYM_PENDING_UTTERANCE_MIN_RELEVANCE", "0.0"))
 
+# ── Recipient model ("model of the other" — relevance_to_you) ─
+# The pending-utterance consumer scores each surprise's relevance to a RECIPIENT: who they
+# are, what they care about (interests), and the cost of interrupting them. This is the
+# `relevance_to_you` half of worth_saying, and it powers both the addressee choice and the
+# social-cost gate. nmem-sym ships NO default recipient and NO domain interests — the HOST
+# registers recipients (recipients.register_recipient) with real per-person interests, so
+# nmem-sym stays generic/agent-agnostic. An empty registry → best_match is permissive
+# (relevance 1.0, no addressee), i.e. pre-recipient behaviour. For standalone/testing a
+# single recipient can be seeded from env (default: none).
+RECIPIENT_ID = os.environ.get("NMEM_SYM_RECIPIENT_ID", "")
+RECIPIENT_NAME = os.environ.get("NMEM_SYM_RECIPIENT_NAME", "")
+RECIPIENT_INTERESTS = [s.strip() for s in
+                       os.environ.get("NMEM_SYM_RECIPIENT_INTERESTS", "").split(",")
+                       if s.strip()]
+# Cost of interrupting this recipient (0..1) — used by the social-cost "don't cry wolf"
+# gate at delivery time (worth_contacting = magnitude·relevance − interrupt_cost).
+RECIPIENT_INTERRUPT_COST = float(os.environ.get("NMEM_SYM_RECIPIENT_INTERRUPT_COST", "0.5"))
+
 # ── Recall drive (amplifies nmem's autonomous retrieve) ──────
 # When enabled, a 'recall' drive competes in the meta-arbiter; on firing it
 # reaches back into the connected nmem via request_surface() to proactively

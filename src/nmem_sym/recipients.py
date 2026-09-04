@@ -1,0 +1,146 @@
+"""Recipient model — the "model of the other" (`relevance_to_you`).
+
+Design: docs/design/desire-to-communicate.md.
+
+`worth_saying = surprise_to_me × relevance_to_you`. The surprise generator supplies
+`surprise_to_me`; this module supplies the other, load-bearing half: a model of *who* a
+surprise might be worth saying to, and *how much it bears on what they care about*. It
+powers two things the rest of the pipeline needs:
+
+  - the **addressee** — which person a pending utterance is directed at (Stage ④);
+  - the **social-cost gate** — `worth_contacting = magnitude·relevance − interrupt_cost`,
+    the "don't cry wolf" judgement used at delivery time (Stage ③/④).
+
+A recipient is rich/per-person: `interests` (what they care about), `interrupt_cost` (how
+expensive it is to interrupt them), and `present_now` (are they reachable — runtime state
+the host updates).
+
+**Genericity:** nmem-sym ships NO recipients and NO domain interests. The HOST registers
+them (`register_recipient`) with real per-person interests, so this package stays
+agent-agnostic. An empty registry makes `best_match` permissive (relevance 1.0, no
+addressee) — i.e. the pre-recipient behaviour, so enabling the consumer without a
+configured recipient still works.
+
+Relevance is a deterministic token-overlap score today (testable, no embedding
+dependency). `relevance()` is the seam to upgrade to embedding similarity later.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from nmem_sym import config
+
+
+@dataclass
+class Recipient:
+    """A person a surprise might be worth saying to."""
+    id: str
+    name: str = ""
+    interests: list[str] = field(default_factory=list)
+    interrupt_cost: float = 0.5          # 0..1 — cost of interrupting them
+    present_now: bool = False            # reachable right now (host-updated runtime state)
+
+
+# ── registry (host-populated) ────────────────────────────────
+
+_recipients: dict[str, Recipient] = {}
+_seeded = False
+
+
+def register_recipient(recipient: Recipient) -> None:
+    """Register/replace a recipient. The host calls this with real per-person interests."""
+    global _seeded
+    _seeded = True
+    _recipients[recipient.id] = recipient
+
+
+def clear_recipients() -> None:
+    """Remove all recipients (marks as seeded so no env default is re-applied). For tests
+    and host re-configuration."""
+    global _seeded
+    _recipients.clear()
+    _seeded = True
+
+
+def set_present(recipient_id: str, present: bool) -> None:
+    """Update a recipient's reachability (e.g. host sets True while a live channel is open)."""
+    r = _recipients.get(recipient_id)
+    if r is not None:
+        r.present_now = present
+
+
+def _ensure_seed() -> None:
+    """Seed a single recipient from env config on first use, if one is configured. Default
+    config is empty → no recipient, so nmem-sym stays generic unless explicitly told."""
+    global _seeded
+    if _seeded:
+        return
+    _seeded = True
+    if config.RECIPIENT_ID:
+        _recipients[config.RECIPIENT_ID] = Recipient(
+            id=config.RECIPIENT_ID,
+            name=config.RECIPIENT_NAME or config.RECIPIENT_ID,
+            interests=list(config.RECIPIENT_INTERESTS),
+            interrupt_cost=config.RECIPIENT_INTERRUPT_COST,
+        )
+
+
+def get_recipients() -> list[Recipient]:
+    _ensure_seed()
+    return list(_recipients.values())
+
+
+# ── relevance + selection ────────────────────────────────────
+
+def _tokens(s: str) -> set[str]:
+    return {t for t in re.split(r"[^a-z0-9]+", (s or "").lower()) if t}
+
+
+def _subject_tokens(payload: dict) -> set[str]:
+    """The surprise's subject matter, from its source/action/text."""
+    return _tokens(f"{payload.get('source', '')} {payload.get('action_type', '')} "
+                   f"{payload.get('text', '')}")
+
+
+def relevance(payload: dict, recipient: Recipient) -> float:
+    """How much this surprise bears on what `recipient` cares about, in [0, 1].
+
+    v1: token overlap — for each interest, the fraction of its tokens present in the
+    surprise subject; the recipient's relevance is the best-matching interest. A recipient
+    with no interests scores 0 (they care about nothing in particular → not their concern).
+    Seam: swap this body for embedding similarity between interest and subject later.
+    """
+    subject = _subject_tokens(payload)
+    if not subject:
+        return 0.0
+    best = 0.0
+    for interest in recipient.interests:
+        itoks = _tokens(interest)
+        if not itoks:
+            continue
+        best = max(best, len(itoks & subject) / len(itoks))
+    return best
+
+
+def worth_contacting(payload: dict, recipient: Recipient, magnitude: float) -> float:
+    """The social-cost judgement: `magnitude·relevance − interrupt_cost`. Positive → worth
+    interrupting this person. Used by the delivery gate (Stage ③/④); not yet wired to a
+    delivery path. `magnitude` is the surprise's `surprise_to_me`."""
+    return magnitude * relevance(payload, recipient) - recipient.interrupt_cost
+
+
+def best_match(payload: dict) -> tuple[str, float]:
+    """Pick the recipient this surprise is most relevant to. Returns
+    ``(addressee_id, relevance)``. Empty registry → ``("", 1.0)`` (permissive fallback =
+    pre-recipient behaviour). Ties/zero-relevance still return a best recipient id so the
+    utterance is addressed; the relevance value is what the store then gates on."""
+    recs = get_recipients()
+    if not recs:
+        return ("", 1.0)
+    best_r, best_score = recs[0], -1.0
+    for r in recs:
+        s = relevance(payload, r)
+        if s > best_score:
+            best_score, best_r = s, r
+    return (best_r.id, best_score)
