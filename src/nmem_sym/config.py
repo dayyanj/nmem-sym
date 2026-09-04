@@ -450,6 +450,12 @@ RECIPIENT_INTERESTS = [s.strip() for s in
 # Cost of interrupting this recipient (0..1) — used by the social-cost "don't cry wolf"
 # gate at delivery time (worth_contacting = magnitude·relevance − interrupt_cost).
 RECIPIENT_INTERRUPT_COST = float(os.environ.get("NMEM_SYM_RECIPIENT_INTERRUPT_COST", "0.5"))
+# Embedding relevance: when on AND an embedder is injected, recipients.relevance scores
+# semantic cosine similarity between a recipient's interests and the surprise subject,
+# instead of token overlap ("a bug in production" ≈ interest "code regression"). Off /
+# no embedder → token overlap (the generic, dependency-free default).
+PENDING_UTTERANCE_EMBEDDING_RELEVANCE = os.environ.get(
+    "NMEM_SYM_PENDING_UTTERANCE_EMBEDDING_RELEVANCE", "0") == "1"
 
 # ── Utterance dispatch (deliver at the opportune moment — Stages ③+④) ─
 # The host calls dispatch_pending(pool, deliver) — typically when a recipient becomes

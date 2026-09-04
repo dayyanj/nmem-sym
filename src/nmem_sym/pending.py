@@ -96,7 +96,8 @@ async def _ensure_table(pool) -> bool:
     return True
 
 
-async def consider_utterance(pool, payload: dict, *, emit: bool = True) -> dict | None:
+async def consider_utterance(pool, payload: dict, *, emit: bool = True,
+                             embedder=None) -> dict | None:
     """Consider one `outcome.surprising` payload for utterance: render it, gate on
     relevance, and (if it clears the gate) persist a `status='pending'` row.
 
@@ -111,7 +112,7 @@ async def consider_utterance(pool, payload: dict, *, emit: bool = True) -> dict 
     text = render_utterance(payload)
     # relevance_to_you + addressee, from the recipient model. Pass the rendered text so the
     # matcher sees the full subject, not just source/action_type.
-    addressee, relevance = recipients.best_match({**payload, "text": text})
+    addressee, relevance = recipients.best_match({**payload, "text": text}, embedder=embedder)
     valence = payload.get("valence", "") or "neutral"
 
     result = {

@@ -91,6 +91,71 @@ def test_register_and_present_state():
     assert get_recipients()[0].present_now is True
 
 
+# ── embedding relevance (R2) ─────────────────────────────────────
+
+class StubEmbedder:
+    """Deterministic keyword-basis embedder: each vocab word is a dimension. Returns a plain
+    list (exercises _embed's non-.tolist() path)."""
+    VOCAB = ["recall", "memory", "marketing", "sales", "code", "regression", "verify"]
+
+    def __init__(self):
+        self.calls = []
+
+    def encode(self, text):
+        self.calls.append(text)
+        t = (text or "").lower()
+        return [1.0 if w in t else 0.0 for w in self.VOCAB]
+
+
+@pytest.fixture
+def embedding_on(monkeypatch):
+    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_EMBEDDING_RELEVANCE", True)
+
+
+def test_embedding_relevance_semantic_match(embedding_on):
+    r = Recipient(id="dj", interests=["recall memory"])
+    p = {"source": "drive:competence", "action_type": "recall",
+         "text": "my recall for memory came out worse"}
+    assert relevance(p, r, embedder=StubEmbedder()) == pytest.approx(1.0)
+
+
+def test_embedding_relevance_zero_when_unrelated(embedding_on):
+    r = Recipient(id="dj", interests=["marketing"])
+    p = {"source": "", "action_type": "recall", "text": "recall memory"}
+    assert relevance(p, r, embedder=StubEmbedder()) == 0.0
+
+
+def test_embedder_ignored_when_flag_off():
+    # flag off → token path even if an embedder is passed
+    r = Recipient(id="dj", interests=["recall"])
+    assert relevance(_payload(), r, embedder=StubEmbedder()) == pytest.approx(1.0)
+
+
+def test_no_embedder_falls_back_to_tokens(embedding_on):
+    # flag on but no embedder supplied → token path (generic/standalone contract)
+    r = Recipient(id="dj", interests=["recall"])
+    assert relevance(_payload(), r) == pytest.approx(1.0)
+
+
+def test_interest_embeddings_are_cached(embedding_on):
+    r = Recipient(id="dj", interests=["recall"])
+    emb = StubEmbedder()
+    relevance({"source": "", "action_type": "", "text": "recall event one"}, r, embedder=emb)
+    relevance({"source": "", "action_type": "", "text": "recall event two"}, r, embedder=emb)
+    # the interest "recall" is embedded once (cached); the two distinct subjects each once.
+    assert emb.calls.count("recall") == 1
+    assert len(emb.calls) == 3
+
+
+def test_best_match_uses_embedder(embedding_on):
+    register_recipient(Recipient(id="ops", interests=["deployment"]))
+    register_recipient(Recipient(id="dj", interests=["recall memory"]))
+    p = {"source": "", "action_type": "recall", "text": "recall memory issue"}
+    addressee, score = best_match(p, embedder=StubEmbedder())
+    assert addressee == "dj"
+    assert score > 0.5
+
+
 def test_env_seed_when_configured(monkeypatch):
     # Default config is empty → no recipient (nmem-sym stays generic).
     clear_recipients()

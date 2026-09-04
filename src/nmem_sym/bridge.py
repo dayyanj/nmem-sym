@@ -778,11 +778,13 @@ class SymbolBridge:
 
     async def _store_pending_utterance(self, data: dict) -> None:
         """Render + relevance-gate + persist the candidate utterance (see pending.py).
-        Best-effort; a failure here never affects the surprise producer."""
+        Best-effort; a failure here never affects the surprise producer. Injects the graph's
+        embedder (embedding relevance / utterance embedding) — falls back gracefully if absent."""
         if self._graph is None:
             return
         from .pending import consider_utterance
-        await consider_utterance(self._graph.pool, data)
+        embedder = getattr(self._graph, "_embedder", None)
+        await consider_utterance(self._graph.pool, data, embedder=embedder)
 
     async def dispatch_pending_utterances(self, deliver, **kwargs) -> list[dict]:
         """Host entry point (Stages ③+④): deliver stored utterances worth interrupting a
@@ -975,6 +977,20 @@ class SymbolBridge:
             # grace / breaches, so the event loop can't sleep longer than this.
             caps.append(getattr(config, "OBLIGATION_CHECK_INTERVAL", 30.0))
         return min(caps)
+
+    def discharge_drive(self, drive_name: str, outcome_strength: float = 1.0) -> bool:
+        """Host-facing A1 honest discharge: report that the host performed the REAL
+        outward work a drive was pressing for (e.g. DJ-AI ran a real web_research for the
+        integration/ground_sensory drive) so the drive discharges proportionally to what
+        was achieved. With NMEM_SYM_DRIVES_HONEST_DISCHARGE on, the bridge's built-in
+        outward-intent handlers retain the pressure (report strength 0.0), so this host
+        report is the ONLY real relief — closing drive → real action → honest discharge.
+
+        No-op returning False if the drive system isn't running or the drive is unknown.
+        See DriveAccumulator.discharge for the semantics."""
+        if self._drives is None:
+            return False
+        return self._drives.discharge(drive_name, outcome_strength=outcome_strength)
 
     async def tick_drives(self, dt: float) -> list:
         """Advance drives by dt seconds. Returns any intents that fired.

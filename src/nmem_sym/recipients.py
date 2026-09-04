@@ -40,6 +40,8 @@ class Recipient:
     interests: list[str] = field(default_factory=list)
     interrupt_cost: float = 0.5          # 0..1 — cost of interrupting them
     present_now: bool = False            # reachable right now (host-updated runtime state)
+    # Lazy cache of interest embeddings (embedding-relevance path); not part of identity.
+    _iemb: dict = field(default_factory=dict, compare=False, repr=False)
 
 
 # ── registry (host-populated) ────────────────────────────────
@@ -99,18 +101,44 @@ def _tokens(s: str) -> set[str]:
 
 def _subject_tokens(payload: dict) -> set[str]:
     """The surprise's subject matter, from its source/action/text."""
-    return _tokens(f"{payload.get('source', '')} {payload.get('action_type', '')} "
-                   f"{payload.get('text', '')}")
+    return _tokens(_subject_text(payload))
 
 
-def relevance(payload: dict, recipient: Recipient) -> float:
-    """How much this surprise bears on what `recipient` cares about, in [0, 1].
+def _subject_text(payload: dict) -> str:
+    return (f"{payload.get('source', '')} {payload.get('action_type', '')} "
+            f"{payload.get('text', '')}").strip()
 
-    v1: token overlap — for each interest, the fraction of its tokens present in the
-    surprise subject; the recipient's relevance is the best-matching interest. A recipient
-    with no interests scores 0 (they care about nothing in particular → not their concern).
-    Seam: swap this body for embedding similarity between interest and subject later.
-    """
+
+def _embed(embedder, text: str) -> list[float] | None:
+    """Encode text → vector via the injected SentenceTransformer-style embedder. Tolerant of
+    numpy-array or plain-list returns; None on any failure (caller falls back to tokens)."""
+    try:
+        v = embedder.encode(text)
+        return v.tolist() if hasattr(v, "tolist") else list(v)
+    except Exception:
+        return None
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    """Pure-python cosine (mirrors procedural._cosine_similarity); zero-vector safe."""
+    if not a or not b:
+        return 0.0
+    dot = sum(x * y for x, y in zip(a, b))
+    na = sum(x * x for x in a) ** 0.5
+    nb = sum(y * y for y in b) ** 0.5
+    if na == 0.0 or nb == 0.0:
+        return 0.0
+    return dot / (na * nb)
+
+
+def _interest_emb(recipient: Recipient, interest: str, embedder) -> list[float] | None:
+    """Embed an interest once and cache it on the recipient."""
+    if interest not in recipient._iemb:
+        recipient._iemb[interest] = _embed(embedder, interest)
+    return recipient._iemb[interest]
+
+
+def _relevance_tokens(payload: dict, recipient: Recipient) -> float:
     subject = _subject_tokens(payload)
     if not subject:
         return 0.0
@@ -123,6 +151,35 @@ def relevance(payload: dict, recipient: Recipient) -> float:
     return best
 
 
+def _relevance_embedding(payload: dict, recipient: Recipient, embedder) -> float:
+    subj = _subject_text(payload)
+    if not subj or not recipient.interests:
+        return 0.0
+    subj_emb = _embed(embedder, subj)
+    if subj_emb is None:                       # embedder failed → token fallback
+        return _relevance_tokens(payload, recipient)
+    best = 0.0
+    for interest in recipient.interests:
+        iemb = _interest_emb(recipient, interest, embedder)
+        if iemb is None:
+            continue
+        best = max(best, _cosine(subj_emb, iemb))
+    return max(0.0, best)                       # cosine can be negative; clamp to [0,1]
+
+
+def relevance(payload: dict, recipient: Recipient, *, embedder=None) -> float:
+    """How much this surprise bears on what `recipient` cares about, in [0, 1].
+
+    Two paths, same shape (best-matching interest): token overlap by default, or embedding
+    cosine when an `embedder` is supplied AND `PENDING_UTTERANCE_EMBEDDING_RELEVANCE` is on —
+    semantic match ("a bug in production" ≈ interest "code regression"). No embedder / flag
+    off → token overlap, preserving the generic/standalone contract. A recipient with no
+    interests scores 0 (nothing is their concern)."""
+    if embedder is not None and config.PENDING_UTTERANCE_EMBEDDING_RELEVANCE:
+        return _relevance_embedding(payload, recipient, embedder)
+    return _relevance_tokens(payload, recipient)
+
+
 def worth_score(magnitude: float, rel: float, interrupt_cost: float) -> float:
     """The social-cost judgement: `magnitude·relevance − interrupt_cost`. Positive → worth
     interrupting. Single definition of the formula, shared by worth_contacting (from a live
@@ -130,13 +187,15 @@ def worth_score(magnitude: float, rel: float, interrupt_cost: float) -> float:
     return magnitude * rel - interrupt_cost
 
 
-def worth_contacting(payload: dict, recipient: Recipient, magnitude: float) -> float:
+def worth_contacting(payload: dict, recipient: Recipient, magnitude: float,
+                     *, embedder=None) -> float:
     """Worth of interrupting `recipient` about this surprise now. `magnitude` is the
     surprise's `surprise_to_me`; relevance is scored live from the payload."""
-    return worth_score(magnitude, relevance(payload, recipient), recipient.interrupt_cost)
+    return worth_score(magnitude, relevance(payload, recipient, embedder=embedder),
+                       recipient.interrupt_cost)
 
 
-def best_match(payload: dict) -> tuple[str, float]:
+def best_match(payload: dict, *, embedder=None) -> tuple[str, float]:
     """Pick the recipient this surprise is most relevant to. Returns
     ``(addressee_id, relevance)``. Empty registry → ``("", 1.0)`` (permissive fallback =
     pre-recipient behaviour). Ties/zero-relevance still return a best recipient id so the
@@ -146,7 +205,7 @@ def best_match(payload: dict) -> tuple[str, float]:
         return ("", 1.0)
     best_r, best_score = recs[0], -1.0
     for r in recs:
-        s = relevance(payload, r)
+        s = relevance(payload, r, embedder=embedder)
         if s > best_score:
             best_score, best_r = s, r
     return (best_r.id, best_score)
