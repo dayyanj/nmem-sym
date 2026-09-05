@@ -24,10 +24,12 @@ class DispatchFakePool:
 
     def __init__(self, rows):
         self.rows = rows
+        self.last_fetch_sql = ""
 
     async def fetch(self, sql, *args):
+        self.last_fetch_sql = " ".join(sql.split())
         pend = [r for r in self.rows if r["status"] == "pending"]
-        limit = args[-1] if args else None      # dispatch passes (..., lim) — limit is last
+        limit = args[1] if len(args) > 1 else None   # dispatch: $2 is always the LIMIT
         return pend[:limit] if limit is not None else pend
 
     async def execute(self, sql, *args):
@@ -39,12 +41,12 @@ class DispatchFakePool:
 
 
 def _row(rid=1, magnitude=0.9, relevance=1.0, addressee="dj", status="pending",
-         ctx_sim=None):
+         ctx_sim=None, comms_value=None):
     return {"id": rid, "source": "drive:coherence", "action_type": "verify",
             "valence": "negative", "predicted": 0.9, "actual": 0.0, "delta": -0.9,
             "magnitude": magnitude, "relevance": relevance, "addressee": addressee,
             "text": "Heads-up — my verify came out worse than usual.", "status": status,
-            "ctx_sim": ctx_sim}
+            "ctx_sim": ctx_sim, "comms_value": comms_value}
 
 
 class _E:
@@ -192,6 +194,63 @@ async def test_no_context_is_base_worth_unchanged():
     out = await dispatch_pending(pool, deliver)    # worth = 0.9 − 0.5 = 0.4 → delivered
     assert len(out) == 1
     assert out[0]["ctx_sim"] is None
+
+
+# ── learned comms-value factor (Phase 1 return-loop) ─────────────
+
+@pytest.mark.asyncio
+async def test_comms_value_suppresses_an_ignored_key(monkeypatch):
+    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_COMMS_VALUE", True)
+    recipients.register_recipient(Recipient(id="dj", interests=["verify"],
+                                            interrupt_cost=0.5))
+    recipients.set_present("dj", True)
+    # base worth 0.9·1.0 − 0.5 = 0.4 (would deliver); comms_value 0.5 (this key keeps getting
+    # ignored) → 0.9·1.0·0.5 − 0.5 = −0.05 → HELD.
+    pool = DispatchFakePool([_row(comms_value=0.5)])
+    deliver, calls = _collector()
+    out = await dispatch_pending(pool, deliver)
+    assert out == []
+    assert pool.rows[0]["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_comms_value_amplifies_a_landed_key(monkeypatch):
+    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_COMMS_VALUE", True)
+    recipients.register_recipient(Recipient(id="dj", interests=["verify"],
+                                            interrupt_cost=0.95))
+    recipients.set_present("dj", True)
+    # base worth 0.9 − 0.95 = −0.05 (held); comms_value 1.5 (lands well) → 1.35 − 0.95 = 0.4 → delivered.
+    pool = DispatchFakePool([_row(comms_value=1.5)])
+    deliver, calls = _collector()
+    out = await dispatch_pending(pool, deliver)
+    assert len(out) == 1
+    assert out[0]["comms_value"] == 1.5
+
+
+@pytest.mark.asyncio
+async def test_comms_value_neutral_with_no_history(monkeypatch):
+    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_COMMS_VALUE", True)
+    recipients.register_recipient(Recipient(id="dj", interests=["verify"],
+                                            interrupt_cost=0.5))
+    recipients.set_present("dj", True)
+    pool = DispatchFakePool([_row(comms_value=None)])   # no/low history → factor 1.0
+    deliver, calls = _collector()
+    out = await dispatch_pending(pool, deliver)
+    assert len(out) == 1
+    assert out[0]["comms_value"] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_comms_value_flag_off_builds_no_join(monkeypatch):
+    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_COMMS_VALUE", False)
+    recipients.register_recipient(Recipient(id="dj", interests=["verify"],
+                                            interrupt_cost=0.5))
+    recipients.set_present("dj", True)
+    pool = DispatchFakePool([_row()])
+    deliver, calls = _collector()
+    await dispatch_pending(pool, deliver)
+    assert "symbol_outcome_expectations" not in pool.last_fetch_sql   # byte-identical off
+    assert "NULL AS comms_value" in pool.last_fetch_sql
 
 
 @pytest.mark.asyncio

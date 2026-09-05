@@ -517,6 +517,24 @@ PENDING_DISPATCH_BATCH = int(os.environ.get("NMEM_SYM_PENDING_DISPATCH_BATCH", "
 # higher → more eager to surface on-topic. Clamped ≥0 so it only ever boosts, never suppresses.
 PENDING_UTTERANCE_CONTEXT_BOOST = float(
     os.environ.get("NMEM_SYM_PENDING_UTTERANCE_CONTEXT_BOOST", "1.0"))
+# Learned comms-value (Phase 1 return-loop): when on, dispatch scales worth by how well past
+# utterances from this (source, action_type) landed — the per-`(comms:source, action_type)`
+# response EWMA in symbol_outcome_expectations (fed by record_comms_response). Factor =
+# clamp(0.5 + pred_ewma, MIN..MAX) once the key has ≥ MIN_SAMPLES responses, else 1.0 (neutral).
+# pred_ewma is the mean response outcome; 0.5 responses → neutral, higher amplifies, lower
+# suppresses — a LEARNED "don't cry wolf". Off → factor pinned 1.0 (byte-identical to today).
+# CALIBRATION: the host's v1 response score is embedding cosine (reply vs utterance), which
+# can center below 0.5 even for on-topic replies → keys may drift <1 and self-suppress. The
+# MIN clamp bounds that downside; raise NMEM_SYM_PENDING_UTTERANCE_COMMS_VALUE_MIN toward 1.0
+# if it goes too quiet, or move to an LLM-judged response score.
+PENDING_UTTERANCE_COMMS_VALUE = os.environ.get(
+    "NMEM_SYM_PENDING_UTTERANCE_COMMS_VALUE", "0") == "1"
+PENDING_UTTERANCE_COMMS_VALUE_MIN_SAMPLES = int(
+    os.environ.get("NMEM_SYM_PENDING_UTTERANCE_COMMS_VALUE_MIN_SAMPLES", "3"))
+PENDING_UTTERANCE_COMMS_VALUE_MIN = float(
+    os.environ.get("NMEM_SYM_PENDING_UTTERANCE_COMMS_VALUE_MIN", "0.5"))
+PENDING_UTTERANCE_COMMS_VALUE_MAX = float(
+    os.environ.get("NMEM_SYM_PENDING_UTTERANCE_COMMS_VALUE_MAX", "1.5"))
 
 # ── Recall drive (amplifies nmem's autonomous retrieve) ──────
 # When enabled, a 'recall' drive competes in the meta-arbiter; on firing it

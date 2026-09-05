@@ -56,6 +56,7 @@ async def dispatch_pending(
                  if worth_threshold is None else worth_threshold)
     lim = limit if limit is not None else config.PENDING_DISPATCH_BATCH
     boost_w = config.PENDING_UTTERANCE_CONTEXT_BOOST
+    cv_on = config.PENDING_UTTERANCE_COMMS_VALUE
 
     ctx_emb = None
     if embedder is not None and context and boost_w > 0:
@@ -63,20 +64,33 @@ async def dispatch_pending(
         if vec is not None:
             ctx_emb = json.dumps(vec)
 
+    ctx_sql = ("CASE WHEN $1::vector IS NOT NULL AND p.trigger_embedding IS NOT NULL "
+               "THEN GREATEST(0.0, 1.0 - (p.trigger_embedding <=> $1::vector)) "
+               "ELSE NULL END AS ctx_sim")
+    # Learned comms-value (Phase 1): only join the response-EWMA when the flag is on, so the
+    # off-path is byte-identical (no join, no dependency on symbol_outcome_expectations).
+    if cv_on:
+        cv_sql = ("CASE WHEN e.n >= $3 THEN 0.5 + e.pred_ewma ELSE NULL END AS comms_value")
+        join_sql = ("LEFT JOIN symbol_outcome_expectations e "
+                    "ON e.source = 'comms:' || p.source AND e.action_type = p.action_type")
+        params = [ctx_emb, lim, config.PENDING_UTTERANCE_COMMS_VALUE_MIN_SAMPLES]
+    else:
+        cv_sql, join_sql, params = "NULL AS comms_value", "", [ctx_emb, lim]
+
     try:
         rows = await pool.fetch(
-            """
-            SELECT id, source, action_type, valence, predicted, actual, delta, magnitude,
-                   relevance, addressee, text,
-                   CASE WHEN $1::vector IS NOT NULL AND trigger_embedding IS NOT NULL
-                        THEN GREATEST(0.0, 1.0 - (trigger_embedding <=> $1::vector))
-                        ELSE NULL END AS ctx_sim
-            FROM symbol_pending_utterances
-            WHERE status = 'pending'
-            ORDER BY created_at
+            f"""
+            SELECT p.id, p.source, p.action_type, p.valence, p.predicted, p.actual, p.delta,
+                   p.magnitude, p.relevance, p.addressee, p.text,
+                   {ctx_sql},
+                   {cv_sql}
+            FROM symbol_pending_utterances p
+            {join_sql}
+            WHERE p.status = 'pending'
+            ORDER BY p.created_at
             LIMIT $2
             """,
-            ctx_emb, lim,
+            *params,
         )
     except Exception as e:
         log.warning("dispatch_pending: load failed: %s", e)
@@ -93,7 +107,13 @@ async def dispatch_pending(
             continue
         ctx_sim = row.get("ctx_sim")
         boost = 1.0 + boost_w * ctx_sim if ctx_sim is not None else 1.0
-        worth = (float(row["magnitude"]) * float(row["relevance"]) * boost
+        # Learned comms-value factor (neutral 1.0 with no/low history): amplifies keys whose
+        # utterances land well, suppresses ones that get ignored (Phase 1 return-loop).
+        cv = row.get("comms_value")
+        comms_factor = 1.0 if cv is None else max(
+            config.PENDING_UTTERANCE_COMMS_VALUE_MIN,
+            min(config.PENDING_UTTERANCE_COMMS_VALUE_MAX, float(cv)))
+        worth = (float(row["magnitude"]) * float(row["relevance"]) * boost * comms_factor
                  - recipient.interrupt_cost)
         if worth < threshold:
             continue  # not worth the interruption at this recipient's cost (even boosted)
@@ -103,6 +123,7 @@ async def dispatch_pending(
             "source": row["source"], "action_type": row["action_type"],
             "magnitude": float(row["magnitude"]), "relevance": float(row["relevance"]),
             "ctx_sim": round(ctx_sim, 4) if ctx_sim is not None else None,
+            "comms_value": round(comms_factor, 4),
             "worth": round(worth, 4), "addressee": addressee,
         }
         try:

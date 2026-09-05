@@ -46,18 +46,22 @@ CREATE TABLE IF NOT EXISTS symbol_pending_utterances (
     text         TEXT NOT NULL DEFAULT '',    -- the rendered candidate utterance
     relevance    FLOAT8 NOT NULL DEFAULT 0.0,
     addressee    TEXT NOT NULL DEFAULT '',    -- chosen recipient (recipients.best_match)
-    status       TEXT NOT NULL DEFAULT 'pending',  -- pending | delivered | dropped
+    status       TEXT NOT NULL DEFAULT 'pending',  -- pending | delivered | dropped | answered | ignored
     delivered_at TIMESTAMPTZ,                  -- set when dispatch delivers it
-    trigger_embedding vector(384)              -- utterance-text embedding for opportune recall
+    trigger_embedding vector(384),             -- utterance-text embedding for opportune recall
+    response_outcome FLOAT8,                    -- Phase 1 return-loop: how the human's reply landed [0,1]
+    answered_at  TIMESTAMPTZ                    -- when the response was correlated
 );
 CREATE INDEX IF NOT EXISTS idx_pending_utterances_status
     ON symbol_pending_utterances (status, created_at DESC);
 """
 
-# Idempotent add for tables created before the embedding column existed.
+# Idempotent adds for tables created before these columns existed.
 _PENDING_UTTERANCES_MIGRATE_SQL = (
     "ALTER TABLE symbol_pending_utterances "
-    "ADD COLUMN IF NOT EXISTS trigger_embedding vector(384)"
+    "ADD COLUMN IF NOT EXISTS trigger_embedding vector(384), "
+    "ADD COLUMN IF NOT EXISTS response_outcome FLOAT8, "
+    "ADD COLUMN IF NOT EXISTS answered_at TIMESTAMPTZ"
 )
 
 _table_ready = False
@@ -256,3 +260,28 @@ async def consider_utterance(pool, payload: dict, *, emit: bool = True,
         log.info("utterance.pending #%s (%s → %s): %s", uid, valence,
                  addressee or "—", text)
     return result
+
+
+async def record_response(pool, utterance_id: int, outcome_strength: float,
+                          *, answered: bool) -> bool:
+    """Phase 1 return-loop: record how the human's reply to a delivered utterance landed.
+    Transitions the row `delivered → answered | ignored` and stores the response score
+    (`response_outcome` in [0,1]). Only a still-`delivered` row is updated (idempotent — a
+    late/duplicate correlation can't overwrite an already-scored utterance). Best-effort."""
+    strength = max(0.0, min(1.0, float(outcome_strength)))
+    status = "answered" if answered else "ignored"
+    try:
+        res = await pool.execute(
+            "UPDATE symbol_pending_utterances "
+            "SET status = $2, response_outcome = $3, answered_at = NOW() "
+            "WHERE id = $1 AND status = 'delivered'",
+            utterance_id, status, strength,
+        )
+    except Exception as e:
+        log.warning("record_response: update failed for #%s: %s", utterance_id, e)
+        return False
+    updated = res.endswith(" 1") if isinstance(res, str) else False
+    if updated:
+        await viz_emit("utterance.answered", {
+            "id": utterance_id, "status": status, "response_outcome": round(strength, 4)})
+    return updated

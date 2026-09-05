@@ -803,6 +803,46 @@ class SymbolBridge:
         kwargs.setdefault("embedder", getattr(self._graph, "_embedder", None))
         return await dispatch_pending(self._graph.pool, deliver, **kwargs)
 
+    async def record_comms_response(self, *, utterance_id: int, source: str,
+                                    action_type: str, outcome_strength: float,
+                                    answered: bool = True) -> None:
+        """Phase 1 return-loop: close a delivered utterance with how the human's reply landed.
+        The host correlates a founder turn to a delivered utterance, scores it in [0,1], and
+        calls this. Three effects, all best-effort:
+          1. mark the pending row answered|ignored + store the score (pending.record_response);
+          2. learn COMMS-VALUE — fold the score into a per-`(comms:source, action_type)` EWMA
+             (surprise.appraise_outcome with emit=False → no meta-surprise, just the running
+             mean of how utterances from this key land), the signal dispatch reads forward;
+          3. relief binds to the response — if the utterance came from a `drive:<name>` source,
+             discharge that drive by the score (an ignored utterance relieves nothing).
+        No-op without a graph."""
+        if self._graph is None:
+            return
+        pool = self._graph.pool
+        # Idempotency: only learn + relieve when THIS call actually transitioned a delivered
+        # row. A duplicate/raced correlation (row already answered|ignored) returns False → we
+        # skip, so comms-value can't be double-counted and the drive can't be double-relieved.
+        try:
+            from .pending import record_response
+            transitioned = await record_response(pool, utterance_id, outcome_strength,
+                                                 answered=answered)
+        except Exception as e:
+            log.warning("record_comms_response: pending update failed: %s", e)
+            return
+        if not transitioned:
+            return
+        try:
+            from .surprise import appraise_outcome
+            await appraise_outcome(pool, source=f"comms:{source}", action_type=action_type,
+                                   actual_strength=outcome_strength, emit=False)
+        except Exception as e:
+            log.warning("record_comms_response: comms-value update failed: %s", e)
+        if source.startswith("drive:") and outcome_strength > 0:
+            try:
+                await self.discharge_drive(source.split(":", 1)[1], outcome_strength)
+            except Exception as e:
+                log.warning("record_comms_response: discharge failed: %s", e)
+
     async def _trigger_abductive_for_disputed(self, data: dict) -> None:
         """Fetch the disputed hypothesis, run causal activation from it,
         generate abductive hypotheses about why the disputed claim
