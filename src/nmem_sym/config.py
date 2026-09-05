@@ -281,15 +281,16 @@ PREDICTION_DECAY_FACTOR = 0.7
 PREDICTION_MAX_NODES = 30
 PREDICTION_TIMEOUT_MS = 200
 PREDICTION_THRESHOLD_SCALE = 0.7
-PREDICTION_MIN_CONFIDENCE_TO_STORE = 0.1
+PREDICTION_MIN_CONFIDENCE_TO_STORE = float(
+    os.environ.get("NMEM_SYM_PREDICTION_MIN_CONFIDENCE_TO_STORE", "0.1"))
 PREDICTION_UNCERTAIN_THRESHOLD = 0.3
-PREDICTION_DREAMSTATE_ENABLED = True
+PREDICTION_DREAMSTATE_ENABLED = os.environ.get("NMEM_SYM_PREDICTION_DREAMSTATE_ENABLED", "1") == "1"
 PREDICTION_MAX_RECENT_ACTIONS = 10
 PREDICTION_ACTION_LOOKBACK_HOURS = 24
 PREDICTION_GROUNDING_LOOKBACK_HOURS = 48
 
 # Adaptive depth (coarse-to-detailed planning)
-PREDICTION_ADAPTIVE_DEPTH = True
+PREDICTION_ADAPTIVE_DEPTH = os.environ.get("NMEM_SYM_PREDICTION_ADAPTIVE_DEPTH", "1") == "1"
 PREDICTION_COARSE_MAX_HOPS = 2
 PREDICTION_COARSE_MAX_NODES = 15
 PREDICTION_COARSE_TIMEOUT_MS = 100
@@ -916,6 +917,22 @@ EXTRACTION_PASS2_ENRICH = os.environ.get("NMEM_SYM_EXTRACTION_PASS2_ENRICH", "0"
 # pool. Default 8 = generous for typical 1-3 backend setups; set to 0
 # to disable the semaphore entirely.
 EXTRACT_MAX_PARALLEL = int(os.environ.get("NMEM_SYM_EXTRACT_MAX_PARALLEL", "8"))
+
+# ── Bridge operation cadences (host-driven) ─
+# Previously BridgeConfig-only (hardcoded True); env-exposed so a host can gate all
+# nmem-sym feature config uniformly from the environment. Defaults preserve the prior
+# BridgeConfig defaults, so consumers that don't set these are byte-identical. BridgeConfig
+# fields default from these (an explicit BridgeConfig(...) value still wins).
+SEARCH_AUGMENTATION = os.environ.get("NMEM_SYM_SEARCH_AUGMENTATION", "1") == "1"
+EXTRACT_ON_LTM_SAVED = os.environ.get("NMEM_SYM_EXTRACT_ON_LTM_SAVED", "1") == "1"
+CLUSTER_ON_FULL_CYCLE = os.environ.get("NMEM_SYM_CLUSTER_ON_FULL_CYCLE", "1") == "1"
+DREAMSTATE_ON_NIGHTLY = os.environ.get("NMEM_SYM_DREAMSTATE_ON_NIGHTLY", "1") == "1"
+EMIT_CURIOSITY_FOR_HYPOTHESES = os.environ.get("NMEM_SYM_EMIT_CURIOSITY_FOR_HYPOTHESES", "1") == "1"
+# Drive-loop tick cadence (seconds) — the host's drive_loop reads this.
+DRIVE_TICK_SECONDS = float(os.environ.get("NMEM_SYM_DRIVE_TICK_SECONDS", "5.0"))
+# Host gate for whether to instantiate the prediction plugin (the plugin itself is
+# host-instantiated; this lets a host toggle it from the same env surface). Default off.
+PREDICTION_ENABLED = os.environ.get("NMEM_SYM_PREDICTION_ENABLED", "0") == "1"
 
 # LLM max_tokens budgets. Previously hard-coded — large source content
 # (long-form articles, multi-paragraph LTM entries) overflowed the

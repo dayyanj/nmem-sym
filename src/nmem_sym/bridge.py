@@ -65,12 +65,14 @@ class BridgeConfig:
     # 0.4.2: default flipped to True — every documented usage example sets
     # it that way, and a freshly-wired bridge with this off does no work
     # despite logging "connected". Set explicitly to False to disable.
-    extract_on_ltm_saved: bool = True
-    cluster_on_full_cycle: bool = True
-    dreamstate_on_nightly: bool = True
-    emit_curiosity_for_hypotheses: bool = True
+    # Bridge-op cadences default from env-sourced config globals (defaults preserve the
+    # prior hardcoded True); an explicit BridgeConfig(...) value still overrides.
+    extract_on_ltm_saved: bool = config.EXTRACT_ON_LTM_SAVED
+    cluster_on_full_cycle: bool = config.CLUSTER_ON_FULL_CYCLE
+    dreamstate_on_nightly: bool = config.DREAMSTATE_ON_NIGHTLY
+    emit_curiosity_for_hypotheses: bool = config.EMIT_CURIOSITY_FOR_HYPOTHESES
     curiosity_min_confidence: float = 0.3
-    search_augmentation: bool = True
+    search_augmentation: bool = config.SEARCH_AUGMENTATION
     search_max_symbols: int = 8
     search_min_activation: float = 0.10
 
