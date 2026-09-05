@@ -2635,6 +2635,12 @@ class SymbolBridge:
                 if cap_context:
                     context = f"{context}\n\n{cap_context}" if context else cap_context
 
+            # ── C9: surface portable strategies (Slice D+, cross-task transfer) ──
+            if config.STRATEGY_MEMORY_ENABLED:
+                strat_context = await self._surface_strategies()
+                if strat_context:
+                    context = f"{context}\n\n{strat_context}" if context else strat_context
+
             self._stats.search_augmentations += 1
             self._stats.last_search_augment_at = datetime.now(timezone.utc)
             return context
@@ -2648,6 +2654,15 @@ class SymbolBridge:
         try:
             from nmem_sym.capability import format_capability_context
             return await format_capability_context(self._graph.pool)
+        except Exception:  # noqa: BLE001 — additive context, never a blocker
+            return ""
+
+    async def _surface_strategies(self) -> str:
+        """Portable-strategy block (Slice D+): proven meta-patterns that transfer across
+        tasks, so the proposer can reuse a way-of-approaching-things. Best-effort; '' on error."""
+        try:
+            from nmem_sym.strategy import format_strategy_context
+            return await format_strategy_context(self._graph.pool)
         except Exception:  # noqa: BLE001 — additive context, never a blocker
             return ""
 

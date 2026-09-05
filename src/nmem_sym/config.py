@@ -406,6 +406,12 @@ FAILURE_MEMORY_ENABLED = os.environ.get("NMEM_SYM_FAILURE_MEMORY", "0") == "1"
 # table, no update, no surfacing (byte-identical). See capability.py.
 SELF_CAPABILITY_ENABLED = os.environ.get("NMEM_SYM_SELF_CAPABILITY", "0") == "1"
 
+# Strategy memory above procedures (Slice D+). When on, the dreamstate sweep promotes
+# recurring procedure edge-type SHAPES into symbol_strategies — portable meta-patterns that
+# transfer across tasks — and surfaces the best ones. Off by default → no table, no
+# induction, no surfacing (byte-identical). See strategy.py.
+STRATEGY_MEMORY_ENABLED = os.environ.get("NMEM_SYM_STRATEGY_MEMORY", "0") == "1"
+
 # Communication drive: intrinsic motivation to express grounded concepts
 # Only meaningful when nmem-sym-sensor is connected and has learned sound units.
 # Disabled by default — enable when sensory system has enough grounded vocabulary.

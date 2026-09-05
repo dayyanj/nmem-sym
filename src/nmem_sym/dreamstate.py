@@ -501,6 +501,17 @@ class DreamstateScheduler:
         except Exception as e:
             log.warning("  Episode consolidation failed: %s", e)
 
+        # Strategy induction (Slice D+): promote recurring procedure edge-type shapes into
+        # portable strategies. Graph-independent (reads symbol_procedures), self-gating —
+        # a no-op unless NMEM_SYM_STRATEGY_MEMORY. Runs here before the budget==0 return.
+        try:
+            from nmem_sym.strategy import induce_strategies
+            strat = await induce_strategies(self._pool)
+            if strat.get("strategies"):
+                log.info("  Strategy induction: %d portable strategies", strat["strategies"])
+        except Exception as e:
+            log.warning("  Strategy induction failed: %s", e)
+
         # Step 1: Compute budget
         budget = await compute_budget(self._pool)
         stats.targets_budget = budget
