@@ -1810,9 +1810,27 @@ class SymbolBridge:
         # Structured failure memory (Slice D+): distil a FAILING outcome into an
         # analogically-retrievable lesson (symbol_failures). Flag-gated + best-effort;
         # kept out of the off-state path so behaviour is byte-identical when disabled.
-        if config.FAILURE_MEMORY_ENABLED and kwargs.get("status") in ("failure", "error"):
+        status = kwargs.get("status")
+        if config.FAILURE_MEMORY_ENABLED and status in ("failure", "error"):
             await self._record_failure_from_outcome(kwargs)
+        # Conditional self-model (Slice D+): fold real attempts (success/failure/error, not
+        # gated 'blocked') into per-capability stats. Flag-gated + best-effort.
+        if config.SELF_CAPABILITY_ENABLED and status in ("success", "failure", "error"):
+            await self._record_capability_from_outcome(kwargs)
         return episode_id
+
+    async def _record_capability_from_outcome(self, kwargs: dict) -> None:
+        """Fold a real outcome into the capability's running stats (Slice D+). Best-effort;
+        record_capability_outcome is flag-gated and never raises."""
+        capability = kwargs.get("action_type") or ""
+        if not capability:
+            return
+        util = kwargs.get("utility") or {}
+        ts = util.get("task_success") if isinstance(util, dict) else None
+        from .capability import record_capability_outcome
+        await record_capability_outcome(
+            self._graph.pool, capability=capability,
+            success=(kwargs.get("status") == "success"), task_success=ts)
 
     async def _record_failure_from_outcome(self, kwargs: dict) -> None:
         """Build a failure signature from a failing outcome and distil it into
@@ -2611,11 +2629,26 @@ class SymbolBridge:
                 if failure_context:
                     context = f"{context}\n\n{failure_context}" if context else failure_context
 
+            # ── C8: surface capability self-assessment (Slice D+, metacognition) ──
+            if config.SELF_CAPABILITY_ENABLED:
+                cap_context = await self._surface_capability_assessment()
+                if cap_context:
+                    context = f"{context}\n\n{cap_context}" if context else cap_context
+
             self._stats.search_augmentations += 1
             self._stats.last_search_augment_at = datetime.now(timezone.utc)
             return context
         except Exception:
             log.warning("Bridge: search augmentation failed", exc_info=True)
+            return ""
+
+    async def _surface_capability_assessment(self) -> str:
+        """Metacognitive self-assessment block (Slice D+): known strengths/weaknesses +
+        unfamiliar capabilities ('test rather than assume'). Best-effort; '' on error."""
+        try:
+            from nmem_sym.capability import format_capability_context
+            return await format_capability_context(self._graph.pool)
+        except Exception:  # noqa: BLE001 — additive context, never a blocker
             return ""
 
     async def _surface_analogous_failures(self, query: str) -> str:

@@ -400,6 +400,12 @@ CONSOLIDATION_ENABLED = os.environ.get("NMEM_SYM_CONSOLIDATION_ENABLED", "0") ==
 # default → no table, no recording, no surfacing (byte-identical). See failures.py.
 FAILURE_MEMORY_ENABLED = os.environ.get("NMEM_SYM_FAILURE_MEMORY", "0") == "1"
 
+# Conditional self-model (Slice D+). When on, outcomes accrue per-capability stats
+# (self_capability_stats) with a metacognitive stance — known-strong / known-weak /
+# unfamiliar ("test rather than assume") — surfaced before acting. Off by default → no
+# table, no update, no surfacing (byte-identical). See capability.py.
+SELF_CAPABILITY_ENABLED = os.environ.get("NMEM_SYM_SELF_CAPABILITY", "0") == "1"
+
 # Communication drive: intrinsic motivation to express grounded concepts
 # Only meaningful when nmem-sym-sensor is connected and has learned sound units.
 # Disabled by default — enable when sensory system has enough grounded vocabulary.
