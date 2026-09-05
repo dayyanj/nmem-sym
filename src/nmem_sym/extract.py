@@ -947,6 +947,11 @@ async def run_extraction(
     total_triples = 0
     total_nodes = 0
     total_edges = 0
+    # Nodes whose degree may change this run — the endpoints of every edge we
+    # upsert. Only these need their firing_threshold recomputed, so we scope
+    # update_firing_thresholds to them instead of re-scanning the whole table
+    # (which deadlocked under concurrent runs; see graph.update_firing_thresholds).
+    touched_node_ids: set[int] = set()
     t_start = time.monotonic()
 
     backend_cycle = itertools.cycle(backend_list)
@@ -1038,6 +1043,8 @@ async def run_extraction(
                                       t.edge_type, t.confidence, entry["id"], agent,
                                       metadata=edge_meta)
                     total_edges += 1
+                    touched_node_ids.add(src_id)
+                    touched_node_ids.add(tgt_id)
 
                     # Semantic encoding — raw memory → structured knowledge.
                     # viz_emit feeds visualisation; drive_emit feeds the
@@ -1063,7 +1070,7 @@ async def run_extraction(
                     entry["id"], len(triples_result),
                 )
 
-    await update_firing_thresholds(pool)
+    await update_firing_thresholds(pool, sorted(touched_node_ids))
     elapsed = time.monotonic() - t_start
     stats = await graph_stats(pool)
 

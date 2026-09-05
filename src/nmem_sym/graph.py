@@ -3,12 +3,20 @@ Graph operations: node/edge upsert, threshold updates, stats.
 
 Shared by extraction, clustering, and activation modules.
 """
+import asyncio
 import json
 import logging
 
 import asyncpg
 
 log = logging.getLogger(__name__)
+
+# Deadlock-retry budget for update_firing_thresholds. Concurrent extraction
+# runs (EXTRACT_MAX_PARALLEL) can touch overlapping node sets; even with the
+# ordered-lock UPDATE below, Postgres may occasionally pick one transaction as
+# a deadlock victim. Retry a few times with small linear backoff.
+_THRESHOLD_MAX_RETRIES = 4
+_THRESHOLD_RETRY_BACKOFF = 0.05  # seconds, multiplied by attempt number
 
 
 def normalize_label(label: str) -> str:
@@ -94,14 +102,70 @@ async def upsert_edge(
     return row["id"]
 
 
-async def update_firing_thresholds(pool: asyncpg.Pool):
-    """Recalculate firing thresholds based on node degree."""
-    await pool.execute("""
-        UPDATE symbol_nodes SET firing_threshold = LEAST(0.9, 0.3 + (
-            SELECT COUNT(*) FROM symbol_edges
-            WHERE source_id = symbol_nodes.id OR target_id = symbol_nodes.id
-        )::float / 50.0)
-    """)
+async def update_firing_thresholds(
+    pool: asyncpg.Pool,
+    node_ids: list[int] | None = None,
+):
+    """Recalculate firing thresholds based on node degree.
+
+    When ``node_ids`` is provided, only those nodes are recomputed — this is
+    the common per-extraction case, where only the nodes touched by the run
+    changed degree. Scoping the UPDATE to a handful of rows (instead of a
+    whole-table UPDATE) is far cheaper and, crucially, avoids the deadlocks
+    that concurrent full-table UPDATEs produced under load: several extraction
+    runs each locking every node row in effectively arbitrary order would
+    lock-wait on each other and Postgres would kill one as a deadlock victim.
+
+    An empty ``node_ids`` list is a no-op. Passing ``None`` recomputes the
+    whole table (used for backfills / one-off recomputes), still guarded by
+    the deadlock-retry below.
+
+    The scoped UPDATE locks its rows in ascending id order (via the
+    ``ORDER BY id ... FOR UPDATE`` subquery) so two concurrent runs touching
+    overlapping node sets acquire locks in the same order and cannot deadlock
+    against each other; the retry loop covers any residual contention.
+    """
+    if node_ids is not None:
+        if not node_ids:
+            return
+        # Dedup + stable order; the FOR UPDATE subquery below locks in id order.
+        ids = sorted(set(node_ids))
+        query = """
+            UPDATE symbol_nodes n
+            SET firing_threshold = LEAST(0.9, 0.3 + (
+                SELECT COUNT(*) FROM symbol_edges
+                WHERE source_id = n.id OR target_id = n.id
+            )::float / 50.0)
+            FROM (
+                SELECT id FROM symbol_nodes
+                WHERE id = ANY($1::bigint[])
+                ORDER BY id
+                FOR UPDATE
+            ) locked
+            WHERE n.id = locked.id
+        """
+        args: tuple = (ids,)
+    else:
+        query = """
+            UPDATE symbol_nodes SET firing_threshold = LEAST(0.9, 0.3 + (
+                SELECT COUNT(*) FROM symbol_edges
+                WHERE source_id = symbol_nodes.id OR target_id = symbol_nodes.id
+            )::float / 50.0)
+        """
+        args = ()
+
+    for attempt in range(1, _THRESHOLD_MAX_RETRIES + 1):
+        try:
+            await pool.execute(query, *args)
+            return
+        except asyncpg.DeadlockDetectedError:
+            if attempt == _THRESHOLD_MAX_RETRIES:
+                raise
+            log.warning(
+                "update_firing_thresholds deadlock (attempt %d/%d); retrying",
+                attempt, _THRESHOLD_MAX_RETRIES,
+            )
+            await asyncio.sleep(_THRESHOLD_RETRY_BACKOFF * attempt)
 
 
 async def graph_stats(pool: asyncpg.Pool) -> dict:
