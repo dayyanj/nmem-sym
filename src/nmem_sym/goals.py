@@ -381,15 +381,22 @@ async def resolve_goal(
         # never lets a plasticity error break resolution.
         if config.UTILITY_PLASTICITY_ENABLED:
             await _reward_goal_procedures(pool, goal_id, success=True)
-    elif status == "abandoned":
-        await viz_emit("goal.abandoned", {
-            "goal_id": goal_id,
-            "reason": "priority_below_threshold",
-        })
-        # A2 — record the failed trial for the procedures pursued toward an
-        # abandoned goal (success=False, utility=0). This is what makes `reward`
-        # track the achieved-utility RATE rather than cumulative credit, so greedy
-        # retrieval can't lock onto a procedure that merely got lucky once.
+    elif status in ("abandoned", "failed"):
+        # Both are non-success outcomes for the procedures pursued toward the goal: a goal
+        # abandoned (priority decayed / gave up) OR actively failed (an actuator ran and did
+        # not achieve it) is a FAILED TRIAL. Recording it (success=False, utility=0) is what
+        # makes A2's `reward` track the achieved-utility RATE rather than cumulative credit,
+        # so greedy retrieval can't lock onto a procedure that merely got lucky once — and it
+        # closes the actuation bridge's failure path (a pursued-but-failed goal must teach A2,
+        # not silently store procedure_ids). Emit the matching viz event either way.
+        if status == "abandoned":
+            await viz_emit("goal.abandoned", {
+                "goal_id": goal_id, "reason": "priority_below_threshold",
+            })
+        else:
+            await viz_emit("goal.failed", {
+                "goal_id": goal_id, "procedure_ids": procedure_ids or [],
+            })
         if config.UTILITY_PLASTICITY_ENABLED:
             await _reward_goal_procedures(pool, goal_id, success=False)
 

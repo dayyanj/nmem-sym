@@ -179,6 +179,27 @@ async def test_resolve_goal_abandoned_penalizes_when_flag_on(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_resolve_goal_failed_penalizes_when_flag_on(monkeypatch):
+    """A pursued-but-FAILED goal (an actuator ran and did not achieve it) records a FAILED
+    trial for its procedures too — same A2 signal as abandonment. Closes the actuation-bridge
+    failure path (codex P2): 'failed' must reinforce achieved-utility RATE, not silently store
+    procedure_ids with no learning."""
+    monkeypatch.setattr(sym_config, "UTILITY_PLASTICITY_ENABLED", True)
+    rp = AsyncMock()
+    monkeypatch.setattr("nmem_sym.procedural.reward_procedures", rp)
+    pool = RecordingPool(
+        fetchrow_ret={"procedure_ids": [7, 8], "progress": 0.3},
+        fetchval_ret=None,
+    )
+    await resolve_goal(pool, goal_id=1, status="failed")
+    rp.assert_awaited_once()
+    args = rp.await_args.args
+    assert args[1] == [7, 8]
+    assert args[2] == 0.0                           # failed trial → utility 0
+    assert rp.await_args.kwargs.get("success") is False
+
+
+@pytest.mark.asyncio
 async def test_resolve_goal_abandoned_no_reward_when_flag_off(monkeypatch):
     monkeypatch.setattr(sym_config, "UTILITY_PLASTICITY_ENABLED", False)
     rp = AsyncMock()
