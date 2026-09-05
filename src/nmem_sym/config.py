@@ -388,42 +388,39 @@ UTILITY_PLASTICITY_ENABLED = os.environ.get("NMEM_SYM_UTILITY_PLASTICITY", "0") 
 # EWMA smoothing for the procedure reward signal (0..1; higher = faster tracking).
 UTILITY_REWARD_ALPHA = float(os.environ.get("NMEM_SYM_UTILITY_REWARD_ALPHA", "0.3"))
 
-# Episode consolidation (Slice D). When on, consolidate_episodes() sweeps unconsolidated
-# symbol_episodes into a per-situation ledger (symbol_consolidated_patterns) distilling
-# recurring strategies (what works) and failure memory (what keeps failing). Off by
-# default → no table, no behaviour change. See consolidation.py.
+# ── Experiential loop — consolidation, memory & world-model (Slice D+) ─
+# Episode consolidation (Slice D): sweep symbol_episodes into a per-situation ledger
+# (symbol_consolidated_patterns) distilling recurring strategies (what works) and failure
+# memory (what keeps failing) a proposer can read before acting. Off by default → no table,
+# no behaviour change (byte-identical). See consolidation.py.
 CONSOLIDATION_ENABLED = os.environ.get("NMEM_SYM_CONSOLIDATION_ENABLED", "0") == "1"
 
-# Structured failure memory (Slice D+). When on, failing outcomes are distilled into
-# symbol_failures (a per-situation lesson with a semantic signature) and analogous prior
-# failures are surfaced by similarity before acting — negative-transfer protection. Off by
-# default → no table, no recording, no surfacing (byte-identical). See failures.py.
+# Structured failure memory (Slice D+): distil failing outcomes into symbol_failures and
+# surface analogous prior failures by similarity before acting (negative-transfer protection).
+# Off by default → no table, no recording, no surfacing (byte-identical). See failures.py.
 FAILURE_MEMORY_ENABLED = os.environ.get("NMEM_SYM_FAILURE_MEMORY", "0") == "1"
 
-# Conditional self-model (Slice D+). When on, outcomes accrue per-capability stats
-# (self_capability_stats) with a metacognitive stance — known-strong / known-weak /
-# unfamiliar ("test rather than assume") — surfaced before acting. Off by default → no
-# table, no update, no surfacing (byte-identical). See capability.py.
+# Conditional self-model (Slice D+): accrue per-capability success stats with a metacognitive
+# stance — known-strong, known-weak, or unfamiliar ('test rather than assume') — surfaced
+# before acting. Off by default → no table, no update, no surfacing (byte-identical). See capability.py.
 SELF_CAPABILITY_ENABLED = os.environ.get("NMEM_SYM_SELF_CAPABILITY", "0") == "1"
 
-# Strategy memory above procedures (Slice D+). When on, the dreamstate sweep promotes
-# recurring procedure edge-type SHAPES into symbol_strategies — portable meta-patterns that
-# transfer across tasks — and surfaces the best ones. Off by default → no table, no
-# induction, no surfacing (byte-identical). See strategy.py.
+# Strategy memory above procedures (Slice D+): promote recurring procedure edge-type shapes
+# into portable strategies that transfer across tasks, surfaced to the proposer. Off by
+# default → no table, no induction, no surfacing (byte-identical). See strategy.py.
 STRATEGY_MEMORY_ENABLED = os.environ.get("NMEM_SYM_STRATEGY_MEMORY", "0") == "1"
 
-# Typed world-model (Slice D+, Gap 4a). When on, observed (state, action, next_state)
-# transitions accumulate as counts and P(S'|S,A) can be read back as a smoothed distribution
-# — a forward model over outcomes. Off by default → no table, no recording (byte-identical).
-# See world_model.py.
+# Typed world-model (Slice D+): accumulate observed (state, action, next_state) transitions
+# and read back P(S'|S,A) as a smoothed distribution — a forward model over outcomes. Off by
+# default → no table, no recording (byte-identical). See world_model.py.
 WORLD_MODEL_ENABLED = os.environ.get("NMEM_SYM_WORLD_MODEL", "0") == "1"
 
-# Dreamstate expected-gain budgeting (Slice D+). When on, dreamstate ops track a rolling
-# yield and the scheduler skips a consistently low-return op (with forced re-measurement),
-# spending compute where expected gain is highest. Off by default → every op runs as before
-# (should_run_op always True; byte-identical). See gain_budget.py.
+# Dreamstate expected-gain budgeting (Slice D+): track each offline op's rolling yield and skip
+# consistently low-return ops, spending compute where expected gain is highest. Off by default
+# → every op runs as before (should_run_op always True; byte-identical). See gain_budget.py.
 DREAMSTATE_GAIN_BUDGET_ENABLED = os.environ.get("NMEM_SYM_DREAMSTATE_GAIN_BUDGET", "0") == "1"
 
+# ── Communication drive ─
 # Communication drive: intrinsic motivation to express grounded concepts
 # Only meaningful when nmem-sym-sensor is connected and has learned sound units.
 # Disabled by default — enable when sensory system has enough grounded vocabulary.
