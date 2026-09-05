@@ -612,6 +612,58 @@ async def find_active_goals(
     return result
 
 
+async def get_actionable_goals(
+    pool, *, source_type: str | None = None, limit: int = 5, min_priority: float = 0.0,
+) -> list[Goal]:
+    """Actionable goals for a host actuator to pursue, ranked by PRIORITY (not query
+    similarity, unlike find_active_goals). Filters to the active status set and, optionally,
+    a single source_type (e.g. 'drive_intent' for the executive-loop actuation bridge).
+
+    Excludes 'pursuing' so a goal already in flight isn't picked up again — the actuator
+    should transition a goal to 'pursuing' while it works and resolve() it when done.
+    """
+    rows = await pool.fetch("""
+        SELECT id, objective, priority, status, parent_id, depth, progress,
+               impasse_cycles, impasse_type, procedure_ids, source_type, source_ref
+        FROM symbol_goals
+        WHERE status IN ('pending', 'active', 'decomposed')
+          AND priority >= $1
+          AND ($2::text IS NULL OR source_type = $2)
+        ORDER BY priority DESC, created_at ASC
+        LIMIT $3
+    """, min_priority, source_type, limit)
+
+    return [
+        Goal(
+            id=r["id"], objective=r["objective"], priority=r["priority"],
+            status=r["status"], parent_id=r["parent_id"], depth=r["depth"],
+            progress=r["progress"], impasse_cycles=r["impasse_cycles"],
+            impasse_type=r["impasse_type"],
+            procedure_ids=json.loads(r["procedure_ids"])
+                if isinstance(r["procedure_ids"], str) else r["procedure_ids"],
+            source_type=r["source_type"],
+            source_ref=json.loads(r["source_ref"])
+                if isinstance(r["source_ref"], str) else r["source_ref"],
+        )
+        for r in rows
+    ]
+
+
+async def mark_goal_pursuing(pool, goal_id: int) -> bool:
+    """Atomically claim a goal for pursuit (pending/active/decomposed -> pursuing).
+
+    Returns True iff this caller won the claim (the row transitioned); False if the goal
+    was already pursuing or resolved — so concurrent/overlapping actuator cycles never
+    double-pursue the same goal. The actuator then does the work and calls resolve_goal().
+    """
+    row = await pool.fetchrow("""
+        UPDATE symbol_goals SET status = 'pursuing', updated_at = NOW()
+        WHERE id = $1 AND status IN ('pending', 'active', 'decomposed')
+        RETURNING id
+    """, goal_id)
+    return row is not None
+
+
 def format_goal_context(goals: list[Goal]) -> str:
     """Format active goals for LLM context injection."""
     if not goals:
