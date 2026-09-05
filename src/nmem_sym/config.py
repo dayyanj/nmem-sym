@@ -412,6 +412,12 @@ SELF_CAPABILITY_ENABLED = os.environ.get("NMEM_SYM_SELF_CAPABILITY", "0") == "1"
 # induction, no surfacing (byte-identical). See strategy.py.
 STRATEGY_MEMORY_ENABLED = os.environ.get("NMEM_SYM_STRATEGY_MEMORY", "0") == "1"
 
+# Typed world-model (Slice D+, Gap 4a). When on, observed (state, action, next_state)
+# transitions accumulate as counts and P(S'|S,A) can be read back as a smoothed distribution
+# — a forward model over outcomes. Off by default → no table, no recording (byte-identical).
+# See world_model.py.
+WORLD_MODEL_ENABLED = os.environ.get("NMEM_SYM_WORLD_MODEL", "0") == "1"
+
 # Dreamstate expected-gain budgeting (Slice D+). When on, dreamstate ops track a rolling
 # yield and the scheduler skips a consistently low-return op (with forced re-measurement),
 # spending compute where expected gain is highest. Off by default → every op runs as before

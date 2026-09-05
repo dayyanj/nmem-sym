@@ -1817,7 +1817,30 @@ class SymbolBridge:
         # gated 'blocked') into per-capability stats. Flag-gated + best-effort.
         if config.SELF_CAPABILITY_ENABLED and status in ("success", "failure", "error"):
             await self._record_capability_from_outcome(kwargs)
+        # Typed world-model (Slice D+, Gap 4a): accumulate the observed transition
+        # S(source) → A(action_type) → S'(status). Flag-gated + best-effort.
+        if config.WORLD_MODEL_ENABLED and status:
+            await self._record_transition_from_outcome(kwargs, status)
         return episode_id
+
+    async def _record_transition_from_outcome(self, kwargs: dict, status: str) -> None:
+        """Accumulate one S→A→S′ world-model transition from an outcome. Best-effort;
+        record_transition is flag-gated and never raises."""
+        state = kwargs.get("source") or ""
+        action = kwargs.get("action_type") or ""
+        if not (state and action):
+            return
+        from .world_model import record_transition
+        await record_transition(self._graph.pool, state=state, action=action,
+                                next_state=status)
+
+    async def predict_transition(self, state: str, action: str):
+        """Host-facing forward model: P(S′|S,A) for (state, action) as a TransitionModel, or
+        None if the world model is off / unseen. See world_model.predict_next_state."""
+        if self._graph is None:
+            return None
+        from .world_model import predict_next_state
+        return await predict_next_state(self._graph.pool, state, action)
 
     async def _record_capability_from_outcome(self, kwargs: dict) -> None:
         """Fold a real outcome into the capability's running stats (Slice D+). Best-effort;
