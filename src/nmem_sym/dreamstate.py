@@ -608,30 +608,42 @@ class DreamstateScheduler:
         # (even on cancellation). Closing it after Step 5 — as an earlier finally
         # here did — made Stage D fail with "client has been closed".
         try:
-            for result in all_results:
-                try:
-                    # 0.5.1 Item G: replace the pre-0.5.1 min_plausibility=0.0
-                    # override (which made the 0.5 default decorative) with
-                    # a surprise_level filter. The rewritten prompt asks the
-                    # LLM to self-rate surprise; "low" means "I just narrated
-                    # the path", which is exactly the topological output we
-                    # were getting before. Drop those at storage time so
-                    # symbol_hypotheses only collects moderately-or-highly
-                    # surprising claims. Falls back to default plausibility
-                    # threshold (HYPOTHESIS_MIN_PLAUSIBILITY=0.5) — no more
-                    # "everything is stored" behaviour.
-                    hypotheses = await generate_hypotheses(
-                        self._pool, result,
-                        client=llm_client,
-                        backend_url=llm_backend,
-                        model=self._vllm_model if llm_backend else None,
-                        domain=self._domain,
-                        min_surprise="moderate" if llm_backend else None,
-                    )
-                    stats.hypotheses_generated += len(hypotheses)
-                    stats.hypotheses_stored += len(hypotheses)
-                except Exception as e:
-                    log.warning("  Hypothesis generation failed: %s", e)
+            # Expected-gain budgeting (Slice D+): hypothesis generation is the dominant
+            # dreamstate cost (an LLM call per exploration). Skip it this cycle when its
+            # recent yield is low; a forced re-measurement keeps it recoverable if the graph
+            # changes. Byte-identical when the flag is off (should_run_op → True).
+            from nmem_sym.gain_budget import record_op_outcome, should_run_op
+            if await should_run_op(self._pool, "hypothesis_generation"):
+                _hyp_before = stats.hypotheses_generated
+                for result in all_results:
+                    try:
+                        # 0.5.1 Item G: replace the pre-0.5.1 min_plausibility=0.0
+                        # override (which made the 0.5 default decorative) with
+                        # a surprise_level filter. The rewritten prompt asks the
+                        # LLM to self-rate surprise; "low" means "I just narrated
+                        # the path", which is exactly the topological output we
+                        # were getting before. Drop those at storage time so
+                        # symbol_hypotheses only collects moderately-or-highly
+                        # surprising claims. Falls back to default plausibility
+                        # threshold (HYPOTHESIS_MIN_PLAUSIBILITY=0.5) — no more
+                        # "everything is stored" behaviour.
+                        hypotheses = await generate_hypotheses(
+                            self._pool, result,
+                            client=llm_client,
+                            backend_url=llm_backend,
+                            model=self._vllm_model if llm_backend else None,
+                            domain=self._domain,
+                            min_surprise="moderate" if llm_backend else None,
+                        )
+                        stats.hypotheses_generated += len(hypotheses)
+                        stats.hypotheses_stored += len(hypotheses)
+                    except Exception as e:
+                        log.warning("  Hypothesis generation failed: %s", e)
+                await record_op_outcome(self._pool, "hypothesis_generation", ran=True,
+                                        yield_count=stats.hypotheses_generated - _hyp_before)
+            else:
+                await record_op_outcome(self._pool, "hypothesis_generation", ran=False)
+                log.info("  Hypothesis generation skipped this cycle (low expected gain)")
 
             # Step 6: Hypotheses for structural holes (top 5)
             if holes:

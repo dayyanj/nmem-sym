@@ -412,6 +412,12 @@ SELF_CAPABILITY_ENABLED = os.environ.get("NMEM_SYM_SELF_CAPABILITY", "0") == "1"
 # induction, no surfacing (byte-identical). See strategy.py.
 STRATEGY_MEMORY_ENABLED = os.environ.get("NMEM_SYM_STRATEGY_MEMORY", "0") == "1"
 
+# Dreamstate expected-gain budgeting (Slice D+). When on, dreamstate ops track a rolling
+# yield and the scheduler skips a consistently low-return op (with forced re-measurement),
+# spending compute where expected gain is highest. Off by default → every op runs as before
+# (should_run_op always True; byte-identical). See gain_budget.py.
+DREAMSTATE_GAIN_BUDGET_ENABLED = os.environ.get("NMEM_SYM_DREAMSTATE_GAIN_BUDGET", "0") == "1"
+
 # Communication drive: intrinsic motivation to express grounded concepts
 # Only meaningful when nmem-sym-sensor is connected and has learned sound units.
 # Disabled by default — enable when sensory system has enough grounded vocabulary.
