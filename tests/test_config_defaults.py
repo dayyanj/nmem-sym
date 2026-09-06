@@ -31,7 +31,9 @@ def test_bridgeconfig_tier2_toggles_still_inherit_env():
 
 def test_predictionconfig_defaults_preserved():
     pc = PredictionConfig()
-    # the 3 constants made env-readable must keep their prior hardcoded defaults
+    # these env-readable constants keep their hardcoded defaults
     assert pc.dreamstate_enabled is True
     assert pc.adaptive_depth is True
-    assert pc.min_confidence_to_store == pytest.approx(0.1)
+    # confidence floor was raised 0.1 -> 0.3 (2026-09) to stop low-value speculation
+    # flooding symbol_predictions; see docs/prediction-runaway-generation.md
+    assert pc.min_confidence_to_store == pytest.approx(0.3)
