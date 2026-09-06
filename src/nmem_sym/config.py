@@ -281,9 +281,19 @@ PREDICTION_DECAY_FACTOR = 0.7
 PREDICTION_MAX_NODES = 30
 PREDICTION_TIMEOUT_MS = 200
 PREDICTION_THRESHOLD_SCALE = 0.7
+# Raised 0.1 → 0.3 (2026-09): a 0.1 floor stored 10%-confidence guesses, flooding
+# symbol_predictions with low-value speculation. 0.3 keeps only predictions the graph
+# is meaningfully confident in. Env-tunable if this proves too aggressive/lax.
 PREDICTION_MIN_CONFIDENCE_TO_STORE = float(
-    os.environ.get("NMEM_SYM_PREDICTION_MIN_CONFIDENCE_TO_STORE", "0.1"))
+    os.environ.get("NMEM_SYM_PREDICTION_MIN_CONFIDENCE_TO_STORE", "0.3"))
 PREDICTION_UNCERTAIN_THRESHOLD = 0.3
+
+# Novelty gate (2026-09): skip (re-)generating a prediction whose action already has an
+# OPEN pending prediction — re-deriving a question we can't yet answer is wasted compute,
+# not cognition. An action becomes re-predictable once grounding resolves its pending
+# predictions (i.e. we actually learned the outcome). Default on; set to 0 to revert.
+PREDICTION_NOVELTY_GATE_ENABLED = os.environ.get(
+    "NMEM_SYM_PREDICTION_NOVELTY_GATE", "1") == "1"
 PREDICTION_DREAMSTATE_ENABLED = os.environ.get("NMEM_SYM_PREDICTION_DREAMSTATE_ENABLED", "1") == "1"
 PREDICTION_MAX_RECENT_ACTIONS = 10
 PREDICTION_ACTION_LOOKBACK_HOURS = 24

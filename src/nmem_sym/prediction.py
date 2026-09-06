@@ -110,6 +110,8 @@ class PredictionConfig:
     grounding_llm_enabled: bool = config.PREDICTION_GROUNDING_LLM_ENABLED
     min_confidence_to_store: float = config.PREDICTION_MIN_CONFIDENCE_TO_STORE
     uncertain_threshold: float = config.PREDICTION_UNCERTAIN_THRESHOLD
+    # Novelty gate: skip re-deriving predictions for actions with open pending predictions.
+    novelty_gate_enabled: bool = config.PREDICTION_NOVELTY_GATE_ENABLED
     # Adaptive depth (R1)
     adaptive_depth: bool = config.PREDICTION_ADAPTIVE_DEPTH
     coarse_max_hops: int = config.PREDICTION_COARSE_MAX_HOPS
@@ -927,9 +929,31 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
         ids: list[int] = []
         threshold = self._config.min_confidence_to_store
 
+        # Novelty backstop: never store a second OPEN prediction for the same
+        # (action, outcome_node) — catches anything past the target-selection gate
+        # (and dupes within this batch). Fail-open on query error.
+        existing_pending: set = set()
+        if self._config.novelty_gate_enabled:
+            try:
+                rows = await self.pool.fetch(
+                    "SELECT outcome_node_id FROM symbol_predictions "
+                    "WHERE action_description = $1 AND status = 'pending'",
+                    result.action,
+                )
+                existing_pending = {
+                    r["outcome_node_id"] for r in rows
+                    if r["outcome_node_id"] is not None
+                }
+            except Exception as e:
+                log.warning("store_predictions novelty check failed (fail-open): %s", e)
+
         for outcome in result.all_outcomes:
             if outcome.confidence < threshold:
                 continue
+            # Dedup only on a real node id — a NULL outcome_node_id is not a reliable
+            # identity, so never let one collapse genuinely distinct outcomes.
+            if outcome.node_id is not None and outcome.node_id in existing_pending:
+                continue  # already an open pending prediction for this (action, outcome node)
             try:
                 # Estimate expected resolution time from causal chain length.
                 # Short chains (1-2 hops) resolve faster than long ones.
@@ -950,6 +974,7 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                          expected_by)
                     VALUES ($1, $2::vector, $3, $4, $5, $6::jsonb, $7::jsonb,
                             $8::jsonb, $9, $10, $11, $12, $13, $14)
+                    ON CONFLICT DO NOTHING
                     RETURNING id
                     """,
                     result.action,
@@ -967,7 +992,15 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                     uuid.UUID(deliberation_id) if deliberation_id else None,
                     expected_by,
                 )
-                ids.append(row["id"])
+                # ON CONFLICT DO NOTHING returns no row when a concurrent worker (the
+                # two services share this table) already inserted this (action,
+                # outcome_node) — an atomic race backstop once the partial unique index
+                # exists; a no-op before then, with the SELECT precheck carrying dedup.
+                if row is not None:
+                    ids.append(row["id"])
+                # Guard against duplicate outcome nodes within this same batch too.
+                if outcome.node_id is not None:
+                    existing_pending.add(outcome.node_id)
             except Exception as e:
                 log.warning("Failed to store prediction: %s", e)
 
@@ -1076,6 +1109,35 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
             len(results), total,
         )
 
+    # ── Novelty gate (skip re-deriving open questions) ──────
+
+    async def _pending_action_descriptions(self) -> set[str]:
+        """Actions that already have an OPEN pending prediction — the novelty gate.
+
+        Re-deriving a prediction whose action is still pending is wasted compute: it's a
+        question the system already asked and cannot yet answer. Once grounding resolves
+        those predictions (→ no longer ``pending``), the action becomes genuinely
+        re-predictable (we actually learned the outcome). Returns an empty set — fail-open,
+        never block exploration — on error or when the gate is disabled.
+
+        NOTE: this gate is deliberately COARSE — it blocks an action while ANY of its
+        predictions are still pending, so a genuinely new outcome for that action waits
+        until the existing ones resolve (a bounded delay, not permanent suppression). Finer
+        ``(action, outcome_node)`` dedup happens at store time. Callers MUST pass the exact
+        string that will be stored as ``action_description`` so the membership test holds.
+        """
+        if not self._config.novelty_gate_enabled:
+            return set()
+        try:
+            rows = await self.pool.fetch(
+                "SELECT DISTINCT action_description FROM symbol_predictions "
+                "WHERE status = 'pending'"
+            )
+            return {r["action_description"] for r in rows}
+        except Exception as e:
+            log.warning("Novelty gate: failed to load pending actions (fail-open): %s", e)
+            return set()
+
     # ── Confounder detection (dreamstate) ───────────────────
 
     async def _dreamstate_detect_confounders(self) -> int:
@@ -1166,6 +1228,7 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
         For confirmed outcomes: "what happens AFTER the confirmed consequence?"
         For refuted actions: re-predict with deeper params.
         """
+        pending_actions = await self._pending_action_descriptions()
         results: list[PredictionResult] = []
 
         # Forward from confirmed outcome nodes
@@ -1177,8 +1240,11 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                 )
                 if not label:
                     continue
+                action = f"consequence of confirmed outcome: {label}"
+                if action in pending_actions:
+                    continue  # novelty gate: open pending prediction already exists
                 result = await self.predict(
-                    f"consequence of confirmed outcome: {label}",
+                    action,
                     params=EXPLORATION_PREDICTION_PARAMS,
                     store=True,
                     source="retrospective",
@@ -1199,6 +1265,8 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
             edge_type_filter=CAUSAL_EDGE_TYPES,
         )
         for action_desc in grounding.refuted_action_descriptions[:3]:
+            if action_desc in pending_actions:
+                continue  # novelty gate: open pending prediction already exists
             try:
                 result = await self.predict(
                     action_desc,
@@ -1260,11 +1328,17 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
             log.warning("Failed to find unexplored causal nodes: %s", e)
             return []
 
+        pending_actions = await self._pending_action_descriptions()
         results: list[PredictionResult] = []
+        skipped = 0
         for row in rows:
+            action = f"hypothetical action: {row['label']}"
+            if action in pending_actions:
+                skipped += 1  # novelty gate: this action already has an open pending prediction
+                continue
             try:
                 result = await self.predict(
-                    f"hypothetical action: {row['label']}",
+                    action,
                     params=EXPLORATION_PREDICTION_PARAMS,
                     store=True,
                     source="imaginative",
@@ -1280,6 +1354,9 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                 log.warning("Imagination failed for node %d (%s): %s",
                             row["id"], row["label"], e)
 
+        if skipped:
+            log.info("Imagination: skipped %d action(s) with open pending predictions "
+                     "(novelty gate)", skipped)
         return results
 
     # ── Standard reflective exploration ────────────────────
@@ -1308,14 +1385,18 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
             log.warning("Failed to query recent actions: %s", e)
             return []
 
+        pending_actions = await self._pending_action_descriptions()
         results: list[PredictionResult] = []
         for row in rows:
             content = row["content"]
             if not content or len(content) < 10:
                 continue
+            action = content[:500]
+            if action in pending_actions:
+                continue  # novelty gate: already an open pending prediction for this action
             try:
                 result = await self.predict(
-                    content[:500],
+                    action,
                     params=EXPLORATION_PREDICTION_PARAMS,
                     store=True,
                     source="reflective",
