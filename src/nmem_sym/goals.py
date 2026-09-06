@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -357,8 +358,20 @@ async def update_goal_progress(pool, goal_id: int) -> float:
 async def resolve_goal(
     pool, goal_id: int, status: str,
     procedure_ids: list[int] | None = None,
+    *,
+    credit_procedures: bool = True,
 ) -> None:
-    """Mark a goal as achieved, failed, or abandoned."""
+    """Mark a goal as achieved, failed, or abandoned.
+
+    ``credit_procedures=False`` suppresses the A2 utility-plasticity trial (both the
+    success and failed paths). Use it when the resolution is NOT an actuator outcome —
+    e.g. the orphan reaper resolving a goal because its target prediction was pruned or
+    ground elsewhere: crediting/penalising the goal's stored procedures there would train
+    A2 on retention/grounding, not on what a procedure actually did. Note ``procedure_ids=
+    None`` PRESERVES any IDs already on the row (see the CASE below), so a stored-ID goal
+    would otherwise be rewarded from ``_reward_goal_procedures`` reading them off the row —
+    the flag is the safe way to say "resolve, but do not touch A2".
+    """
     await pool.execute("""
         UPDATE symbol_goals
         SET status = $2,
@@ -379,7 +392,7 @@ async def resolve_goal(
         # A2 — utility-weighted plasticity: credit the procedures that achieved
         # this goal (success, utility = progress). Off by default (byte-identical);
         # never lets a plasticity error break resolution.
-        if config.UTILITY_PLASTICITY_ENABLED:
+        if credit_procedures and config.UTILITY_PLASTICITY_ENABLED:
             await _reward_goal_procedures(pool, goal_id, success=True)
     elif status in ("abandoned", "failed"):
         # Both are non-success outcomes for the procedures pursued toward the goal: a goal
@@ -397,7 +410,7 @@ async def resolve_goal(
             await viz_emit("goal.failed", {
                 "goal_id": goal_id, "procedure_ids": procedure_ids or [],
             })
-        if config.UTILITY_PLASTICITY_ENABLED:
+        if credit_procedures and config.UTILITY_PLASTICITY_ENABLED:
             await _reward_goal_procedures(pool, goal_id, success=False)
 
     # Propagate to parent
@@ -669,6 +682,53 @@ async def mark_goal_pursuing(pool, goal_id: int) -> bool:
         RETURNING id
     """, goal_id)
     return row is not None
+
+
+async def reap_orphaned_drive_goals(pool) -> int:
+    """Resolve drive_intent verify goals whose target prediction is gone or already resolved.
+
+    A5 mints an uncertainty/verify goal when a prediction goes overdue, but the prediction can
+    then be pruned by retention (pending TTL) or resolved by grounding — leaving the goal pointing
+    at a prediction that no longer needs (or can be) verified, where an actuator would only thrash.
+    Reap them so the goal pool stays actionable-and-real:
+      - prediction RESOLVED (confirmed/refuted/expired) -> 'achieved' (the uncertainty WAS resolved)
+      - prediction GONE (pruned)                         -> 'abandoned' (moot; never verified)
+    Both resolve with credit_procedures=False -> no A2 signal, no false credit (the resolution
+    reflects retention/grounding, not an actuator trial, even for a goal already 'pursuing').
+    Returns the count reaped. v1 handles the dominant type keyed by source_ref.target_key
+    ('...prediction_id=<n>'); a still-'pending' prediction is left alone (genuinely actionable).
+    """
+    try:
+        rows = await pool.fetch("""
+            SELECT id, source_ref->>'target_key' AS tk
+            FROM symbol_goals
+            WHERE source_type = 'drive_intent'
+              AND status IN ('pending', 'active', 'decomposed', 'pursuing')
+              AND source_ref->>'target_key' LIKE '%prediction_id=%'
+        """)
+    except Exception as e:
+        log.warning("reap_orphaned_drive_goals: fetch failed: %s", e)
+        return 0
+
+    reaped = 0
+    for r in rows:
+        m = re.search(r"prediction_id=(\d+)", r["tk"] or "")
+        if not m:
+            continue
+        st = await pool.fetchval(
+            "SELECT status FROM symbol_predictions WHERE id = $1", int(m.group(1)))
+        if st == "pending":
+            continue  # still a live, verifiable prediction — leave the goal actionable
+        # gone (None) or resolved (confirmed/refuted/expired) → no longer actionable.
+        # credit_procedures=False: this is a retention/grounding outcome, not an actuator
+        # trial — never let a reaped goal's stored procedure_ids earn/lose A2 credit.
+        await resolve_goal(pool, r["id"], "achieved" if st else "abandoned",
+                           credit_procedures=False)
+        reaped += 1
+
+    if reaped:
+        log.info("Reaped %d orphaned/resolved drive_intent verify goal(s)", reaped)
+    return reaped
 
 
 def format_goal_context(goals: list[Goal]) -> str:

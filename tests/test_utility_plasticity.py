@@ -200,6 +200,26 @@ async def test_resolve_goal_failed_penalizes_when_flag_on(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["achieved", "abandoned"])
+async def test_resolve_goal_credit_procedures_false_suppresses_a2(monkeypatch, status):
+    """credit_procedures=False resolves the goal WITHOUT any A2 trial, even with the flag on
+    and procedure_ids stored on the row (codex P2). The orphan reaper needs this: a goal
+    resolved because its target prediction was pruned/ground elsewhere is a retention outcome,
+    not an actuator trial — crediting/penalising its stored procedures would train A2 on
+    retention, not on what a procedure did. procedure_ids=None PRESERVES the row's IDs, so the
+    flag is the only safe suppressor."""
+    monkeypatch.setattr(sym_config, "UTILITY_PLASTICITY_ENABLED", True)
+    rp = AsyncMock()
+    monkeypatch.setattr("nmem_sym.procedural.reward_procedures", rp)
+    pool = RecordingPool(
+        fetchrow_ret={"procedure_ids": [7, 8], "progress": 1.0},   # stored IDs that WOULD be credited
+        fetchval_ret=None,
+    )
+    await resolve_goal(pool, goal_id=1, status=status, credit_procedures=False)
+    rp.assert_not_awaited()   # no reward and no penalty — A2 untouched
+
+
+@pytest.mark.asyncio
 async def test_resolve_goal_abandoned_no_reward_when_flag_off(monkeypatch):
     monkeypatch.setattr(sym_config, "UTILITY_PLASTICITY_ENABLED", False)
     rp = AsyncMock()

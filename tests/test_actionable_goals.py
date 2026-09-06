@@ -5,7 +5,8 @@ close A5 -> achievement -> A2. Mock-pool house style (see test_utility_plasticit
 """
 import pytest
 
-from nmem_sym.goals import get_actionable_goals, mark_goal_pursuing
+import nmem_sym.goals as goals_mod
+from nmem_sym.goals import get_actionable_goals, mark_goal_pursuing, reap_orphaned_drive_goals
 
 
 class _Pool:
@@ -73,3 +74,58 @@ async def test_mark_goal_pursuing_wins_claim_when_row_transitions():
 async def test_mark_goal_pursuing_loses_claim_when_already_taken_or_resolved():
     pool = _Pool(fetchrow_ret=None)   # WHERE status IN (pending/active/decomposed) matched nothing
     assert await mark_goal_pursuing(pool, 7) is False
+
+
+# ── reap_orphaned_drive_goals: verify goals whose prediction is gone/resolved ──
+
+class _ReapPool:
+    """Pool where fetch() returns goals and fetchval() maps a prediction id -> status."""
+    def __init__(self, goals, statuses):
+        self._goals, self._statuses = goals, statuses
+
+    async def fetch(self, sql, *a):
+        return self._goals
+
+    async def fetchval(self, sql, *a):
+        return self._statuses.get(a[0])   # SELECT status FROM symbol_predictions WHERE id=$1
+
+
+@pytest.mark.asyncio
+async def test_reap_orphaned_drive_goals(monkeypatch):
+    goals = [
+        {"id": 1, "tk": "uncertainty:prediction:prediction_id=100"},  # gone      -> abandoned
+        {"id": 2, "tk": "uncertainty:prediction:prediction_id=200"},  # confirmed -> achieved
+        {"id": 3, "tk": "uncertainty:prediction:prediction_id=300"},  # pending   -> KEEP
+        {"id": 4, "tk": "uncertainty:prediction:prediction_id=400"},  # refuted   -> achieved
+    ]
+    statuses = {100: None, 200: "confirmed", 300: "pending", 400: "refuted"}
+    pool = _ReapPool(goals, statuses)
+
+    calls = []
+
+    async def fake_resolve(pool, goal_id, status, procedure_ids=None, *, credit_procedures=True):
+        calls.append((goal_id, status, procedure_ids, credit_procedures))
+
+    monkeypatch.setattr(goals_mod, "resolve_goal", fake_resolve)
+    n = await reap_orphaned_drive_goals(pool)
+
+    assert n == 3
+    assert (1, "abandoned", None, False) in calls   # gone  -> abandoned, no procedure credit
+    assert (2, "achieved", None, False) in calls    # resolved -> achieved (uncertainty resolved)
+    assert (4, "achieved", None, False) in calls
+    assert all(c[0] != 3 for c in calls)            # still-pending prediction -> goal left alone
+    # every reap suppresses A2: a retention/grounding outcome must never train procedures
+    assert all(c[3] is False for c in calls)
+
+
+@pytest.mark.asyncio
+async def test_reap_skips_goals_without_prediction_id(monkeypatch):
+    goals = [{"id": 9, "tk": "novelty:region:region=content"}]   # not a prediction target
+    calls = []
+
+    async def fake_resolve(pool, *a, **k):
+        calls.append(a)
+
+    monkeypatch.setattr(goals_mod, "resolve_goal", fake_resolve)
+    n = await reap_orphaned_drive_goals(_ReapPool(goals, {}))
+    assert n == 0 and calls == []

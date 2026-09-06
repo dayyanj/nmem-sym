@@ -748,6 +748,15 @@ class DreamstateScheduler:
         except Exception as e:
             log.warning("  Retention pruning failed: %s", e)
 
+        # Step 9b: reap drive_intent verify goals orphaned by the step above (or by grounding)
+        # — a prediction pruned/resolved out from under a verify goal leaves it un-actionable,
+        # so the goal pool doesn't accumulate stale goals an actuator would thrash on.
+        try:
+            from nmem_sym.goals import reap_orphaned_drive_goals
+            await reap_orphaned_drive_goals(self._pool)
+        except Exception as e:
+            log.warning("  Orphaned-goal reaping failed: %s", e)
+
         stats.duration_seconds = time.monotonic() - t0
         self._update_diminishing_returns(stats)
 
