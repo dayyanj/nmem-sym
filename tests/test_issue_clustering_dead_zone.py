@@ -70,7 +70,7 @@ class TestClusteringDeadZone:
         alias_calls = []
         merge_calls = []
 
-        async def fake_find_pairs(pool_arg, threshold, since=None):
+        async def fake_find_pairs(pool_arg, threshold, since=None, knn_k=20):
             return [pair]
 
         async def fake_create_alias_edge(pool_arg, id_a, id_b, sim, dry_run):
@@ -127,7 +127,7 @@ class TestClusteringDeadZone:
         alias_calls = []
         merge_calls = []
 
-        async def fake_find_pairs(pool_arg, threshold, since=None):
+        async def fake_find_pairs(pool_arg, threshold, since=None, knn_k=20):
             return [pair]
         async def fake_create_alias_edge(pool_arg, id_a, id_b, sim, dry_run):
             alias_calls.append((id_a, id_b))
@@ -153,29 +153,31 @@ class TestClusteringDeadZone:
         assert merge_calls == []
 
     @pytest.mark.asyncio
-    async def test_matched_type_above_merge_still_merges(self, monkeypatch):
+    async def test_matched_type_above_merge_lexically_equal_merges(self, monkeypatch):
         """Regression guard on the fix: the happy path
-        (matched type + ≥ merge_threshold) must STILL trigger merge,
-        not an alias. Otherwise we'd have broken the primary purpose
-        of the merge branch."""
+        (matched type + ≥ merge_threshold + LEXICALLY EQUAL labels)
+        must STILL trigger merge, not an alias. "drive_engine" and
+        "DriveEngine" normalize to the same key, so they merge."""
         monkeypatch.setattr(config, "MERGE_THRESHOLD", 0.9)
         monkeypatch.setattr(config, "ALIAS_THRESHOLD", 0.8)
+        # v2 is opt-in (default off); this pair only normalizes equal under v2.
+        monkeypatch.setattr(config, "NORMALIZE_V2", True)
 
         from nmem_sym import cluster
 
         pair = {
             "id_a": 10, "id_b": 20,
             "type_a": "concept", "type_b": "concept",
-            "label_a": "diabetes", "label_b": "diabetes_mellitus",
+            "label_a": "drive_engine", "label_b": "DriveEngine",
             "similarity": 0.95,
         }
 
         pool = MagicMock()
         pool.fetchval = AsyncMock(return_value=0)
         pool.fetch = AsyncMock(return_value=[
-            {"id": 10, "label": "diabetes", "node_type": "concept",
+            {"id": 10, "label": "drive_engine", "node_type": "concept",
              "groundedness": 5},
-            {"id": 20, "label": "diabetes_mellitus", "node_type": "concept",
+            {"id": 20, "label": "DriveEngine", "node_type": "concept",
              "groundedness": 3},
         ])
         pool.close = AsyncMock()
@@ -183,7 +185,7 @@ class TestClusteringDeadZone:
         alias_calls = []
         merge_calls = []
 
-        async def fake_find_pairs(pool_arg, threshold, since=None):
+        async def fake_find_pairs(pool_arg, threshold, since=None, knn_k=20):
             return [pair]
         async def fake_create_alias_edge(pool_arg, id_a, id_b, sim, dry_run):
             alias_calls.append((id_a, id_b))
@@ -205,10 +207,64 @@ class TestClusteringDeadZone:
 
         # Merge happened, alias did NOT
         assert merge_calls == [(10, 20)], (
-            "matched-type ≥ merge_threshold must still merge — the fix "
-            "must not regress the primary merge path"
+            "matched-type ≥ merge_threshold with lexically-equal labels must "
+            "still merge — the fix must not regress the primary merge path"
         )
         assert alias_calls == []
+
+    @pytest.mark.asyncio
+    async def test_matched_type_above_merge_lexically_distinct_aliases(self, monkeypatch):
+        """The lexical-equality merge gate (Fix A / dedup-analogy-waste):
+        a matched-type pair at ≥ merge_threshold whose labels are NOT
+        lexically equal must ALIAS, not merge. This is the guard against
+        embedding similarity collapsing distinct entities/values — e.g.
+        "curiosity_signal_3160" vs "curiosity_signal_30162" at 0.95."""
+        monkeypatch.setattr(config, "MERGE_THRESHOLD", 0.9)
+        monkeypatch.setattr(config, "ALIAS_THRESHOLD", 0.8)
+
+        from nmem_sym import cluster
+
+        pair = {
+            "id_a": 10, "id_b": 20,
+            "type_a": "entity", "type_b": "entity",
+            "label_a": "curiosity_signal_3160", "label_b": "curiosity_signal_30162",
+            "similarity": 0.95,
+        }
+
+        pool = MagicMock()
+        pool.fetchval = AsyncMock(return_value=0)
+        pool.fetch = AsyncMock(return_value=[])  # no merge clusters expected
+        pool.close = AsyncMock()
+
+        alias_calls = []
+        merge_calls = []
+
+        async def fake_find_pairs(pool_arg, threshold, since=None, knn_k=20):
+            return [pair]
+        async def fake_create_alias_edge(pool_arg, id_a, id_b, sim, dry_run):
+            alias_calls.append((id_a, id_b, sim))
+        async def fake_merge_nodes(pool_arg, keeper, other, dry_run):
+            merge_calls.append((keeper, other))
+        async def fake_create_pool(dsn):
+            return pool
+
+        import asyncpg
+        monkeypatch.setattr(asyncpg, "create_pool", fake_create_pool)
+        monkeypatch.setattr(cluster, "find_similar_pairs", fake_find_pairs)
+        monkeypatch.setattr(cluster, "create_alias_edge", fake_create_alias_edge)
+        monkeypatch.setattr(cluster, "merge_nodes", fake_merge_nodes)
+
+        await cluster.run_clustering(
+            merge_threshold=0.9, alias_threshold=0.8,
+            dry_run=False, db_dsn="postgresql://x",
+        )
+
+        # Distinct IDs must NOT merge — they alias instead.
+        assert merge_calls == [], (
+            "lexically-distinct labels (distinct IDs) must NOT merge even at "
+            "0.95 similarity — embedding collapses them, lexical equality guards it"
+        )
+        assert (10, 20, 0.95) in alias_calls
 
     @pytest.mark.asyncio
     async def test_below_merge_above_alias_still_becomes_alias(self, monkeypatch):
@@ -234,7 +290,7 @@ class TestClusteringDeadZone:
 
         alias_calls = []
 
-        async def fake_find_pairs(pool_arg, threshold, since=None):
+        async def fake_find_pairs(pool_arg, threshold, since=None, knn_k=20):
             return [pair]
         async def fake_create_alias_edge(pool_arg, id_a, id_b, sim, dry_run):
             alias_calls.append((id_a, id_b, sim))

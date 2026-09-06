@@ -58,6 +58,35 @@ TRACE_SAMPLE_RATE = float(os.environ.get("NMEM_SYM_TRACE_SAMPLE_RATE", "1.0"))
 # Entity resolution
 MERGE_THRESHOLD = 0.90
 ALIAS_THRESHOLD = 0.80
+# normalize_label v2 (investigation-dedup-analogy-waste.md, Fix A): unify case,
+# separators (_ - /), and whitespace so morphological variants collapse at the
+# dedup key — DriveEngine / drive_engine / "Drive engine" all map to one key.
+# Digits, '.', '%', '#' are preserved, so distinct IDs / values / percentages
+# stay distinct. This is the SAFE merge signal: embedding similarity collapses
+# antonyms and ID-suffixed entities (curiosity_signal_3160 vs _30162) even at
+# 0.90; lexical equality does not. Set to 1 to enable.
+# DEFAULT OFF: existing rows store v1 normalized_label. Enabling v2 changes the
+# dedup key, so a re-mention of an existing node (e.g. "DriveEngine", stored
+# "driveengine") computes a v2 key ("drive engine") that ON CONFLICT no longer
+# matches -> a DUPLICATE node is inserted and groundedness splits. v2 must be
+# enabled ATOMICALLY WITH the backfill that recomputes normalized_label for
+# existing rows. See docs/investigation-dedup-analogy-waste.md.
+NORMALIZE_V2 = os.environ.get("NMEM_SYM_NORMALIZE_V2", "0") == "1"
+# Clustering seeds only nodes created since the last full cycle (incremental),
+# so a node is a clustering seed exactly once — the cycle it is born — gets one
+# KNN top-CLUSTER_KNN_K look, and is never re-examined. Variants that arrive
+# later, or that fall outside a dense node's top-K, are never paired (measured:
+# ~35% of merge-eligible near-dup pairs had no edge at all). Every Nth full
+# cycle, re-seed ALL nodes (since=None). 0 disables the periodic full rescan.
+# DEFAULT OFF: Phase-0 dry-runs showed a full rescan at 0.90 would apply
+# ID/number-collision false-merges (e.g. distinct curiosity_signal_* entities
+# collapsed into one, because digit suffixes barely move the embedding). Do NOT
+# enable until the merge-safety guard (digit/number-mismatch => never merge) is
+# in place. See docs/investigation-dedup-analogy-waste.md.
+CLUSTER_FULL_RESCAN_EVERY = int(os.environ.get("NMEM_SYM_CLUSTER_FULL_RESCAN_EVERY", "0"))
+# KNN neighbors examined per seed node in find_similar_pairs. Higher catches
+# variants in dense embedding neighborhoods at more index cost per seed.
+CLUSTER_KNN_K = int(os.environ.get("NMEM_SYM_CLUSTER_KNN_K", "20"))
 
 # Plasticity (LTP/LTD)
 LTP_INCREMENT = 0.1           # ltp_score increase per useful report
@@ -684,6 +713,16 @@ ANALOGY_MAX_PER_CYCLE = int(os.environ.get("NMEM_SYM_ANALOGY_MAX_PER_CYCLE", "10
 ANALOGY_STRUCTURAL_WEIGHT = 0.4
 ANALOGY_SEMANTIC_WEIGHT = 0.4
 ANALOGY_WEIGHT_WEIGHT = 0.2
+# Near-duplicate guard (investigation-dedup-analogy-waste.md, Fix B). A pair
+# whose aligned nodes are near-identical is a duplicate scenario spelled two
+# ways, not a cross-domain analogy — yet the semantic score *rewards* it, so
+# these dominate output. Reject a candidate when the mean aligned-node cosine
+# exceeds this ceiling. Set to 1.0 to disable the guard.
+ANALOGY_MAX_ALIGNED_SIM = float(os.environ.get("NMEM_SYM_ANALOGY_MAX_ALIGNED_SIM", "0.92"))
+# Also reject a candidate when any aligned source/target pair is joined by a
+# `related_to` alias edge — clustering already flagged them as near-duplicates,
+# which the ID-based disjointness test cannot see. Off => keep old behavior.
+ANALOGY_REJECT_ALIAS_PAIRS = os.environ.get("NMEM_SYM_ANALOGY_REJECT_ALIAS_PAIRS", "1") == "1"
 
 # ── Self-model (cognitive self-observation) ──────────────────
 # The system observes its own behavior and builds a persistent capability

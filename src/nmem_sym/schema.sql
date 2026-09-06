@@ -49,8 +49,12 @@ CREATE INDEX IF NOT EXISTS idx_symbol_nodes_embedding ON symbol_nodes USING ivff
 -- Partial index: active nodes only (most queries)
 CREATE INDEX IF NOT EXISTS idx_symbol_nodes_active ON symbol_nodes (id) WHERE NOT archived;
 
--- Unique constraint for dedup: same label + type = same node
-CREATE UNIQUE INDEX IF NOT EXISTS idx_symbol_nodes_unique ON symbol_nodes (normalized_label, node_type);
+-- Unique constraint for dedup: same label + type = same ACTIVE node. Partial
+-- (WHERE NOT archived) so archived/merged-away rows don't occupy a dedup key
+-- and block a re-mention or a v2 relabel. upsert_node / self_model repeat this
+-- predicate in ON CONFLICT so the index serves as the conflict arbiter.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_symbol_nodes_unique_active
+    ON symbol_nodes (normalized_label, node_type) WHERE NOT archived;
 
 
 -- ============================================================

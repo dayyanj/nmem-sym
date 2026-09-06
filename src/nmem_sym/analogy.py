@@ -130,6 +130,22 @@ async def find_analogies_for_schema(
         # Score semantic similarity (embedding-based)
         candidate.semantic_score = await _score_semantic(pool, a['nodes'], b['nodes'])
 
+        # Fix B (investigation-dedup-analogy-waste.md): near-duplicate guard.
+        # A pair whose aligned nodes are near-identical is the same scenario
+        # spelled two ways, not a cross-domain analogy — but _score_semantic
+        # *rewards* it, so these would rank highest and crowd the per-cycle cap.
+        # Reject before the (cheap) weight query to save the round-trip.
+        if candidate.semantic_score > config.ANALOGY_MAX_ALIGNED_SIM:
+            continue
+        # The ID-based disjointness test above cannot see that two nodes are
+        # near-duplicates. Clustering can: it links such pairs with a
+        # `related_to` alias edge. If any aligned pair is so linked, this
+        # "analogy" is a duplicate the disjointness test let through.
+        if config.ANALOGY_REJECT_ALIAS_PAIRS and await _aligned_pair_is_aliased(
+            pool, a['nodes'], b['nodes']
+        ):
+            continue
+
         # Score weight alignment
         candidate.weight_score = await _score_weights(pool, a['edges'], b['edges'])
 
@@ -176,6 +192,36 @@ async def _score_semantic(
             valid_count += 1
 
     return total_sim / valid_count if valid_count > 0 else 0.0
+
+
+async def _aligned_pair_is_aliased(
+    pool: asyncpg.Pool,
+    source_nodes: list[int],
+    target_nodes: list[int],
+) -> bool:
+    """True if any position-aligned (source_i, target_i) pair is joined by a
+    `related_to` alias edge in either direction.
+
+    Position-aligned via unnest of the two id arrays as (a, b) tuples, so this
+    only matches the pairs the analogy actually aligns — not any src×tgt cross
+    product. Used by Fix B to drop near-duplicate scenarios the ID-based
+    disjointness test admits.
+    """
+    if not source_nodes or not target_nodes:
+        return False
+    row = await pool.fetchrow(
+        """
+        SELECT 1
+        FROM unnest($1::bigint[], $2::bigint[]) AS p(a, b)
+        JOIN symbol_edges e
+          ON (e.source_id = p.a AND e.target_id = p.b)
+          OR (e.source_id = p.b AND e.target_id = p.a)
+        WHERE e.edge_type = 'related_to'
+        LIMIT 1
+        """,
+        list(source_nodes), list(target_nodes),
+    )
+    return row is not None
 
 
 async def _score_weights(

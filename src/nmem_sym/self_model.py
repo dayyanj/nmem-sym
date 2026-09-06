@@ -554,7 +554,7 @@ async def record_observations(
             INSERT INTO symbol_nodes (label, node_type, normalized_label, embedding,
                                       groundedness, source_ids, salience)
             VALUES ($1, 'self_observation', $2, $3::vector, 1, $4::jsonb, 0.7)
-            ON CONFLICT (normalized_label, node_type) DO UPDATE SET
+            ON CONFLICT (normalized_label, node_type) WHERE NOT archived DO UPDATE SET
                 groundedness = symbol_nodes.groundedness + 1,
                 salience = LEAST(1.0, symbol_nodes.salience + 0.1),
                 updated_at = NOW()
@@ -812,7 +812,7 @@ async def derive_assessments(
             INSERT INTO symbol_nodes (label, node_type, normalized_label, embedding,
                                       groundedness, source_ids, salience)
             VALUES ($1, $2, $3, $4::vector, 1, $5::jsonb, $6)
-            ON CONFLICT (normalized_label, node_type) DO UPDATE SET
+            ON CONFLICT (normalized_label, node_type) WHERE NOT archived DO UPDATE SET
                 groundedness = symbol_nodes.groundedness + 1,
                 source_ids = symbol_nodes.source_ids || $5::jsonb,
                 salience = GREATEST(symbol_nodes.salience, $6),
@@ -942,7 +942,7 @@ async def detect_trends(pool: asyncpg.Pool, embedder: Any) -> list[dict]:
             INSERT INTO symbol_nodes (label, node_type, normalized_label, embedding,
                                       groundedness, source_ids, salience)
             VALUES ($1, $2, $3, $4::vector, 1, $5::jsonb, 0.8)
-            ON CONFLICT (normalized_label, node_type) DO UPDATE SET
+            ON CONFLICT (normalized_label, node_type) WHERE NOT archived DO UPDATE SET
                 groundedness = symbol_nodes.groundedness + 1,
                 salience = LEAST(1.0, symbol_nodes.salience + 0.1),
                 source_ids = $5::jsonb,
@@ -1573,22 +1573,35 @@ async def synthesize_causal_self_understanding(
 
         embedding = embedder.encode(enriched_label).tolist()
 
-        await pool.execute("""
-            UPDATE symbol_nodes
-            SET label = $2,
-                normalized_label = $3,
-                source_ids = source_ids || $4::jsonb,
-                salience = LEAST(1.0, salience + 0.05),
-                embedding = $5::vector,
-                updated_at = NOW()
-            WHERE id = $1
-        """,
-            lim['id'],
-            enriched_label,
-            normalize_label(enriched_label),
-            enriched_source,
-            json.dumps(embedding),
-        )
+        # The enriched label rewrites this node's normalized_label. If it
+        # collides with another active node's (normalized_label, node_type) —
+        # more likely once normalize_label v2 collapses variants — the unique
+        # index rejects the UPDATE. Enrichment is best-effort cosmetic detail,
+        # so skip this node rather than let the collision abort the batch.
+        try:
+            await pool.execute("""
+                UPDATE symbol_nodes
+                SET label = $2,
+                    normalized_label = $3,
+                    source_ids = source_ids || $4::jsonb,
+                    salience = LEAST(1.0, salience + 0.05),
+                    embedding = $5::vector,
+                    updated_at = NOW()
+                WHERE id = $1
+            """,
+                lim['id'],
+                enriched_label,
+                normalize_label(enriched_label),
+                enriched_source,
+                json.dumps(embedding),
+            )
+        except asyncpg.UniqueViolationError:
+            log.warning(
+                "Skipping limitation enrichment for node %s: enriched label "
+                "normalizes to an existing (normalized_label, node_type)",
+                lim['id'],
+            )
+            continue
 
         results.append({
             'limitation_id': lim['id'],

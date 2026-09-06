@@ -6,10 +6,26 @@ Shared by extraction, clustering, and activation modules.
 import asyncio
 import json
 import logging
+import re
 
 import asyncpg
 
+from nmem_sym import config
+
 log = logging.getLogger(__name__)
+
+# normalize_label v2 helpers (Fix A). Compiled once at import.
+# Insert a space at camelCase / PascalCase boundaries BEFORE lowercasing, so
+# "DriveEngine" -> "Drive Engine" -> "drive engine".
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+# Separators that are pure formatting noise, collapsed to a space — but only
+# when flanked by alphanumerics on BOTH sides, so an interior "_" / "-" / "/"
+# ("drive_engine", "state-of-the-art", "http/2") unifies while a leading/edge
+# sign is preserved. Critically this keeps "-5%" distinct from "5%" and "-5"
+# from "5": a minus sign is not an interior separator. NOT '.', '%', '#' at all
+# (decimals/percentages/ID markers) — "1.04" must not become "1 04".
+_SEP_CHARS = re.compile(r"(?<=[a-z0-9])[_\-/]+(?=[a-z0-9])")
+_WHITESPACE = re.compile(r"\s+")
 
 # Deadlock-retry budget for update_firing_thresholds. Concurrent extraction
 # runs (EXTRACT_MAX_PARALLEL) can touch overlapping node sets; even with the
@@ -20,8 +36,25 @@ _THRESHOLD_RETRY_BACKOFF = 0.05  # seconds, multiplied by attempt number
 
 
 def normalize_label(label: str) -> str:
-    """Normalize a node label for dedup."""
-    return label.strip().lower()
+    """Normalize a node label for dedup.
+
+    v2 (config.NORMALIZE_V2, default on): unify case, separators (_ - /), and
+    whitespace so morphological variants collapse to one dedup key —
+    "DriveEngine", "drive_engine", and "Drive engine" all become "drive engine".
+    Digits and '.', '%', '#' are preserved, so distinct IDs, decimals, and
+    percentages stay distinct. This is the safe merge signal: embedding
+    similarity collapses antonyms and ID-suffixed entities even at 0.90 cosine;
+    lexical equality does not. See docs/investigation-dedup-analogy-waste.md.
+
+    v1 (fallback): plain strip().lower().
+    """
+    if not config.NORMALIZE_V2:
+        return label.strip().lower()
+    s = _CAMEL_BOUNDARY.sub(" ", label.strip())
+    s = s.lower()
+    s = _SEP_CHARS.sub(" ", s)
+    s = _WHITESPACE.sub(" ", s).strip()
+    return s
 
 
 async def upsert_node(
@@ -41,7 +74,7 @@ async def upsert_node(
         """
         INSERT INTO symbol_nodes (label, node_type, normalized_label, embedding, groundedness, source_ids)
         VALUES ($1, $2, $3, $4, 1, $5::jsonb)
-        ON CONFLICT (normalized_label, node_type)
+        ON CONFLICT (normalized_label, node_type) WHERE NOT archived
         DO UPDATE SET
             groundedness = symbol_nodes.groundedness + 1,
             source_ids = symbol_nodes.source_ids || $5::jsonb,

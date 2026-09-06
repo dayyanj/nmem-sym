@@ -16,6 +16,7 @@ from datetime import datetime
 import asyncpg
 
 from nmem_sym import config
+from nmem_sym.graph import normalize_label
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
@@ -196,10 +197,21 @@ async def run_clustering(
     edge_count = await pool.fetchval("SELECT COUNT(*) FROM symbol_edges")
     log.info(f"Before: {node_count} active nodes, {edge_count} edges")
 
-    pairs = await find_similar_pairs(pool, alias_threshold, since=since)
-    log.info(f"Found {len(pairs)} pairs above {alias_threshold} similarity")
+    pairs = await find_similar_pairs(
+        pool, alias_threshold, since=since, knn_k=config.CLUSTER_KNN_K
+    )
+    mode = "incremental" if since is not None else "full rescan"
+    log.info(f"Found {len(pairs)} pairs above {alias_threshold} similarity ({mode}, knn_k={config.CLUSTER_KNN_K})")
 
-    # Cluster with union-find (skip temporal nodes — date embeddings are too similar)
+    # Cluster with union-find. Lexical-equality merge gate
+    # (investigation-dedup-analogy-waste.md): embedding similarity alone
+    # collapses distinct entities and antonyms even at >=0.90 cosine — e.g.
+    # curiosity_signal_3160 vs curiosity_signal_30162, "stuck" vs "not stuck",
+    # "accuracy: 0%" vs "1%" — because digit/negation differences barely move
+    # the vector. So a high-similarity pair only MERGES when its labels are
+    # lexically equal under normalize_label (which preserves digits); otherwise
+    # it falls through to an alias edge. The temporal/event skip is kept as an
+    # extra guard, though lexical equality already protects occurrence identity.
     SKIP_MERGE_TYPES = {"temporal", "event"}
     uf = UnionFind()
     # Track which pairs we actually merged so the alias path can pick
@@ -219,7 +231,11 @@ async def run_clustering(
     # system considered similar gets some edge between the nodes.
     merged_keys: set[tuple[int, int]] = set()
     for p in [pair for pair in pairs if pair["similarity"] >= merge_threshold]:
-        if p["type_a"] == p["type_b"] and p["type_a"] not in SKIP_MERGE_TYPES:
+        if (
+            p["type_a"] == p["type_b"]
+            and p["type_a"] not in SKIP_MERGE_TYPES
+            and normalize_label(p["label_a"]) == normalize_label(p["label_b"])
+        ):
             uf.union(p["id_a"], p["id_b"])
             merged_keys.add((p["id_a"], p["id_b"]))
 

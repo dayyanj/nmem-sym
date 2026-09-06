@@ -2265,6 +2265,18 @@ class SymbolBridge:
         since = None
         if self._memory is not None:
             since = getattr(self._memory.consolidation, '_last_full_cycle', None)
+        # Periodic full rescan (investigation-dedup-analogy-waste.md, Fix 1):
+        # incremental seeding gives each node exactly one clustering look — the
+        # cycle it is born — so variants that arrive later or fall outside a
+        # dense node's top-K neighbors are never paired. Every Nth full cycle,
+        # force since=None so every node is re-seeded against the whole graph.
+        every = config.CLUSTER_FULL_RESCAN_EVERY
+        if every > 0 and self._stats.clusters_run % every == 0:
+            log.info(
+                "Bridge: forcing full clustering rescan (run #%d, every=%d)",
+                self._stats.clusters_run, every,
+            )
+            since = None
         await self._graph.cluster(since=since)
         self._stats.last_cluster_at = datetime.now(timezone.utc)
         log.debug("Bridge: clustering completed")
