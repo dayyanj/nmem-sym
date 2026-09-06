@@ -51,11 +51,25 @@ genuinely re-predictable — we actually learned the outcome.
 All changes are fail-open and revert instantly via `NMEM_SYM_PREDICTION_NOVELTY_GATE=0` /
 `NMEM_SYM_PREDICTION_MIN_CONFIDENCE_TO_STORE`.
 
-## Deferred (follow-up, after Codex review of this change)
+## Amplifier fix (follow-up — DONE)
 
-- **Amplifier fix:** add a `kind == 'prediction'` branch to `_do_verification` that calls
-  `PredictionPlugin.ground_predictions(prediction_ids=[pid])` (a new scoped param) and
-  returns — surgical resolution instead of a full dreamstate.
+`_do_verification` (bridge) had a surgical fast-path only for `kind == 'hypothesis'` targets;
+a `kind == 'prediction'` target (the `temporal.prediction_overdue` concern) fell through to a
+full `_do_dreamstate()` (15 targets, 1,500 nodes, hypotheses, hebbian…). Because the
+uncertainty drive is pinned while predictions are pending, that pinned the **dreamstate to a
+~7-minute cadence** and never actually resolved the specific overdue prediction.
+
+Fix:
+- `ground_predictions(prediction_ids=…)` — new scoped param: guarantee the given predictions
+  are in the batch (ordered first, exempt from the 24h age gate), then fill with the oldest
+  overdue pending. One cheap grounding pass resolves the driver *and* drains the backlog.
+- `_do_verification` — a `kind == 'prediction'` branch grounds that prediction directly via
+  the plugin (`bridge._prediction_plugin`, set in `register_dreamstate`) and **always returns**;
+  a prediction verify never escalates to a dreamstate again.
+
+Net: the drive resolves its own driver cheaply (LTM-matching, seconds — not a 55s dreamstate),
+the backlog keeps draining (~100/verify pass), and the **full dreamstate returns to its
+intended nightly cadence**. Picked up on the next service restart (editable install).
 
 ## Backlog cleanup (run while services are stopped, before restart)
 

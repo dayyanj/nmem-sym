@@ -233,6 +233,7 @@ class SymbolBridge:
         )
         self._stats = BridgeStats()
         self._post_dreamstate_hooks: list[tuple[str, Any, str | None]] = []
+        self._prediction_plugin: Any = None  # set by PredictionPlugin.register_dreamstate
         self._drives: DriveAccumulator | None = None
         self._obligations: Any = None  # ObligationLedger when OBLIGATIONS_ENABLED
         self._obligation_handlers: list = []      # host handlers for obligation intents
@@ -2117,6 +2118,36 @@ class SymbolBridge:
                 self._stats.last_verification_at = datetime.now(timezone.utc)
                 await self._trigger_abductive_for_disputed({'hypothesis_id': hyp_id})
                 return
+
+        # Prediction-overdue verify (temporal.prediction_overdue concern). Ground THAT
+        # prediction directly — cheap LTM-matching, not a full dreamstate. Previously this
+        # fell through to _do_dreamstate() (15 targets, 1500 nodes, hypotheses, hebbian…),
+        # which is what pinned the dreamstate to a ~7-min cadence and could never actually
+        # resolve the specific overdue prediction. Grounding the target (+ filling the batch
+        # with the oldest overdue) resolves the pressure's real cause AND drains the backlog.
+        # Always returns for a prediction target — never escalate a verify to a dreamstate.
+        if target and target.get('kind') == 'prediction':
+            pid = (target.get('ref') or {}).get('prediction_id')
+            plugin = self._prediction_plugin
+            self._stats.verifications_run += 1
+            self._stats.last_verification_at = datetime.now(timezone.utc)
+            if plugin is not None and pid is not None:
+                try:
+                    st = await plugin.ground_predictions(prediction_ids=[int(pid)])
+                    log.info("Drive verify (targeted): prediction #%s → grounded %d "
+                             "(confirmed %d, refuted %d, expired %d)",
+                             pid, st.checked, st.confirmed, st.refuted, st.expired)
+                except Exception as e:  # noqa: BLE001 — a verify must never crash the drive loop
+                    log.warning("Drive verify prediction #%s grounding failed: %s", pid, e)
+            else:
+                # If the plugin is missing, register_dreamstate never ran — so nightly
+                # grounding isn't registered either, and this pressure would go unresolved.
+                # Surface it rather than swallow it silently.
+                log.warning("Drive verify: could not ground prediction target "
+                            "(pid=%s, plugin=%s) — overdue prediction pressure left "
+                            "unresolved; check PredictionPlugin wiring",
+                            pid, "set" if plugin is not None else "MISSING")
+            return
 
         # Info-gain experiment selection (Slice C): ONLY for a DIFFUSE verify (no target)
         # and ONLY when A4 posteriors are enabled. Gating on `target is None` keeps a

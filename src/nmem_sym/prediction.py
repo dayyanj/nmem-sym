@@ -1032,6 +1032,9 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
         exploration (retrospective→prospective coupling). Imagination
         runs last, gated on grounding having confirmed predictions.
         """
+        # Back-reference so the bridge's drive-verify path can ground a specific overdue
+        # prediction directly (targeted, cheap) instead of firing a whole dreamstate.
+        bridge._prediction_plugin = self
         bridge.register_post_dreamstate(
             "prediction_ground", self._dreamstate_ground,
         )
@@ -1413,6 +1416,7 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
     async def ground_predictions(
         self,
         lookback_hours: int | None = None,
+        prediction_ids: list[int] | None = None,
     ) -> GroundingStats:
         """Check pending predictions against recent nmem entries.
 
@@ -1422,23 +1426,46 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
         - If not found after grounding window: check for contradicting
           evidence → refute + apply LTD, or expire
 
+        ``prediction_ids`` (drive-verify path): guarantee those specific predictions are in
+        this batch — ordered FIRST and exempt from the 24h age gate (an overdue-prediction
+        verify intent targets exactly these) — then fill the rest of the batch with the oldest
+        overdue pending. Lets a targeted verify resolve its own driver *and* keep draining the
+        backlog in one cheap grounding pass (no full dreamstate).
+
         Returns GroundingStats with R3 coupling signals.
         """
         max_age = lookback_hours or self._config.grounding_lookback_hours
         stats = GroundingStats()
 
         try:
-            predictions = await self.pool.fetch(
-                """
-                SELECT id, action_description, outcome_label, outcome_node_id,
-                       causal_chain, causal_path_edges, created_at
-                FROM symbol_predictions
-                WHERE status = 'pending'
-                  AND created_at < NOW() - INTERVAL '24 hours'
-                ORDER BY created_at ASC
-                LIMIT 100
-                """,
-            )
+            if prediction_ids:
+                predictions = await self.pool.fetch(
+                    """
+                    SELECT id, action_description, outcome_label, outcome_node_id,
+                           causal_chain, causal_path_edges, created_at
+                    FROM symbol_predictions
+                    WHERE status = 'pending'
+                      AND (id = ANY($1::bigint[])
+                           OR created_at < NOW() - INTERVAL '24 hours')
+                    ORDER BY (id = ANY($1::bigint[])) DESC,
+                             array_position($1::bigint[], id),
+                             created_at ASC
+                    LIMIT 100
+                    """,
+                    prediction_ids,
+                )
+            else:
+                predictions = await self.pool.fetch(
+                    """
+                    SELECT id, action_description, outcome_label, outcome_node_id,
+                           causal_chain, causal_path_edges, created_at
+                    FROM symbol_predictions
+                    WHERE status = 'pending'
+                      AND created_at < NOW() - INTERVAL '24 hours'
+                    ORDER BY created_at ASC
+                    LIMIT 100
+                    """,
+                )
         except Exception as e:
             log.warning("Failed to fetch pending predictions: %s", e)
             return stats
