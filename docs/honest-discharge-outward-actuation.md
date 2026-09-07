@@ -1,6 +1,17 @@
 # Honest discharge for outward-actuated drives — design
 
-**Status:** design (build gated on founder review). **Written:** 2026-09-07.
+**Status:** SHIPPED + live-verified 2026-09-07 (nmem-sym `59681c6`, michelle `ba5961c`; founder-approved
+defaults: `internal_action_credit=0.0`, binary `verified→1.0`). **Written:** 2026-09-07.
+
+> **Live verification (michelle, 2026-09-07):** with `DRIVES_OUTWARD_ACTIONS=explore`, explore fired
+> at novelty pressure 0.720 and pressure did NOT drop (next tick 0.820 — internal handler credits 0.0,
+> retains pressure); a verified pursuit then logged `Drive discharged by host work: novelty
+> (strength=1.00). Now: 0.779` (1.180→0.779), correlating with `pursued goal #146 -> achieved`. That
+> discharge log never appeared before the change. Pressure now tracks real outward research, not
+> internal ticks — the inverse of prior behavior. One discharge per verified pursuit; no double-discharge.
+> Side-observation (separate concern): emotion "approach mode" injects novelty +0.10 every 5 s (+1.2/min),
+> which now dominates the pressure curve — worth a look independent of this change.
+
 **Validated by:** michelle-ai native-vs-bespoke sweep (Test 1) + dual review of the nmem-act
 adapter (codex finding #3). **Blast radius:** nmem-sym core — DJ-AI depends on it, so the change
 is **default-off / byte-identical** until an agent opts in.
