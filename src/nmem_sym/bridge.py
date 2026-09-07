@@ -229,6 +229,9 @@ class SymbolBridge:
         self._config = config or BridgeConfig()
         self._memory: Any = None
         self._connected = False
+        # A5 DRIVES_GOAL_LLM_ENRICH: host-registered grounding (objectives + world
+        # entities) for goal-objective enrichment. Set via set_goal_enrichment_context.
+        self._goal_enrich_ctx: dict | None = None
         # 0.5.5: apply BridgeConfig overrides to the module-level config
         # BEFORE any subsystem is initialised, so DRIVES_ENABLED /
         # SCHEMAS_ENABLED / similar are in effect by the time connect()
@@ -1925,6 +1928,87 @@ class SymbolBridge:
             failure_signature=signature, attempted_strategy=action_type,
             reason_failed=outcome)
 
+    def set_goal_enrichment_context(self, objectives: str = "", world_entities: str = "",
+                                    findings_provider=None) -> None:
+        """Register host grounding for DRIVES_GOAL_LLM_ENRICH (A5). ``objectives`` and
+        ``world_entities`` are the agent's standing objectives + the entities in its world
+        (host identity, not in the graph). ``findings_provider`` is an optional async
+        callable ``() -> str`` returning a snapshot of recent findings, so nmem-sym need not
+        know the host's memory query API. All optional — absent context degrades enrichment
+        to concern-only grounding (still richer than the template)."""
+        self._goal_enrich_ctx = {
+            "objectives": objectives or "",
+            "world_entities": world_entities or "",
+            "findings_provider": findings_provider,
+        }
+
+    async def _enrich_goal_objective(self, intent) -> str | None:
+        """Turn a drive intent into a concrete, INDEPENDENTLY-VERIFIABLE objective via the
+        LLM (curiosity.py-parity), grounded in the concern + host-registered objectives/
+        entities + recent findings. Reuses nmem-sym's vllm_backends httpx pattern (as
+        _llm_judge_grounding). Returns the enriched objective, or None to fall back to the
+        template (no backend / bad reply / any error)."""
+        import json
+        import httpx
+        backends = self._graph.vllm_backends or config.settings.vllm_backends
+        model = self._graph.vllm_model or config.settings.vllm_model
+        if not backends:
+            return None
+        ctx = self._goal_enrich_ctx or {}
+        context = intent.context or {}
+        target = context.get("target") or {}
+        concern = (target.get("description") or target.get("activation")
+                   or context.get("reason") or intent.action or "").strip()
+        findings = ""
+        fp = ctx.get("findings_provider")
+        if fp is not None:
+            try:
+                findings = (await fp()) or ""
+            except Exception:  # noqa: BLE001
+                findings = ""
+        system = (
+            "You turn a drive's concern into ONE specific, INDEPENDENTLY-VERIFIABLE objective "
+            "that a research actuator can act on. Concrete over abstract; a single objective a "
+            "session could actually resolve by reading live sources. No preamble.")
+        user = (
+            f"Drive: {intent.drive_name}\nConcern that fired it: {concern}\n\n"
+            f"Your standing objectives:\n{ctx.get('objectives') or '(seek and verify knowledge about your world)'}\n\n"
+            f"Entities in your world:\n{ctx.get('world_entities') or '(none registered)'}\n\n"
+            f"What you've recently found out:\n{findings or '(nothing yet)'}\n\n"
+            "Write ONE concrete, independently-verifiable objective to investigate next.")
+        schema = {"type": "object", "properties": {"objective": {"type": "string"}},
+                  "required": ["objective"]}
+        try:
+            timeout_s = getattr(self._config, "llm_reasoning_timeout_ms", 8000) / 1000
+        except Exception:  # noqa: BLE001
+            timeout_s = 8.0
+        try:
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(
+                    f"{backends[0]}/chat/completions",
+                    json={
+                        "model": model,
+                        "messages": [{"role": "system", "content": system},
+                                     {"role": "user", "content": user}],
+                        "temperature": 0.4, "max_tokens": 160,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                        "response_format": {"type": "json_schema", "json_schema": {
+                            "name": "enriched_goal", "schema": schema}},
+                    },
+                    timeout=timeout_s,
+                )
+                resp.raise_for_status()
+            content = resp.json()["choices"][0]["message"].get("content", "").strip()
+            if content.startswith("```"):
+                content = content.strip("`")
+                if content.startswith("json"):
+                    content = content[4:]
+            obj = (json.loads(content).get("objective") or "").strip()
+            return obj or None
+        except Exception as e:  # noqa: BLE001
+            log.warning("goal-objective enrichment call failed: %s", e)
+            return None
+
     async def _maybe_create_goal_from_intent(self, intent) -> None:
         """A5: turn a persistent, TARGETED drive intent into a durable goal so the
         pressure gets a decomposable objective (and A2's goal-achievement reward can
@@ -1953,8 +2037,17 @@ class SymbolBridge:
         )
         if existing:
             return
+        # A5 DRIVES_GOAL_LLM_ENRICH: enrich the templated objective into a concrete,
+        # actuator-appropriate one (best-effort; None → create_goal_from_intent uses
+        # its template). Isolated so an enrichment failure never blocks goal creation.
+        objective = None
+        if config.settings.drives_goal_llm_enrich:
+            try:
+                objective = await self._enrich_goal_objective(intent)
+            except Exception as e:  # noqa: BLE001
+                log.warning("goal enrichment failed (→ templated objective): %s", e)
         from .goals import create_goal_from_intent
-        await create_goal_from_intent(pool, self._graph._embedder, intent)
+        await create_goal_from_intent(pool, self._graph._embedder, intent, objective=objective)
 
     async def _handle_drive_intent(self, intent) -> float | None:
         """Execute an intent emitted by the drive system.

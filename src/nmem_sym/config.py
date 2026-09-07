@@ -146,6 +146,7 @@ class SymSettings(BaseSettings):
     drives_wake_mode: str = Field(default="timer", description="Driver heartbeat: 'timer' (fixed poll) or 'event' (wake on projected pressure).")
     drives_honest_discharge: bool = Field(default=False, description="A1: scale pressure relief by each handler's reported outcome_strength.")
     drives_create_goals: bool = Field(default=False, description="A5: a targeted drive intent becomes a durable decomposable goal (needs goals_enabled).")
+    drives_goal_llm_enrich: bool = Field(default=False, description="A5: LLM-enrich the templated 'Satisfy X drive: reason' objective into a concrete, actuator-appropriate one, grounded in the concern + host-registered objectives/entities + recent findings. Reuses vllm_backends; falls back to the template when off / no backend / on failure.")
     drives_outward_actions: Annotated[list[str], NoDecode] = Field(default_factory=list, description="A1: comma-separated drive actions a HOST actuates outward (e.g. 'explore' via nmem-act). Under honest discharge, the internal handler for these credits only drives_internal_action_credit and defers the rest to the host's discharge(). Empty = today's behavior (internal handling fully discharges).")
     drives_internal_action_credit: float = Field(default=0.0, description="A1: relief the INTERNAL handler still claims for an outward-actuated action (its own side-effect, e.g. graph activation). 0.0 mirrors communicate/ground_sensory; a small value (~0.2) avoids pinning pressure between outward completions.")
 

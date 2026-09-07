@@ -185,7 +185,7 @@ async def create_goal(
 
 
 async def create_goal_from_intent(
-    pool, embedder, intent: "Intent",
+    pool, embedder, intent: "Intent", *, objective: str | None = None,
 ) -> int:
     """Create a goal from a drive intent (A5 — reconnects the drives->goals edge).
 
@@ -193,9 +193,13 @@ async def create_goal_from_intent(
     DRIVES_CREATE_GOALS) so a persistent, targeted drive becomes a durable goal.
     When the intent carries a targeting concern, its key is stored in ``source_ref``
     so callers can dedup goals per concern.
+
+    ``objective`` optionally overrides the templated objective (DRIVES_GOAL_LLM_ENRICH
+    passes an LLM-enriched, actuator-appropriate one); source_type/source_ref/priority
+    are unchanged so concern-dedup and the drive linkage are preserved either way.
     """
     context = intent.context or {}
-    objective = f"Satisfy {intent.drive_name} drive: {context.get('reason', intent.action)}"
+    objective = objective or f"Satisfy {intent.drive_name} drive: {context.get('reason', intent.action)}"
     source_ref = {
         "drive": intent.drive_name,
         "action": intent.action,
