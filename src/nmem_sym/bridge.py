@@ -2039,6 +2039,20 @@ class SymbolBridge:
         if not ok:
             raise RuntimeError(f"drive action '{action}' failed — deferring relief")
 
+        # A1: an action a host actuates OUTWARD (config.drives_outward_actions, e.g.
+        # 'explore' via nmem-act) has its REAL work done by the host, which reports it
+        # via bridge.discharge(). The internal handler above still ran (its own side
+        # effect — e.g. _do_exploration's graph activation), but under honest discharge
+        # it must NOT claim the full relief the outward work is meant to earn: credit
+        # only drives_internal_action_credit and let the host's outcome discharge the
+        # rest. Generalizes the inline `strength = 0.0` on communicate/ground_sensory.
+        # Off by default (empty set) → byte-identical for agents without an outward
+        # actuator. Only overrides when the handler didn't already report a strength.
+        if (config.settings.drives_honest_discharge
+                and action in config.settings.drives_outward_actions
+                and strength is None):
+            strength = config.settings.drives_internal_action_credit
+
         # A1: report how much was actually achieved (None → fully handled → 1.0).
         return strength
 
