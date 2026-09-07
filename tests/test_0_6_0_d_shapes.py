@@ -390,14 +390,14 @@ class TestStageD_ConfigFlags:
         import importlib, os, nmem_sym.config as cfg_mod
         os.environ.pop("NMEM_SYM_HYPOTHESIS_MECHANISTIC_ENABLED", None)
         importlib.reload(cfg_mod)
-        assert cfg_mod.HYPOTHESIS_MECHANISTIC_ENABLED is True
+        assert cfg_mod.settings.hypothesis_mechanistic_enabled is True
 
     def test_counterfactual_defaults_off(self):
         """Counterfactual is corpus-bound; opt-in per deployment."""
         import importlib, os, nmem_sym.config as cfg_mod
         os.environ.pop("NMEM_SYM_HYPOTHESIS_COUNTERFACTUAL_ENABLED", None)
         importlib.reload(cfg_mod)
-        assert cfg_mod.HYPOTHESIS_COUNTERFACTUAL_ENABLED is False
+        assert cfg_mod.settings.hypothesis_counterfactual_enabled is False
 
     def test_exception_and_analogical_default_on(self):
         """Event-driven shapes default on — they only fire when their
@@ -406,5 +406,5 @@ class TestStageD_ConfigFlags:
         os.environ.pop("NMEM_SYM_HYPOTHESIS_EXCEPTION_ENABLED", None)
         os.environ.pop("NMEM_SYM_HYPOTHESIS_ANALOGICAL_COMPLETION_ENABLED", None)
         importlib.reload(cfg_mod)
-        assert cfg_mod.HYPOTHESIS_EXCEPTION_ENABLED is True
-        assert cfg_mod.HYPOTHESIS_ANALOGICAL_COMPLETION_ENABLED is True
+        assert cfg_mod.settings.hypothesis_exception_enabled is True
+        assert cfg_mod.settings.hypothesis_analogical_completion_enabled is True

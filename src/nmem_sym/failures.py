@@ -159,7 +159,7 @@ async def record_failure(
     previously-distilled recovery_action/preventative_rule). ``failure_signature`` is
     embedded for analogical retrieval. No-op (returns False) unless
     ``FAILURE_MEMORY_ENABLED``; best-effort — never raises into the outcome path."""
-    if not getattr(config, "FAILURE_MEMORY_ENABLED", False):
+    if not getattr(config.settings, "failure_memory_enabled", False):
         return False
     if not failure_signature:
         return False
@@ -191,7 +191,7 @@ async def find_analogous_failures(
     ``min_similarity``. This is the negative-transfer read: "what that looks like has
     failed before, here's why / how to recover." Best-effort: returns [] if disabled, the
     table is missing, ``situation_text`` is empty, or on any error (never raises)."""
-    if not getattr(config, "FAILURE_MEMORY_ENABLED", False):
+    if not getattr(config.settings, "failure_memory_enabled", False):
         return []
     if not (situation_text or "").strip():
         return []

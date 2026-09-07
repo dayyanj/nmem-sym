@@ -59,7 +59,7 @@ def test_situation_key():
 
 @pytest.mark.asyncio
 async def test_record_failure_disabled_is_noop(monkeypatch):
-    monkeypatch.setattr(fcfg, "FAILURE_MEMORY_ENABLED", False)
+    monkeypatch.setattr(fcfg.settings, "failure_memory_enabled", False)
     pool = _Pool()
     assert await record_failure(pool, _Emb(), action_type="x", goal_id=1,
                                 failure_signature="sig") is False
@@ -68,7 +68,7 @@ async def test_record_failure_disabled_is_noop(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_record_failure_empty_signature_is_noop(monkeypatch):
-    monkeypatch.setattr(fcfg, "FAILURE_MEMORY_ENABLED", True)
+    monkeypatch.setattr(fcfg.settings, "failure_memory_enabled", True)
     pool = _Pool()
     assert await record_failure(pool, _Emb(), action_type="x", goal_id=1,
                                 failure_signature="") is False
@@ -76,7 +76,7 @@ async def test_record_failure_empty_signature_is_noop(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_record_failure_upserts_and_defaults_strategy(monkeypatch):
-    monkeypatch.setattr(fcfg, "FAILURE_MEMORY_ENABLED", True)
+    monkeypatch.setattr(fcfg.settings, "failure_memory_enabled", True)
     pool = _Pool()
     ok = await record_failure(
         pool, _Emb(), action_type="web_research", goal_id=7,
@@ -94,7 +94,7 @@ async def test_record_failure_upserts_and_defaults_strategy(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_record_failure_fail_open_on_error(monkeypatch):
-    monkeypatch.setattr(fcfg, "FAILURE_MEMORY_ENABLED", True)
+    monkeypatch.setattr(fcfg.settings, "failure_memory_enabled", True)
     pool = _Pool(raise_on="execute")                # DDL/upsert raises → swallowed
     assert await record_failure(pool, _Emb(), action_type="x", goal_id=1,
                                 failure_signature="sig") is False
@@ -104,15 +104,15 @@ async def test_record_failure_fail_open_on_error(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_find_disabled_and_empty_query(monkeypatch):
-    monkeypatch.setattr(fcfg, "FAILURE_MEMORY_ENABLED", False)
+    monkeypatch.setattr(fcfg.settings, "failure_memory_enabled", False)
     assert await find_analogous_failures(_Pool(rows=[_frow()]), _Emb(), "q") == []
-    monkeypatch.setattr(fcfg, "FAILURE_MEMORY_ENABLED", True)
+    monkeypatch.setattr(fcfg.settings, "failure_memory_enabled", True)
     assert await find_analogous_failures(_Pool(rows=[_frow()]), _Emb(), "   ") == []
 
 
 @pytest.mark.asyncio
 async def test_find_ranks_and_filters_by_similarity(monkeypatch):
-    monkeypatch.setattr(fcfg, "FAILURE_MEMORY_ENABLED", True)
+    monkeypatch.setattr(fcfg.settings, "failure_memory_enabled", True)
     rows = [_frow(sig="A", sim=0.9), _frow(sig="B", sim=0.65), _frow(sig="C", sim=0.4)]
     out = await find_analogous_failures(_Pool(rows=rows), _Emb(), "like this",
                                         min_similarity=0.6)
@@ -122,7 +122,7 @@ async def test_find_ranks_and_filters_by_similarity(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_find_fail_open_on_error(monkeypatch):
-    monkeypatch.setattr(fcfg, "FAILURE_MEMORY_ENABLED", True)
+    monkeypatch.setattr(fcfg.settings, "failure_memory_enabled", True)
     assert await find_analogous_failures(_Pool(raise_on="fetch"), _Emb(), "q") == []
 
 

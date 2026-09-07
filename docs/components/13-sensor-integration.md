@@ -51,7 +51,7 @@ BOTTOM-UP (sensory -> symbol):
 
 ## Communication Drive
 
-Lives in nmem-sym's drive system but only activates when sensor is present (`NMEM_SYM_COMMUNICATION_DRIVE=1`):
+Lives in nmem-sym's drive system but only activates when sensor is present (`NMEM_SYM_COMMUNICATION_DRIVE_ENABLED=1`):
 - Builds pressure when the system sees something it knows the name of
 - Fires intent to speak when pressure exceeds threshold (0.8)
 - Satisfied by successful speech production via nmem-sym-sensor's vocal tract
@@ -59,7 +59,7 @@ Lives in nmem-sym's drive system but only activates when sensor is present (`NME
 
 ## Sensory Context Injection
 
-When `NMEM_SYM_SENSORY_CONTEXT=1`, activated symbol nodes are enriched with sensory descriptions:
+When `NMEM_SYM_SENSORY_CONTEXT_ENABLED=1`, activated symbol nodes are enriched with sensory descriptions:
 
 ```python
 result = await graph.activate("cup")
@@ -106,7 +106,7 @@ Cluster grounding:
 ## Key Config
 
 ```
-NMEM_SYM_SENSORY_CONTEXT = 0|1
+NMEM_SYM_SENSORY_CONTEXT_ENABLED = 0|1
 SENSORY_DB_DSN = (separate sensory database connection)
-NMEM_SYM_COMMUNICATION_DRIVE = 0|1
+NMEM_SYM_COMMUNICATION_DRIVE_ENABLED = 0|1
 ```

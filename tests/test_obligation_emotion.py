@@ -38,8 +38,8 @@ def test_obligation_load_raises_arousal():
 
 
 def test_reliability_deficit_becomes_guilt_in_valence(monkeypatch):
-    monkeypatch.setattr(config, "CONSCIENTIOUSNESS", 0.8)
-    monkeypatch.setattr(config, "FAILURE_VALENCE_COST", 0.8)
+    monkeypatch.setattr(config.settings, "conscientiousness", 0.8)
+    monkeypatch.setattr(config.settings, "failure_valence_cost", 0.8)
     io = Interoceptor()
     reliable = io._compute_valence({"obligation_reliability": 1.0})
     guilty = io._compute_valence({"obligation_reliability": 0.2})
@@ -47,8 +47,8 @@ def test_reliability_deficit_becomes_guilt_in_valence(monkeypatch):
 
 
 def test_detached_temperament_feels_no_guilt(monkeypatch):
-    monkeypatch.setattr(config, "CONSCIENTIOUSNESS", 0.0)   # doesn't care
-    monkeypatch.setattr(config, "FAILURE_VALENCE_COST", 0.1)
+    monkeypatch.setattr(config.settings, "conscientiousness", 0.0)   # doesn't care
+    monkeypatch.setattr(config.settings, "failure_valence_cost", 0.1)
     io = Interoceptor()
     reliable = io._compute_valence({"obligation_reliability": 1.0})
     unreliable = io._compute_valence({"obligation_reliability": 0.0})
@@ -86,8 +86,8 @@ def test_guilt_action_maps_to_a_regulation_strategy():
 @pytest.mark.asyncio
 async def test_analyze_reliability_flags_low_but_not_healthy(monkeypatch):
     from nmem_sym.self_model import analyze_reliability
-    monkeypatch.setattr(config, "RELIABILITY_MIN_OBSERVATIONS", 3)
-    monkeypatch.setattr(config, "RELIABILITY_CONCERN_THRESHOLD", 0.6)
+    monkeypatch.setattr(config.settings, "reliability_min_observations", 3)
+    monkeypatch.setattr(config.settings, "reliability_concern_threshold", 0.6)
 
     pool = AsyncMock()
     pool.fetchrow = AsyncMock(return_value={"fulfilled": 1, "missed": 4})   # 20%

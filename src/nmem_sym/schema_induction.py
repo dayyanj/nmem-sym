@@ -91,7 +91,7 @@ async def extract_patterns(pool: asyncpg.Pool) -> list[PatternCandidate]:
         path_nodes = row['path_nodes'] if isinstance(row['path_nodes'], list) else json.loads(row['path_nodes'])
         path_edges = row['path_edges'] if isinstance(row['path_edges'], list) else json.loads(row['path_edges'])
 
-        if len(path_edges) < 2 or len(path_edges) > config.SCHEMA_MAX_PATTERN_LENGTH:
+        if len(path_edges) < 2 or len(path_edges) > config.settings.schema_max_pattern_length:
             continue
 
         # Resolve edge types and node types
@@ -130,7 +130,7 @@ async def extract_patterns(pool: asyncpg.Pool) -> list[PatternCandidate]:
         path_nodes = row['causal_path_nodes'] if isinstance(row['causal_path_nodes'], list) else json.loads(row['causal_path_nodes'] or '[]')
         path_edges = row['causal_path_edges'] if isinstance(row['causal_path_edges'], list) else json.loads(row['causal_path_edges'] or '[]')
 
-        if len(causal_chain) < 2 or len(causal_chain) > config.SCHEMA_MAX_PATTERN_LENGTH:
+        if len(causal_chain) < 2 or len(causal_chain) > config.settings.schema_max_pattern_length:
             continue
 
         # Resolve node types from path_nodes
@@ -157,12 +157,12 @@ async def extract_patterns(pool: asyncpg.Pool) -> list[PatternCandidate]:
     result = []
     for candidate in pattern_groups.values():
         n = len(candidate.instances)
-        if n >= config.SCHEMA_MIN_INSTANCES:
+        if n >= config.settings.schema_min_instances:
             candidate.confidence = candidate.confidence / n if n > 0 else 0
             result.append(candidate)
 
     result.sort(key=lambda c: len(c.instances), reverse=True)
-    return result[:config.SCHEMA_MAX_PATTERNS_PER_CYCLE]
+    return result[:config.settings.schema_max_patterns_per_cycle]
 
 
 async def _resolve_edge_types(pool: asyncpg.Pool, edge_ids: list[int]) -> list[str]:
@@ -204,7 +204,7 @@ async def promote_patterns(
     promoted = []
 
     for candidate in candidates:
-        if candidate.confidence < config.SCHEMA_MIN_CONFIDENCE:
+        if candidate.confidence < config.settings.schema_min_confidence:
             continue
 
         # Generate a readable name from edge types
@@ -292,7 +292,7 @@ async def find_schema_gaps(pool: asyncpg.Pool) -> list[dict]:
           AND instance_count >= $1
         ORDER BY confidence DESC
         LIMIT $2
-    """, config.SCHEMA_MIN_INSTANCES, config.SCHEMA_MAX_PATTERNS_PER_CYCLE)
+    """, config.settings.schema_min_instances, config.settings.schema_max_patterns_per_cycle)
 
     gaps = []
 
@@ -364,7 +364,7 @@ async def get_active_schemas(pool: asyncpg.Pool) -> list[dict]:
         WHERE status = 'active'
           AND instance_count >= $1
         ORDER BY confidence DESC
-    """, config.SCHEMA_MIN_INSTANCES)
+    """, config.settings.schema_min_instances)
 
     return [{
         'id': r['id'],

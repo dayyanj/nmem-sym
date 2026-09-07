@@ -57,7 +57,7 @@ async def test_create_goal_from_intent_without_target_has_no_target_key(monkeypa
 
 @pytest.mark.asyncio
 async def test_no_goal_when_flag_off(monkeypatch):
-    monkeypatch.setattr(sym_config, "DRIVES_CREATE_GOALS", False)
+    monkeypatch.setattr(sym_config.settings, "drives_create_goals", False)
     cgfi = AsyncMock()
     monkeypatch.setattr(goals, "create_goal_from_intent", cgfi)
     b = SymbolBridge(make_mock_graph())
@@ -67,8 +67,8 @@ async def test_no_goal_when_flag_off(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_no_goal_without_target(monkeypatch):
-    monkeypatch.setattr(sym_config, "DRIVES_CREATE_GOALS", True)
-    monkeypatch.setattr(sym_config, "GOALS_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "drives_create_goals", True)
+    monkeypatch.setattr(sym_config.settings, "goals_enabled", True)
     cgfi = AsyncMock()
     monkeypatch.setattr(goals, "create_goal_from_intent", cgfi)
     b = SymbolBridge(make_mock_graph())
@@ -79,8 +79,8 @@ async def test_no_goal_without_target(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_creates_goal_when_targeted_and_no_duplicate(monkeypatch):
-    monkeypatch.setattr(sym_config, "DRIVES_CREATE_GOALS", True)
-    monkeypatch.setattr(sym_config, "GOALS_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "drives_create_goals", True)
+    monkeypatch.setattr(sym_config.settings, "goals_enabled", True)
     cgfi = AsyncMock()
     monkeypatch.setattr(goals, "create_goal_from_intent", cgfi)
     b = SymbolBridge(make_mock_graph())
@@ -91,8 +91,8 @@ async def test_creates_goal_when_targeted_and_no_duplicate(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_dedup_skips_when_goal_exists(monkeypatch):
-    monkeypatch.setattr(sym_config, "DRIVES_CREATE_GOALS", True)
-    monkeypatch.setattr(sym_config, "GOALS_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "drives_create_goals", True)
+    monkeypatch.setattr(sym_config.settings, "goals_enabled", True)
     cgfi = AsyncMock()
     monkeypatch.setattr(goals, "create_goal_from_intent", cgfi)
     b = SymbolBridge(make_mock_graph())
@@ -106,8 +106,8 @@ async def test_no_goal_when_goals_subsystem_disabled(monkeypatch):
     """Requires the goals subsystem — with GOALS_ENABLED off, no drive goal is
     created (it would be an orphan row nothing pursues, and the table may be
     absent). (Codex A5 review, P2.)"""
-    monkeypatch.setattr(sym_config, "DRIVES_CREATE_GOALS", True)
-    monkeypatch.setattr(sym_config, "GOALS_ENABLED", False)
+    monkeypatch.setattr(sym_config.settings, "drives_create_goals", True)
+    monkeypatch.setattr(sym_config.settings, "goals_enabled", False)
     cgfi = AsyncMock()
     monkeypatch.setattr(goals, "create_goal_from_intent", cgfi)
     b = SymbolBridge(make_mock_graph())

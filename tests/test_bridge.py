@@ -318,10 +318,10 @@ class TestCuriosityConcernSync:
 
     @pytest.mark.asyncio
     async def test_sync_mirrors_signal_then_action_writes_back(self, monkeypatch):
-        monkeypatch.setattr(sym_config, "DRIVES_ENABLED", True)
-        monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", True)
-        monkeypatch.setattr(sym_config, "CURIOSITY_CONCERNS_ENABLED", True)
-        monkeypatch.setattr(sym_config, "CURIOSITY_SYNC_INTERVAL", 0.0)
+        monkeypatch.setattr(sym_config.settings, "drives_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "curiosity_concerns_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "curiosity_sync_interval", 0.0)
 
         graph = make_mock_graph()
         mem = MockMemory()
@@ -354,10 +354,10 @@ class TestCuriosityConcernSync:
 
     @pytest.mark.asyncio
     async def test_sync_reconciles_removed_signals(self, monkeypatch):
-        monkeypatch.setattr(sym_config, "DRIVES_ENABLED", True)
-        monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", True)
-        monkeypatch.setattr(sym_config, "CURIOSITY_CONCERNS_ENABLED", True)
-        monkeypatch.setattr(sym_config, "CURIOSITY_SYNC_INTERVAL", 0.0)
+        monkeypatch.setattr(sym_config.settings, "drives_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "curiosity_concerns_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "curiosity_sync_interval", 0.0)
 
         graph = make_mock_graph()
         mem = MockMemory()
@@ -376,9 +376,9 @@ class TestCuriosityConcernSync:
 
     @pytest.mark.asyncio
     async def test_sync_noop_when_disabled(self, monkeypatch):
-        monkeypatch.setattr(sym_config, "DRIVES_ENABLED", True)
-        monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", True)
-        monkeypatch.setattr(sym_config, "CURIOSITY_CONCERNS_ENABLED", False)  # off
+        monkeypatch.setattr(sym_config.settings, "drives_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "curiosity_concerns_enabled", False)  # off
 
         graph = make_mock_graph()
         mem = MockMemory()
@@ -396,10 +396,10 @@ class TestConcernPersistence:
 
     @staticmethod
     def _enable(monkeypatch):
-        monkeypatch.setattr(sym_config, "DRIVES_ENABLED", True)
-        monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", True)
-        monkeypatch.setattr(sym_config, "CONCERN_PERSISTENCE_ENABLED", True)
-        monkeypatch.setattr(sym_config, "CONCERN_PERSIST_INTERVAL", 0.0)
+        monkeypatch.setattr(sym_config.settings, "drives_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "concern_persistence_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "concern_persist_interval", 0.0)
 
     @pytest.mark.asyncio
     async def test_persist_then_reload_round_trip(self, monkeypatch):
@@ -451,8 +451,8 @@ class TestConcernPersistence:
     @pytest.mark.asyncio
     async def test_mirrored_concerns_are_not_persisted(self, monkeypatch):
         self._enable(monkeypatch)
-        monkeypatch.setattr(sym_config, "CURIOSITY_CONCERNS_ENABLED", True)
-        monkeypatch.setattr(sym_config, "CURIOSITY_SYNC_INTERVAL", 0.0)
+        monkeypatch.setattr(sym_config.settings, "curiosity_concerns_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "curiosity_sync_interval", 0.0)
 
         mem = MockMemory()
         mem.cognitive.pending = [SimpleNamespace(
@@ -473,8 +473,8 @@ class TestDriveActionRelief:
 
     @pytest.mark.asyncio
     async def test_failed_action_does_not_relieve_concern(self, monkeypatch):
-        monkeypatch.setattr(sym_config, "DRIVES_ENABLED", True)
-        monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", True)
+        monkeypatch.setattr(sym_config.settings, "drives_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
 
         graph = make_mock_graph()
         graph.dreamstate_once = AsyncMock(side_effect=RuntimeError("boom"))
@@ -500,8 +500,8 @@ class TestObligationMetaArbiter:
 
     @staticmethod
     def _enable(monkeypatch):
-        monkeypatch.setattr(sym_config, "DRIVES_ENABLED", True)
-        monkeypatch.setattr(sym_config, "OBLIGATIONS_ENABLED", True)
+        monkeypatch.setattr(sym_config.settings, "drives_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "obligations_enabled", True)
 
     @staticmethod
     def _soon():
@@ -548,7 +548,7 @@ class TestObligationMetaArbiter:
     @pytest.mark.asyncio
     async def test_self_care_floor_protects_intrinsic(self, monkeypatch):
         self._enable(monkeypatch)
-        monkeypatch.setattr(sym_config, "SELF_CARE_FLOOR", 0.9)
+        monkeypatch.setattr(sym_config.settings, "self_care_floor", 0.9)
         b = SymbolBridge(make_mock_graph())
         b.connect(MockMemory())
         acted = []
@@ -608,8 +608,8 @@ class TestObligationMetaArbiter:
 
     @pytest.mark.asyncio
     async def test_api_noop_without_obligations_enabled(self, monkeypatch):
-        monkeypatch.setattr(sym_config, "DRIVES_ENABLED", True)
-        monkeypatch.setattr(sym_config, "OBLIGATIONS_ENABLED", False)
+        monkeypatch.setattr(sym_config.settings, "drives_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "obligations_enabled", False)
         b = SymbolBridge(make_mock_graph())
         b.connect(MockMemory())
         assert b._obligations is None
@@ -660,10 +660,10 @@ class TestObligationPersistence:
 
     @staticmethod
     def _enable(monkeypatch):
-        monkeypatch.setattr(sym_config, "DRIVES_ENABLED", True)
-        monkeypatch.setattr(sym_config, "OBLIGATIONS_ENABLED", True)
-        monkeypatch.setattr(sym_config, "OBLIGATION_PERSISTENCE_ENABLED", True)
-        monkeypatch.setattr(sym_config, "OBLIGATION_PERSIST_INTERVAL", 0.0)
+        monkeypatch.setattr(sym_config.settings, "drives_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "obligations_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "obligation_persistence_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "obligation_persist_interval", 0.0)
 
     @pytest.mark.asyncio
     async def test_persist_then_reload_round_trip(self, monkeypatch):
@@ -770,9 +770,9 @@ class TestObligationPersistence:
 
     @pytest.mark.asyncio
     async def test_flush_noop_when_persistence_disabled(self, monkeypatch):
-        monkeypatch.setattr(sym_config, "DRIVES_ENABLED", True)
-        monkeypatch.setattr(sym_config, "OBLIGATIONS_ENABLED", True)
-        monkeypatch.setattr(sym_config, "OBLIGATION_PERSISTENCE_ENABLED", False)
+        monkeypatch.setattr(sym_config.settings, "drives_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "obligations_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "obligation_persistence_enabled", False)
         pool = ObligationFakePool()
         b = SymbolBridge(make_mock_graph())
         b.connect(MockMemory())
@@ -788,9 +788,9 @@ class TestObligationGoalsUnification:
 
     @staticmethod
     def _enable(monkeypatch):
-        monkeypatch.setattr(sym_config, "DRIVES_ENABLED", True)
-        monkeypatch.setattr(sym_config, "OBLIGATIONS_ENABLED", True)
-        monkeypatch.setattr(sym_config, "GOALS_ENABLED", True)
+        monkeypatch.setattr(sym_config.settings, "drives_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "obligations_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "goals_enabled", True)
 
     @staticmethod
     def _goal_graph(goal_id=7):
@@ -898,8 +898,8 @@ class TestCognitiveBackendRegistration:
 
     @pytest.mark.asyncio
     async def test_obligation_event_reports_up_to_nmem(self, monkeypatch):
-        monkeypatch.setattr(sym_config, "DRIVES_ENABLED", True)
-        monkeypatch.setattr(sym_config, "OBLIGATIONS_ENABLED", True)
+        monkeypatch.setattr(sym_config.settings, "drives_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "obligations_enabled", True)
         mem = MockMemory()
         bridge = SymbolBridge(make_mock_graph())
         bridge.connect(mem)

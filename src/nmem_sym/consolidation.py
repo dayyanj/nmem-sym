@@ -160,7 +160,7 @@ async def consolidate_episodes(pool, *, agent_id: str = "", batch_limit: int = 1
     """Sweep unconsolidated episodes into the per-situation pattern ledger, then mark them
     consumed (exactly once). Returns a summary dict. No-op (``enabled=False``) unless
     ``NMEM_SYM_CONSOLIDATION_ENABLED``. Best-effort; never raises."""
-    if not getattr(config, "CONSOLIDATION_ENABLED", False):
+    if not getattr(config.settings, "consolidation_enabled", False):
         return {"enabled": False, "episodes": 0, "patterns": 0}
     if not await _ensure_table(pool):
         return {"episodes": 0, "patterns": 0, "error": "ensure_failed"}
@@ -257,7 +257,7 @@ async def fetch_patterns(
     Note: consolidation currently writes the ledger under ``agent_id=""`` (the
     dreamstate trigger's default), so a per-host reader should keep the default.
     """
-    if not getattr(config, "CONSOLIDATION_ENABLED", False):
+    if not getattr(config.settings, "consolidation_enabled", False):
         return []
     order_by = _ORDERINGS.get(order, _ORDERINGS["experience"])
     sql = (
@@ -288,7 +288,7 @@ async def lookup_pattern(
     situation — for a dispatch-time check on the exact action about to fire ("this
     situation has failed N/N times"). Best-effort: returns ``None`` if disabled,
     missing, or on error."""
-    if not getattr(config, "CONSOLIDATION_ENABLED", False):
+    if not getattr(config.settings, "consolidation_enabled", False):
         return None
     sql = (f"SELECT {_FETCH_COLS} FROM symbol_consolidated_patterns "
            "WHERE agent_id = $1 AND situation_key = $2 LIMIT 1")

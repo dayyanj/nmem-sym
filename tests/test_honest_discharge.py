@@ -84,8 +84,8 @@ def _prime(acc: DriveAccumulator, drive: str, pressure: float):
 
 @pytest.mark.asyncio
 async def test_partial_outcome_strength_gives_partial_relief(monkeypatch):
-    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", False)
-    monkeypatch.setattr(sym_config, "DRIVES_HONEST_DISCHARGE", True)
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", False)
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
     acc = DriveAccumulator()                          # coherence satisfaction 0.5
     _prime(acc, "coherence", 2.0)
 
@@ -100,8 +100,8 @@ async def test_partial_outcome_strength_gives_partial_relief(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_zero_outcome_strength_fires_but_does_not_relieve(monkeypatch):
-    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", False)
-    monkeypatch.setattr(sym_config, "DRIVES_HONEST_DISCHARGE", True)
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", False)
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
     acc = DriveAccumulator()
     _prime(acc, "coherence", 2.0)
 
@@ -117,7 +117,7 @@ async def test_zero_outcome_strength_fires_but_does_not_relieve(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_none_return_relieves_fully_backward_compat(monkeypatch):
-    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", False)
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", False)
     acc = DriveAccumulator()
     _prime(acc, "coherence", 2.0)
 
@@ -134,8 +134,8 @@ async def test_flag_off_ignores_return_value_full_relief(monkeypatch):
     """Regression: with the flag OFF a handler that returns a non-None status
     (e.g. False/0/0.0) must still fully discharge — the return value is ignored,
     byte-identical to the pre-A1 contract. (Codex A1 review, P2.)"""
-    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", False)
-    monkeypatch.setattr(sym_config, "DRIVES_HONEST_DISCHARGE", False)
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", False)
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", False)
     acc = DriveAccumulator()
     _prime(acc, "coherence", 2.0)
 
@@ -150,8 +150,8 @@ async def test_flag_off_ignores_return_value_full_relief(monkeypatch):
 @pytest.mark.asyncio
 async def test_max_outcome_strength_across_handlers(monkeypatch):
     """If any handler genuinely satisfied the need, the drive is relieved."""
-    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", False)
-    monkeypatch.setattr(sym_config, "DRIVES_HONEST_DISCHARGE", True)
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", False)
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
     acc = DriveAccumulator()
     _prime(acc, "coherence", 2.0)
 
@@ -169,8 +169,8 @@ async def test_max_outcome_strength_across_handlers(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_raising_handler_ignored_partial_from_other(monkeypatch):
-    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", False)
-    monkeypatch.setattr(sym_config, "DRIVES_HONEST_DISCHARGE", True)
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", False)
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
     acc = DriveAccumulator()
     _prime(acc, "coherence", 2.0)
 
@@ -191,8 +191,8 @@ async def test_non_numeric_return_under_honest_does_not_relieve(monkeypatch):
     """Regression: under honest discharge a handler that RAN but returned an
     uninterpretable (non-numeric) value must be treated as 0.0 outcome, never a
     silent full discharge via the max([]) → 1.0 fallback. (Codex A1 re-review, P2.)"""
-    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", False)
-    monkeypatch.setattr(sym_config, "DRIVES_HONEST_DISCHARGE", True)
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", False)
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
     acc = DriveAccumulator()
     _prime(acc, "coherence", 2.0)
 
@@ -210,8 +210,8 @@ async def test_non_numeric_return_under_honest_does_not_relieve(monkeypatch):
 async def test_nan_return_under_honest_does_not_relieve(monkeypatch):
     """Regression: NaN slips through max(0, min(1, x)) as 1.0 in CPython; honest
     discharge must reject non-finite strengths, not fully discharge. (Codex A1 re-review, P2.)"""
-    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", False)
-    monkeypatch.setattr(sym_config, "DRIVES_HONEST_DISCHARGE", True)
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", False)
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
     acc = DriveAccumulator()
     _prime(acc, "coherence", 2.0)
 
@@ -227,8 +227,8 @@ async def test_nan_return_under_honest_does_not_relieve(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_zero_outcome_keeps_concern_but_counts_attempt(monkeypatch):
-    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", True)
-    monkeypatch.setattr(sym_config, "DRIVES_HONEST_DISCHARGE", True)
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
     acc = DriveAccumulator()
     assert acc.concerns is not None
     drive = acc.drives["coherence"]
@@ -249,7 +249,7 @@ async def test_zero_outcome_keeps_concern_but_counts_attempt(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_none_return_relieves_concern_like_before(monkeypatch):
-    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
     acc = DriveAccumulator()
     drive = acc.drives["coherence"]
     acc.concerns.reinforce("coherence", "hypothesis", {"hypothesis_id": 1},
@@ -271,8 +271,8 @@ async def test_mirrored_concern_partial_outcome_not_fully_resolved(monkeypatch):
     """A mirrored (resolve_on_action) concern must NOT be fully cleared by a weak
     partial action under honest discharge — it relieves proportionally instead.
     (Codex A2 review, P2.)"""
-    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", True)
-    monkeypatch.setattr(sym_config, "DRIVES_HONEST_DISCHARGE", True)
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
     acc = DriveAccumulator()
     drive = acc.drives["coherence"]
     acc.concerns.mirror("coherence", "curiosity", {"id": 1}, 2.0, "c1",
@@ -292,8 +292,8 @@ async def test_mirrored_concern_partial_outcome_not_fully_resolved(monkeypatch):
 @pytest.mark.asyncio
 async def test_mirrored_concern_full_outcome_resolves(monkeypatch):
     """A fully-handled mirrored concern still resolves outright (pre-A1 contract)."""
-    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", True)
-    monkeypatch.setattr(sym_config, "DRIVES_HONEST_DISCHARGE", True)
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
     acc = DriveAccumulator()
     drive = acc.drives["coherence"]
     acc.concerns.mirror("coherence", "curiosity", {"id": 1}, 2.0, "c1",
@@ -311,7 +311,7 @@ async def test_mirrored_concern_full_outcome_resolves(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_bridge_outward_stub_zero_strength_when_honest(monkeypatch):
-    monkeypatch.setattr(sym_config, "DRIVES_HONEST_DISCHARGE", True)
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
     bridge = SymbolBridge(make_mock_graph())
     for action in ("ground_sensory", "communicate"):
         intent = Intent(drive_name="integration", action=action, pressure=1.0)
@@ -321,7 +321,7 @@ async def test_bridge_outward_stub_zero_strength_when_honest(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_bridge_outward_stub_none_when_flag_off(monkeypatch):
-    monkeypatch.setattr(sym_config, "DRIVES_HONEST_DISCHARGE", False)
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", False)
     bridge = SymbolBridge(make_mock_graph())
     for action in ("ground_sensory", "communicate"):
         intent = Intent(drive_name="integration", action=action, pressure=1.0)
@@ -336,7 +336,7 @@ async def test_bridge_outward_stub_none_when_flag_off(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_discharge_diffuse_relieves_proportionally(monkeypatch):
-    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", False)
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", False)
     acc = DriveAccumulator()
     d = acc.drives["integration"]                      # → ground_sensory
     d.pressure = 1.0
@@ -347,7 +347,7 @@ async def test_discharge_diffuse_relieves_proportionally(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_discharge_scales_and_zero_is_noop(monkeypatch):
-    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", False)
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", False)
     acc = DriveAccumulator()
     d = acc.drives["integration"]
     sat = d.params.satisfaction
@@ -361,7 +361,7 @@ async def test_discharge_scales_and_zero_is_noop(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_discharge_unknown_drive_false(monkeypatch):
-    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", False)
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", False)
     acc = DriveAccumulator()
     assert await acc.discharge("does_not_exist", outcome_strength=1.0) is False
 
@@ -371,7 +371,7 @@ async def test_discharge_relieves_concern_backed_drive(monkeypatch):
     """Codex P2: a drive that fired from CONCERN pressure must have its concern relieved
     by host discharge — else the concern aggregate stays in _total_pressure and the
     targeted intent just re-fires after cooldown. Mirrors the intent-handler path."""
-    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
     acc = DriveAccumulator()
     drive = acc.drives["integration"]
     acc.concerns.reinforce("integration", "cluster", {"id": 1},
@@ -385,7 +385,7 @@ async def test_discharge_relieves_concern_backed_drive(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_discharge_zero_outcome_keeps_concern(monkeypatch):
-    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
     acc = DriveAccumulator()
     drive = acc.drives["integration"]
     acc.concerns.reinforce("integration", "cluster", {"id": 1},
@@ -398,7 +398,7 @@ async def test_discharge_zero_outcome_keeps_concern(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_discharge_resolves_mirrored_concern_on_full_outcome(monkeypatch):
-    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
     acc = DriveAccumulator()
     drive = acc.drives["integration"]
     acc.concerns.mirror("integration", "curiosity", {"id": 1}, 2.0, "c1",
@@ -409,7 +409,7 @@ async def test_discharge_resolves_mirrored_concern_on_full_outcome(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_bridge_discharge_drive_delegates_and_none_safe(monkeypatch):
-    monkeypatch.setattr(sym_config, "CONCERNS_ENABLED", False)
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", False)
     bridge = SymbolBridge(make_mock_graph())
     bridge._drives = DriveAccumulator()
     bridge._drives.drives["integration"].pressure = 1.0

@@ -107,7 +107,7 @@ def _evaluate_warnings(health: dict) -> list[str]:
         # the action item is correct depending on whether the feature
         # is enabled. If disabled, suggest enabling it; if enabled,
         # suggest writing observe_hypothesis_evidence calls.
-        if config.HYPOTHESIS_AUTO_GROUND:
+        if config.settings.hypothesis_auto_ground:
             warnings.append(yellow(
                 f"hypotheses: {hyps['total']} total, 0 grounded — "
                 "auto-grounding is enabled but finds no LTM matches. "

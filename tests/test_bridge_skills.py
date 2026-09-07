@@ -30,7 +30,7 @@ def _graph_with_embedder():
 
 @pytest.mark.asyncio
 async def test_register_skill_maps_and_returns_id(monkeypatch):
-    monkeypatch.setattr(sym_config, "PROCEDURES_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "procedures_enabled", True)
     graph = _graph_with_embedder()
     bridge = SymbolBridge(graph)
 
@@ -50,7 +50,7 @@ async def test_register_skill_maps_and_returns_id(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_register_skill_disabled_is_noop(monkeypatch):
-    monkeypatch.setattr(sym_config, "PROCEDURES_ENABLED", False)
+    monkeypatch.setattr(sym_config.settings, "procedures_enabled", False)
     graph = _graph_with_embedder()
     bridge = SymbolBridge(graph)
     assert await bridge.register_skill("n", "w", "o") is None
@@ -59,7 +59,7 @@ async def test_register_skill_disabled_is_noop(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_reinforce_skill_calls_plasticity(monkeypatch):
-    monkeypatch.setattr(sym_config, "PROCEDURES_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "procedures_enabled", True)
     graph = _graph_with_embedder()
     bridge = SymbolBridge(graph)
 
@@ -75,7 +75,7 @@ async def test_reinforce_skill_calls_plasticity(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_supersede_and_abandon_set_status(monkeypatch):
-    monkeypatch.setattr(sym_config, "PROCEDURES_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "procedures_enabled", True)
     graph = _graph_with_embedder()
     bridge = SymbolBridge(graph)
 

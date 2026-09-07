@@ -275,10 +275,10 @@ async def run_retention(pool) -> dict:
 
     Returns a per-table breakdown dict (plus 'total'); the totals are logged.
     """
-    if not config.RETENTION_ENABLED:
+    if not config.settings.retention_enabled:
         return {"total": 0}
 
-    b = config.RETENTION_BATCH
+    b = config.settings.retention_batch
     counts: dict[str, int] = {}
 
     # ── Hypotheses: expire raw speculation, drop already-superseded, keep
@@ -286,17 +286,17 @@ async def run_retention(pool) -> dict:
     counts["hyp_speculative"] = await _delete_batched(
         pool, "symbol_hypotheses",
         "status = 'speculative' AND created_at < NOW() - make_interval(days => $1)",
-        [config.RETENTION_SPECULATIVE_TTL_DAYS], b,
+        [config.settings.retention_speculative_ttl_days], b,
     )
     counts["hyp_superseded"] = await _delete_batched(
         pool, "symbol_hypotheses",
         "status IN ('superseded', 'disputed') AND created_at < NOW() - make_interval(days => $1)",
-        [config.RETENTION_SUPERSEDED_TTL_DAYS], b,
+        [config.settings.retention_superseded_ttl_days], b,
     )
     counts["hyp_grounded"] = await _delete_batched(
         pool, "symbol_hypotheses",
         "status = 'grounded' AND created_at < NOW() - make_interval(days => $1)",
-        [config.RETENTION_GROUNDED_TTL_DAYS], b,
+        [config.settings.retention_grounded_ttl_days], b,
     )
 
     # ── Predictions: outcome already known, or the prediction's own deadline
@@ -304,26 +304,26 @@ async def run_retention(pool) -> dict:
     counts["pred_resolved"] = await _delete_batched(
         pool, "symbol_predictions",
         "status IN ('confirmed', 'refuted', 'expired') AND created_at < NOW() - make_interval(days => $1)",
-        [config.RETENTION_PREDICTION_RESOLVED_TTL_DAYS], b,
+        [config.settings.retention_prediction_resolved_ttl_days], b,
     )
     counts["pred_pending_pastdue"] = await _delete_batched(
         pool, "symbol_predictions",
         "status = 'pending' AND expected_by IS NOT NULL "
         "AND expected_by < NOW() - make_interval(days => $1)",
-        [config.RETENTION_PREDICTION_PENDING_GRACE_DAYS], b,
+        [config.settings.retention_prediction_pending_grace_days], b,
     )
     counts["pred_pending_stale"] = await _delete_batched(
         pool, "symbol_predictions",
         "status = 'pending' AND expected_by IS NULL "
         "AND created_at < NOW() - make_interval(days => $1)",
-        [config.RETENTION_PREDICTION_PENDING_TTL_DAYS], b,
+        [config.settings.retention_prediction_pending_ttl_days], b,
     )
 
     # ── Analogies: unconfirmed candidates age out; confirmed are kept. ──
     counts["analogy_candidate"] = await _delete_batched(
         pool, "symbol_analogies",
         "status = 'candidate' AND created_at < NOW() - make_interval(days => $1)",
-        [config.RETENTION_ANALOGY_TTL_DAYS], b,
+        [config.settings.retention_analogy_ttl_days], b,
     )
 
     # ── Coactivations below the hebbian shortcut threshold that haven't fired
@@ -331,7 +331,7 @@ async def run_retention(pool) -> dict:
     counts["coactivations"] = await _delete_batched(
         pool, "symbol_coactivations",
         "count < $1 AND last_seen < NOW() - make_interval(days => $2)",
-        [config.HEBBIAN_MIN_COACTIVATIONS, config.RETENTION_COACT_STALE_DAYS], b,
+        [config.HEBBIAN_MIN_COACTIVATIONS, config.settings.retention_coact_stale_days], b,
     )
 
     # ── Pending utterances (desire-to-communicate): a candidate never delivered within its
@@ -340,18 +340,18 @@ async def run_retention(pool) -> dict:
     #    Then hard-prune old delivered/dropped history. Gated on the feature flag so a
     #    disabled deployment doesn't run a doomed query every cycle; the try/except still
     #    guards the enabled-but-not-yet-created window. ──
-    if config.PENDING_UTTERANCES_ENABLED:
+    if config.settings.pending_utterances_enabled:
         try:
             res = await pool.execute(
                 "UPDATE symbol_pending_utterances SET status = 'dropped' "
                 "WHERE status = 'pending' AND created_at < NOW() - make_interval(days => $1)",
-                config.RETENTION_PENDING_UTTERANCE_TTL_DAYS,
+                config.settings.retention_pending_utterance_ttl_days,
             )
             counts["utterance_pending_dropped"] = int(res.split()[-1]) if res else 0
             counts["utterance_pruned"] = await _delete_batched(
                 pool, "symbol_pending_utterances",
                 "status IN ('delivered', 'dropped') AND created_at < NOW() - make_interval(days => $1)",
-                [config.RETENTION_PENDING_UTTERANCE_DELIVERED_TTL_DAYS], b,
+                [config.settings.retention_pending_utterance_delivered_ttl_days], b,
             )
         except Exception as e:
             log.debug("Retention: pending-utterance sweep skipped (%s)", e)
@@ -386,8 +386,8 @@ class DreamstateScheduler:
     ):
         self._pool = pool
         self._embedder = embedder
-        self._vllm_backends = vllm_backends or config.VLLM_BACKENDS
-        self._vllm_model = vllm_model or config.VLLM_MODEL
+        self._vllm_backends = vllm_backends or config.settings.vllm_backends
+        self._vllm_model = vllm_model or config.settings.vllm_model
         # 0.5.1: domain hint threaded into hypothesis generation. The
         # rewritten LLM prompt uses this to calibrate surprise level
         # and mechanism phrasing to the field. None falls back to
@@ -659,7 +659,7 @@ class DreamstateScheduler:
             # (mechanistic in particular looks at causal edges, which
             # path_bridge can produce).
             if llm_client and llm_backend:
-                if config.HYPOTHESIS_MECHANISTIC_ENABLED:
+                if config.settings.hypothesis_mechanistic_enabled:
                     try:
                         from nmem_sym.hypothesis import generate_mechanistic_hypotheses
                         mech = await generate_mechanistic_hypotheses(
@@ -672,7 +672,7 @@ class DreamstateScheduler:
                         stats.hypotheses_stored += len(mech)
                     except Exception as e:
                         log.warning("  Mechanistic generation failed: %s", e)
-                if config.HYPOTHESIS_COUNTERFACTUAL_ENABLED:
+                if config.settings.hypothesis_counterfactual_enabled:
                     try:
                         from nmem_sym.hypothesis import generate_counterfactual_hypotheses
                         counterf = await generate_counterfactual_hypotheses(
@@ -716,7 +716,7 @@ class DreamstateScheduler:
         # hypothesis and confirms matches above the similarity threshold.
         # Closes the feedback loop the audit flagged — until 0.5.4,
         # nothing in nmem-sym ever called update_hypothesis_status.
-        if config.HYPOTHESIS_AUTO_GROUND:
+        if config.settings.hypothesis_auto_ground:
             try:
                 from nmem_sym.hypothesis import auto_ground_hypotheses
                 # 0.6.0 Stage B: wire drive_emit so hypothesis.confirmed

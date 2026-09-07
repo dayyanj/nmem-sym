@@ -75,7 +75,7 @@ def test_confidence_saturates_at_confident_n():
 
 @pytest.mark.asyncio
 async def test_record_disabled_is_noop(monkeypatch):
-    monkeypatch.setattr(ccfg, "SELF_CAPABILITY_ENABLED", False)
+    monkeypatch.setattr(ccfg.settings, "self_capability_enabled", False)
     pool = _Pool()
     assert await record_capability_outcome(pool, capability="code_fix", success=True) is False
     assert pool.execs == []
@@ -83,13 +83,13 @@ async def test_record_disabled_is_noop(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_record_empty_capability_is_noop(monkeypatch):
-    monkeypatch.setattr(ccfg, "SELF_CAPABILITY_ENABLED", True)
+    monkeypatch.setattr(ccfg.settings, "self_capability_enabled", True)
     assert await record_capability_outcome(_Pool(), capability="", success=True) is False
 
 
 @pytest.mark.asyncio
 async def test_record_success_and_failure_args(monkeypatch):
-    monkeypatch.setattr(ccfg, "SELF_CAPABILITY_ENABLED", True)
+    monkeypatch.setattr(ccfg.settings, "self_capability_enabled", True)
     pool = _Pool()
     await record_capability_outcome(pool, capability="code_fix", success=True)
     up = next(c for c in pool.execs if "INSERT INTO self_capability_stats" in c[0])
@@ -104,7 +104,7 @@ async def test_record_success_and_failure_args(monkeypatch):
 async def test_record_failure_forces_zero_task_success(monkeypatch):
     """Codex P2: a failed attempt with a positive diagnostic utility must NOT raise
     mean_task_success — force it to 0.0 (mirrors episodes' A2 rule)."""
-    monkeypatch.setattr(ccfg, "SELF_CAPABILITY_ENABLED", True)
+    monkeypatch.setattr(ccfg.settings, "self_capability_enabled", True)
     pool = _Pool()
     await record_capability_outcome(pool, capability="code_fix", success=False,
                                     task_success=0.9)      # caller-reported diagnostic value
@@ -114,7 +114,7 @@ async def test_record_failure_forces_zero_task_success(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_record_fail_open(monkeypatch):
-    monkeypatch.setattr(ccfg, "SELF_CAPABILITY_ENABLED", True)
+    monkeypatch.setattr(ccfg.settings, "self_capability_enabled", True)
     assert await record_capability_outcome(_Pool(raise_on="execute"),
                                            capability="x", success=True) is False
 
@@ -123,17 +123,17 @@ async def test_record_fail_open(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_assess_hit_miss_disabled(monkeypatch):
-    monkeypatch.setattr(ccfg, "SELF_CAPABILITY_ENABLED", True)
+    monkeypatch.setattr(ccfg.settings, "self_capability_enabled", True)
     s = await assess_capability(_Pool(row=_row(succ=9, fail=1, samples=10)), "code_fix")
     assert s is not None and s.stance == "strong"
     assert await assess_capability(_Pool(row=None), "unknown") is None
-    monkeypatch.setattr(ccfg, "SELF_CAPABILITY_ENABLED", False)
+    monkeypatch.setattr(ccfg.settings, "self_capability_enabled", False)
     assert await assess_capability(_Pool(row=_row()), "code_fix") is None
 
 
 @pytest.mark.asyncio
 async def test_format_context_groups_by_stance(monkeypatch):
-    monkeypatch.setattr(ccfg, "SELF_CAPABILITY_ENABLED", True)
+    monkeypatch.setattr(ccfg.settings, "self_capability_enabled", True)
     rows = [
         _row("code_investigate", succ=18, fail=2, samples=20, mts=0.9),   # strong
         _row("code_fix", succ=3, fail=12, samples=15, mts=0.2),           # weak
@@ -147,5 +147,5 @@ async def test_format_context_groups_by_stance(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_format_context_empty_when_disabled(monkeypatch):
-    monkeypatch.setattr(ccfg, "SELF_CAPABILITY_ENABLED", False)
+    monkeypatch.setattr(ccfg.settings, "self_capability_enabled", False)
     assert await format_capability_context(_Pool(rows=[_row()])) == ""

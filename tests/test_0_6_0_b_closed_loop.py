@@ -336,8 +336,8 @@ class TestEvidenceAccumulation:
     async def test_threshold_crossing_transitions_to_grounded(self, monkeypatch):
         """Crossing HYPOTHESIS_EVIDENCE_THRESHOLD with prior accumulation
         triggers the grounded transition + LTP."""
-        monkeypatch.setattr(config, "HYPOTHESIS_EVIDENCE_THRESHOLD", 3)
-        monkeypatch.setattr(config, "HYPOTHESIS_REFUTATION_THRESHOLD", 3)
+        monkeypatch.setattr(config.settings, "hypothesis_evidence_threshold", 3)
+        monkeypatch.setattr(config.settings, "hypothesis_refutation_threshold", 3)
         pool = _StageB_Pool()
         # Existing 2 confirming + 1 new = 3 → threshold met
         pool.pending_rows = [_pending_row(
@@ -365,8 +365,8 @@ class TestEvidenceAccumulation:
         Uses metadata.supports=false as the refutation signal — the
         existing 0.5.4 mechanism repurposed for two-outcome accumulation.
         """
-        monkeypatch.setattr(config, "HYPOTHESIS_EVIDENCE_THRESHOLD", 3)
-        monkeypatch.setattr(config, "HYPOTHESIS_REFUTATION_THRESHOLD", 3)
+        monkeypatch.setattr(config.settings, "hypothesis_evidence_threshold", 3)
+        monkeypatch.setattr(config.settings, "hypothesis_refutation_threshold", 3)
         pool = _StageB_Pool()
         pool.pending_rows = [_pending_row(
             test_predicate={
@@ -402,8 +402,8 @@ class TestEvidenceAccumulation:
         polarity flips during accumulation), refutation wins. The
         surprise is the more informative signal — believe the
         negative."""
-        monkeypatch.setattr(config, "HYPOTHESIS_EVIDENCE_THRESHOLD", 3)
-        monkeypatch.setattr(config, "HYPOTHESIS_REFUTATION_THRESHOLD", 3)
+        monkeypatch.setattr(config.settings, "hypothesis_evidence_threshold", 3)
+        monkeypatch.setattr(config.settings, "hypothesis_refutation_threshold", 3)
 
         pool = _StageB_Pool()
         # Both counts at 2 → one of each from a single batch crosses both
@@ -518,7 +518,7 @@ class TestEvidenceDedupe:
         observation, encountered three cycles in a row, must NOT
         ground the hypothesis — that would defeat the whole point of
         the N=3 user lock."""
-        monkeypatch.setattr(config, "HYPOTHESIS_EVIDENCE_THRESHOLD", 3)
+        monkeypatch.setattr(config.settings, "hypothesis_evidence_threshold", 3)
 
         # Persist state across cycles by mutating the same row in
         # pending_rows after each pass.
@@ -569,7 +569,7 @@ class TestEventEmission:
     async def test_confirmed_emits_hypothesis_confirmed(self, monkeypatch):
         """On grounded transition, the event_emitter is called with
         'hypothesis.confirmed' and the right payload."""
-        monkeypatch.setattr(config, "HYPOTHESIS_EVIDENCE_THRESHOLD", 1)
+        monkeypatch.setattr(config.settings, "hypothesis_evidence_threshold", 1)
         pool = _StageB_Pool()
         pool.pending_rows = [_pending_row(
             test_predicate=None, evidence_confirming=0, path_edges=[1],
@@ -593,7 +593,7 @@ class TestEventEmission:
 
     @pytest.mark.asyncio
     async def test_disputed_emits_hypothesis_disputed(self, monkeypatch):
-        monkeypatch.setattr(config, "HYPOTHESIS_REFUTATION_THRESHOLD", 1)
+        monkeypatch.setattr(config.settings, "hypothesis_refutation_threshold", 1)
         pool = _StageB_Pool()
         pool.pending_rows = [_pending_row(
             test_predicate={
@@ -629,7 +629,7 @@ class TestEventEmission:
     async def test_event_emitter_none_does_not_crash(self, monkeypatch):
         """Standalone path: SymbolGraph without a bridge has no event
         emitter. The loop must still close — events just aren't fired."""
-        monkeypatch.setattr(config, "HYPOTHESIS_EVIDENCE_THRESHOLD", 1)
+        monkeypatch.setattr(config.settings, "hypothesis_evidence_threshold", 1)
         pool = _StageB_Pool()
         pool.pending_rows = [_pending_row(
             test_predicate=None, evidence_confirming=0, path_edges=[1],
@@ -644,7 +644,7 @@ class TestEventEmission:
     @pytest.mark.asyncio
     async def test_event_emitter_failure_is_swallowed(self, monkeypatch):
         """One broken emit must not block the transition."""
-        monkeypatch.setattr(config, "HYPOTHESIS_EVIDENCE_THRESHOLD", 1)
+        monkeypatch.setattr(config.settings, "hypothesis_evidence_threshold", 1)
         pool = _StageB_Pool()
         pool.pending_rows = [_pending_row(
             test_predicate=None, evidence_confirming=0, path_edges=[1],

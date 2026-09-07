@@ -14,7 +14,7 @@ from nmem_sym.graph import normalize_label
 def _enable_v2(monkeypatch):
     """v2 is opt-in (default off until backfill); these tests exercise v2.
     test_v1_fallback overrides this back to False in its own body."""
-    monkeypatch.setattr(config, "NORMALIZE_V2", True)
+    monkeypatch.setattr(config.settings, "normalize_v2", True)
 
 
 @pytest.mark.parametrize("a,b", [
@@ -62,6 +62,6 @@ def test_expected_canonical_forms():
 
 def test_v1_fallback(monkeypatch):
     from nmem_sym import config
-    monkeypatch.setattr(config, "NORMALIZE_V2", False)
+    monkeypatch.setattr(config.settings, "normalize_v2", False)
     assert normalize_label("DriveEngine") == "driveengine"   # plain strip().lower()
     assert normalize_label("drive_engine") == "drive_engine"

@@ -316,7 +316,7 @@ async def _compute_hub_node_ids(pool: asyncpg.Pool) -> set[int]:
     graphs) or when HYPOTHESIS_HUB_DEGREE_PERCENTILE >= 100 (filter
     disabled).
     """
-    if config.HYPOTHESIS_HUB_DEGREE_PERCENTILE >= 100:
+    if config.settings.hypothesis_hub_degree_percentile >= 100:
         return set()
     try:
         node_count = await pool.fetchval(
@@ -324,7 +324,7 @@ async def _compute_hub_node_ids(pool: asyncpg.Pool) -> set[int]:
         ) or 0
     except Exception:
         return set()
-    if node_count < config.HYPOTHESIS_HUB_MIN_GRAPH_SIZE:
+    if node_count < config.settings.hypothesis_hub_min_graph_size:
         return set()
 
     # Compute the degree at the configured percentile cutoff. Anything
@@ -338,7 +338,7 @@ async def _compute_hub_node_ids(pool: asyncpg.Pool) -> set[int]:
     # every intermediate node had at least one edge. Now both queries
     # share the same UNION-ALL per-node-degree shape so the cutoff
     # matches the population it's filtering.
-    cutoff_fraction = config.HYPOTHESIS_HUB_DEGREE_PERCENTILE / 100.0
+    cutoff_fraction = config.settings.hypothesis_hub_degree_percentile / 100.0
     try:
         cutoff = await pool.fetchval(
             """
@@ -423,7 +423,7 @@ async def find_novel_paths(
     Paths through myelinated edges are LESS novel (well-established).
 
     0.5.1 changes:
-      - Hop floor now reads config.HYPOTHESIS_MIN_HOPS (default 3) instead
+      - Hop floor now reads config.settings.hypothesis_min_hops (default 3) instead
         of the hardcoded < 2 it had used since 0.3.0.
       - Hub-degree filter excludes paths routed through degree-percentile
         hubs as intermediates (D2's experiment-node case).
@@ -439,7 +439,7 @@ async def find_novel_paths(
     # query, reused for every path's intermediate check below.
     hub_node_ids = await _compute_hub_node_ids(pool)
 
-    min_hops = config.HYPOTHESIS_MIN_HOPS
+    min_hops = config.settings.hypothesis_min_hops
 
     for node in activated_nodes:
         # 0.5.1 Item C — the floor now reads config; bumping the constant
@@ -669,7 +669,7 @@ async def score_plausibility(
                     "model": model,
                     "messages": [{"role": "user", "content": prompt}],
                     "temperature": 0.2,
-                    "max_tokens": config.HYPOTHESIS_PLAUSIBILITY_MAX_TOKENS,
+                    "max_tokens": config.settings.hypothesis_plausibility_max_tokens,
                     "chat_template_kwargs": {"enable_thinking": False},
                 },
                 timeout=60.0,
@@ -796,7 +796,7 @@ async def store_hypotheses(
         # Pass the just-inserted ID so the new row doesn't match itself
         # (codex P2, 0.6.0 final — self-Jaccard is always 1.0).
         try:
-            if config.HYPOTHESIS_COMPETITION_ENABLED and c.path_node_ids:
+            if config.settings.hypothesis_competition_enabled and c.path_node_ids:
                 competitors = await detect_competitors(
                     pool, c, exclude_id=row["id"],
                 )
@@ -916,13 +916,13 @@ async def auto_ground_hypotheses(
     continue so one bad hypothesis doesn't take down the whole pass.
     """
     sim = (similarity if similarity is not None
-           else config.HYPOTHESIS_GROUNDING_SIMILARITY)
+           else config.settings.hypothesis_grounding_similarity)
     min_age = (min_age_hours if min_age_hours is not None
-               else config.HYPOTHESIS_GROUNDING_MIN_AGE_HOURS)
+               else config.settings.hypothesis_grounding_min_age_hours)
     ttl = (ttl_hours if ttl_hours is not None
-           else config.HYPOTHESIS_GROUNDING_TTL_HOURS)
-    confirm_threshold = config.HYPOTHESIS_EVIDENCE_THRESHOLD
-    refute_threshold = config.HYPOTHESIS_REFUTATION_THRESHOLD
+           else config.settings.hypothesis_grounding_ttl_hours)
+    confirm_threshold = config.settings.hypothesis_evidence_threshold
+    refute_threshold = config.settings.hypothesis_refutation_threshold
     stats = HypothesisGroundingStats()
 
     try:
@@ -1038,7 +1038,7 @@ async def auto_ground_hypotheses(
                 # denominators. They do NOT get LTD: we don't know
                 # they're wrong, they just lost to a better-evidenced
                 # explanation.
-                if config.HYPOTHESIS_COMPETITION_ENABLED:
+                if config.settings.hypothesis_competition_enabled:
                     superseded = await supersede_competitors(pool, row["id"])
                     if superseded:
                         stats.superseded += superseded
@@ -1060,7 +1060,7 @@ async def auto_ground_hypotheses(
             # softmax over the still-speculative members, with resolved (grounded/
             # disputed/superseded) members cleared to NULL so stale probabilities
             # never surface. Off by default (byte-identical); best-effort.
-            if config.HYPOTHESIS_POSTERIOR_ENABLED:
+            if config.settings.hypothesis_posterior_enabled:
                 await renormalize_competitor_posteriors(pool, row["id"])
         except Exception as e:
             log.warning("auto_ground_hypotheses: row %s failed: %s",
@@ -1633,7 +1633,7 @@ async def generate_abductive_hypotheses(
             reasoning, no useful output without it).
         domain: Optional domain hint (e.g. "physics", "pharmacology")
             threaded into the prompt.
-        max_hypotheses: Override config.HYPOTHESIS_ABDUCTIVE_MAX_HYPOTHESES.
+        max_hypotheses: Override config.settings.hypothesis_abductive_max_hypotheses.
 
     Returns the stored HypothesisCandidate list. surprise_source is
     populated from the observation so the lineage is traceable.
@@ -1647,7 +1647,7 @@ async def generate_abductive_hypotheses(
         log.debug("Abductive: empty activation result, skipping")
         return []
 
-    max_n = max_hypotheses or config.HYPOTHESIS_ABDUCTIVE_MAX_HYPOTHESES
+    max_n = max_hypotheses or config.settings.hypothesis_abductive_max_hypotheses
     candidates = await _build_abductive_candidates(pool, activated, max_n * 3)
     if not candidates:
         log.debug("Abductive: no candidate causes with outgoing causal edges")
@@ -1677,7 +1677,7 @@ async def generate_abductive_hypotheses(
                 "model": model,
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0.3,
-                "max_tokens": config.HYPOTHESIS_ABDUCTIVE_MAX_TOKENS,
+                "max_tokens": config.settings.hypothesis_abductive_max_tokens,
                 "chat_template_kwargs": {"enable_thinking": False},
             },
             timeout=90.0,
@@ -2004,7 +2004,7 @@ async def _call_shape_llm(
                 "model": model,
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0.3,
-                "max_tokens": config.HYPOTHESIS_SHAPE_MAX_TOKENS,
+                "max_tokens": config.settings.hypothesis_shape_max_tokens,
                 "chat_template_kwargs": {"enable_thinking": False},
             },
             timeout=60.0,
@@ -2424,7 +2424,7 @@ async def renormalize_competitor_posteriors(
                 resolved,
             )
         if live:
-            t = (config.HYPOTHESIS_POSTERIOR_TEMPERATURE
+            t = (config.settings.hypothesis_posterior_temperature
                  if temperature is None else temperature)
             for hid, p in _softmax(live, t).items():
                 await pool.execute(
@@ -2534,7 +2534,7 @@ async def detect_competitors(
     if not candidate.path_node_ids:
         return []
     threshold = (jaccard_threshold if jaccard_threshold is not None
-                 else config.HYPOTHESIS_COMPETITION_JACCARD)
+                 else config.settings.hypothesis_competition_jaccard)
     candidate_nodes = set(candidate.path_node_ids)
     if not candidate_nodes:
         return []

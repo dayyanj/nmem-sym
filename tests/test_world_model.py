@@ -56,7 +56,7 @@ def test_infer_empty_is_empty():
 
 @pytest.mark.asyncio
 async def test_record_disabled_is_noop(monkeypatch):
-    monkeypatch.setattr(wcfg, "WORLD_MODEL_ENABLED", False)
+    monkeypatch.setattr(wcfg.settings, "world_model_enabled", False)
     pool = _Pool()
     assert await record_transition(pool, state="deep_cycle", action="code_fix",
                                    next_state="success") is False
@@ -65,13 +65,13 @@ async def test_record_disabled_is_noop(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_record_missing_fields_is_noop(monkeypatch):
-    monkeypatch.setattr(wcfg, "WORLD_MODEL_ENABLED", True)
+    monkeypatch.setattr(wcfg.settings, "world_model_enabled", True)
     assert await record_transition(_Pool(), state="", action="a", next_state="s") is False
 
 
 @pytest.mark.asyncio
 async def test_record_upserts_transition(monkeypatch):
-    monkeypatch.setattr(wcfg, "WORLD_MODEL_ENABLED", True)
+    monkeypatch.setattr(wcfg.settings, "world_model_enabled", True)
     pool = _Pool()
     ok = await record_transition(pool, state="drive:coherence", action="code_fix",
                                  next_state="success")
@@ -82,7 +82,7 @@ async def test_record_upserts_transition(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_record_fail_open(monkeypatch):
-    monkeypatch.setattr(wcfg, "WORLD_MODEL_ENABLED", True)
+    monkeypatch.setattr(wcfg.settings, "world_model_enabled", True)
     assert await record_transition(_Pool(raise_on="execute"), state="s", action="a",
                                    next_state="x") is False
 
@@ -91,16 +91,16 @@ async def test_record_fail_open(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_predict_disabled_and_unseen(monkeypatch):
-    monkeypatch.setattr(wcfg, "WORLD_MODEL_ENABLED", False)
+    monkeypatch.setattr(wcfg.settings, "world_model_enabled", False)
     assert await predict_next_state(_Pool(rows=[{"next_state": "success", "count": 3}]),
                                     "s", "a") is None
-    monkeypatch.setattr(wcfg, "WORLD_MODEL_ENABLED", True)
+    monkeypatch.setattr(wcfg.settings, "world_model_enabled", True)
     assert await predict_next_state(_Pool(rows=[]), "s", "a") is None   # never observed
 
 
 @pytest.mark.asyncio
 async def test_predict_returns_distribution(monkeypatch):
-    monkeypatch.setattr(wcfg, "WORLD_MODEL_ENABLED", True)
+    monkeypatch.setattr(wcfg.settings, "world_model_enabled", True)
     rows = [{"next_state": "success", "count": 6}, {"next_state": "failure", "count": 4}]
     m = await predict_next_state(_Pool(rows=rows), "drive:coherence", "code_fix")
     assert m is not None and m.total == 10
@@ -111,5 +111,5 @@ async def test_predict_returns_distribution(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_predict_fail_open(monkeypatch):
-    monkeypatch.setattr(wcfg, "WORLD_MODEL_ENABLED", True)
+    monkeypatch.setattr(wcfg.settings, "world_model_enabled", True)
     assert await predict_next_state(_Pool(raise_on="fetch"), "s", "a") is None

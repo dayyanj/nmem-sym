@@ -29,37 +29,37 @@ class TestMaxTokensDefaults:
     def test_extract_max_tokens_defaults_to_2048(self):
         os.environ.pop("NMEM_SYM_EXTRACT_MAX_TOKENS", None)
         importlib.reload(config)
-        assert config.EXTRACT_MAX_TOKENS == 2048
+        assert config.settings.extract_max_tokens == 2048
 
     def test_extract_enrich_max_tokens_defaults_to_256(self):
         os.environ.pop("NMEM_SYM_EXTRACT_ENRICH_MAX_TOKENS", None)
         importlib.reload(config)
-        assert config.EXTRACT_ENRICH_MAX_TOKENS == 256
+        assert config.settings.extract_enrich_max_tokens == 256
 
     def test_prediction_max_tokens_defaults_to_2048(self):
         os.environ.pop("NMEM_SYM_PREDICTION_MAX_TOKENS", None)
         importlib.reload(config)
-        assert config.PREDICTION_MAX_TOKENS == 2048
+        assert config.settings.prediction_max_tokens == 2048
 
     def test_hypothesis_plausibility_max_tokens_defaults_to_512(self):
         os.environ.pop("NMEM_SYM_HYPOTHESIS_PLAUSIBILITY_MAX_TOKENS", None)
         importlib.reload(config)
-        assert config.HYPOTHESIS_PLAUSIBILITY_MAX_TOKENS == 512
+        assert config.settings.hypothesis_plausibility_max_tokens == 512
 
     def test_hypothesis_abductive_max_tokens_defaults_to_1024(self):
         os.environ.pop("NMEM_SYM_HYPOTHESIS_ABDUCTIVE_MAX_TOKENS", None)
         importlib.reload(config)
-        assert config.HYPOTHESIS_ABDUCTIVE_MAX_TOKENS == 1024
+        assert config.settings.hypothesis_abductive_max_tokens == 1024
 
     def test_hypothesis_shape_max_tokens_defaults_to_512(self):
         os.environ.pop("NMEM_SYM_HYPOTHESIS_SHAPE_MAX_TOKENS", None)
         importlib.reload(config)
-        assert config.HYPOTHESIS_SHAPE_MAX_TOKENS == 512
+        assert config.settings.hypothesis_shape_max_tokens == 512
 
     def test_procedural_enrich_max_tokens_defaults_to_512(self):
         os.environ.pop("NMEM_SYM_PROCEDURAL_ENRICH_MAX_TOKENS", None)
         importlib.reload(config)
-        assert config.PROCEDURAL_ENRICH_MAX_TOKENS == 512
+        assert config.settings.procedural_enrich_max_tokens == 512
 
 
 class TestMaxTokensOverrides:
@@ -69,7 +69,7 @@ class TestMaxTokensOverrides:
         os.environ["NMEM_SYM_EXTRACT_MAX_TOKENS"] = "8192"
         try:
             importlib.reload(config)
-            assert config.EXTRACT_MAX_TOKENS == 8192
+            assert config.settings.extract_max_tokens == 8192
         finally:
             os.environ.pop("NMEM_SYM_EXTRACT_MAX_TOKENS", None)
             importlib.reload(config)
@@ -78,7 +78,7 @@ class TestMaxTokensOverrides:
         os.environ["NMEM_SYM_PREDICTION_MAX_TOKENS"] = "4096"
         try:
             importlib.reload(config)
-            assert config.PREDICTION_MAX_TOKENS == 4096
+            assert config.settings.prediction_max_tokens == 4096
         finally:
             os.environ.pop("NMEM_SYM_PREDICTION_MAX_TOKENS", None)
             importlib.reload(config)
@@ -89,11 +89,11 @@ class TestCallSiteUsesConfig:
 
     @pytest.mark.asyncio
     async def test_extract_uses_config_max_tokens(self, monkeypatch):
-        """extract_triples_llm's POST body must use config.EXTRACT_MAX_TOKENS,
+        """extract_triples_llm's POST body must use config.settings.extract_max_tokens,
         not the hard-coded 2048. Verified by setting the config to a
         sentinel value and inspecting the captured request."""
-        monkeypatch.setattr(config, "EXTRACT_MAX_TOKENS", 12345)
-        monkeypatch.setattr(config, "EXTRACT_MAX_PARALLEL", 0)  # skip semaphore
+        monkeypatch.setattr(config.settings, "extract_max_tokens", 12345)
+        monkeypatch.setattr(config.settings, "extract_max_parallel", 0)  # skip semaphore
 
         from nmem_sym.extract import extract_triples_llm
 
@@ -115,7 +115,7 @@ class TestCallSiteUsesConfig:
             domain=None,
         )
         assert captured["json"]["max_tokens"] == 12345, (
-            "extract_triples_llm must thread config.EXTRACT_MAX_TOKENS "
+            "extract_triples_llm must thread config.settings.extract_max_tokens "
             "into the LLM POST body. Hard-coding the limit prevents "
             "deployments with larger backends from extracting long-form "
             "content without JSON truncation."
@@ -123,7 +123,7 @@ class TestCallSiteUsesConfig:
 
     @pytest.mark.asyncio
     async def test_hypothesis_plausibility_uses_config(self, monkeypatch):
-        monkeypatch.setattr(config, "HYPOTHESIS_PLAUSIBILITY_MAX_TOKENS", 9999)
+        monkeypatch.setattr(config.settings, "hypothesis_plausibility_max_tokens", 9999)
 
         from nmem_sym import hypothesis as hyp_mod
         from nmem_sym.hypothesis import HypothesisCandidate
@@ -156,7 +156,7 @@ class TestCallSiteUsesConfig:
         """The shape generator helper (_call_shape_llm) used by
         mechanistic / counterfactual / exception / analogical_completion
         threads HYPOTHESIS_SHAPE_MAX_TOKENS through."""
-        monkeypatch.setattr(config, "HYPOTHESIS_SHAPE_MAX_TOKENS", 7777)
+        monkeypatch.setattr(config.settings, "hypothesis_shape_max_tokens", 7777)
 
         from nmem_sym.hypothesis import _call_shape_llm
 

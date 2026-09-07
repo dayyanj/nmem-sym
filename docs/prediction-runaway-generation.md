@@ -48,7 +48,7 @@ genuinely re-predictable — we actually learned the outcome.
 3. **Confidence floor** `0.1 → 0.3` (`config.PREDICTION_MIN_CONFIDENCE_TO_STORE`),
    env-tunable.
 
-All changes are fail-open and revert instantly via `NMEM_SYM_PREDICTION_NOVELTY_GATE=0` /
+All changes are fail-open and revert instantly via `NMEM_SYM_PREDICTION_NOVELTY_GATE_ENABLED=0` /
 `NMEM_SYM_PREDICTION_MIN_CONFIDENCE_TO_STORE`.
 
 ## Amplifier fix (follow-up — DONE)

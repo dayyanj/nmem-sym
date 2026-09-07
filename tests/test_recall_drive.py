@@ -21,13 +21,13 @@ def test_action_map_has_recall():
 
 
 def test_recall_drive_absent_by_default(monkeypatch):
-    monkeypatch.setattr(sym_config, "RECALL_DRIVE_ENABLED", False)
+    monkeypatch.setattr(sym_config.settings, "recall_drive_enabled", False)
     acc = DriveAccumulator()
     assert "recall" not in acc.drives
 
 
 def test_recall_drive_present_when_enabled(monkeypatch):
-    monkeypatch.setattr(sym_config, "RECALL_DRIVE_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "recall_drive_enabled", True)
     acc = DriveAccumulator()
     assert "recall" in acc.drives
     # conservative: high threshold so it never dominates intrinsic drives
@@ -45,7 +45,7 @@ def _bridge_with_memory(request_surface_ret):
 
 @pytest.mark.asyncio
 async def test_do_recall_offers_and_returns(monkeypatch):
-    monkeypatch.setattr(sym_config, "RECALL_AGENT_ID", "default")
+    monkeypatch.setattr(sym_config.settings, "recall_agent_id", "default")
     bridge, mem = _bridge_with_memory(True)
     # should NOT raise when something was surfaced
     await bridge._do_recall({"description": "stripe refund reconciliation"})

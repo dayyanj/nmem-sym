@@ -57,7 +57,7 @@ class TemporalAwareness:
 
         # Tick throttle — only check DB every N seconds
         self._last_check: float = 0.0
-        self._check_interval = config.TEMPORAL_CHECK_INTERVAL_S
+        self._check_interval = config.settings.temporal_check_interval_s
 
         # Observable state
         self.state = TemporalState()
@@ -104,7 +104,7 @@ class TemporalAwareness:
 
     def _update_event_rate(self, now: float) -> None:
         """Compute current events/minute from rolling window."""
-        window = config.TEMPORAL_SILENCE_WINDOW_S
+        window = config.settings.temporal_silence_window_s
         cutoff = now - window
 
         # Count events in window
@@ -123,7 +123,7 @@ class TemporalAwareness:
         """T1: Detect unusual event silence."""
         avg = self.state.avg_event_rate_per_min
         current = self.state.event_rate_per_min
-        threshold = config.TEMPORAL_SILENCE_THRESHOLD
+        threshold = config.settings.temporal_silence_threshold
 
         if avg <= 0:
             # Not enough history to judge
@@ -219,8 +219,8 @@ class TemporalAwareness:
 
     async def _check_staleness(self, pool: Any, drives: Any) -> None:
         """T3: Find well-grounded knowledge regions that haven't been activated recently."""
-        hours = config.TEMPORAL_STALENESS_HOURS
-        min_groundedness = config.TEMPORAL_STALENESS_MIN_GROUNDEDNESS
+        hours = config.settings.temporal_staleness_hours
+        min_groundedness = config.settings.temporal_staleness_min_groundedness
 
         try:
             rows = await pool.fetch("""
@@ -286,7 +286,7 @@ class TemporalAwareness:
 
         if backlog > 0:
             pressure = min(
-                backlog * config.TEMPORAL_BACKLOG_PRESSURE_PER_ENTRY,
+                backlog * config.settings.temporal_backlog_pressure_per_entry,
                 0.5,  # cap
             )
             drives.on_event({

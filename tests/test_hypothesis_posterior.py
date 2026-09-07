@@ -210,7 +210,7 @@ def _verify_bridge(monkeypatch, *, chosen):
 
 @pytest.mark.asyncio
 async def test_do_verification_infogain_on_diffuse_when_enabled(monkeypatch):
-    monkeypatch.setattr(sym_config, "HYPOTHESIS_POSTERIOR_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "hypothesis_posterior_enabled", True)
     bridge = _verify_bridge(monkeypatch, chosen=7)
     await bridge._do_verification(None)
     bridge._trigger_abductive_for_disputed.assert_awaited_once_with({'hypothesis_id': 7})
@@ -219,7 +219,7 @@ async def test_do_verification_infogain_on_diffuse_when_enabled(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_do_verification_skips_infogain_when_flag_off(monkeypatch):
-    monkeypatch.setattr(sym_config, "HYPOTHESIS_POSTERIOR_ENABLED", False)
+    monkeypatch.setattr(sym_config.settings, "hypothesis_posterior_enabled", False)
     bridge = _verify_bridge(monkeypatch, chosen=7)
     await bridge._do_verification(None)
     bridge._trigger_abductive_for_disputed.assert_not_awaited()  # gated off → generic path
@@ -229,7 +229,7 @@ async def test_do_verification_skips_infogain_when_flag_off(monkeypatch):
 async def test_do_verification_skips_infogain_for_non_hypothesis_target(monkeypatch):
     """Codex P2: a non-hypothesis target (e.g. a prediction concern) must NOT be
     'handled'/relieved by an unrelated info-gain hypothesis."""
-    monkeypatch.setattr(sym_config, "HYPOTHESIS_POSTERIOR_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "hypothesis_posterior_enabled", True)
     bridge = _verify_bridge(monkeypatch, chosen=7)
     await bridge._do_verification({'kind': 'prediction', 'ref': {'prediction_id': 5}})
     bridge._trigger_abductive_for_disputed.assert_not_awaited()  # target preserved, not hijacked

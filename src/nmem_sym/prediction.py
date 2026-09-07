@@ -103,17 +103,17 @@ class PredictionConfig:
     classification_map: dict[str, str] = field(
         default_factory=lambda: dict(DEFAULT_CLASSIFICATION_MAP),
     )
-    dreamstate_enabled: bool = config.PREDICTION_DREAMSTATE_ENABLED
+    dreamstate_enabled: bool = config.settings.prediction_dreamstate_enabled
     max_recent_actions: int = config.PREDICTION_MAX_RECENT_ACTIONS
     action_lookback_hours: int = config.PREDICTION_ACTION_LOOKBACK_HOURS
     grounding_lookback_hours: int = config.PREDICTION_GROUNDING_LOOKBACK_HOURS
-    grounding_llm_enabled: bool = config.PREDICTION_GROUNDING_LLM_ENABLED
-    min_confidence_to_store: float = config.PREDICTION_MIN_CONFIDENCE_TO_STORE
+    grounding_llm_enabled: bool = config.settings.prediction_grounding_llm_enabled
+    min_confidence_to_store: float = config.settings.prediction_min_confidence_to_store
     uncertain_threshold: float = config.PREDICTION_UNCERTAIN_THRESHOLD
     # Novelty gate: skip re-deriving predictions for actions with open pending predictions.
-    novelty_gate_enabled: bool = config.PREDICTION_NOVELTY_GATE_ENABLED
+    novelty_gate_enabled: bool = config.settings.prediction_novelty_gate_enabled
     # Adaptive depth (R1)
-    adaptive_depth: bool = config.PREDICTION_ADAPTIVE_DEPTH
+    adaptive_depth: bool = config.settings.prediction_adaptive_depth
     coarse_max_hops: int = config.PREDICTION_COARSE_MAX_HOPS
     coarse_max_nodes: int = config.PREDICTION_COARSE_MAX_NODES
     coarse_timeout_ms: int = config.PREDICTION_COARSE_TIMEOUT_MS
@@ -126,10 +126,10 @@ class PredictionConfig:
     imagine_min_causal_edges: int = config.PREDICTION_IMAGINE_MIN_CAUSAL_EDGES
     imagine_max_activation_count: int = config.PREDICTION_IMAGINE_MAX_ACTIVATION_COUNT
     # Causal reasoning (LLM-mediated)
-    llm_reasoning_enabled: bool = config.PREDICTION_LLM_REASONING_ENABLED
-    llm_reasoning_threshold: float = config.PREDICTION_LLM_REASONING_THRESHOLD
-    llm_reasoning_timeout_ms: int = config.PREDICTION_LLM_REASONING_TIMEOUT_MS
-    confounder_detection: bool = config.PREDICTION_CONFOUNDER_DETECTION
+    llm_reasoning_enabled: bool = config.settings.prediction_llm_reasoning_enabled
+    llm_reasoning_threshold: float = config.settings.prediction_llm_reasoning_threshold
+    llm_reasoning_timeout_ms: int = config.settings.prediction_llm_reasoning_timeout_ms
+    confounder_detection: bool = config.settings.prediction_confounder_detection
 
 
 @dataclass
@@ -685,9 +685,9 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
         """
         # Prefer the backends the graph was actually constructed with — DJ-AI
         # configures them via SymbolGraph(vllm_backends=...), which does NOT
-        # populate the env-derived config.VLLM_BACKENDS global.
-        backends = self._graph.vllm_backends or config.VLLM_BACKENDS
-        model = self._graph.vllm_model or config.VLLM_MODEL
+        # populate the env-derived config.settings.vllm_backends global.
+        backends = self._graph.vllm_backends or config.settings.vllm_backends
+        model = self._graph.vllm_model or config.settings.vllm_model
         if not backends or not candidates:
             return None
         evidence = "\n".join(
@@ -839,10 +839,10 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
 
         # Call LLM. Prefer the graph's configured backends — DJ-AI sets them via
         # SymbolGraph(vllm_backends=...), which does NOT populate the env-derived
-        # config.VLLM_BACKENDS global, so relying on that silently disables
+        # config.settings.vllm_backends global, so relying on that silently disables
         # causal reasoning.
-        backends = self._graph.vllm_backends or config.VLLM_BACKENDS
-        model = self._graph.vllm_model or config.VLLM_MODEL
+        backends = self._graph.vllm_backends or config.settings.vllm_backends
+        model = self._graph.vllm_model or config.settings.vllm_model
         if not backends:
             log.warning("No vLLM backends configured — skipping causal reasoning")
             return CausalReasoning(elapsed_ms=(time.monotonic() - t0) * 1000)
@@ -862,7 +862,7 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                         "model": model,
                         "messages": [{"role": "user", "content": prompt}],
                         "temperature": 0.2,
-                        "max_tokens": config.PREDICTION_MAX_TOKENS,
+                        "max_tokens": config.settings.prediction_max_tokens,
                         "chat_template_kwargs": {"enable_thinking": False},
                         "response_format": {
                             "type": "json_schema",
@@ -959,7 +959,7 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                 # Short chains (1-2 hops) resolve faster than long ones.
                 # Base: 24h per hop, scaled by PREDICTION_DEADLINE_FACTOR.
                 chain_len = max(len(outcome.causal_chain), 1)
-                hours_per_hop = 24 * config.PREDICTION_DEADLINE_FACTOR
+                hours_per_hop = 24 * config.settings.prediction_deadline_factor
                 expected_by = datetime.utcnow() + timedelta(
                     hours=chain_len * hours_per_hop,
                 )
@@ -1502,7 +1502,7 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                         json.dumps(outcome_emb),
                         # naive LTM.created_at vs aware pred.created_at → strip tz.
                         _naive(pred["created_at"]),
-                        config.PREDICTION_GROUNDING_LLM_CANDIDATE_SIMILARITY,
+                        config.settings.prediction_grounding_llm_candidate_similarity,
                     )
                     verdict = None
                     if candidates:
@@ -1528,7 +1528,7 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                         FROM nmem_long_term_memory
                         WHERE created_at > $2
                           AND embedding IS NOT NULL
-                          AND 1 - (embedding <=> $1::vector) > {config.PREDICTION_GROUNDING_SIMILARITY}
+                          AND 1 - (embedding <=> $1::vector) > {config.settings.prediction_grounding_similarity}
                         ORDER BY similarity DESC
                         LIMIT 3
                         """,
@@ -1565,7 +1565,7 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                         stats.ltp_applied += len(path_edges)
 
                         # Somatic marker: tag edges with positive outcome signal
-                        if config.SELF_MODEL_SOMATIC_MARKERS:
+                        if config.settings.self_model_somatic_markers:
                             await _update_somatic_markers(self.pool, path_edges, outcome=1.0)
 
                     # R3: Record coupling signals
@@ -1624,7 +1624,7 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                                 stats.ltd_applied += len(path_edges)
 
                                 # Somatic marker: tag edges with negative outcome signal
-                                if config.SELF_MODEL_SOMATIC_MARKERS:
+                                if config.settings.self_model_somatic_markers:
                                     await _update_somatic_markers(self.pool, path_edges, outcome=-1.0)
 
                             # R3: Record for retrospective re-prediction

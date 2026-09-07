@@ -52,11 +52,11 @@ async def dispatch_pending(
     `status='delivered'`; the rest stay `pending`. Best-effort: a `deliver` that raises or
     returns falsy leaves the row pending.
     """
-    threshold = (config.PENDING_UTTERANCE_WORTH_THRESHOLD
+    threshold = (config.settings.pending_utterance_worth_threshold
                  if worth_threshold is None else worth_threshold)
-    lim = limit if limit is not None else config.PENDING_DISPATCH_BATCH
-    boost_w = config.PENDING_UTTERANCE_CONTEXT_BOOST
-    cv_on = config.PENDING_UTTERANCE_COMMS_VALUE
+    lim = limit if limit is not None else config.settings.pending_dispatch_batch
+    boost_w = config.settings.pending_utterance_context_boost
+    cv_on = config.settings.pending_utterance_comms_value
 
     ctx_emb = None
     if embedder is not None and context and boost_w > 0:
@@ -73,7 +73,7 @@ async def dispatch_pending(
         cv_sql = ("CASE WHEN e.n >= $3 THEN 0.5 + e.pred_ewma ELSE NULL END AS comms_value")
         join_sql = ("LEFT JOIN symbol_outcome_expectations e "
                     "ON e.source = 'comms:' || p.source AND e.action_type = p.action_type")
-        params = [ctx_emb, lim, config.PENDING_UTTERANCE_COMMS_VALUE_MIN_SAMPLES]
+        params = [ctx_emb, lim, config.settings.pending_utterance_comms_value_min_samples]
     else:
         cv_sql, join_sql, params = "NULL AS comms_value", "", [ctx_emb, lim]
 
@@ -111,8 +111,8 @@ async def dispatch_pending(
         # utterances land well, suppresses ones that get ignored (Phase 1 return-loop).
         cv = row.get("comms_value")
         comms_factor = 1.0 if cv is None else max(
-            config.PENDING_UTTERANCE_COMMS_VALUE_MIN,
-            min(config.PENDING_UTTERANCE_COMMS_VALUE_MAX, float(cv)))
+            config.settings.pending_utterance_comms_value_min,
+            min(config.settings.pending_utterance_comms_value_max, float(cv)))
         worth = (float(row["magnitude"]) * float(row["relevance"]) * boost * comms_factor
                  - recipient.interrupt_cost)
         if worth < threshold:

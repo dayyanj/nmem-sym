@@ -161,7 +161,7 @@ class TestClusteringDeadZone:
         monkeypatch.setattr(config, "MERGE_THRESHOLD", 0.9)
         monkeypatch.setattr(config, "ALIAS_THRESHOLD", 0.8)
         # v2 is opt-in (default off); this pair only normalizes equal under v2.
-        monkeypatch.setattr(config, "NORMALIZE_V2", True)
+        monkeypatch.setattr(config.settings, "normalize_v2", True)
 
         from nmem_sym import cluster
 

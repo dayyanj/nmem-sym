@@ -41,7 +41,7 @@ log = logging.getLogger(__name__)
 
 # ── Configuration ────────────────────────────────────────────
 
-DRIVES_ENABLED = config.DRIVES_ENABLED
+DRIVES_ENABLED = config.settings.drives_enabled
 
 
 @dataclass
@@ -530,7 +530,7 @@ class DriveAccumulator:
         # without a handler, but we avoid polluting the drive system when
         # the sensory system isn't present.
         from nmem_sym import config as _sym_cfg
-        if _sym_cfg.COMMUNICATION_DRIVE_ENABLED:
+        if _sym_cfg.settings.communication_drive_enabled:
             self.drives['communication'] = Drive('communication', params=defaults.get(
                 'communication', DriveParams(
                     threshold=0.8, decay_rate=0.002, satisfaction=0.4, cooldown=30,
@@ -546,7 +546,7 @@ class DriveAccumulator:
         # recall-routed concern. It is deliberately not wired to diffuse,
         # target-less pressure: with no query there is nothing to surface, and
         # deferred relief would keep re-firing it (see _do_recall).
-        if _sym_cfg.RECALL_DRIVE_ENABLED:
+        if _sym_cfg.settings.recall_drive_enabled:
             self.drives['recall'] = Drive('recall', params=defaults.get(
                 'recall', DriveParams(
                     threshold=0.9, decay_rate=0.004, satisfaction=0.3, cooldown=60,
@@ -556,12 +556,12 @@ class DriveAccumulator:
         # Per-problem pressure (0.8.0). Only constructed when enabled — when
         # None, every code path below collapses to the 0.7.0 diffuse behaviour.
         self.concerns = None
-        if _sym_cfg.CONCERNS_ENABLED:
+        if _sym_cfg.settings.concerns_enabled:
             from nmem_sym.concerns import ConcernStore
             self.concerns = ConcernStore(
-                floor=_sym_cfg.CONCERN_FLOOR,
-                max_per_drive=_sym_cfg.CONCERN_MAX_PER_DRIVE,
-                decay_rate=_sym_cfg.CONCERN_DECAY,
+                floor=_sym_cfg.settings.concern_floor,
+                max_per_drive=_sym_cfg.settings.concern_max_per_drive,
+                decay_rate=_sym_cfg.settings.concern_decay,
             )
 
         self._intent_handlers: list[Callable[[Intent], Awaitable[float | None]]] = []
@@ -577,7 +577,7 @@ class DriveAccumulator:
         for _name, _drive in self.drives.items():
             _drive.passive_rate = PASSIVE_PRESSURES.get(_name, 0.0)
         self._last_settle: float = 0.0
-        self._wake_mode: str = _sym_cfg.DRIVES_WAKE_MODE
+        self._wake_mode: str = _sym_cfg.settings.drives_wake_mode
         self._clock = time.monotonic     # injectable (tests / host clock control)
         self._pressure_event = asyncio.Event()   # event-mode: set to wake the loop early
 
@@ -860,7 +860,7 @@ class DriveAccumulator:
             # cooldown. When the flag is OFF the return value is IGNORED and any
             # non-raising handler fully discharges (1.0) — byte-identical to the
             # pre-A1 contract, even for handlers that return False/0/a status.
-            honest = config.DRIVES_HONEST_DISCHARGE
+            honest = config.settings.drives_honest_discharge
             handler_succeeded = not self._intent_handlers
             strengths: list[float] = []
             for handler in self._intent_handlers:

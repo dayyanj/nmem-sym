@@ -34,14 +34,14 @@ async def _get_pool() -> Optional[asyncpg.Pool]:
     if _connect_attempted:
         return None  # already failed, don't retry every call
 
-    if not config.SENSORY_DB_DSN or not config.SENSORY_CONTEXT_ENABLED:
+    if not config.settings.sensory_db_dsn or not config.settings.sensory_context_enabled:
         return None
 
     _connect_attempted = True
     try:
-        _pool = await asyncpg.create_pool(config.SENSORY_DB_DSN, min_size=1, max_size=2)
+        _pool = await asyncpg.create_pool(config.settings.sensory_db_dsn, min_size=1, max_size=2)
         log.info("Sensory context: connected to %s",
-                 config.SENSORY_DB_DSN.split("@")[1] if "@" in config.SENSORY_DB_DSN else "sensory DB")
+                 config.settings.sensory_db_dsn.split("@")[1] if "@" in config.settings.sensory_db_dsn else "sensory DB")
         return _pool
     except Exception as e:
         log.warning("Sensory context: DB unavailable (%s), disabling", e)

@@ -79,12 +79,12 @@ def _ensure_seed() -> None:
     if _seeded:
         return
     _seeded = True
-    if config.RECIPIENT_ID:
-        _recipients[config.RECIPIENT_ID] = Recipient(
-            id=config.RECIPIENT_ID,
-            name=config.RECIPIENT_NAME or config.RECIPIENT_ID,
-            interests=list(config.RECIPIENT_INTERESTS),
-            interrupt_cost=config.RECIPIENT_INTERRUPT_COST,
+    if config.settings.recipient_id:
+        _recipients[config.settings.recipient_id] = Recipient(
+            id=config.settings.recipient_id,
+            name=config.settings.recipient_name or config.settings.recipient_id,
+            interests=list(config.settings.recipient_interests),
+            interrupt_cost=config.settings.recipient_interrupt_cost,
         )
 
 
@@ -181,7 +181,7 @@ def relevance(payload: dict, recipient: Recipient, *, embedder=None,
     off → token overlap, preserving the generic/standalone contract. A recipient with no
     interests scores 0 (nothing is their concern). `subject_emb` lets best_match embed the
     (recipient-independent) subject once and reuse it across recipients."""
-    if embedder is not None and config.PENDING_UTTERANCE_EMBEDDING_RELEVANCE:
+    if embedder is not None and config.settings.pending_utterance_embedding_relevance:
         return _relevance_embedding(payload, recipient, embedder, subject_emb=subject_emb)
     return _relevance_tokens(payload, recipient)
 
@@ -211,7 +211,7 @@ def best_match(payload: dict, *, embedder=None) -> tuple[str, float]:
         return ("", 1.0)
     # Embed the (recipient-independent) subject ONCE, not once per recipient.
     subject_emb = None
-    if embedder is not None and config.PENDING_UTTERANCE_EMBEDDING_RELEVANCE:
+    if embedder is not None and config.settings.pending_utterance_embedding_relevance:
         subj = _subject_text(payload)
         subject_emb = _embed(embedder, subj) if subj else None
     best_r, best_score = recs[0], -1.0

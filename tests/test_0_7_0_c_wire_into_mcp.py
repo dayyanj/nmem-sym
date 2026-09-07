@@ -202,7 +202,7 @@ class TestWireIntoMcpDegradation:
         drives still tick."""
         monkeypatch.setenv("NMEM_SYMBOLIC_ENABLED", "1")
         monkeypatch.setenv("NMEM_SYM_TICK_INTERVAL", "definitely-not-a-float")
-        monkeypatch.setattr(config, "DRIVES_ENABLED", True)
+        monkeypatch.setattr(config.settings, "drives_enabled", True)
         memory = MagicMock()
         memory._db.url = "postgresql+asyncpg://x"
 
@@ -232,7 +232,7 @@ class TestWireIntoMcpDegradation:
         The MCP server just doesn't expose the symbolic tools; the
         drive ticker + hooks continue."""
         monkeypatch.setenv("NMEM_SYMBOLIC_ENABLED", "1")
-        monkeypatch.setattr(config, "DRIVES_ENABLED", False)  # skip ticker
+        monkeypatch.setattr(config.settings, "drives_enabled", False)  # skip ticker
         memory = MagicMock()
         memory._db.url = "postgresql+asyncpg://x"
 

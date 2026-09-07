@@ -134,7 +134,7 @@ class Interoceptor:
         raw_energy = self._compute_energy(signals)
 
         # EWMA smoothing (prevents oscillation)
-        alpha = 1.0 - config.EMOTION_INERTIA  # default 0.2
+        alpha = 1.0 - config.settings.emotion_inertia  # default 0.2
         self._ewma['arousal'] = alpha * raw_arousal + (1 - alpha) * self._ewma['arousal']
         self._ewma['valence'] = alpha * raw_valence + (1 - alpha) * self._ewma['valence']
         self._ewma['dominance'] = alpha * raw_dominance + (1 - alpha) * self._ewma['dominance']
@@ -264,12 +264,12 @@ class Interoceptor:
     def _compute_arousal(self, signals: dict, stability: float) -> float:
         """Arousal = how activated is the system overall."""
         return (
-            config.EMOTION_AROUSAL_WEIGHT_DRIVES * signals.get('drive_pressure_mean', 0.3)
-            + config.EMOTION_AROUSAL_WEIGHT_ERRORS * signals.get('error_rate', 0.0)
-            + config.EMOTION_AROUSAL_WEIGHT_DEAD_ENDS * signals.get('dead_end_rate', 0.0)
-            + config.EMOTION_AROUSAL_WEIGHT_INSTABILITY * (1.0 - stability)
+            config.settings.emotion_arousal_weight_drives * signals.get('drive_pressure_mean', 0.3)
+            + config.settings.emotion_arousal_weight_errors * signals.get('error_rate', 0.0)
+            + config.settings.emotion_arousal_weight_dead_ends * signals.get('dead_end_rate', 0.0)
+            + config.settings.emotion_arousal_weight_instability * (1.0 - stability)
             # Pressing obligations are activating (0.9.0).
-            + config.EMOTION_AROUSAL_WEIGHT_OBLIGATION
+            + config.settings.emotion_arousal_weight_obligation
               * min(1.0, signals.get('obligation_pressure', 0.0))
         )
 
@@ -286,8 +286,8 @@ class Interoceptor:
         # down, scaled by temperament — a `detached` system (low conscientiousness)
         # barely feels it; an `anxious_pleaser`/`burnout_prone` one feels it keenly.
         reliability_deficit = 1.0 - signals.get('obligation_reliability', 1.0)
-        raw -= (config.EMOTION_VALENCE_WEIGHT_GUILT
-                * config.CONSCIENTIOUSNESS * config.FAILURE_VALENCE_COST
+        raw -= (config.settings.emotion_valence_weight_guilt
+                * config.settings.conscientiousness * config.settings.failure_valence_cost
                 * reliability_deficit)
         # Center at 0.15 (neutral with default inputs), scale to [-1, +1]
         return (raw - 0.15) / 0.65  # maps ~-0.5→-1.0, ~0.8→+1.0

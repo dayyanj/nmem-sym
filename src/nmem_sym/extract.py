@@ -47,12 +47,12 @@ _extract_semaphores: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, async
 
 
 def _get_extract_semaphore() -> asyncio.Semaphore | None:
-    if config.EXTRACT_MAX_PARALLEL <= 0:
+    if config.settings.extract_max_parallel <= 0:
         return None
     loop = asyncio.get_running_loop()
     sem = _extract_semaphores.get(loop)
     if sem is None:
-        sem = asyncio.Semaphore(config.EXTRACT_MAX_PARALLEL)
+        sem = asyncio.Semaphore(config.settings.extract_max_parallel)
         _extract_semaphores[loop] = sem
     return sem
 
@@ -106,14 +106,14 @@ def chunk_by_paragraphs(
     Args:
         content: Source text.
         max_chars: Target maximum chars per chunk. Falls back to
-            config.EXTRACT_CHUNK_MAX_CHARS when None.
+            config.settings.extract_chunk_max_chars when None.
 
     Returns:
         List of chunk strings. Empty input → empty list. All chunks
         preserve paragraph internal structure (no fragmentation).
     """
     from nmem_sym import config as _cfg
-    cap = max_chars if max_chars is not None else _cfg.EXTRACT_CHUNK_MAX_CHARS
+    cap = max_chars if max_chars is not None else _cfg.settings.extract_chunk_max_chars
     if not content or not content.strip():
         return []
 
@@ -245,7 +245,7 @@ Memory entry:
 Extract all triples from this entry. Return ONLY valid JSON, no other text."""
 
 # 0.5.0 substrate fix: causal-biased prompt. Used in place of EXTRACTION_PROMPT
-# when config.EXTRACTION_BIAS_CAUSAL is true (default). The structural rules
+# when config.settings.extraction_bias_causal is true (default). The structural rules
 # match the base prompt verbatim; only the edge-type guidance differs.
 #
 # Rationale (.dev-notes/0.5.0-implementation-plan.md): the flat list in the base
@@ -461,7 +461,7 @@ def _build_extraction_prompt(
     # category-aware prompt that puts causal/mechanism types ahead of
     # `related_to`. Falls back to the flat-list prompt when set to 0 for
     # benchmark reproducibility.
-    if config.EXTRACTION_BIAS_CAUSAL:
+    if config.settings.extraction_bias_causal:
         prompt = EXTRACTION_PROMPT_CAUSAL_BIAS.format(
             domain_line=domain_line,
             content=chunk_content,
@@ -523,15 +523,15 @@ async def extract_triples_llm(
 
     # 0.7.0 Stage B: decide single-shot vs multi-turn.
     should_chunk = (
-        config.EXTRACT_MULTI_TURN_ENABLED
-        and len(content) > config.EXTRACT_CHUNK_THRESHOLD_CHARS
+        config.settings.extract_multi_turn_enabled
+        and len(content) > config.settings.extract_chunk_threshold_chars
     )
 
     if should_chunk:
-        chunks = chunk_by_paragraphs(content, config.EXTRACT_CHUNK_MAX_CHARS)
+        chunks = chunk_by_paragraphs(content, config.settings.extract_chunk_max_chars)
         log.info(
             "  Multi-turn extraction for entry %d: %d chunks (content=%d chars, threshold=%d)",
-            ltm_id, len(chunks), len(content), config.EXTRACT_CHUNK_THRESHOLD_CHARS,
+            ltm_id, len(chunks), len(content), config.settings.extract_chunk_threshold_chars,
         )
         all_triples: list[Triple] = []
         all_rejected: list[dict] = []
@@ -610,10 +610,10 @@ async def _extract_from_prompt(
                 resp = await client.post(
                     f"{backend_url}/chat/completions",
                     json={
-                        "model": model or config.VLLM_MODEL,
+                        "model": model or config.settings.vllm_model,
                         "messages": [{"role": "user", "content": prompt}],
                         "temperature": 0.3,
-                        "max_tokens": config.EXTRACT_MAX_TOKENS,
+                        "max_tokens": config.settings.extract_max_tokens,
                         "chat_template_kwargs": {"enable_thinking": False},
                     },
                     timeout=120.0,
@@ -622,10 +622,10 @@ async def _extract_from_prompt(
             resp = await client.post(
                 f"{backend_url}/chat/completions",
                 json={
-                    "model": model or config.VLLM_MODEL,
+                    "model": model or config.settings.vllm_model,
                     "messages": [{"role": "user", "content": prompt}],
                     "temperature": 0.3,
-                    "max_tokens": config.EXTRACT_MAX_TOKENS,
+                    "max_tokens": config.settings.extract_max_tokens,
                     "chat_template_kwargs": {"enable_thinking": False},
                 },
                 timeout=120.0,
@@ -713,7 +713,7 @@ async def _extract_from_prompt(
             # masquerade as a grounded causal claim.
             mechanism = t.get("mechanism")
             if (
-                config.EXTRACTION_REQUIRE_MECHANISM
+                config.settings.extraction_require_mechanism
                 and edge_type in config.CAUSAL_EDGE_TYPES
                 and (not mechanism or not str(mechanism).strip())
             ):
@@ -794,10 +794,10 @@ async def pass2_enrich_triples(
                     resp = await client.post(
                         f"{backend_url}/chat/completions",
                         json={
-                            "model": model or config.VLLM_MODEL,
+                            "model": model or config.settings.vllm_model,
                             "messages": [{"role": "user", "content": prompt}],
                             "temperature": 0.2,
-                            "max_tokens": config.EXTRACT_ENRICH_MAX_TOKENS,
+                            "max_tokens": config.settings.extract_enrich_max_tokens,
                             "chat_template_kwargs": {"enable_thinking": False},
                         },
                         timeout=60.0,
@@ -806,10 +806,10 @@ async def pass2_enrich_triples(
                 resp = await client.post(
                     f"{backend_url}/chat/completions",
                     json={
-                        "model": model or config.VLLM_MODEL,
+                        "model": model or config.settings.vllm_model,
                         "messages": [{"role": "user", "content": prompt}],
                         "temperature": 0.2,
-                        "max_tokens": config.EXTRACT_ENRICH_MAX_TOKENS,
+                        "max_tokens": config.settings.extract_enrich_max_tokens,
                         "chat_template_kwargs": {"enable_thinking": False},
                     },
                     timeout=60.0,
@@ -850,7 +850,7 @@ async def pass2_enrich_triples(
         # upgrades without a mechanism are downgraded to correlates_with.
         if new_edge_type in config.CAUSAL_EDGE_TYPES:
             if not new_mechanism:
-                if config.EXTRACTION_REQUIRE_MECHANISM:
+                if config.settings.extraction_require_mechanism:
                     new_edge_type = "correlates_with"
                 else:
                     new_mechanism = None
@@ -893,7 +893,7 @@ async def run_extraction(
     source_table: str = "nmem_long_term_memory",
 ):
     """Extract triples from memory entries with round-robin backends."""
-    dsn = db_dsn or config.DB_DSN
+    dsn = db_dsn or config.settings.db_dsn
     if not dsn:
         raise ValueError("db_dsn required — set NMEM_SYM_DB_DSN or pass explicitly")
 
@@ -903,8 +903,8 @@ async def run_extraction(
     # max_connections. Extraction only needs a handful of concurrent connections
     # (see EXTRACT_MAX_PARALLEL); cap it so bursts stay bounded.
     pool = await asyncpg.create_pool(dsn, min_size=1, max_size=4)
-    embedder = SentenceTransformer(config.EMBED_MODEL, device="cpu")
-    backend_list = backends or config.VLLM_BACKENDS
+    embedder = SentenceTransformer(config.settings.embed_model, device="cpu")
+    backend_list = backends or config.settings.vllm_backends
     types = (edge_types or set()) | config.DEFAULT_EDGE_TYPES
 
     if not backend_list:
@@ -1127,7 +1127,7 @@ async def _extract_one(client, entry, backend_url, index, total, *, edge_types, 
     # 0.5.3: pass-2 enrichment opt-in via env var. Doubles per-entry LLM
     # cost on related_to-heavy entries but produces a substantially
     # richer substrate downstream. Default off.
-    if config.EXTRACTION_PASS2_ENRICH and triples:
+    if config.settings.extraction_pass2_enrich and triples:
         triples = await pass2_enrich_triples(
             client, entry["content"], entry["id"], triples, backend_url,
             domain=domain, model=model,

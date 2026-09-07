@@ -85,7 +85,7 @@ def test_cap_evicts_lowest_pressure():
 
 @pytest.fixture
 def acc(monkeypatch):
-    monkeypatch.setattr(config, "CONCERNS_ENABLED", True)
+    monkeypatch.setattr(config.settings, "concerns_enabled", True)
     return DriveAccumulator()
 
 
@@ -146,7 +146,7 @@ def test_confirm_event_resolves_concern(acc):
 
 
 def test_concerns_disabled_is_pure_diffuse(monkeypatch):
-    monkeypatch.setattr(config, "CONCERNS_ENABLED", False)
+    monkeypatch.setattr(config.settings, "concerns_enabled", False)
     acc = DriveAccumulator()
     assert acc.concerns is None
     acc.on_event({"type": "hypothesis.disputed",
@@ -209,7 +209,7 @@ async def test_mirrored_concern_resolves_on_action_and_fires_callback(acc):
 
 @pytest.mark.asyncio
 async def test_native_concern_fires_callback_only_when_drained(monkeypatch):
-    monkeypatch.setattr(config, "CONCERNS_ENABLED", True)
+    monkeypatch.setattr(config.settings, "concerns_enabled", True)
     from nmem_sym.drives import DriveParams, DriveAccumulator
     # satisfaction big enough to drain the concern in one action
     acc = DriveAccumulator(params={"coherence": DriveParams(
@@ -257,12 +257,12 @@ async def test_regulation_suppress_scales_concerns():
     emotion = AppraisalResult(category="overwhelm", intensity=0.9,
                               action_tendency="freeze")
     # EMOTION_REGULATION_LEARNING off → deterministic default-strategy path
-    orig = cfg.EMOTION_REGULATION_LEARNING
-    cfg.EMOTION_REGULATION_LEARNING = False
+    orig = cfg.settings.emotion_regulation_learning
+    cfg.settings.emotion_regulation_learning = False
     try:
         action = await reg.regulate(emotion, acc, {}, pool=None)
     finally:
-        cfg.EMOTION_REGULATION_LEARNING = orig
+        cfg.settings.emotion_regulation_learning = orig
 
     assert action.strategy == "suppress"
     assert store.top("coherence").pressure == pytest.approx(0.5)  # 1.0 × 0.5

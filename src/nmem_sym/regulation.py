@@ -175,7 +175,7 @@ class Regulator:
             state_before=emotion.as_dict(),
         )
 
-        if strategy != "none" and config.EMOTION_REGULATION_LEARNING:
+        if strategy != "none" and config.settings.emotion_regulation_learning:
             record_id = await self._record_action(action, emotion, pool)
             action.record_id = record_id
 
@@ -200,7 +200,7 @@ class Regulator:
         1. Query learned preferences (LTP/LTD scores)
         2. Fallback to default mapping
         """
-        if config.EMOTION_REGULATION_LEARNING:
+        if config.settings.emotion_regulation_learning:
             try:
                 learned = await pool.fetch("""
                     SELECT strategy,

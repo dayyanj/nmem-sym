@@ -34,7 +34,7 @@ INTEGRATION (threshold: 0.8)
 COMMUNICATION (threshold: 0.8, optional)
     "I see something I know the name of"
     → communicate (produce speech via nmem-sym-sensor)
-    Only activates with NMEM_SYM_COMMUNICATION_DRIVE=1
+    Only activates with NMEM_SYM_COMMUNICATION_DRIVE_ENABLED=1
 ```
 
 ## Drive Mechanics

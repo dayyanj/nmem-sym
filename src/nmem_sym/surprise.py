@@ -29,7 +29,7 @@ carries the *signed* delta plus a ``valence`` so a consumer can tell a win from 
 letdown; the *threshold* is on magnitude.
 
 Decoupling mirrors episodes.py: pure ``(pool, floats)`` in, a dict out, no import of
-the executor package. Opt-in via ``config.OUTCOME_SURPRISE_ENABLED``; the baselines
+the executor package. Opt-in via ``config.settings.outcome_surprise_enabled``; the baselines
 still train while disabled-for-emit only if called — the caller gates the call.
 """
 from __future__ import annotations
@@ -118,7 +118,7 @@ async def appraise_outcome(
                     source, action_type, e)
         return None
 
-    a = max(0.0, min(1.0, config.OUTCOME_SURPRISE_ALPHA))
+    a = max(0.0, min(1.0, config.settings.outcome_surprise_alpha))
 
     # ── First sight of this key: seed, never surprise ──
     if row is None:
@@ -152,10 +152,10 @@ async def appraise_outcome(
     # z-gate relative to the key's OWN noise. A settled key (scale≈0) that deviates
     # above the floor is surprising; otherwise the gap must exceed Z·scale.
     z = magnitude / scale if scale > _EPS else float("inf")
-    z_ok = True if scale <= _EPS else (magnitude >= config.OUTCOME_SURPRISE_Z * scale)
+    z_ok = True if scale <= _EPS else (magnitude >= config.settings.outcome_surprise_z * scale)
     surprising = (
-        n_prior >= config.OUTCOME_SURPRISE_MIN_SAMPLES
-        and magnitude >= config.OUTCOME_SURPRISE_FLOOR
+        n_prior >= config.settings.outcome_surprise_min_samples
+        and magnitude >= config.settings.outcome_surprise_floor
         and z_ok
     )
     valence = "positive" if signed > 0 else ("negative" if signed < 0 else "neutral")

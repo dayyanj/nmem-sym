@@ -40,7 +40,7 @@ async def cmd_list(
     since_days: int | None,
     show_promoted: bool | None,
 ) -> None:
-    dsn = db_dsn or config.DB_DSN
+    dsn = db_dsn or config.settings.db_dsn
     if not dsn:
         raise SystemExit("db_dsn required — set NMEM_SYM_DB_DSN or pass --db-dsn")
 
@@ -109,7 +109,7 @@ async def cmd_promote(
     promote_as: str | None,
     re_extract: bool,
 ) -> None:
-    dsn = db_dsn or config.DB_DSN
+    dsn = db_dsn or config.settings.db_dsn
     if not dsn:
         raise SystemExit("db_dsn required — set NMEM_SYM_DB_DSN or pass --db-dsn")
 
@@ -181,7 +181,7 @@ async def cmd_promote(
 
             # Replay path (default): deterministic, no LLM round-trip.
             if embedder is None:
-                embedder = SentenceTransformer(config.EMBED_MODEL, device="cpu")
+                embedder = SentenceTransformer(config.settings.embed_model, device="cpu")
 
             replayed = 0
             for p in proposals:
@@ -230,7 +230,7 @@ async def cmd_promote(
 
 async def cmd_demote(db_dsn: str | None, label: str, domain: str | None) -> None:
     """Remove a canonical edge type. Edges already in the graph are left intact."""
-    dsn = db_dsn or config.DB_DSN
+    dsn = db_dsn or config.settings.db_dsn
     if not dsn:
         raise SystemExit("db_dsn required — set NMEM_SYM_DB_DSN or pass --db-dsn")
     domain_key = domain or ""

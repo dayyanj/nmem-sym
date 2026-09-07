@@ -215,7 +215,7 @@ class TestStoreHypothesesIntegration:
     async def test_store_triggers_competitor_detection(self, monkeypatch):
         """When HYPOTHESIS_COMPETITION_ENABLED is True, store_hypotheses
         runs the detect_competitors query for each new row."""
-        monkeypatch.setattr(config, "HYPOTHESIS_COMPETITION_ENABLED", True)
+        monkeypatch.setattr(config.settings, "hypothesis_competition_enabled", True)
 
         pool = MagicMock()
         inserted: list = []
@@ -245,7 +245,7 @@ class TestStoreHypothesesIntegration:
     @pytest.mark.asyncio
     async def test_competition_disabled_skips_detection(self, monkeypatch):
         """The env var off → no competitor query at all."""
-        monkeypatch.setattr(config, "HYPOTHESIS_COMPETITION_ENABLED", False)
+        monkeypatch.setattr(config.settings, "hypothesis_competition_enabled", False)
 
         pool = MagicMock()
         async def fake_fetchrow(sql, *args):
@@ -316,10 +316,10 @@ class TestStageFConfig:
         import importlib, os, nmem_sym.config as cfg_mod
         os.environ.pop("NMEM_SYM_HYPOTHESIS_COMPETITION_ENABLED", None)
         importlib.reload(cfg_mod)
-        assert cfg_mod.HYPOTHESIS_COMPETITION_ENABLED is True
+        assert cfg_mod.settings.hypothesis_competition_enabled is True
 
     def test_jaccard_default_is_0_7(self):
         import importlib, os, nmem_sym.config as cfg_mod
         os.environ.pop("NMEM_SYM_HYPOTHESIS_COMPETITION_JACCARD", None)
         importlib.reload(cfg_mod)
-        assert cfg_mod.HYPOTHESIS_COMPETITION_JACCARD == 0.7
+        assert cfg_mod.settings.hypothesis_competition_jaccard == 0.7

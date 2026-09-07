@@ -38,7 +38,7 @@ _THRESHOLD_RETRY_BACKOFF = 0.05  # seconds, multiplied by attempt number
 def normalize_label(label: str) -> str:
     """Normalize a node label for dedup.
 
-    v2 (config.NORMALIZE_V2, default on): unify case, separators (_ - /), and
+    v2 (config.settings.normalize_v2, default on): unify case, separators (_ - /), and
     whitespace so morphological variants collapse to one dedup key —
     "DriveEngine", "drive_engine", and "Drive engine" all become "drive engine".
     Digits and '.', '%', '#' are preserved, so distinct IDs, decimals, and
@@ -48,7 +48,7 @@ def normalize_label(label: str) -> str:
 
     v1 (fallback): plain strip().lower().
     """
-    if not config.NORMALIZE_V2:
+    if not config.settings.normalize_v2:
         return label.strip().lower()
     s = _CAMEL_BOUNDARY.sub(" ", label.strip())
     s = s.lower()

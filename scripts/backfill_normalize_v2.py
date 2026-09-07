@@ -55,12 +55,12 @@ def _norm_dsn(dsn: str) -> str:
 
 def _v2(label: str) -> str:
     # Force v2 regardless of the ambient flag — this script IS the v2 migration.
-    orig = config.NORMALIZE_V2
-    config.NORMALIZE_V2 = True
+    orig = config.settings.normalize_v2
+    config.settings.normalize_v2 = True
     try:
         return normalize_label(label)
     finally:
-        config.NORMALIZE_V2 = orig
+        config.settings.normalize_v2 = orig
 
 
 async def _partial_index_exists(pool) -> bool:

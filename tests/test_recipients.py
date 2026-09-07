@@ -109,7 +109,7 @@ class StubEmbedder:
 
 @pytest.fixture
 def embedding_on(monkeypatch):
-    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_EMBEDDING_RELEVANCE", True)
+    monkeypatch.setattr(sym_config.settings, "pending_utterance_embedding_relevance", True)
 
 
 def test_embedding_relevance_semantic_match(embedding_on):
@@ -170,10 +170,10 @@ def test_env_seed_when_configured(monkeypatch):
     # Default config is empty → no recipient (nmem-sym stays generic).
     clear_recipients()
     recipients._seeded = False            # allow re-seed for this test
-    monkeypatch.setattr(sym_config, "RECIPIENT_ID", "founder")
-    monkeypatch.setattr(sym_config, "RECIPIENT_NAME", "DJ")
-    monkeypatch.setattr(sym_config, "RECIPIENT_INTERESTS", ["recall", "nmem"])
-    monkeypatch.setattr(sym_config, "RECIPIENT_INTERRUPT_COST", 0.4)
+    monkeypatch.setattr(sym_config.settings, "recipient_id", "founder")
+    monkeypatch.setattr(sym_config.settings, "recipient_name", "DJ")
+    monkeypatch.setattr(sym_config.settings, "recipient_interests", ["recall", "nmem"])
+    monkeypatch.setattr(sym_config.settings, "recipient_interrupt_cost", 0.4)
     recs = get_recipients()
     assert [r.id for r in recs] == ["founder"]
     assert recs[0].interests == ["recall", "nmem"]

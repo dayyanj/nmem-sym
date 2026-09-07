@@ -67,7 +67,7 @@ class SurpriseFakePool:
 
 @pytest.fixture
 def relevance_default(monkeypatch):
-    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_MIN_RELEVANCE", 0.0)
+    monkeypatch.setattr(sym_config.settings, "pending_utterance_min_relevance", 0.0)
 
 
 def _payload(**over):
@@ -106,7 +106,7 @@ async def test_render_neutral_fallback():
 
 @pytest.mark.asyncio
 async def test_llm_phrasing_used_when_enabled(monkeypatch):
-    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_LLM_PHRASING", True)
+    monkeypatch.setattr(sym_config.settings, "pending_utterance_llm_phrasing", True)
     async def fake(payload, template, backends, model):
         return "Huh — my recall just tanked, way below what I'm used to."
     monkeypatch.setattr(pending, "_llm_phrase", fake)
@@ -116,7 +116,7 @@ async def test_llm_phrasing_used_when_enabled(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_llm_failure_falls_back_to_template(monkeypatch):
-    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_LLM_PHRASING", True)
+    monkeypatch.setattr(sym_config.settings, "pending_utterance_llm_phrasing", True)
     async def fake(payload, template, backends, model):
         return None                                # LLM errored / empty
     monkeypatch.setattr(pending, "_llm_phrase", fake)
@@ -126,7 +126,7 @@ async def test_llm_failure_falls_back_to_template(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_llm_off_uses_template(monkeypatch):
-    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_LLM_PHRASING", False)
+    monkeypatch.setattr(sym_config.settings, "pending_utterance_llm_phrasing", False)
     called = []
     async def fake(*a, **k):
         called.append(1); return "should not be used"
@@ -138,7 +138,7 @@ async def test_llm_off_uses_template(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_llm_empty_backends_uses_template(monkeypatch):
-    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_LLM_PHRASING", True)
+    monkeypatch.setattr(sym_config.settings, "pending_utterance_llm_phrasing", True)
     text = await render_utterance(_payload(valence="negative"), llm=([], "m"))
     assert "Heads-up" in text                      # no backends → template
 
@@ -155,7 +155,7 @@ def test_sanitize_utterance_first_line_unquote_cap():
 async def test_llm_output_is_sanitized_before_use(monkeypatch):
     # Exercises _llm_phrase → semaphore → _llm_post (faked) → _sanitize: a multi-line,
     # quoted model response becomes a single clean spoken line.
-    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_LLM_PHRASING", True)
+    monkeypatch.setattr(sym_config.settings, "pending_utterance_llm_phrasing", True)
     async def fake_post(payload, template, backends, model):
         return '"Huh — my recall just tanked."\nHere is my reasoning: blah blah.'
     monkeypatch.setattr(pending, "_llm_post", fake_post)
@@ -190,7 +190,7 @@ async def test_consider_stores_pending_row(relevance_default):
 @pytest.mark.asyncio
 async def test_below_min_relevance_is_dropped_not_stored(monkeypatch):
     # Gate above the permissive fallback 1.0 → nothing worth saying → not written.
-    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_MIN_RELEVANCE", 1.5)
+    monkeypatch.setattr(sym_config.settings, "pending_utterance_min_relevance", 1.5)
     pool = FakePool()
     r = await consider_utterance(pool, _payload())
     assert r["stored"] is False
@@ -201,7 +201,7 @@ async def test_below_min_relevance_is_dropped_not_stored(monkeypatch):
 @pytest.mark.asyncio
 async def test_irrelevant_to_recipient_is_dropped(monkeypatch):
     # A real recipient who cares about nothing in this surprise → relevance 0 → dropped.
-    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_MIN_RELEVANCE", 0.5)
+    monkeypatch.setattr(sym_config.settings, "pending_utterance_min_relevance", 0.5)
     recipients.register_recipient(Recipient(id="dj", interests=["marketing", "sales"]))
     pool = FakePool()
     r = await consider_utterance(pool, _payload())   # about recall/competence — no overlap
@@ -212,7 +212,7 @@ async def test_irrelevant_to_recipient_is_dropped(monkeypatch):
 @pytest.mark.asyncio
 async def test_relevant_to_recipient_is_addressed(monkeypatch):
     # A recipient who cares about recall → relevance clears the gate → stored, addressed.
-    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_MIN_RELEVANCE", 0.5)
+    monkeypatch.setattr(sym_config.settings, "pending_utterance_min_relevance", 0.5)
     recipients.register_recipient(Recipient(id="dj", interests=["recall", "memory"]))
     pool = FakePool()
     r = await consider_utterance(pool, _payload(action_type="recall"))
@@ -237,11 +237,11 @@ async def test_insert_failure_returns_none(relevance_default):
 async def test_real_surprise_payload_becomes_stored_utterance(monkeypatch, relevance_default):
     """Drive the actual generator to emit a surprise, then feed that exact payload to the
     consumer — proving the producer→consumer contract on real event data."""
-    monkeypatch.setattr(sym_config, "OUTCOME_SURPRISE_ENABLED", True)
-    monkeypatch.setattr(sym_config, "OUTCOME_SURPRISE_MIN_SAMPLES", 3)
-    monkeypatch.setattr(sym_config, "OUTCOME_SURPRISE_FLOOR", 0.15)
-    monkeypatch.setattr(sym_config, "OUTCOME_SURPRISE_Z", 2.0)
-    monkeypatch.setattr(sym_config, "OUTCOME_SURPRISE_ALPHA", 0.3)
+    monkeypatch.setattr(sym_config.settings, "outcome_surprise_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "outcome_surprise_min_samples", 3)
+    monkeypatch.setattr(sym_config.settings, "outcome_surprise_floor", 0.15)
+    monkeypatch.setattr(sym_config.settings, "outcome_surprise_z", 2.0)
+    monkeypatch.setattr(sym_config.settings, "outcome_surprise_alpha", 0.3)
 
     src, act = "drive:coherence", "verify"
     spool = SurpriseFakePool()

@@ -145,7 +145,7 @@ async def record_capability_outcome(
     sweep, so it never contends with consolidation's watermark). ``task_success`` defaults
     to 1.0/0.0 from ``success``. No-op (returns False) unless ``SELF_CAPABILITY_ENABLED``;
     best-effort — never raises into the outcome path."""
-    if not getattr(config, "SELF_CAPABILITY_ENABLED", False):
+    if not getattr(config.settings, "self_capability_enabled", False):
         return False
     if not capability:
         return False
@@ -166,7 +166,7 @@ async def record_capability_outcome(
 async def assess_capability(pool, capability: str, *, agent_id: str = "") -> CapabilityStat | None:
     """Read one capability's stats (+ derived stance/confidence/known). Returns None if
     disabled, unknown, or on error. Best-effort."""
-    if not getattr(config, "SELF_CAPABILITY_ENABLED", False):
+    if not getattr(config.settings, "self_capability_enabled", False):
         return None
     try:
         row = await pool.fetchrow(
@@ -182,7 +182,7 @@ async def format_capability_context(pool, *, agent_id: str = "", max_items: int 
     """A compact metacognitive self-assessment block: KNOWN strengths/weaknesses (act on
     them) and the most-attempted UNFAMILIAR capabilities (test rather than assume). Returns
     '' if disabled, empty, or on error — additive context, never a blocker."""
-    if not getattr(config, "SELF_CAPABILITY_ENABLED", False):
+    if not getattr(config.settings, "self_capability_enabled", False):
         return ""
     try:
         rows = await pool.fetch(

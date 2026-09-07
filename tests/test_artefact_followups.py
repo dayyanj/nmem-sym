@@ -50,7 +50,7 @@ class TestConceptClusterFallback:
     async def test_uses_resolved_predictions_when_sufficient(self, monkeypatch):
         """When there are >= MIN_OUTCOME_NODES resolved predictions, use
         them directly — no fallback fetch."""
-        monkeypatch.setattr(config, "SELF_MODEL_CLUSTER_MIN_OUTCOME_NODES", 5)
+        monkeypatch.setattr(config.settings, "self_model_cluster_min_outcome_nodes", 5)
 
         # Stub cluster_concept_nodes so we can inspect what ids were
         # passed in.
@@ -78,8 +78,8 @@ class TestConceptClusterFallback:
     async def test_falls_back_to_top_grounded_when_predictions_scarce(self, monkeypatch):
         """When resolved-prediction count < threshold, fall back to
         top-N-by-groundedness nodes."""
-        monkeypatch.setattr(config, "SELF_MODEL_CLUSTER_MIN_OUTCOME_NODES", 5)
-        monkeypatch.setattr(config, "SELF_MODEL_CLUSTER_FALLBACK_TOP_N", 100)
+        monkeypatch.setattr(config.settings, "self_model_cluster_min_outcome_nodes", 5)
+        monkeypatch.setattr(config.settings, "self_model_cluster_fallback_top_n", 100)
 
         passed_ids = {}
         async def fake_cluster(pool, ids, **kwargs):
@@ -104,8 +104,8 @@ class TestConceptClusterFallback:
         """On the fallback path, clusters have total=0 (no predictions)
         but should still produce coverage-density assessments based on
         cluster size."""
-        monkeypatch.setattr(config, "SELF_MODEL_MIN_EVIDENCE", 5)
-        monkeypatch.setattr(config, "SELF_MODEL_CAPABILITY_THRESHOLD", 0.7)
+        monkeypatch.setattr(config.settings, "self_model_min_evidence", 5)
+        monkeypatch.setattr(config.settings, "self_model_capability_threshold", 0.7)
 
         stats = {
             "domain_accuracy": {},

@@ -81,7 +81,7 @@ def _reset_table(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_induce_disabled_is_noop(monkeypatch):
-    monkeypatch.setattr(scfg, "STRATEGY_MEMORY_ENABLED", False)
+    monkeypatch.setattr(scfg.settings, "strategy_memory_enabled", False)
     pool = _Pool(rows=[_proc(1, ["a", "b"], traces=3)])
     out = await induce_strategies(pool)
     assert out["enabled"] is False and pool.execs == []
@@ -89,7 +89,7 @@ async def test_induce_disabled_is_noop(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_induce_upserts_broad_shapes(monkeypatch):
-    monkeypatch.setattr(scfg, "STRATEGY_MEMORY_ENABLED", True)
+    monkeypatch.setattr(scfg.settings, "strategy_memory_enabled", True)
     pool = _Pool(rows=[_proc(1, ["a", "b"], traces=3),     # breadth 3 → promoted
                        _proc(2, ["c", "d"], traces=1)])    # breadth 1 → not
     out = await induce_strategies(pool)
@@ -101,7 +101,7 @@ async def test_induce_upserts_broad_shapes(monkeypatch):
 @pytest.mark.asyncio
 async def test_induce_prunes_stale_strategies(monkeypatch):
     """Codex P2: signatures no longer qualifying must be DELETEd, not left to surface."""
-    monkeypatch.setattr(scfg, "STRATEGY_MEMORY_ENABLED", True)
+    monkeypatch.setattr(scfg.settings, "strategy_memory_enabled", True)
     pool = _Pool(rows=[_proc(1, ["a", "b"], traces=3)])
     await induce_strategies(pool)
     deletes = [c for c in pool.execs if "DELETE FROM symbol_strategies" in c[0]]
@@ -110,7 +110,7 @@ async def test_induce_prunes_stale_strategies(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_induce_no_qualifying_deletes_all(monkeypatch):
-    monkeypatch.setattr(scfg, "STRATEGY_MEMORY_ENABLED", True)
+    monkeypatch.setattr(scfg.settings, "strategy_memory_enabled", True)
     pool = _Pool(rows=[_proc(1, ["a", "b"], traces=1)])    # too little breadth
     out = await induce_strategies(pool)
     assert out["strategies"] == 0
@@ -120,14 +120,14 @@ async def test_induce_no_qualifying_deletes_all(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_induce_fail_open(monkeypatch):
-    monkeypatch.setattr(scfg, "STRATEGY_MEMORY_ENABLED", True)
+    monkeypatch.setattr(scfg.settings, "strategy_memory_enabled", True)
     out = await induce_strategies(_Pool(raise_on="execute"))
     assert out["strategies"] == 0 and "error" in out
 
 
 @pytest.mark.asyncio
 async def test_format_context(monkeypatch):
-    monkeypatch.setattr(scfg, "STRATEGY_MEMORY_ENABLED", True)
+    monkeypatch.setattr(scfg.settings, "strategy_memory_enabled", True)
     rows = [{"description": "[x→y] generalized across 4 contexts: 8/10 succeeded (reward 0.80)"}]
     out = await format_strategy_context(_Pool(rows=rows))
     assert "Portable strategies" in out and "x→y" in out
@@ -135,5 +135,5 @@ async def test_format_context(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_format_context_disabled(monkeypatch):
-    monkeypatch.setattr(scfg, "STRATEGY_MEMORY_ENABLED", False)
+    monkeypatch.setattr(scfg.settings, "strategy_memory_enabled", False)
     assert await format_strategy_context(_Pool(rows=[{"description": "x"}])) == ""

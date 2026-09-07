@@ -114,14 +114,14 @@ def _reset_table(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_consolidate_disabled_is_noop(monkeypatch):
-    monkeypatch.setattr(sym_config, "CONSOLIDATION_ENABLED", False)
+    monkeypatch.setattr(sym_config.settings, "consolidation_enabled", False)
     out = await consolidate_episodes(_Pool([_ep(1, "a", "success")]))
     assert out["enabled"] is False and out["patterns"] == 0
 
 
 @pytest.mark.asyncio
 async def test_consolidate_claims_atomically_and_upserts(monkeypatch):
-    monkeypatch.setattr(sym_config, "CONSOLIDATION_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "consolidation_enabled", True)
     rows = [_ep(1, "search", "success", goal_id=7), _ep(2, "search", "failure", goal_id=7),
             _ep(3, "search", "failure", goal_id=7), _ep(4, "post", "success")]
     pool = _Pool(rows)
@@ -137,7 +137,7 @@ async def test_consolidate_claims_atomically_and_upserts(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_consolidate_empty_makes_no_writes(monkeypatch):
-    monkeypatch.setattr(sym_config, "CONSOLIDATION_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "consolidation_enabled", True)
     pool = _Pool([])
     out = await consolidate_episodes(pool)
     assert out["episodes"] == 0 and out["patterns"] == 0
@@ -178,7 +178,7 @@ class _ReadPool:
 
 @pytest.mark.asyncio
 async def test_fetch_patterns_disabled_returns_empty_without_querying(monkeypatch):
-    monkeypatch.setattr(sym_config, "CONSOLIDATION_ENABLED", False)
+    monkeypatch.setattr(sym_config.settings, "consolidation_enabled", False)
     pool = _ReadPool(rows=[_pat_row()])
     assert await fetch_patterns(pool) == []
     assert pool.fetch_sql is None                       # gated BEFORE touching the DB
@@ -186,7 +186,7 @@ async def test_fetch_patterns_disabled_returns_empty_without_querying(monkeypatc
 
 @pytest.mark.asyncio
 async def test_fetch_patterns_maps_rows_and_passes_args(monkeypatch):
-    monkeypatch.setattr(sym_config, "CONSOLIDATION_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "consolidation_enabled", True)
     pool = _ReadPool(rows=[_pat_row(), _pat_row(situation_key="post|", action_type="post",
                                                 goal_id=None, kind="failure")])
     out = await fetch_patterns(pool, agent_id="", kinds=("strategy", "failure"),
@@ -200,7 +200,7 @@ async def test_fetch_patterns_maps_rows_and_passes_args(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_fetch_patterns_kinds_none_vs_empty(monkeypatch):
-    monkeypatch.setattr(sym_config, "CONSOLIDATION_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "consolidation_enabled", True)
     pool = _ReadPool(rows=[])
     await fetch_patterns(pool, kinds=None)
     assert pool.fetch_args[2] is None                   # None ⇒ NULL ⇒ "all kinds"
@@ -210,7 +210,7 @@ async def test_fetch_patterns_kinds_none_vs_empty(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_fetch_patterns_order_is_whitelisted(monkeypatch):
-    monkeypatch.setattr(sym_config, "CONSOLIDATION_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "consolidation_enabled", True)
     pool = _ReadPool(rows=[])
     await fetch_patterns(pool, order="failure")
     assert "failure_count DESC" in pool.fetch_sql
@@ -222,13 +222,13 @@ async def test_fetch_patterns_order_is_whitelisted(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_fetch_patterns_fail_open_on_error(monkeypatch):
-    monkeypatch.setattr(sym_config, "CONSOLIDATION_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "consolidation_enabled", True)
     assert await fetch_patterns(_ReadPool(raises=True)) == []   # missing table ⇒ [], no raise
 
 
 @pytest.mark.asyncio
 async def test_lookup_pattern_hit_and_situation_key(monkeypatch):
-    monkeypatch.setattr(sym_config, "CONSOLIDATION_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "consolidation_enabled", True)
     pool = _ReadPool(row=_pat_row())
     p = await lookup_pattern(pool, "search", 7)
     assert p is not None and p.kind == "strategy"
@@ -237,10 +237,10 @@ async def test_lookup_pattern_hit_and_situation_key(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_lookup_pattern_miss_and_disabled_and_fail_open(monkeypatch):
-    monkeypatch.setattr(sym_config, "CONSOLIDATION_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "consolidation_enabled", True)
     assert await lookup_pattern(_ReadPool(row=None), "search", 7) is None   # miss → None
     assert await lookup_pattern(_ReadPool(raises=True), "search", 7) is None  # error → None
-    monkeypatch.setattr(sym_config, "CONSOLIDATION_ENABLED", False)
+    monkeypatch.setattr(sym_config.settings, "consolidation_enabled", False)
     pool = _ReadPool(row=_pat_row())
     assert await lookup_pattern(pool, "search", 7) is None                  # gated
     assert pool.row_sql is None

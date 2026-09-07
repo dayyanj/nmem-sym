@@ -66,10 +66,10 @@ drive.total = diffuse  +  saturating_aggregate(its concerns)
   concern, and the intent carries that `target`. `explore` activates the
   concern's own node/region; `verify` rechallenges the specific hypothesis via
   the abductive path. Acting relieves *that* concern (resolving it when drained).
-- **Curiosity loop.** With `NMEM_SYM_CURIOSITY_CONCERNS=1`, nmem's pending
+- **Curiosity loop.** With `NMEM_SYM_CURIOSITY_CONCERNS_ENABLED=1`, nmem's pending
   curiosity signals are mirrored into concerns; resolving one writes back to
   nmem so the exploration queue is actually consumed.
-- **Persistence.** With `NMEM_SYM_CONCERN_PERSISTENCE=1`, native concerns survive
+- **Persistence.** With `NMEM_SYM_CONCERN_PERSISTENCE_ENABLED=1`, native concerns survive
   a restart (`symbol_concerns`), with away-time decay and validate-on-load so
   a problem solved during downtime doesn't reappear.
 - **Neglect.** A concern reinforced many times but never acted on is flagged by
@@ -144,8 +144,8 @@ Per-problem concerns (0.8.0) are separately opt-in on top of drives:
 
 ```bash
 export NMEM_SYM_CONCERNS_ENABLED=1        # the concern layer
-export NMEM_SYM_CURIOSITY_CONCERNS=1      # mirror nmem curiosity signals
-export NMEM_SYM_CONCERN_PERSISTENCE=1     # survive restarts (symbol_concerns)
+export NMEM_SYM_CURIOSITY_CONCERNS_ENABLED=1      # mirror nmem curiosity signals
+export NMEM_SYM_CONCERN_PERSISTENCE_ENABLED=1     # survive restarts (symbol_concerns)
 ```
 
 See [configuration.md](configuration.md) for the full flag list (floor, cap,

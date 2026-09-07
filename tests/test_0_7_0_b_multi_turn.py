@@ -163,9 +163,9 @@ class TestMultiTurnDispatch:
     async def test_flag_off_uses_single_shot_regardless_of_size(self, monkeypatch):
         """Multi-turn is opt-in — flag off means every extraction is
         single-shot even for very large content."""
-        monkeypatch.setattr(config, "EXTRACT_MULTI_TURN_ENABLED", False)
-        monkeypatch.setattr(config, "EXTRACT_CHUNK_THRESHOLD_CHARS", 100)
-        monkeypatch.setattr(config, "EXTRACT_MAX_PARALLEL", 0)
+        monkeypatch.setattr(config.settings, "extract_multi_turn_enabled", False)
+        monkeypatch.setattr(config.settings, "extract_chunk_threshold_chars", 100)
+        monkeypatch.setattr(config.settings, "extract_max_parallel", 0)
 
         client = _mock_llm_client([{"triples": []}])
         # Content way above the threshold
@@ -183,9 +183,9 @@ class TestMultiTurnDispatch:
     async def test_flag_on_below_threshold_uses_single_shot(self, monkeypatch):
         """Multi-turn enabled but small content stays single-shot —
         avoid chunking overhead for typical journal entries."""
-        monkeypatch.setattr(config, "EXTRACT_MULTI_TURN_ENABLED", True)
-        monkeypatch.setattr(config, "EXTRACT_CHUNK_THRESHOLD_CHARS", 10000)
-        monkeypatch.setattr(config, "EXTRACT_MAX_PARALLEL", 0)
+        monkeypatch.setattr(config.settings, "extract_multi_turn_enabled", True)
+        monkeypatch.setattr(config.settings, "extract_chunk_threshold_chars", 10000)
+        monkeypatch.setattr(config.settings, "extract_max_parallel", 0)
 
         client = _mock_llm_client([{"triples": []}])
         content = "Small content."
@@ -200,10 +200,10 @@ class TestMultiTurnDispatch:
     async def test_flag_on_above_threshold_chunks(self, monkeypatch):
         """The dispatch condition — enabled + content > threshold →
         multi-turn."""
-        monkeypatch.setattr(config, "EXTRACT_MULTI_TURN_ENABLED", True)
-        monkeypatch.setattr(config, "EXTRACT_CHUNK_THRESHOLD_CHARS", 100)
-        monkeypatch.setattr(config, "EXTRACT_CHUNK_MAX_CHARS", 80)
-        monkeypatch.setattr(config, "EXTRACT_MAX_PARALLEL", 0)
+        monkeypatch.setattr(config.settings, "extract_multi_turn_enabled", True)
+        monkeypatch.setattr(config.settings, "extract_chunk_threshold_chars", 100)
+        monkeypatch.setattr(config.settings, "extract_chunk_max_chars", 80)
+        monkeypatch.setattr(config.settings, "extract_max_parallel", 0)
 
         # Content that will chunk into 3 pieces at 80-char cap
         paras = [
@@ -245,10 +245,10 @@ class TestMultiTurnDispatch:
     async def test_per_chunk_failure_isolated(self, monkeypatch):
         """One failed chunk (LLM error, JSON parse failure, whatever)
         must not lose triples from the other chunks."""
-        monkeypatch.setattr(config, "EXTRACT_MULTI_TURN_ENABLED", True)
-        monkeypatch.setattr(config, "EXTRACT_CHUNK_THRESHOLD_CHARS", 50)
-        monkeypatch.setattr(config, "EXTRACT_CHUNK_MAX_CHARS", 40)
-        monkeypatch.setattr(config, "EXTRACT_MAX_PARALLEL", 0)
+        monkeypatch.setattr(config.settings, "extract_multi_turn_enabled", True)
+        monkeypatch.setattr(config.settings, "extract_chunk_threshold_chars", 50)
+        monkeypatch.setattr(config.settings, "extract_chunk_max_chars", 40)
+        monkeypatch.setattr(config.settings, "extract_max_parallel", 0)
 
         content = "First paragraph here.\n\nSecond paragraph here.\n\nThird paragraph here."
 
@@ -296,10 +296,10 @@ class TestMultiTurnDispatch:
         top-level shape before calling data.get(); without the guard,
         AttributeError propagates and every remaining chunk's triples
         are lost."""
-        monkeypatch.setattr(config, "EXTRACT_MULTI_TURN_ENABLED", True)
-        monkeypatch.setattr(config, "EXTRACT_CHUNK_THRESHOLD_CHARS", 50)
-        monkeypatch.setattr(config, "EXTRACT_CHUNK_MAX_CHARS", 40)
-        monkeypatch.setattr(config, "EXTRACT_MAX_PARALLEL", 0)
+        monkeypatch.setattr(config.settings, "extract_multi_turn_enabled", True)
+        monkeypatch.setattr(config.settings, "extract_chunk_threshold_chars", 50)
+        monkeypatch.setattr(config.settings, "extract_chunk_max_chars", 40)
+        monkeypatch.setattr(config.settings, "extract_max_parallel", 0)
 
         content = "First paragraph here.\n\nSecond paragraph here.\n\nThird paragraph here."
 
@@ -346,10 +346,10 @@ class TestMultiTurnDispatch:
     async def test_rejected_proposals_combined_across_chunks(self, monkeypatch):
         """Rejected proposals (unknown edge_type) from every chunk are
         combined into the returned list — same as accepted triples."""
-        monkeypatch.setattr(config, "EXTRACT_MULTI_TURN_ENABLED", True)
-        monkeypatch.setattr(config, "EXTRACT_CHUNK_THRESHOLD_CHARS", 40)
-        monkeypatch.setattr(config, "EXTRACT_CHUNK_MAX_CHARS", 30)
-        monkeypatch.setattr(config, "EXTRACT_MAX_PARALLEL", 0)
+        monkeypatch.setattr(config.settings, "extract_multi_turn_enabled", True)
+        monkeypatch.setattr(config.settings, "extract_chunk_threshold_chars", 40)
+        monkeypatch.setattr(config.settings, "extract_chunk_max_chars", 30)
+        monkeypatch.setattr(config.settings, "extract_max_parallel", 0)
 
         content = "First para.\n\nSecond para.\n\nThird para content."
 
@@ -394,6 +394,6 @@ class TestMultiTurnDispatch:
             os.environ.pop(var, None)
         importlib.reload(config)
         # Off by default — deployments opt in
-        assert config.EXTRACT_MULTI_TURN_ENABLED is False
-        assert config.EXTRACT_CHUNK_THRESHOLD_CHARS == 6000
-        assert config.EXTRACT_CHUNK_MAX_CHARS == 3000
+        assert config.settings.extract_multi_turn_enabled is False
+        assert config.settings.extract_chunk_threshold_chars == 6000
+        assert config.settings.extract_chunk_max_chars == 3000

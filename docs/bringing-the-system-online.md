@@ -168,13 +168,13 @@ What fires each subsystem and what it depends on:
 | Schema induction | post-dreamstate hook | `NMEM_SYM_SCHEMAS_ENABLED=1` + dreamstate cycle | env default: **off** |
 | Analogy engine | post-dreamstate hook | `NMEM_SYM_ANALOGY_ENABLED=1` + dreamstate cycle | env default: **off** |
 | Self-model | post-dreamstate hook | `NMEM_SYM_SELF_MODEL_ENABLED=1` + dreamstate cycle | env default: **off** |
-| Prediction (causal-forward) | Manual `graph.predict(action)` / `graph.predict_causal(...)`, OR post-dreamstate when `PREDICTION_DREAMSTATE_ENABLED=True` | Plugin instantiated, vLLM if `NMEM_SYM_PREDICTION_LLM_REASONING=1` | mostly manual |
+| Prediction (causal-forward) | Manual `graph.predict(action)` / `graph.predict_causal(...)`, OR post-dreamstate when `PREDICTION_DREAMSTATE_ENABLED=True` | Plugin instantiated, vLLM if `NMEM_SYM_PREDICTION_LLM_REASONING_ENABLED=1` | mostly manual |
 | Procedural memory | post-dreamstate hook | `NMEM_SYM_PROCEDURES_ENABLED=1` + dreamstate cycle | env default: **off** |
 | Goals | Manual `graph.decompose_goal(...)` (or equivalent) | `NMEM_SYM_GOALS_ENABLED=1` | env default: **off** |
-| Sensory context | Cross-system bridge to `nmem-sym-sensor` | `NMEM_SYM_SENSORY_CONTEXT=1` + separate sensor service | env default: **off** |
+| Sensory context | Cross-system bridge to `nmem-sym-sensor` | `NMEM_SYM_SENSORY_CONTEXT_ENABLED=1` + separate sensor service | env default: **off** |
 | Search augmentation | `bridge.augment_search(query)` returns symbol context for the LLM | `search_augmentation=True` on `BridgeConfig` | bridge flag default: **True** |
 | Edge-type proposal capture (v0.4.0+) | Automatic on every extraction when the LLM emits an unknown label | extraction running; nothing else | always on |
-| Activation trace persistence (v0.4.1+) | `graph.activate()` attaches a `TraceCollector` and fire-and-forget inserts into `activation_traces`. Read by procedural memory, interoception, and the self-model. | `NMEM_SYM_TRACE_PERSIST=1` (default), sample rate `NMEM_SYM_TRACE_SAMPLE_RATE` (default 1.0) | env default: **on** |
+| Activation trace persistence (v0.4.1+) | `graph.activate()` attaches a `TraceCollector` and fire-and-forget inserts into `activation_traces`. Read by procedural memory, interoception, and the self-model. | `NMEM_SYM_TRACE_PERSIST_ENABLED=1` (default), sample rate `NMEM_SYM_TRACE_SAMPLE_RATE` (default 1.0) | env default: **on** |
 
 ## Drives need *your* loop
 
@@ -246,9 +246,9 @@ Subsystem on/off switches are all env vars. Defaults are listed in
   `NMEM_SYM_TEMPORAL_AWARENESS_ENABLED`
 - `NMEM_SYM_SCHEMAS_ENABLED`, `NMEM_SYM_ANALOGY_ENABLED`,
   `NMEM_SYM_SELF_MODEL_ENABLED`, `NMEM_SYM_PROCEDURES_ENABLED`,
-  `NMEM_SYM_GOALS_ENABLED`, `NMEM_SYM_SENSORY_CONTEXT`
-- `NMEM_SYM_PREDICTION_LLM_REASONING`, `NMEM_SYM_PREDICTION_CONFOUNDER_DETECTION`
-- `NMEM_SYM_TRACE_PERSIST` (default on), `NMEM_SYM_TRACE_SAMPLE_RATE` (default 1.0) — added 0.4.1
+  `NMEM_SYM_GOALS_ENABLED`, `NMEM_SYM_SENSORY_CONTEXT_ENABLED`
+- `NMEM_SYM_PREDICTION_LLM_REASONING_ENABLED`, `NMEM_SYM_PREDICTION_CONFOUNDER_DETECTION`
+- `NMEM_SYM_TRACE_PERSIST_ENABLED` (default on), `NMEM_SYM_TRACE_SAMPLE_RATE` (default 1.0) — added 0.4.1
 
 ### Python-constant toggles (require code edit)
 
@@ -429,7 +429,7 @@ to the appraiser and self-model:
 | `symbol_hypotheses.status='grounded'` | hypothesis grounding feedback loop (deferred to 0.5.0) |
 | `symbol_edges.myelinated` | `MYELINATION_THRESHOLD` reached via LTP (path activity) |
 | `symbol_analogies` row count | analogy plugin firing during dreamstate |
-| `activation_traces` row count | `NMEM_SYM_TRACE_PERSIST=1` (default) + `graph.activate()` calls |
+| `activation_traces` row count | `NMEM_SYM_TRACE_PERSIST_ENABLED=1` (default) + `graph.activate()` calls |
 
 When any channel is empty despite activity elsewhere, the appraiser
 sees the system as "doing no productive work" → high competence
@@ -481,7 +481,7 @@ it catches most of these automatically. Then verify each remaining line:
 - [ ] After upgrading to 0.4.0, did `await graph.connect()` run? Migration
       006 needs to apply before the proposals + canonical-types tables exist.
 - [ ] On 0.4.1+: is procedural memory / interoception silently empty?
-      Check `NMEM_SYM_TRACE_PERSIST` (default `1`) and
+      Check `NMEM_SYM_TRACE_PERSIST_ENABLED` (default `1`) and
       `NMEM_SYM_TRACE_SAMPLE_RATE` (default `1.0`) — both readers depend on
       `activation_traces` getting written. `SELECT COUNT(*) FROM activation_traces`
       should grow with each `graph.activate()` call.

@@ -36,14 +36,14 @@ class TestGroundingThresholdDefault:
         for var in ("NMEM_SYM_PREDICTION_GROUNDING_SIMILARITY",):
             monkeypatch.delenv(var, raising=False)
         importlib.reload(config)
-        assert config.PREDICTION_GROUNDING_SIMILARITY == 0.6
+        assert config.settings.prediction_grounding_similarity == 0.6
 
     def test_env_override_still_works(self, monkeypatch):
         """Deployments that explicitly set the env var must be
         unaffected by the default change."""
         monkeypatch.setenv("NMEM_SYM_PREDICTION_GROUNDING_SIMILARITY", "0.75")
         importlib.reload(config)
-        assert config.PREDICTION_GROUNDING_SIMILARITY == 0.75
+        assert config.settings.prediction_grounding_similarity == 0.75
 
 
 # ──────────────────────────────────────────────────────────────
@@ -271,13 +271,13 @@ class TestEnvGating:
     def test_pass2_disabled_by_default(self, monkeypatch):
         monkeypatch.delenv("NMEM_SYM_EXTRACTION_PASS2_ENRICH", raising=False)
         importlib.reload(config)
-        assert config.EXTRACTION_PASS2_ENRICH is False
+        assert config.settings.extraction_pass2_enrich is False
 
     @pytest.mark.asyncio
     async def test_extract_one_skips_pass2_when_disabled(self, monkeypatch):
         """_extract_one must not call pass2_enrich_triples when the env
         flag is off, even when related_to triples are present."""
-        monkeypatch.setattr(config, "EXTRACTION_PASS2_ENRICH", False)
+        monkeypatch.setattr(config.settings, "extraction_pass2_enrich", False)
 
         # Mock extract_triples_llm to return a related_to triple.
         called = {"pass2": 0}
@@ -304,7 +304,7 @@ class TestEnvGating:
     async def test_extract_one_runs_pass2_when_enabled(self, monkeypatch):
         """When the env flag is on, _extract_one MUST call
         pass2_enrich_triples on the result of extract_triples_llm."""
-        monkeypatch.setattr(config, "EXTRACTION_PASS2_ENRICH", True)
+        monkeypatch.setattr(config.settings, "extraction_pass2_enrich", True)
 
         called = {"pass2": 0}
 

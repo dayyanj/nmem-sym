@@ -95,7 +95,7 @@ async def record_transition(pool, *, state: str, action: str, next_state: str,
                             agent_id: str = "") -> bool:
     """Accumulate one observed S→A→S′ transition. No-op (returns False) unless
     ``WORLD_MODEL_ENABLED``; best-effort — never raises into the outcome path."""
-    if not getattr(config, "WORLD_MODEL_ENABLED", False):
+    if not getattr(config.settings, "world_model_enabled", False):
         return False
     if not (state and action and next_state):
         return False
@@ -128,7 +128,7 @@ async def predict_next_state(pool, state: str, action: str, *,
                              agent_id: str = "") -> TransitionModel | None:
     """Read P(S′|S,A): the Laplace-smoothed next-state distribution for ``(state, action)``,
     or None if disabled / never observed / on error. Best-effort (fails open to None)."""
-    if not getattr(config, "WORLD_MODEL_ENABLED", False):
+    if not getattr(config.settings, "world_model_enabled", False):
         return None
     try:
         rows = await pool.fetch(_FETCH_SQL, agent_id, state, action)

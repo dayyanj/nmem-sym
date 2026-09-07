@@ -155,7 +155,7 @@ class TestHopFloor:
 
     @pytest.mark.asyncio
     async def test_hop_floor_3_rejects_2_hop_paths(self, monkeypatch):
-        monkeypatch.setattr(config, "HYPOTHESIS_MIN_HOPS", 3)
+        monkeypatch.setattr(config.settings, "hypothesis_min_hops", 3)
         pool = FakePool()
         # A 2-hop path: A → X → B (path length 3)
         nodes = [
@@ -173,9 +173,9 @@ class TestHopFloor:
 
     @pytest.mark.asyncio
     async def test_hop_floor_3_accepts_3_hop_paths(self, monkeypatch):
-        monkeypatch.setattr(config, "HYPOTHESIS_MIN_HOPS", 3)
+        monkeypatch.setattr(config.settings, "hypothesis_min_hops", 3)
         # Disable hub filter so it doesn't interfere
-        monkeypatch.setattr(config, "HYPOTHESIS_HUB_DEGREE_PERCENTILE", 100)
+        monkeypatch.setattr(config.settings, "hypothesis_hub_degree_percentile", 100)
         pool = FakePool()
         pool._edge_exists_responses = [False, False]  # no direct A-D edge
 
@@ -205,9 +205,9 @@ class TestHubFilter:
 
     @pytest.mark.asyncio
     async def test_paths_through_hubs_are_rejected(self, monkeypatch):
-        monkeypatch.setattr(config, "HYPOTHESIS_MIN_HOPS", 3)
-        monkeypatch.setattr(config, "HYPOTHESIS_HUB_DEGREE_PERCENTILE", 99)
-        monkeypatch.setattr(config, "HYPOTHESIS_HUB_MIN_GRAPH_SIZE", 5)
+        monkeypatch.setattr(config.settings, "hypothesis_min_hops", 3)
+        monkeypatch.setattr(config.settings, "hypothesis_hub_degree_percentile", 99)
+        monkeypatch.setattr(config.settings, "hypothesis_hub_min_graph_size", 5)
         pool = FakePool()
         pool._hub_node_count = 100  # > min graph size
         pool._hub_node_ids = {2}  # node X is a hub
@@ -246,8 +246,8 @@ class TestHubFilter:
 
     @pytest.mark.asyncio
     async def test_hub_filter_disabled_below_min_graph_size(self, monkeypatch):
-        monkeypatch.setattr(config, "HYPOTHESIS_HUB_DEGREE_PERCENTILE", 99)
-        monkeypatch.setattr(config, "HYPOTHESIS_HUB_MIN_GRAPH_SIZE", 1000)
+        monkeypatch.setattr(config.settings, "hypothesis_hub_degree_percentile", 99)
+        monkeypatch.setattr(config.settings, "hypothesis_hub_min_graph_size", 1000)
         pool = FakePool()
         pool._hub_node_count = 50  # below min graph size
         pool._hub_node_ids = {2}
@@ -256,7 +256,7 @@ class TestHubFilter:
 
     @pytest.mark.asyncio
     async def test_hub_filter_disabled_at_percentile_100(self, monkeypatch):
-        monkeypatch.setattr(config, "HYPOTHESIS_HUB_DEGREE_PERCENTILE", 100)
+        monkeypatch.setattr(config.settings, "hypothesis_hub_degree_percentile", 100)
         pool = FakePool()
         pool._hub_node_count = 99999
         pool._hub_node_ids = {2}
@@ -276,8 +276,8 @@ class TestEdgeTypeWeighting:
 
     def test_all_associative_rejected_in_path_extraction(self, monkeypatch):
         import asyncio
-        monkeypatch.setattr(config, "HYPOTHESIS_MIN_HOPS", 3)
-        monkeypatch.setattr(config, "HYPOTHESIS_HUB_DEGREE_PERCENTILE", 100)
+        monkeypatch.setattr(config.settings, "hypothesis_min_hops", 3)
+        monkeypatch.setattr(config.settings, "hypothesis_hub_degree_percentile", 100)
         pool = FakePool()
         pool._edge_exists_responses = [False, False, False, False]
 
@@ -359,8 +359,8 @@ class TestSurpriseFilter:
     async def test_min_surprise_moderate_drops_low(self, monkeypatch):
         """generate_hypotheses(min_surprise='moderate') must drop scored
         candidates whose LLM-rated surprise is 'low'."""
-        monkeypatch.setattr(config, "HYPOTHESIS_MIN_HOPS", 3)
-        monkeypatch.setattr(config, "HYPOTHESIS_HUB_DEGREE_PERCENTILE", 100)
+        monkeypatch.setattr(config.settings, "hypothesis_min_hops", 3)
+        monkeypatch.setattr(config.settings, "hypothesis_hub_degree_percentile", 100)
         pool = FakePool()
         pool._edge_exists_responses = [False, False]  # no direct A-D edge
 
@@ -410,8 +410,8 @@ class TestSurpriseFilter:
 
     @pytest.mark.asyncio
     async def test_min_surprise_moderate_keeps_high(self, monkeypatch):
-        monkeypatch.setattr(config, "HYPOTHESIS_MIN_HOPS", 3)
-        monkeypatch.setattr(config, "HYPOTHESIS_HUB_DEGREE_PERCENTILE", 100)
+        monkeypatch.setattr(config.settings, "hypothesis_min_hops", 3)
+        monkeypatch.setattr(config.settings, "hypothesis_hub_degree_percentile", 100)
         pool = FakePool()
         pool._edge_exists_responses = [False, False]
 
@@ -496,8 +496,8 @@ class TestHubCutoffSqlShape:
 
     @pytest.mark.asyncio
     async def test_cutoff_query_aggregates_over_node_degrees(self, monkeypatch):
-        monkeypatch.setattr(config, "HYPOTHESIS_HUB_DEGREE_PERCENTILE", 99)
-        monkeypatch.setattr(config, "HYPOTHESIS_HUB_MIN_GRAPH_SIZE", 5)
+        monkeypatch.setattr(config.settings, "hypothesis_hub_degree_percentile", 99)
+        monkeypatch.setattr(config.settings, "hypothesis_hub_min_graph_size", 5)
 
         captured: list[str] = []
 
@@ -539,8 +539,8 @@ class TestHubCutoffSqlShape:
         nodes) can produce cutoff <= 1. That would mark every connected
         node as a hub and starve find_novel_paths. Belt-and-braces: the
         helper bails out when cutoff <= 1."""
-        monkeypatch.setattr(config, "HYPOTHESIS_HUB_DEGREE_PERCENTILE", 99)
-        monkeypatch.setattr(config, "HYPOTHESIS_HUB_MIN_GRAPH_SIZE", 5)
+        monkeypatch.setattr(config.settings, "hypothesis_hub_degree_percentile", 99)
+        monkeypatch.setattr(config.settings, "hypothesis_hub_min_graph_size", 5)
 
         class LowCutoffPool:
             async def fetchval(self, sql, *args):

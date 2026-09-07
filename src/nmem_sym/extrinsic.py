@@ -193,20 +193,20 @@ class ObligationLedger:
         action_cooldown_s: float | None = None,
         impasse_boost: float | None = None,
     ):
-        self._base = config.OBLIGATION_BASE_PRESSURE if base_pressure is None else base_pressure
-        self._max = config.OBLIGATION_MAX_PRESSURE if max_pressure is None else max_pressure
-        tau_h = config.OBLIGATION_TAU_HOURS if tau_hours is None else tau_hours
+        self._base = config.settings.obligation_base_pressure if base_pressure is None else base_pressure
+        self._max = config.settings.obligation_max_pressure if max_pressure is None else max_pressure
+        tau_h = config.settings.obligation_tau_hours if tau_hours is None else tau_hours
         self._tau_s = max(1.0, tau_h * 3600.0)
-        grace_h = config.OBLIGATION_GRACE_HOURS if grace_hours is None else grace_hours
+        grace_h = config.settings.obligation_grace_hours if grace_hours is None else grace_hours
         self._grace = timedelta(hours=grace_h)
         self._cooldown_s = (
-            config.OBLIGATION_ACTION_COOLDOWN_S if action_cooldown_s is None else action_cooldown_s)
+            config.settings.obligation_action_cooldown_s if action_cooldown_s is None else action_cooldown_s)
         self._impasse_boost = (
-            config.OBLIGATION_IMPASSE_BOOST if impasse_boost is None else impasse_boost)
+            config.settings.obligation_impasse_boost if impasse_boost is None else impasse_boost)
         self._conscientiousness = (
-            config.CONSCIENTIOUSNESS if conscientiousness is None else conscientiousness)
+            config.settings.conscientiousness if conscientiousness is None else conscientiousness)
         self._failure_drive = (
-            config.FAILURE_DRIVE if failure_drive is None else failure_drive)
+            config.settings.failure_drive if failure_drive is None else failure_drive)
 
         self._requestors: dict[int, Requestor] = {}
         self._obligations: dict[int, Obligation] = {}

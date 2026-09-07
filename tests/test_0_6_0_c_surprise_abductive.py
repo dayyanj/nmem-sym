@@ -382,7 +382,7 @@ class TestBridgeSurpriseRouting:
     def test_unknown_event_type_returns_none(self, monkeypatch):
         """Non-surprise events return None — the drive_emit scheduler
         ignores them (no task created)."""
-        monkeypatch.setattr(config, "HYPOTHESIS_ABDUCTIVE_ENABLED", True)
+        monkeypatch.setattr(config.settings, "hypothesis_abductive_enabled", True)
         bridge = _make_bridge()
         result = bridge._on_surprise_event("dreamstate.complete", {})
         assert result is None
@@ -397,8 +397,8 @@ class TestBridgeSurpriseRouting:
         Pre-fix, the registration was inside `if DRIVES_ENABLED:` — on
         default deployments (drives off, abductive on), surprise events
         fired but no handler listened."""
-        monkeypatch.setattr(config, "DRIVES_ENABLED", False)
-        monkeypatch.setattr(config, "HYPOTHESIS_ABDUCTIVE_ENABLED", True)
+        monkeypatch.setattr(config.settings, "drives_enabled", False)
+        monkeypatch.setattr(config.settings, "hypothesis_abductive_enabled", True)
 
         from nmem_sym.bridge import SymbolBridge, BridgeConfig, BridgeStats
         import nmem_sym.drive_events as drive_events_mod
@@ -436,7 +436,7 @@ class TestBridgeSurpriseRouting:
     def test_disabled_flag_disables_routing(self, monkeypatch):
         """When the env var is off, the handler is a no-op even for
         surprise events."""
-        monkeypatch.setattr(config, "HYPOTHESIS_ABDUCTIVE_ENABLED", False)
+        monkeypatch.setattr(config.settings, "hypothesis_abductive_enabled", False)
         bridge = _make_bridge()
         result = bridge._on_surprise_event(
             "hypothesis.disputed", {"hypothesis_id": 1},
@@ -447,7 +447,7 @@ class TestBridgeSurpriseRouting:
         """When enabled, surprise events return a coroutine the
         scheduler will create_task on."""
         import asyncio
-        monkeypatch.setattr(config, "HYPOTHESIS_ABDUCTIVE_ENABLED", True)
+        monkeypatch.setattr(config.settings, "hypothesis_abductive_enabled", True)
         bridge = _make_bridge()
         result = bridge._on_surprise_event(
             "hypothesis.disputed", {"hypothesis_id": 1},
@@ -461,7 +461,7 @@ class TestBridgeSurpriseRouting:
     async def test_disputed_trigger_fetches_hypothesis(self, monkeypatch):
         """_trigger_abductive_for_disputed must fetch the disputed
         hypothesis's description before running abductive."""
-        monkeypatch.setattr(config, "HYPOTHESIS_ABDUCTIVE_MAX_PER_HOUR", 100)
+        monkeypatch.setattr(config.settings, "hypothesis_abductive_max_per_hour", 100)
         bridge = _make_bridge()
 
         bridge._graph.pool = MagicMock()
@@ -486,7 +486,7 @@ class TestBridgeSurpriseRouting:
 
     @pytest.mark.asyncio
     async def test_disputed_trigger_no_description_skips(self, monkeypatch):
-        monkeypatch.setattr(config, "HYPOTHESIS_ABDUCTIVE_MAX_PER_HOUR", 100)
+        monkeypatch.setattr(config.settings, "hypothesis_abductive_max_per_hour", 100)
         bridge = _make_bridge()
 
         bridge._graph.pool.fetchrow = AsyncMock(return_value={
@@ -506,7 +506,7 @@ class TestBridgeSurpriseRouting:
     async def test_rate_limit_blocks_over_quota(self, monkeypatch):
         """When count_recent_abductive >= HYPOTHESIS_ABDUCTIVE_MAX_PER_HOUR,
         the trigger short-circuits and doesn't call _run_abductive."""
-        monkeypatch.setattr(config, "HYPOTHESIS_ABDUCTIVE_MAX_PER_HOUR", 5)
+        monkeypatch.setattr(config.settings, "hypothesis_abductive_max_per_hour", 5)
         bridge = _make_bridge()
 
         bridge._graph.pool.fetchval = AsyncMock(return_value=5)  # at quota
@@ -523,7 +523,7 @@ class TestBridgeSurpriseRouting:
 
     @pytest.mark.asyncio
     async def test_prediction_failed_trigger(self, monkeypatch):
-        monkeypatch.setattr(config, "HYPOTHESIS_ABDUCTIVE_MAX_PER_HOUR", 100)
+        monkeypatch.setattr(config.settings, "hypothesis_abductive_max_per_hour", 100)
         bridge = _make_bridge()
 
         bridge._graph.pool.fetchrow = AsyncMock(return_value={
@@ -549,7 +549,7 @@ class TestBridgeSurpriseRouting:
 
     @pytest.mark.asyncio
     async def test_contradiction_trigger(self, monkeypatch):
-        monkeypatch.setattr(config, "HYPOTHESIS_ABDUCTIVE_MAX_PER_HOUR", 100)
+        monkeypatch.setattr(config.settings, "hypothesis_abductive_max_per_hour", 100)
         bridge = _make_bridge()
         bridge._graph.pool.fetchval = AsyncMock(return_value=0)
 

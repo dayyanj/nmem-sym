@@ -188,7 +188,7 @@ async def run_clustering(
     db_dsn: str | None = None,
     since: datetime | None = None,
 ):
-    dsn = db_dsn or config.DB_DSN
+    dsn = db_dsn or config.settings.db_dsn
     if not dsn:
         raise ValueError("db_dsn required — set NMEM_SYM_DB_DSN or pass explicitly")
     pool = await asyncpg.create_pool(dsn)
@@ -198,10 +198,10 @@ async def run_clustering(
     log.info(f"Before: {node_count} active nodes, {edge_count} edges")
 
     pairs = await find_similar_pairs(
-        pool, alias_threshold, since=since, knn_k=config.CLUSTER_KNN_K
+        pool, alias_threshold, since=since, knn_k=config.settings.cluster_knn_k
     )
     mode = "incremental" if since is not None else "full rescan"
-    log.info(f"Found {len(pairs)} pairs above {alias_threshold} similarity ({mode}, knn_k={config.CLUSTER_KNN_K})")
+    log.info(f"Found {len(pairs)} pairs above {alias_threshold} similarity ({mode}, knn_k={config.settings.cluster_knn_k})")
 
     # Cluster with union-find. Lexical-equality merge gate
     # (investigation-dedup-analogy-waste.md): embedding similarity alone

@@ -67,12 +67,12 @@ class BridgeConfig:
     # despite logging "connected". Set explicitly to False to disable.
     # Bridge-op cadences default from env-sourced config globals (defaults preserve the
     # prior hardcoded True); an explicit BridgeConfig(...) value still overrides.
-    extract_on_ltm_saved: bool = config.EXTRACT_ON_LTM_SAVED
-    cluster_on_full_cycle: bool = config.CLUSTER_ON_FULL_CYCLE
-    dreamstate_on_nightly: bool = config.DREAMSTATE_ON_NIGHTLY
-    emit_curiosity_for_hypotheses: bool = config.EMIT_CURIOSITY_FOR_HYPOTHESES
+    extract_on_ltm_saved: bool = config.settings.extract_on_ltm_saved
+    cluster_on_full_cycle: bool = config.settings.cluster_on_full_cycle
+    dreamstate_on_nightly: bool = config.settings.dreamstate_on_nightly
+    emit_curiosity_for_hypotheses: bool = config.settings.emit_curiosity_for_hypotheses
     curiosity_min_confidence: float = 0.3
-    search_augmentation: bool = config.SEARCH_AUGMENTATION
+    search_augmentation: bool = config.settings.search_augmentation
     search_max_symbols: int = 8
     search_min_activation: float = 0.10
 
@@ -143,65 +143,71 @@ class BridgeStats:
 
 
 # 0.5.5: mapping from BridgeConfig typed-field names → nmem_sym.config
-# module attribute names. Used by _apply_config_overrides to write
-# non-None values from the BridgeConfig into the module-level config so
-# the rest of the package (which reads `config.X` at call time) picks up
-# the override. Anything not in this map is handled via the free-form
-# `overrides` dict on BridgeConfig.
+# settings field names. Used by _apply_config_overrides to write non-None
+# values from the BridgeConfig into the module-level `config.settings`
+# singleton so the rest of the package (which reads `config.settings.X` at
+# call time) picks up the override. Post-alignment the BridgeConfig field
+# name IS the canonical settings field name, so this map is an identity
+# projection kept explicit to document the coupling. Anything not in this
+# map is handled via the free-form `overrides` dict on BridgeConfig.
 _BRIDGE_CONFIG_FIELD_MAP: dict[str, str] = {
-    "drives_enabled": "DRIVES_ENABLED",
-    "emotion_enabled": "EMOTION_ENABLED",
-    "temporal_awareness_enabled": "TEMPORAL_AWARENESS_ENABLED",
-    "schemas_enabled": "SCHEMAS_ENABLED",
-    "analogy_enabled": "ANALOGY_ENABLED",
-    "self_model_enabled": "SELF_MODEL_ENABLED",
-    "procedures_enabled": "PROCEDURES_ENABLED",
-    "goals_enabled": "GOALS_ENABLED",
-    "extraction_bias_causal": "EXTRACTION_BIAS_CAUSAL",
-    "extraction_require_mechanism": "EXTRACTION_REQUIRE_MECHANISM",
-    "extraction_pass2_enrich": "EXTRACTION_PASS2_ENRICH",
-    "extract_max_parallel": "EXTRACT_MAX_PARALLEL",
-    "hypothesis_min_hops": "HYPOTHESIS_MIN_HOPS",
-    "hypothesis_hub_degree_percentile": "HYPOTHESIS_HUB_DEGREE_PERCENTILE",
-    "hypothesis_auto_ground": "HYPOTHESIS_AUTO_GROUND",
-    "hypothesis_grounding_similarity": "HYPOTHESIS_GROUNDING_SIMILARITY",
-    "prediction_grounding_similarity": "PREDICTION_GROUNDING_SIMILARITY",
+    "drives_enabled": "drives_enabled",
+    "emotion_enabled": "emotion_enabled",
+    "temporal_awareness_enabled": "temporal_awareness_enabled",
+    "schemas_enabled": "schemas_enabled",
+    "analogy_enabled": "analogy_enabled",
+    "self_model_enabled": "self_model_enabled",
+    "procedures_enabled": "procedures_enabled",
+    "goals_enabled": "goals_enabled",
+    "extraction_bias_causal": "extraction_bias_causal",
+    "extraction_require_mechanism": "extraction_require_mechanism",
+    "extraction_pass2_enrich": "extraction_pass2_enrich",
+    "extract_max_parallel": "extract_max_parallel",
+    "hypothesis_min_hops": "hypothesis_min_hops",
+    "hypothesis_hub_degree_percentile": "hypothesis_hub_degree_percentile",
+    "hypothesis_auto_ground": "hypothesis_auto_ground",
+    "hypothesis_grounding_similarity": "hypothesis_grounding_similarity",
+    "prediction_grounding_similarity": "prediction_grounding_similarity",
 }
 
 
 def _apply_config_overrides(cfg_mod, bc: BridgeConfig) -> dict[str, Any]:
-    """Apply BridgeConfig overrides to module-level nmem_sym.config.
+    """Apply BridgeConfig overrides to the module-level `config.settings`.
 
     Walks the typed Tier-2 fields first (None means "inherit env, no
     override"), then the free-form `overrides` dict. Returns a dict of
-    {config_attr_name: applied_value} so `effective_config` can report
-    what actually took effect. Unknown override keys are still applied
-    (forward-compat) but logged at warning level.
+    {settings_field_name: applied_value} so `effective_config` can report
+    what actually took effect. Override keys are canonical settings field
+    names; unknown keys are ignored with a warning (the settings model
+    rejects attributes that aren't declared fields).
 
-    Single-bridge-per-process: writes to the module persist past bridge
-    teardown. A second bridge in the same process with different config
-    will race — that's documented as out of scope for 0.5.5.
+    Single-bridge-per-process: writes to the settings singleton persist
+    past bridge teardown. A second bridge in the same process with
+    different config will race — documented as out of scope for 0.5.5.
     """
     applied: dict[str, Any] = {}
+    settings = cfg_mod.settings
+    valid_fields = type(settings).model_fields
 
     # Typed Tier-2 fields
     for field_name, config_name in _BRIDGE_CONFIG_FIELD_MAP.items():
         value = getattr(bc, field_name, None)
         if value is not None:
-            setattr(cfg_mod, config_name, value)
+            setattr(settings, config_name, value)
             applied[config_name] = value
 
     # Free-form overrides — applied AFTER typed fields so callers using
     # both can intentionally override a typed value via the dict.
     for name, value in (bc.overrides or {}).items():
-        if not hasattr(cfg_mod, name):
+        if name not in valid_fields:
             log.warning(
-                "BridgeConfig.overrides: '%s' is not an existing "
-                "nmem_sym.config attribute — applying anyway "
-                "(forward-compat) but check for typos",
+                "BridgeConfig.overrides: '%s' is not a known nmem_sym config "
+                "field — ignoring (check for typos; use canonical lowercase "
+                "field names)",
                 name,
             )
-        setattr(cfg_mod, name, value)
+            continue
+        setattr(settings, name, value)
         applied[name] = value
 
     return applied
@@ -286,16 +292,16 @@ class SymbolBridge:
             "applied_overrides": self.effective_config(),
             "subsystems": {
                 "drives": {
-                    "enabled": config.DRIVES_ENABLED,
+                    "enabled": config.settings.drives_enabled,
                     "wired": self._drives is not None,
                 },
                 "emotion": {
-                    "enabled": config.EMOTION_ENABLED,
+                    "enabled": config.settings.emotion_enabled,
                     "wired": self._emotion is not None,
                     "requires_drives": True,
                 },
                 "temporal_awareness": {
-                    "enabled": config.TEMPORAL_AWARENESS_ENABLED,
+                    "enabled": config.settings.temporal_awareness_enabled,
                     "wired": self._temporal is not None,
                     "requires_drives": True,
                 },
@@ -307,7 +313,7 @@ class SymbolBridge:
             "plugins_pending": [
                 cls_name
                 for flag_name, _mod, cls_name in self._PLUGIN_REGISTRY
-                if getattr(config, flag_name, False) and cls_name not in self._plugins
+                if getattr(config.settings, flag_name, False) and cls_name not in self._plugins
             ],
             "stats": asdict(self._stats),
         }
@@ -535,7 +541,7 @@ class SymbolBridge:
         self._connected = True
 
         # Initialize drive system if enabled
-        if config.DRIVES_ENABLED:
+        if config.settings.drives_enabled:
             from nmem_sym.drives import DriveAccumulator
             from nmem_sym.drive_events import drive_on
             self._drives = DriveAccumulator()
@@ -550,7 +556,7 @@ class SymbolBridge:
 
             # Extrinsic motivation (0.9.0): the obligation ledger competes with
             # the intrinsic drives via a meta-arbiter in tick_drives.
-            if config.OBLIGATIONS_ENABLED:
+            if config.settings.obligations_enabled:
                 from collections import deque
                 from nmem_sym.extrinsic import ObligationLedger
                 self._obligations = ObligationLedger()
@@ -563,7 +569,7 @@ class SymbolBridge:
                 # Flush nmem's pre-attach commitment queue once, on first tick.
                 self._commitments_flushed = False
                 log.info("Extrinsic obligations enabled (temperament=%s)",
-                         config.TEMPERAMENT)
+                         config.settings.temperament)
             # Register as the drive_emit sink so events from extract.py,
             # dreamstate.py, plasticity, self_model, schema_induction, and
             # analogy reach the accumulator. Without this, EVENT_PRESSURE_MAP
@@ -584,7 +590,7 @@ class SymbolBridge:
         # The drive_emit channel is the established event bus we
         # subscribe on; that channel works regardless of whether a
         # DriveAccumulator is attached.
-        if config.HYPOTHESIS_ABDUCTIVE_ENABLED:
+        if config.settings.hypothesis_abductive_enabled:
             from nmem_sym.drive_events import drive_on
             drive_on(self._on_surprise_event)
             log.info("Abductive generator wired to surprise events")
@@ -592,13 +598,13 @@ class SymbolBridge:
         # desire-to-communicate Stage ②: a dedicated consumer of outcome.surprising that
         # turns a surprise into a stored candidate utterance. Own switch — deliberately
         # NOT gated on the abductive flag above (different consumer of the same event).
-        if config.PENDING_UTTERANCES_ENABLED:
+        if config.settings.pending_utterances_enabled:
             from nmem_sym.drive_events import drive_on
             drive_on(self._on_pending_utterance_event)
             log.info("Pending-utterance consumer wired to outcome.surprising")
 
         # Initialize emotion system if enabled (requires drives)
-        if config.EMOTION_ENABLED and config.DRIVES_ENABLED:
+        if config.settings.emotion_enabled and config.settings.drives_enabled:
             from nmem_sym.interoception import Interoceptor
             from nmem_sym.appraisal import Appraiser
             from nmem_sym.regulation import Regulator
@@ -608,15 +614,15 @@ class SymbolBridge:
                 self._activation_params,  # shared — regulation modifies this
             )
             log.info("Emotion system enabled")
-        elif config.EMOTION_ENABLED and not config.DRIVES_ENABLED:
+        elif config.settings.emotion_enabled and not config.settings.drives_enabled:
             log.warning("Emotion requires drives — set NMEM_SYM_DRIVES_ENABLED=1")
 
         # Initialize temporal awareness if enabled (requires drives)
-        if config.TEMPORAL_AWARENESS_ENABLED and config.DRIVES_ENABLED:
+        if config.settings.temporal_awareness_enabled and config.settings.drives_enabled:
             from nmem_sym.temporal import TemporalAwareness
             self._temporal = TemporalAwareness()
             log.info("Temporal awareness enabled")
-        elif config.TEMPORAL_AWARENESS_ENABLED and not config.DRIVES_ENABLED:
+        elif config.settings.temporal_awareness_enabled and not config.settings.drives_enabled:
             log.warning("Temporal awareness requires drives — set NMEM_SYM_DRIVES_ENABLED=1")
 
         log.info(
@@ -625,8 +631,8 @@ class SymbolBridge:
             self._config.cluster_on_full_cycle,
             self._config.dreamstate_on_nightly,
             self._config.emit_curiosity_for_hypotheses,
-            config.DRIVES_ENABLED,
-            config.EMOTION_ENABLED and config.DRIVES_ENABLED,
+            config.settings.drives_enabled,
+            config.settings.emotion_enabled and config.settings.drives_enabled,
         )
 
         # Register as nmem's cognitive backend (0.9.x): the host imposes
@@ -644,11 +650,11 @@ class SymbolBridge:
     # SymbolBridge.initialize_plugins() instantiates whichever ones are enabled.
     _PLUGIN_REGISTRY = (
         # (config_flag_name, module_path, class_name)
-        ("SCHEMAS_ENABLED",     "nmem_sym.schema_induction", "SchemaInductionPlugin"),
-        ("ANALOGY_ENABLED",     "nmem_sym.analogy",          "AnalogyPlugin"),
-        ("SELF_MODEL_ENABLED",  "nmem_sym.self_model",       "SelfModelPlugin"),
-        ("PROCEDURES_ENABLED",  "nmem_sym.procedural",       "ProceduralPlugin"),
-        ("GOALS_ENABLED",       "nmem_sym.goals",            "GoalPlugin"),
+        ("schemas_enabled",     "nmem_sym.schema_induction", "SchemaInductionPlugin"),
+        ("analogy_enabled",     "nmem_sym.analogy",          "AnalogyPlugin"),
+        ("self_model_enabled",  "nmem_sym.self_model",       "SelfModelPlugin"),
+        ("procedures_enabled",  "nmem_sym.procedural",       "ProceduralPlugin"),
+        ("goals_enabled",       "nmem_sym.goals",            "GoalPlugin"),
     )
 
     async def initialize_plugins(self) -> dict[str, str]:
@@ -674,7 +680,7 @@ class SymbolBridge:
             if cls_name in self._plugins:
                 report[cls_name] = "already"
                 continue
-            if not getattr(config, flag_name, False):
+            if not getattr(config.settings, flag_name, False):
                 report[cls_name] = "skipped"
                 continue
             try:
@@ -751,11 +757,11 @@ class SymbolBridge:
         scheduler creates a task. For all other event types, returns None
         which the scheduler ignores.
 
-        Rate-limited via config.HYPOTHESIS_ABDUCTIVE_MAX_PER_HOUR per
+        Rate-limited via config.settings.hypothesis_abductive_max_per_hour per
         source kind to avoid an event storm spawning thousands of
         abductive hypotheses.
         """
-        if not config.HYPOTHESIS_ABDUCTIVE_ENABLED:
+        if not config.settings.hypothesis_abductive_enabled:
             return None
         # Map surprise event types to their abductive seed kind
         if event_type == "hypothesis.disputed":
@@ -773,7 +779,7 @@ class SymbolBridge:
         """desire-to-communicate Stage ②: consume `outcome.surprising` into a stored
         candidate utterance. Returns an awaitable for that one event type so drive_emit's
         scheduler creates a task; None for everything else (ignored by the scheduler)."""
-        if not config.PENDING_UTTERANCES_ENABLED:
+        if not config.settings.pending_utterances_enabled:
             return None
         if event_type == "outcome.surprising":
             return self._safe("pending_utterance", self._store_pending_utterance(data))
@@ -787,8 +793,8 @@ class SymbolBridge:
             return
         from .pending import consider_utterance
         embedder = getattr(self._graph, "_embedder", None)
-        backends = getattr(self._graph, "vllm_backends", None) or config.VLLM_BACKENDS
-        model = getattr(self._graph, "vllm_model", None) or config.VLLM_MODEL
+        backends = getattr(self._graph, "vllm_backends", None) or config.settings.vllm_backends
+        model = getattr(self._graph, "vllm_model", None) or config.settings.vllm_model
         await consider_utterance(self._graph.pool, data, embedder=embedder,
                                  llm=(backends, model))
 
@@ -929,11 +935,11 @@ class SymbolBridge:
         source kind, False if we're over the per-hour rate limit."""
         from nmem_sym.hypothesis import count_recent_abductive
         recent = await count_recent_abductive(self._graph.pool, source_kind)
-        if recent >= config.HYPOTHESIS_ABDUCTIVE_MAX_PER_HOUR:
+        if recent >= config.settings.hypothesis_abductive_max_per_hour:
             log.info(
                 "Abductive rate limit hit for source '%s' (%d >= %d/hour) "
                 "— skipping this trigger",
-                source_kind, recent, config.HYPOTHESIS_ABDUCTIVE_MAX_PER_HOUR,
+                source_kind, recent, config.settings.hypothesis_abductive_max_per_hour,
             )
             return False
         return True
@@ -1013,16 +1019,17 @@ class SymbolBridge:
         starved during quiet periods. Returns ``default`` when none is enabled."""
         caps = [default]
         if self._temporal is not None:
-            caps.append(config.TEMPORAL_CHECK_INTERVAL_S)
+            caps.append(config.settings.temporal_check_interval_s)
         concerns_on = self._drives is not None and self._drives.concerns is not None
-        if concerns_on and config.CURIOSITY_CONCERNS_ENABLED:
-            caps.append(config.CURIOSITY_SYNC_INTERVAL)
-        if concerns_on and config.CONCERN_PERSISTENCE_ENABLED:
-            caps.append(config.CONCERN_PERSIST_INTERVAL)
+        if concerns_on and config.settings.curiosity_concerns_enabled:
+            caps.append(config.settings.curiosity_sync_interval)
+        if concerns_on and config.settings.concern_persistence_enabled:
+            caps.append(config.settings.concern_persist_interval)
         if self._obligations is not None:
             # The obligation ledger must be tick()'d periodically to catch deadlines /
-            # grace / breaches, so the event loop can't sleep longer than this.
-            caps.append(getattr(config, "OBLIGATION_CHECK_INTERVAL", 30.0))
+            # grace / breaches, so the event loop can't sleep longer than this fixed
+            # cadence (seconds). Not env-tunable — there's no config field for it.
+            caps.append(30.0)
         return min(caps)
 
     async def discharge_drive(self, drive_name: str, outcome_strength: float = 1.0) -> bool:
@@ -1069,7 +1076,7 @@ class SymbolBridge:
             # Meta-arbiter path stays timer-stepped for now; event-mode lazy settle
             # applies to the pure-drive path below (event-mode + obligations is a follow-up).
             intents = await self._run_meta_arbiter(dt)
-        elif config.DRIVES_WAKE_MODE == "event":
+        elif config.settings.drives_wake_mode == "event":
             intents = await self._drives.evaluate(self._drives._clock())
         else:
             intents = await self._drives.tick(dt)
@@ -1108,21 +1115,21 @@ class SymbolBridge:
         drives = self._drives
         if (
             drives is None or drives.concerns is None
-            or not config.CURIOSITY_CONCERNS_ENABLED
+            or not config.settings.curiosity_concerns_enabled
             or self._memory is None or not hasattr(self._memory, "cognitive")
         ):
             return
 
         import time as _time
         now = _time.monotonic()
-        if now - getattr(self, "_last_curiosity_sync", 0.0) < config.CURIOSITY_SYNC_INTERVAL:
+        if now - getattr(self, "_last_curiosity_sync", 0.0) < config.settings.curiosity_sync_interval:
             return
         self._last_curiosity_sync = now
 
         try:
             signals = await self._memory.cognitive.list_pending_curiosity(
-                min_composite=config.CURIOSITY_CONCERN_MIN_COMPOSITE,
-                limit=config.CURIOSITY_SYNC_LIMIT,
+                min_composite=config.settings.curiosity_concern_min_composite,
+                limit=config.settings.curiosity_sync_limit,
             )
         except Exception as e:
             log.debug("Curiosity sync: list failed: %s", e)
@@ -1137,7 +1144,7 @@ class SymbolBridge:
                 continue
             pressure = min(
                 drive.params.max_pressure,
-                sig.composite_score * config.CURIOSITY_CONCERN_SCALE,
+                sig.composite_score * config.settings.curiosity_concern_scale,
             )
             summary = sig.summary or ""
             desc = f"curiosity[{sig.trigger_type}]: {summary[:80]}"
@@ -1181,7 +1188,7 @@ class SymbolBridge:
         drives = self._drives
         if (
             drives is None or drives.concerns is None
-            or not config.CONCERN_PERSISTENCE_ENABLED
+            or not config.settings.concern_persistence_enabled
             or getattr(self, "_concerns_loaded", False)
         ):
             return
@@ -1235,13 +1242,13 @@ class SymbolBridge:
         drives = self._drives
         if (
             drives is None or drives.concerns is None
-            or not config.CONCERN_PERSISTENCE_ENABLED
+            or not config.settings.concern_persistence_enabled
         ):
             return
 
         import time as _time
         now = _time.monotonic()
-        if now - getattr(self, "_last_concern_flush", 0.0) < config.CONCERN_PERSIST_INTERVAL:
+        if now - getattr(self, "_last_concern_flush", 0.0) < config.settings.concern_persist_interval:
             return
         self._last_concern_flush = now
 
@@ -1335,7 +1342,7 @@ class SymbolBridge:
         # Timer mode is unchanged (dt-stepped). The obligation ledger uses wall-clock
         # 'now', not dt, so it stays correct either way — it just needs the loop to wake
         # on cadence (bridge.min_maintenance_interval caps the event sleep for that).
-        event_mode = config.DRIVES_WAKE_MODE == "event"
+        event_mode = config.settings.drives_wake_mode == "event"
         if event_mode:
             self._drives.settle_all(self._drives._clock())
 
@@ -1398,14 +1405,14 @@ class SymbolBridge:
         _obl, obl_p = obl_top
         # Self-care floor: guarantee the intrinsic drives a minimum share of
         # cycles (rest / curiosity / consolidation), even under obligation load.
-        if self._intrinsic_share() < config.SELF_CARE_FLOOR:
+        if self._intrinsic_share() < config.settings.self_care_floor:
             return False
         # A critical obligation preempts the intrinsic drives outright.
-        if obl_p >= config.OBLIGATION_CRITICAL:
+        if obl_p >= config.settings.obligation_critical:
             return True
         # Otherwise compete on weighted pressure.
         intr_p = intrinsic_peek[1] if intrinsic_peek else 0.0
-        return obl_p * config.EXTRINSIC_WEIGHT > intr_p
+        return obl_p * config.settings.extrinsic_weight > intr_p
 
     async def _emit_obligation_event(self, ev) -> None:
         """Surface a lifecycle transition (missed/breached/fulfilled) to viz and,
@@ -1481,7 +1488,7 @@ class SymbolBridge:
         obl = self._obligations.impose(
             requester_id, description, deadline, importance=importance)
         # Unification (Phase 3): spawn a goal to plan/execute the deliverable.
-        if config.GOALS_ENABLED:
+        if config.settings.goals_enabled:
             await self._safe("obligation_goal_create", self._create_obligation_goal(obl))
         self._wake_drives()          # event mode: consider the new obligation now, not at the cap
         return obl
@@ -1536,7 +1543,7 @@ class SymbolBridge:
         and the row is tagged `metadata.source='nmem_skill'` to keep it
         distinguishable from dreamstate-compiled procedures.
         """
-        if not config.PROCEDURES_ENABLED:
+        if not config.settings.procedures_enabled:
             log.warning("Procedures not enabled — set NMEM_SYM_PROCEDURES_ENABLED=1")
             return None
         try:
@@ -1573,7 +1580,7 @@ class SymbolBridge:
 
     async def reinforce_skill(self, sym_procedure_id: int, success: bool) -> None:
         """Apply LTP/LTD to a mirrored procedure (existing plasticity path)."""
-        if not config.PROCEDURES_ENABLED:
+        if not config.settings.procedures_enabled:
             return None
         try:
             from nmem_sym.procedural import reinforce_procedure
@@ -1590,7 +1597,7 @@ class SymbolBridge:
         await self._set_procedure_status(sym_procedure_id, "retired")
 
     async def _set_procedure_status(self, sym_procedure_id: int, status: str) -> None:
-        if not config.PROCEDURES_ENABLED:
+        if not config.settings.procedures_enabled:
             return None
         try:
             await self._graph.pool.execute(
@@ -1631,7 +1638,7 @@ class SymbolBridge:
         """Reflect linked-goal state back onto obligations: a goal that reached
         'achieved' fulfils its obligation (the satisfaction gate); a goal in
         impasse flags its obligation so its pressure rises."""
-        if not config.GOALS_ENABLED:
+        if not config.settings.goals_enabled:
             return
         ledger = self._obligations
         goal_to_obl = {o.goal_id: o.id
@@ -1664,7 +1671,7 @@ class SymbolBridge:
     async def _maybe_load_obligations(self) -> None:
         """Rehydrate requestors + obligations once (on the first success)."""
         if (self._obligations is None
-                or not config.OBLIGATION_PERSISTENCE_ENABLED
+                or not config.settings.obligation_persistence_enabled
                 or getattr(self, "_obligations_loaded", False)):
             return
 
@@ -1690,12 +1697,12 @@ class SymbolBridge:
 
     async def _maybe_flush_obligations(self) -> None:
         """Debounced upsert of the whole ledger (closed obligations included)."""
-        if self._obligations is None or not config.OBLIGATION_PERSISTENCE_ENABLED:
+        if self._obligations is None or not config.settings.obligation_persistence_enabled:
             return
 
         import time as _time
         now = _time.monotonic()
-        if now - getattr(self, "_last_obligation_flush", 0.0) < config.OBLIGATION_PERSIST_INTERVAL:
+        if now - getattr(self, "_last_obligation_flush", 0.0) < config.settings.obligation_persist_interval:
             return
         self._last_obligation_flush = now
 
@@ -1837,7 +1844,7 @@ class SymbolBridge:
         if not getattr(self, "_episodes_ready", False):
             try:
                 await self._graph.pool.execute(EPISODES_TABLE_SQL)
-                if config.OUTCOME_SURPRISE_ENABLED:
+                if config.settings.outcome_surprise_enabled:
                     from .surprise import OUTCOME_EXPECTATIONS_TABLE_SQL
                     await self._graph.pool.execute(OUTCOME_EXPECTATIONS_TABLE_SQL)
                 self._episodes_ready = True
@@ -1854,15 +1861,15 @@ class SymbolBridge:
         # analogically-retrievable lesson (symbol_failures). Flag-gated + best-effort;
         # kept out of the off-state path so behaviour is byte-identical when disabled.
         status = kwargs.get("status")
-        if config.FAILURE_MEMORY_ENABLED and status in ("failure", "error"):
+        if config.settings.failure_memory_enabled and status in ("failure", "error"):
             await self._record_failure_from_outcome(kwargs)
         # Conditional self-model (Slice D+): fold real attempts (success/failure/error, not
         # gated 'blocked') into per-capability stats. Flag-gated + best-effort.
-        if config.SELF_CAPABILITY_ENABLED and status in ("success", "failure", "error"):
+        if config.settings.self_capability_enabled and status in ("success", "failure", "error"):
             await self._record_capability_from_outcome(kwargs)
         # Typed world-model (Slice D+, Gap 4a): accumulate the observed transition
         # S(source) → A(action_type) → S'(status). Flag-gated + best-effort.
-        if config.WORLD_MODEL_ENABLED and status:
+        if config.settings.world_model_enabled and status:
             await self._record_transition_from_outcome(kwargs, status)
         return episode_id
 
@@ -1927,7 +1934,7 @@ class SymbolBridge:
         doesn't spawn duplicates. Requires an initialized goals subsystem
         (GOALS_ENABLED): without it nothing decomposes/pursues the goal and the
         symbol_goals table may be absent, so it would be an orphan row."""
-        if not config.DRIVES_CREATE_GOALS or not config.GOALS_ENABLED:
+        if not config.settings.drives_create_goals or not config.settings.goals_enabled:
             return
         target = (intent.context or {}).get("target")
         key = target.get("key") if target else None
@@ -2000,7 +2007,7 @@ class SymbolBridge:
         elif action == 'ground_sensory':
             # Trigger sensory cluster grounding
             ok = await self._safe("drive_ground", self._do_sensory_grounding(target))
-            if config.DRIVES_HONEST_DISCHARGE:
+            if config.settings.drives_honest_discharge:
                 strength = 0.0  # bridge stub does no real grounding; a host
                                 # sensory-grounding handler must do the work
 
@@ -2018,7 +2025,7 @@ class SymbolBridge:
             log.info("Drive communicate: no built-in handler — "
                      "host application should subscribe via drives.on_intent")
             ok = await self._safe("drive_communicate", self._do_communicate(intent))
-            if config.DRIVES_HONEST_DISCHARGE:
+            if config.settings.drives_honest_discharge:
                 strength = 0.0  # bridge only emits viz; real speech is host's job
 
         else:
@@ -2056,7 +2063,7 @@ class SymbolBridge:
         if not query:
             raise RuntimeError("recall: no query to surface")
         offered = await mem.request_surface(
-            query, config.RECALL_AGENT_ID, reason="recall_drive")
+            query, config.settings.recall_agent_id, reason="recall_drive")
         if not offered:
             # Nothing surfaced — don't discharge the pressure for a no-op.
             raise RuntimeError("recall: nothing surfaced")
@@ -2156,7 +2163,7 @@ class SymbolBridge:
         # the off-state byte-identical (no stale-posterior behaviour after A4 is disabled).
         # When on, challenge the ONE competing hypothesis that most reduces uncertainty
         # (front-runner of the highest-entropy set) instead of a generic low-confidence sweep.
-        if target is None and config.HYPOTHESIS_POSTERIOR_ENABLED:
+        if target is None and config.settings.hypothesis_posterior_enabled:
             from .hypothesis import select_discriminating_experiment
             chosen = await select_discriminating_experiment(pool)
             if chosen is not None:
@@ -2301,7 +2308,7 @@ class SymbolBridge:
         # cycle it is born — so variants that arrive later or fall outside a
         # dense node's top-K neighbors are never paired. Every Nth full cycle,
         # force since=None so every node is re-seeded against the whole graph.
-        every = config.CLUSTER_FULL_RESCAN_EVERY
+        every = config.settings.cluster_full_rescan_every
         if every > 0 and self._stats.clusters_run % every == 0:
             log.info(
                 "Bridge: forcing full clustering rescan (run #%d, every=%d)",
@@ -2434,7 +2441,7 @@ class SymbolBridge:
 
         Returns the number of journal entries written.
         """
-        if not config.HYPOTHESIS_JOURNAL_DUAL_WRITE:
+        if not config.settings.hypothesis_journal_dual_write:
             return 0
         if not self._memory or not hasattr(self._memory, "journal"):
             return 0
@@ -2526,7 +2533,7 @@ class SymbolBridge:
 
         Returns the number of rows updated.
         """
-        if not config.HYPOTHESIS_JOURNAL_DUAL_WRITE:
+        if not config.settings.hypothesis_journal_dual_write:
             return 0
         if not self._memory:
             return 0
@@ -2696,55 +2703,55 @@ class SymbolBridge:
             )
 
             # ── C1: surface hypotheses overlapping activated nodes ──
-            if config.HYPOTHESES_ENABLED:
+            if config.settings.hypotheses_enabled:
                 hypothesis_context = await self._surface_hypotheses(result.activated_nodes)
                 if hypothesis_context:
                     context = f"{context}\n\n{hypothesis_context}" if context else hypothesis_context
 
             # ── C2: surface structural patterns (schemas) ──
-            if config.SCHEMAS_ENABLED:
+            if config.settings.schemas_enabled:
                 schema_context = await self._surface_schemas(result.activated_nodes)
                 if schema_context:
                     context = f"{context}\n\n{schema_context}" if context else schema_context
 
             # ── C3: surface analogies ──
-            if config.ANALOGY_ENABLED:
+            if config.settings.analogy_enabled:
                 analogy_context = await self._surface_analogies(result.activated_nodes)
                 if analogy_context:
                     context = f"{context}\n\n{analogy_context}" if context else analogy_context
 
             # ── C4: surface self-model context ──
-            if config.SELF_MODEL_ENABLED:
+            if config.settings.self_model_enabled:
                 self_context = await self._surface_self_model(result.activated_nodes)
                 if self_context:
                     context = f"{context}\n\n{self_context}" if context else self_context
 
             # ── C5: surface matching procedures ──
-            if config.PROCEDURES_ENABLED:
+            if config.settings.procedures_enabled:
                 proc_context = await self._surface_procedures(result, query)
                 if proc_context:
                     context = f"{context}\n\n{proc_context}" if context else proc_context
 
             # ── C6: surface active goals ──
-            if config.GOALS_ENABLED:
+            if config.settings.goals_enabled:
                 goal_context = await self._surface_goals(result, query)
                 if goal_context:
                     context = f"{context}\n\n{goal_context}" if context else goal_context
 
             # ── C7: surface analogous prior failures (Slice D+, negative transfer) ──
-            if config.FAILURE_MEMORY_ENABLED:
+            if config.settings.failure_memory_enabled:
                 failure_context = await self._surface_analogous_failures(query)
                 if failure_context:
                     context = f"{context}\n\n{failure_context}" if context else failure_context
 
             # ── C8: surface capability self-assessment (Slice D+, metacognition) ──
-            if config.SELF_CAPABILITY_ENABLED:
+            if config.settings.self_capability_enabled:
                 cap_context = await self._surface_capability_assessment()
                 if cap_context:
                     context = f"{context}\n\n{cap_context}" if context else cap_context
 
             # ── C9: surface portable strategies (Slice D+, cross-task transfer) ──
-            if config.STRATEGY_MEMORY_ENABLED:
+            if config.settings.strategy_memory_enabled:
                 strat_context = await self._surface_strategies()
                 if strat_context:
                     context = f"{context}\n\n{strat_context}" if context else strat_context
@@ -3080,7 +3087,7 @@ class _EmotionFacade:
                         ORDER BY created_at DESC
                         LIMIT $1
                     )
-                """, _cfg.EMOTION_STATE_HISTORY_LIMIT)
+                """, _cfg.settings.emotion_state_history_limit)
                 await self._pool.execute("""
                     DELETE FROM regulation_history
                     WHERE created_at < NOW() - INTERVAL '14 days'

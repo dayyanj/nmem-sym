@@ -72,7 +72,7 @@ async def record_action_outcome(
     as a failed trial (otherwise), so real-world outcomes reinforce the procedures
     that produced them. Best-effort; returns the episode id, or None on failure.
 
-    When ``config.OUTCOME_SURPRISE_ENABLED``, the achieved outcome strength is also
+    When ``config.settings.outcome_surprise_enabled``, the achieved outcome strength is also
     appraised against this ``(source, action_type)`` key's learned expectation (see
     surprise.appraise_outcome): a gap large enough emits an endogenous
     ``outcome.surprising`` drive event — the "worth saying" generator. ``actual``
@@ -102,7 +102,7 @@ async def record_action_outcome(
 
     try:
         # A2: real-world outcome reinforces the procedures the action used.
-        if pids and config.UTILITY_PLASTICITY_ENABLED:
+        if pids and config.settings.utility_plasticity_enabled:
             from .procedural import reward_procedures
             success = status == "success"
             # A failed / blocked / errored action is a failed trial: force utility to
@@ -124,7 +124,7 @@ async def record_action_outcome(
 
     # Endogenous surprise appraisal (the "worth saying" generator). Isolated in its
     # own best-effort block so a surprise failure never affects episode persistence.
-    if config.OUTCOME_SURPRISE_ENABLED and source:
+    if config.settings.outcome_surprise_enabled and source:
         actual = outcome_strength if outcome_strength is not None else (
             float(util.get("task_success", 1.0)) if status == "success" else 0.0
         )

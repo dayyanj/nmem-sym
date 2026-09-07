@@ -53,12 +53,12 @@ class FakePool:
 @pytest.fixture
 def surprise_on(monkeypatch):
     """Deterministic thresholds + surprise enabled, independent of env."""
-    monkeypatch.setattr(sym_config, "OUTCOME_SURPRISE_ENABLED", True)
-    monkeypatch.setattr(sym_config, "OUTCOME_SURPRISE_ALPHA", 0.3)
-    monkeypatch.setattr(sym_config, "OUTCOME_SURPRISE_MIN_SAMPLES", 3)
-    monkeypatch.setattr(sym_config, "OUTCOME_SURPRISE_FLOOR", 0.15)
-    monkeypatch.setattr(sym_config, "OUTCOME_SURPRISE_Z", 2.0)
-    monkeypatch.setattr(sym_config, "UTILITY_PLASTICITY_ENABLED", False)
+    monkeypatch.setattr(sym_config.settings, "outcome_surprise_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "outcome_surprise_alpha", 0.3)
+    monkeypatch.setattr(sym_config.settings, "outcome_surprise_min_samples", 3)
+    monkeypatch.setattr(sym_config.settings, "outcome_surprise_floor", 0.15)
+    monkeypatch.setattr(sym_config.settings, "outcome_surprise_z", 2.0)
+    monkeypatch.setattr(sym_config.settings, "utility_plasticity_enabled", False)
 
 
 @pytest.fixture
@@ -140,7 +140,7 @@ async def test_small_deviation_below_floor_does_not_fire(surprise_on, events):
     for _ in range(5):
         await appraise_outcome(pool, source=src, action_type=act, actual_strength=0.60)
     r = await appraise_outcome(pool, source=src, action_type=act, actual_strength=0.68)
-    assert r["magnitude"] < sym_config.OUTCOME_SURPRISE_FLOOR
+    assert r["magnitude"] < sym_config.settings.outcome_surprise_floor
     assert r["surprising"] is False               # grain guard: trivial delta stays silent
     assert _surprises(events) == []
 
@@ -190,8 +190,8 @@ async def test_explicit_outcome_strength_overrides_derivation(surprise_on, event
 async def test_flag_off_is_byte_identical(monkeypatch, events):
     """With the flag off, record_action_outcome touches no expectation state and emits
     nothing — the pre-surprise path is unchanged."""
-    monkeypatch.setattr(sym_config, "OUTCOME_SURPRISE_ENABLED", False)
-    monkeypatch.setattr(sym_config, "UTILITY_PLASTICITY_ENABLED", False)
+    monkeypatch.setattr(sym_config.settings, "outcome_surprise_enabled", False)
+    monkeypatch.setattr(sym_config.settings, "utility_plasticity_enabled", False)
     pool = FakePool()
     for i in range(6):
         await record_action_outcome(

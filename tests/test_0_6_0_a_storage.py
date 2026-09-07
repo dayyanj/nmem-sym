@@ -156,7 +156,7 @@ class TestDualWriteHelper:
     async def test_no_memory_bridge_is_noop(self, monkeypatch):
         """Sessions without an nmem bridge (graph-only deployments) must
         not crash and must not write anything."""
-        monkeypatch.setattr(config, "HYPOTHESIS_JOURNAL_DUAL_WRITE", True)
+        monkeypatch.setattr(config.settings, "hypothesis_journal_dual_write", True)
         bridge = _make_bridge()
         bridge._memory = None
         written = await bridge._dual_write_hypothesis_journals()
@@ -167,7 +167,7 @@ class TestDualWriteHelper:
         """The plan ships with graceful-degradation: deployments running
         against older nmem can disable dual-write entirely and the closed
         loop still works."""
-        monkeypatch.setattr(config, "HYPOTHESIS_JOURNAL_DUAL_WRITE", False)
+        monkeypatch.setattr(config.settings, "hypothesis_journal_dual_write", False)
         bridge = _make_bridge()
         bridge._memory = MagicMock()
         bridge._memory.journal = MagicMock()
@@ -179,7 +179,7 @@ class TestDualWriteHelper:
     async def test_writes_journal_entry_and_updates_row(self, monkeypatch):
         """Happy path — a hypothesis without a journal_entry_id gets one
         written via memory.journal.add and the row updated."""
-        monkeypatch.setattr(config, "HYPOTHESIS_JOURNAL_DUAL_WRITE", True)
+        monkeypatch.setattr(config.settings, "hypothesis_journal_dual_write", True)
         bridge = _make_bridge()
 
         # Mock memory with a journal.add that returns an object with id
@@ -224,7 +224,7 @@ class TestDualWriteHelper:
     async def test_question_seeded_classification(self, monkeypatch):
         """Hypotheses with seed_query but no surprise_source are tagged
         as question_seeded — supports Stage E's question-driven API."""
-        monkeypatch.setattr(config, "HYPOTHESIS_JOURNAL_DUAL_WRITE", True)
+        monkeypatch.setattr(config.settings, "hypothesis_journal_dual_write", True)
         bridge = _make_bridge()
 
         memory = MagicMock()
@@ -255,7 +255,7 @@ class TestDualWriteHelper:
     async def test_surprise_triggered_classification(self, monkeypatch):
         """Hypotheses with non-null surprise_source are tagged
         surprise_triggered — supports Stage C's abductive lineage."""
-        monkeypatch.setattr(config, "HYPOTHESIS_JOURNAL_DUAL_WRITE", True)
+        monkeypatch.setattr(config.settings, "hypothesis_journal_dual_write", True)
         bridge = _make_bridge()
 
         memory = MagicMock()
@@ -295,7 +295,7 @@ class TestDualWriteHelper:
         down for a day. The fix removes the time filter and orders
         oldest-first so backlog drains before new arrivals.
         """
-        monkeypatch.setattr(config, "HYPOTHESIS_JOURNAL_DUAL_WRITE", True)
+        monkeypatch.setattr(config.settings, "hypothesis_journal_dual_write", True)
         bridge = _make_bridge()
 
         memory = MagicMock()
@@ -347,7 +347,7 @@ class TestDualWriteHelper:
     async def test_journal_failure_is_swallowed(self, monkeypatch):
         """One bad write must not take down the batch — we swallow and
         continue. Symmetric with the existing curiosity emission path."""
-        monkeypatch.setattr(config, "HYPOTHESIS_JOURNAL_DUAL_WRITE", True)
+        monkeypatch.setattr(config.settings, "hypothesis_journal_dual_write", True)
         bridge = _make_bridge()
 
         memory = MagicMock()
@@ -381,7 +381,7 @@ class TestTierRefreshHelper:
     async def test_no_readback_api_is_noop(self, monkeypatch):
         """Graceful degradation when nmem hasn't shipped get_entry_tier
         yet — the documented Stage A behaviour."""
-        monkeypatch.setattr(config, "HYPOTHESIS_JOURNAL_DUAL_WRITE", True)
+        monkeypatch.setattr(config.settings, "hypothesis_journal_dual_write", True)
         bridge = _make_bridge()
         memory = MagicMock(spec=[])  # spec=[] → no attributes at all
         bridge._memory = memory
@@ -392,7 +392,7 @@ class TestTierRefreshHelper:
     async def test_readback_returns_tuple(self, monkeypatch):
         """Forward-compat shape #1: nmem returns (tier_name, entry).
         Bridge unpacks the tuple."""
-        monkeypatch.setattr(config, "HYPOTHESIS_JOURNAL_DUAL_WRITE", True)
+        monkeypatch.setattr(config.settings, "hypothesis_journal_dual_write", True)
         bridge = _make_bridge()
 
         memory = MagicMock()
@@ -417,7 +417,7 @@ class TestTierRefreshHelper:
     async def test_readback_returns_bare_string(self, monkeypatch):
         """Forward-compat shape #2: nmem returns the tier name directly.
         Bridge accepts both shapes."""
-        monkeypatch.setattr(config, "HYPOTHESIS_JOURNAL_DUAL_WRITE", True)
+        monkeypatch.setattr(config.settings, "hypothesis_journal_dual_write", True)
         bridge = _make_bridge()
 
         memory = MagicMock()
@@ -440,7 +440,7 @@ class TestTierRefreshHelper:
     async def test_unchanged_tier_skipped(self, monkeypatch):
         """No-op writes are skipped — keeps the refresh cheap on
         long-running graphs where most entries haven't moved."""
-        monkeypatch.setattr(config, "HYPOTHESIS_JOURNAL_DUAL_WRITE", True)
+        monkeypatch.setattr(config.settings, "hypothesis_journal_dual_write", True)
         bridge = _make_bridge()
 
         memory = MagicMock()
@@ -463,7 +463,7 @@ class TestTierRefreshHelper:
     async def test_readback_none_becomes_archived(self, monkeypatch):
         """nmem returning None means the entry was deleted entirely —
         record as 'archived' so the standard TTL logic can pick it up."""
-        monkeypatch.setattr(config, "HYPOTHESIS_JOURNAL_DUAL_WRITE", True)
+        monkeypatch.setattr(config.settings, "hypothesis_journal_dual_write", True)
         bridge = _make_bridge()
 
         memory = MagicMock()
@@ -485,7 +485,7 @@ class TestTierRefreshHelper:
     @pytest.mark.asyncio
     async def test_readback_exception_swallowed(self, monkeypatch):
         """One failed readback must not stop the batch."""
-        monkeypatch.setattr(config, "HYPOTHESIS_JOURNAL_DUAL_WRITE", True)
+        monkeypatch.setattr(config.settings, "hypothesis_journal_dual_write", True)
         bridge = _make_bridge()
 
         call_count = {"n": 0}
@@ -534,21 +534,21 @@ class TestConfigFlags:
         import importlib, nmem_sym.config as cfg_mod
         os.environ.pop("NMEM_SYM_HYPOTHESIS_JOURNAL_DUAL_WRITE", None)
         importlib.reload(cfg_mod)
-        assert cfg_mod.HYPOTHESIS_JOURNAL_DUAL_WRITE is True
+        assert cfg_mod.settings.hypothesis_journal_dual_write is True
 
     def test_evidence_threshold_is_three(self):
         """User locked N=3 — 'slower learning is fine'."""
         import importlib, nmem_sym.config as cfg_mod
         os.environ.pop("NMEM_SYM_HYPOTHESIS_EVIDENCE_THRESHOLD", None)
         importlib.reload(cfg_mod)
-        assert cfg_mod.HYPOTHESIS_EVIDENCE_THRESHOLD == 3
+        assert cfg_mod.settings.hypothesis_evidence_threshold == 3
 
     def test_refutation_threshold_is_three(self):
         """Symmetric with evidence threshold."""
         import importlib, nmem_sym.config as cfg_mod
         os.environ.pop("NMEM_SYM_HYPOTHESIS_REFUTATION_THRESHOLD", None)
         importlib.reload(cfg_mod)
-        assert cfg_mod.HYPOTHESIS_REFUTATION_THRESHOLD == 3
+        assert cfg_mod.settings.hypothesis_refutation_threshold == 3
 
     def test_orphan_ttl_shorter_than_standard(self):
         """Orphaned hypotheses (journal decayed without evidence) get a
@@ -556,4 +556,4 @@ class TestConfigFlags:
         import importlib, nmem_sym.config as cfg_mod
         os.environ.pop("NMEM_SYM_HYPOTHESIS_ORPHAN_TTL_DAYS", None)
         importlib.reload(cfg_mod)
-        assert cfg_mod.HYPOTHESIS_ORPHAN_TTL_DAYS == 3
+        assert cfg_mod.settings.hypothesis_orphan_ttl_days == 3

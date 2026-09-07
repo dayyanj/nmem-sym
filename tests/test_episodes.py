@@ -34,7 +34,7 @@ class _Pool:
 
 @pytest.mark.asyncio
 async def test_record_inserts_and_returns_id(monkeypatch):
-    monkeypatch.setattr(sym_config, "UTILITY_PLASTICITY_ENABLED", False)
+    monkeypatch.setattr(sym_config.settings, "utility_plasticity_enabled", False)
     pool = _Pool(fetchval_ret=42)
     eid = await record_action_outcome(
         pool, proposal_id="p1", status="success", action_type="verify",
@@ -60,7 +60,7 @@ async def test_record_returns_none_on_persist_failure():
 
 @pytest.mark.asyncio
 async def test_record_rewards_procedures_on_success_when_enabled(monkeypatch):
-    monkeypatch.setattr(sym_config, "UTILITY_PLASTICITY_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "utility_plasticity_enabled", True)
     rp = AsyncMock()
     monkeypatch.setattr("nmem_sym.procedural.reward_procedures", rp)
     pool = _Pool()
@@ -76,7 +76,7 @@ async def test_record_rewards_procedures_on_success_when_enabled(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_record_records_failed_trial_on_failure(monkeypatch):
-    monkeypatch.setattr(sym_config, "UTILITY_PLASTICITY_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "utility_plasticity_enabled", True)
     rp = AsyncMock()
     monkeypatch.setattr("nmem_sym.procedural.reward_procedures", rp)
     pool = _Pool()
@@ -91,7 +91,7 @@ async def test_record_records_failed_trial_on_failure(monkeypatch):
 async def test_record_failure_ignores_positive_task_success(monkeypatch):
     """A non-success status forces utility 0.0 even if the caller reports a positive
     task_success — a failed action must never raise a procedure's reward. (Codex P2.)"""
-    monkeypatch.setattr(sym_config, "UTILITY_PLASTICITY_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "utility_plasticity_enabled", True)
     rp = AsyncMock()
     monkeypatch.setattr("nmem_sym.procedural.reward_procedures", rp)
     await record_action_outcome(
@@ -103,7 +103,7 @@ async def test_record_failure_ignores_positive_task_success(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_record_no_reward_without_procedures(monkeypatch):
-    monkeypatch.setattr(sym_config, "UTILITY_PLASTICITY_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "utility_plasticity_enabled", True)
     rp = AsyncMock()
     monkeypatch.setattr("nmem_sym.procedural.reward_procedures", rp)
     await record_action_outcome(_Pool(), proposal_id="p", status="success",
@@ -113,7 +113,7 @@ async def test_record_no_reward_without_procedures(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_record_no_reward_when_flag_off(monkeypatch):
-    monkeypatch.setattr(sym_config, "UTILITY_PLASTICITY_ENABLED", False)
+    monkeypatch.setattr(sym_config.settings, "utility_plasticity_enabled", False)
     rp = AsyncMock()
     monkeypatch.setattr("nmem_sym.procedural.reward_procedures", rp)
     await record_action_outcome(_Pool(), proposal_id="p", status="success",

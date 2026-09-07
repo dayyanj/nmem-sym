@@ -147,11 +147,11 @@ async def compile_procedures(pool, embedder) -> CompilationStats:
     # Phase 3: Compile patterns that have confirmed predictions
     compiled = 0
     for group in trace_groups:
-        if compiled >= config.PROCEDURE_MAX_PER_CYCLE:
+        if compiled >= config.settings.procedure_max_per_cycle:
             break
         if not group.has_confirmed_prediction:
             continue
-        if len(group.trace_ids) < config.PROCEDURE_MIN_INSTANCES:
+        if len(group.trace_ids) < config.settings.procedure_min_instances:
             continue
 
         result = await _promote_to_procedure(pool, embedder, group)
@@ -174,7 +174,7 @@ async def compile_procedures(pool, embedder) -> CompilationStats:
 
 async def _scan_activation_traces(pool) -> list[PatternGroup]:
     """Scan recent activation traces and group by edge-type sequence."""
-    lookback_hours = config.PROCEDURE_TRACE_LOOKBACK_HOURS
+    lookback_hours = config.settings.procedure_trace_lookback_hours
 
     rows = await pool.fetch("""
         SELECT id, query_text, trace_data, path_diversity, hops_reached
@@ -218,7 +218,7 @@ async def _scan_activation_traces(pool) -> list[PatternGroup]:
     # Filter to groups with enough instances
     return [
         g for g in groups.values()
-        if len(g.trace_ids) >= config.PROCEDURE_MIN_INSTANCES
+        if len(g.trace_ids) >= config.settings.procedure_min_instances
     ]
 
 
@@ -296,7 +296,7 @@ async def _match_confirmed_predictions(
         WHERE status = 'confirmed'
           AND resolved_at > NOW() - make_interval(hours => $1)
         LIMIT 100
-    """, config.PROCEDURE_TRACE_LOOKBACK_HOURS)
+    """, config.settings.procedure_trace_lookback_hours)
 
     if not confirmed:
         return
@@ -372,7 +372,7 @@ async def _enrich_via_llm(
     Returns dict with 'description', 'trigger_summary', 'expected_outcome'.
     Returns empty dict on failure (caller falls back to boilerplate).
     """
-    backends = config.VLLM_BACKENDS
+    backends = config.settings.vllm_backends
     if not backends:
         return {}
 
@@ -411,10 +411,10 @@ async def _enrich_via_llm(
             resp = await client.post(
                 f"{backends[0]}/chat/completions",
                 json={
-                    "model": config.VLLM_MODEL,
+                    "model": config.settings.vllm_model,
                     "messages": [{"role": "user", "content": prompt}],
                     "temperature": 0.2,
-                    "max_tokens": config.PROCEDURAL_ENRICH_MAX_TOKENS,
+                    "max_tokens": config.settings.procedural_enrich_max_tokens,
                     "chat_template_kwargs": {"enable_thinking": False},
                     "response_format": {
                         "type": "json_schema",
@@ -424,7 +424,7 @@ async def _enrich_via_llm(
                         },
                     },
                 },
-                timeout=config.PROCEDURE_LLM_TIMEOUT_MS / 1000,
+                timeout=config.settings.procedure_llm_timeout_ms / 1000,
             )
             resp.raise_for_status()
     except Exception as e:
@@ -567,7 +567,7 @@ async def _promote_to_procedure(
         sum(group.confidences) / len(group.confidences)
         if group.confidences else 0.0
     )
-    if avg_conf < config.PROCEDURE_MIN_CONFIDENCE:
+    if avg_conf < config.settings.procedure_min_confidence:
         return "skipped"
 
     # Check if a matching procedure already exists
@@ -617,7 +617,7 @@ async def _promote_to_procedure(
 
     # ── E1+E2: LLM enrichment (description + trigger + outcome) ──
     enrichment: dict[str, str] = {}
-    if config.PROCEDURE_LLM_ENRICHMENT:
+    if config.settings.procedure_llm_enrichment:
         enrichment = await _enrich_via_llm(pool, group)
 
     # Build a descriptive name from the pattern
@@ -728,12 +728,12 @@ async def reward_procedures(
     at compile time.
 
     Best-effort and no-op on empty input. The caller gates on
-    ``config.UTILITY_PLASTICITY_ENABLED``; ``alpha`` defaults to
-    ``config.UTILITY_REWARD_ALPHA``. Inputs are clamped to [0, 1].
+    ``config.settings.utility_plasticity_enabled``; ``alpha`` defaults to
+    ``config.settings.utility_reward_alpha``. Inputs are clamped to [0, 1].
     """
     if not procedure_ids:
         return
-    a = config.UTILITY_REWARD_ALPHA if alpha is None else alpha
+    a = config.settings.utility_reward_alpha if alpha is None else alpha
     a = max(0.0, min(1.0, a))
     u = max(0.0, min(1.0, utility))
     success_inc = 1 if success else 0
@@ -777,12 +777,12 @@ async def find_matching_procedures(
     # the pre-A2 query returned (codex A2 review, P2). Off → the original
     # similarity-ordered query, byte-identical. The interpolated fragments are
     # fixed constants chosen by a bool (no user input) — no injection surface.
-    if config.UTILITY_PLASTICITY_ENABLED:
+    if config.settings.utility_plasticity_enabled:
         where_extra = "AND (1 - (trigger_embedding <=> $1::vector)) >= $3"
         order_clause = ("myelinated DESC, reward DESC, "
                         "(1 - (trigger_embedding <=> $1::vector)) DESC")
         query_args = (json.dumps(query_embedding), limit,
-                      config.PROCEDURE_SIMILARITY_THRESHOLD)
+                      config.settings.procedure_similarity_threshold)
     else:
         where_extra = ""
         order_clause = "myelinated DESC, (1 - (trigger_embedding <=> $1::vector)) DESC"
@@ -804,7 +804,7 @@ async def find_matching_procedures(
     result = []
     for r in rows:
         sim = r["similarity"]
-        if sim < config.PROCEDURE_SIMILARITY_THRESHOLD:
+        if sim < config.settings.procedure_similarity_threshold:
             continue
 
         raw_preconditions = r["preconditions"]
@@ -1082,7 +1082,7 @@ async def _detect_prerequisites(
         except Exception:
             pass
 
-        depth = min(max_prereq_depth + 1, config.PROCEDURE_MAX_DEPTH)
+        depth = min(max_prereq_depth + 1, config.settings.procedure_max_depth)
 
         try:
             await pool.execute(
@@ -1149,7 +1149,7 @@ async def detect_coverage_gaps(pool) -> list[dict]:
             ORDER BY cd.causal_edge_count DESC
             LIMIT 20
             """,
-            config.PROCEDURE_COVERAGE_GAP_MIN_EDGES,
+            config.settings.procedure_coverage_gap_min_edges,
         )
     except Exception as e:
         log.warning("Coverage gap detection query failed: %s", e)

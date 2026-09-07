@@ -146,9 +146,9 @@ async def create_goal(
             depth = parent_depth + 1
 
     # Enforce max depth
-    if depth >= config.GOAL_MAX_DEPTH:
+    if depth >= config.settings.goal_max_depth:
         log.warning("Goal depth %d >= max %d, skipping: %s",
-                    depth, config.GOAL_MAX_DEPTH, objective[:80])
+                    depth, config.settings.goal_max_depth, objective[:80])
         return -1
 
     row = await pool.fetchrow("""
@@ -231,7 +231,7 @@ async def decompose_goal(pool, graph: "SymbolGraph", goal_id: int) -> GoalDecomp
     if not goal:
         return result
 
-    if goal["depth"] >= config.GOAL_MAX_DEPTH - 1:
+    if goal["depth"] >= config.settings.goal_max_depth - 1:
         log.debug("Goal #%d at max depth, skipping decomposition", goal_id)
         return result
 
@@ -266,7 +266,7 @@ async def decompose_goal(pool, graph: "SymbolGraph", goal_id: int) -> GoalDecomp
         if node.hop == 0:
             continue
         # Skip if too many sub-goals already
-        if len(sub_goal_candidates) >= config.GOAL_MAX_SUB_GOALS:
+        if len(sub_goal_candidates) >= config.settings.goal_max_sub_goals:
             break
         sub_goal_candidates.append(node)
 
@@ -392,7 +392,7 @@ async def resolve_goal(
         # A2 — utility-weighted plasticity: credit the procedures that achieved
         # this goal (success, utility = progress). Off by default (byte-identical);
         # never lets a plasticity error break resolution.
-        if credit_procedures and config.UTILITY_PLASTICITY_ENABLED:
+        if credit_procedures and config.settings.utility_plasticity_enabled:
             await _reward_goal_procedures(pool, goal_id, success=True)
     elif status in ("abandoned", "failed"):
         # Both are non-success outcomes for the procedures pursued toward the goal: a goal
@@ -410,7 +410,7 @@ async def resolve_goal(
             await viz_emit("goal.failed", {
                 "goal_id": goal_id, "procedure_ids": procedure_ids or [],
             })
-        if credit_procedures and config.UTILITY_PLASTICITY_ENABLED:
+        if credit_procedures and config.settings.utility_plasticity_enabled:
             await _reward_goal_procedures(pool, goal_id, success=False)
 
     # Propagate to parent
@@ -454,8 +454,8 @@ async def _reward_goal_procedures(pool, goal_id: int, *, success: bool) -> None:
 
 async def abandon_stale_goals(pool, max_impasse_cycles: int | None = None) -> int:
     """Abandon goals that have been in impasse too long."""
-    threshold = max_impasse_cycles or config.GOAL_IMPASSE_THRESHOLD
-    abandon_priority = config.GOAL_PRIORITY_ABANDON_THRESHOLD
+    threshold = max_impasse_cycles or config.settings.goal_impasse_threshold
+    abandon_priority = config.settings.goal_priority_abandon_threshold
 
     rows = await pool.fetch("""
         SELECT id, objective, priority, impasse_cycles
@@ -488,7 +488,7 @@ async def detect_impasses(pool) -> list[Goal]:
           AND impasse_cycles >= $1
         ORDER BY priority DESC
         LIMIT 20
-    """, config.GOAL_IMPASSE_THRESHOLD)
+    """, config.settings.goal_impasse_threshold)
 
     result = []
     for r in rows:
@@ -562,7 +562,7 @@ async def resolve_impasse(
     # Stalled impasse — progress hasn't changed
     impasse_type = "stalled"
 
-    if goal.priority < config.GOAL_PRIORITY_ABANDON_THRESHOLD:
+    if goal.priority < config.settings.goal_priority_abandon_threshold:
         # Priority too low — abandon
         await resolve_goal(pool, goal.id, "abandoned")
         return "abandoned"
@@ -609,7 +609,7 @@ async def find_active_goals(
 
     result = []
     for r in rows:
-        if r["similarity"] < config.GOAL_DECOMPOSITION_MIN_SIMILARITY:
+        if r["similarity"] < config.settings.goal_decomposition_min_similarity:
             continue
         result.append(Goal(
             id=r["id"],
@@ -775,7 +775,7 @@ async def goal_stats(pool) -> GoalStats:
         SELECT COUNT(*) FROM symbol_goals
         WHERE status IN ('active', 'decomposed', 'pursuing')
           AND impasse_cycles >= $1
-    """, config.GOAL_IMPASSE_THRESHOLD)
+    """, config.settings.goal_impasse_threshold)
 
     return GoalStats(
         total=sum(by_status.values()),

@@ -132,10 +132,10 @@ async def cluster_concept_nodes(
     # workloads but stops a runaway prediction set from OOM-ing the host.
     HARD_CEILING = 2000
 
-    cutoff = cutoff if cutoff is not None else config.SELF_MODEL_CLUSTER_CUTOFF
+    cutoff = cutoff if cutoff is not None else config.settings.self_model_cluster_cutoff
     min_size = (
         min_cluster_size if min_cluster_size is not None
-        else config.SELF_MODEL_CLUSTER_MIN_SIZE
+        else config.settings.self_model_cluster_min_size
     )
 
     if not node_ids:
@@ -397,7 +397,7 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
             WHERE p.status IN ('confirmed', 'refuted', 'expired')
             GROUP BY n.node_type
             HAVING COUNT(*) >= $1
-        """, config.SELF_MODEL_MIN_EVIDENCE)
+        """, config.settings.self_model_min_evidence)
         stats['domain_accuracy'] = {
             r['domain']: {
                 'confirmed': r['confirmed'],
@@ -429,7 +429,7 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
     # still produce domain-meaningful labels.
     stats['concept_clusters'] = []
     stats['concept_cluster_source'] = None
-    if config.SELF_MODEL_CONCEPT_CLUSTERS:
+    if config.settings.self_model_concept_clusters:
         try:
             outcome_rows = await pool.fetch(
                 """
@@ -442,7 +442,7 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
             outcome_ids = [r['id'] for r in outcome_rows]
             cluster_source_ids: list[int] = []
             cluster_source = ''
-            if len(outcome_ids) >= config.SELF_MODEL_CLUSTER_MIN_OUTCOME_NODES:
+            if len(outcome_ids) >= config.settings.self_model_cluster_min_outcome_nodes:
                 cluster_source_ids = outcome_ids
                 cluster_source = 'resolved_predictions'
             else:
@@ -454,7 +454,7 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
                     ORDER BY groundedness DESC, id ASC
                     LIMIT $1
                     """,
-                    config.SELF_MODEL_CLUSTER_FALLBACK_TOP_N,
+                    config.settings.self_model_cluster_fallback_top_n,
                 )
                 cluster_source_ids = [r['id'] for r in fallback_rows]
                 cluster_source = 'top_grounded_fallback'
@@ -512,13 +512,13 @@ async def record_observations(
         if domain.startswith('self_'):
             continue
         accuracy = acc_data['accuracy']
-        if accuracy < config.SELF_MODEL_LIMITATION_THRESHOLD:
+        if accuracy < config.settings.self_model_limitation_threshold:
             observations.append(SelfObservation(
                 label=f"My predictions about {domain} are often wrong (accuracy: {accuracy:.0%})",
                 trigger='prediction_failure',
                 data={'domain': domain, 'accuracy': accuracy, **acc_data},
             ))
-        elif accuracy >= config.SELF_MODEL_CAPABILITY_THRESHOLD:
+        elif accuracy >= config.settings.self_model_capability_threshold:
             observations.append(SelfObservation(
                 label=f"My predictions about {domain} are reliable (accuracy: {accuracy:.0%})",
                 trigger='prediction_success',
@@ -610,7 +610,7 @@ async def promote_observations(pool: asyncpg.Pool) -> list[dict]:
         trigger = source_ids[0].get('trigger', 'unknown') if source_ids else 'unknown'
         trigger_groups[trigger].append(dict(row))
 
-    promotion_count = config.SELF_MODEL_OBSERVATION_PROMOTION_COUNT
+    promotion_count = config.settings.self_model_observation_promotion_count
 
     # Promote prediction failures → self_limitation
     failure_obs = trigger_groups.get('prediction_failure', [])
@@ -671,7 +671,7 @@ async def derive_assessments(
         accuracy = acc_data['accuracy']
         total = acc_data['total']
 
-        if accuracy >= config.SELF_MODEL_CAPABILITY_THRESHOLD:
+        if accuracy >= config.settings.self_model_capability_threshold:
             cap = SelfAssessment(
                 label=f"I'm good at predicting {domain} outcomes",
                 node_type='self_capability',
@@ -681,7 +681,7 @@ async def derive_assessments(
             )
             capabilities.append(cap)
 
-        elif accuracy <= config.SELF_MODEL_LIMITATION_THRESHOLD:
+        elif accuracy <= config.settings.self_model_limitation_threshold:
             lim = SelfAssessment(
                 label=f"I struggle with {domain} predictions",
                 node_type='self_limitation',
@@ -698,7 +698,7 @@ async def derive_assessments(
     # Both paths run — they're additive.
     for cluster in stats.get('concept_clusters', []):
         total = cluster.get('total', 0)
-        if total < config.SELF_MODEL_MIN_EVIDENCE:
+        if total < config.settings.self_model_min_evidence:
             continue
 
         accuracy = cluster.get('accuracy', 0)
@@ -719,7 +719,7 @@ async def derive_assessments(
             'sample_node_ids': cluster.get('node_ids', [])[:8],
         }
 
-        if accuracy >= config.SELF_MODEL_CAPABILITY_THRESHOLD:
+        if accuracy >= config.settings.self_model_capability_threshold:
             capabilities.append(SelfAssessment(
                 label=f"I'm good at predicting {label_text} outcomes",
                 node_type='self_capability',
@@ -727,7 +727,7 @@ async def derive_assessments(
                 confidence=accuracy,
                 evidence=evidence,
             ))
-        elif accuracy <= config.SELF_MODEL_LIMITATION_THRESHOLD:
+        elif accuracy <= config.settings.self_model_limitation_threshold:
             limitations.append(SelfAssessment(
                 label=f"I struggle with {label_text} predictions",
                 node_type='self_limitation',
@@ -888,7 +888,7 @@ async def detect_trends(pool: asyncpg.Pool, embedder: Any) -> list[dict]:
     Creates self_trend nodes when a metric consistently changes direction
     over TREND_WINDOW consecutive snapshots.
     """
-    window = config.SELF_MODEL_TREND_WINDOW
+    window = config.settings.self_model_trend_window
     snapshots = await pool.fetch("""
         SELECT id, snapshot_data, created_at
         FROM self_model_snapshots
@@ -1001,12 +1001,12 @@ async def apply_self_plasticity(pool: asyncpg.Pool, stats: dict):
         accuracy = acc_data['accuracy']
         edge_ids = [e['id'] for e in self_edges]
 
-        if accuracy >= config.SELF_MODEL_CAPABILITY_THRESHOLD:
+        if accuracy >= config.settings.self_model_capability_threshold:
             # Good accuracy → strengthen capability edges
             from nmem_sym.plasticity import apply_ltp
             await apply_ltp(pool, edge_ids, strength=0.05)
 
-        elif accuracy <= config.SELF_MODEL_LIMITATION_THRESHOLD:
+        elif accuracy <= config.settings.self_model_limitation_threshold:
             # Poor accuracy → weaken capability edges, strengthen limitation edges
             cap_edges = [e['id'] for e in self_edges if e['edge_type'] == 'self_capable_of']
             lim_edges = [e['id'] for e in self_edges if e['edge_type'] == 'self_limited_by']
@@ -1118,9 +1118,9 @@ def analyze_concern_neglect(concerns, now: float) -> list[SelfObservation]:
     for c in concerns.all():
         age = now - c.created_at
         if (
-            c.times_reinforced >= config.CONCERN_NEGLECT_MIN_REINFORCED
+            c.times_reinforced >= config.settings.concern_neglect_min_reinforced
             and c.times_acted == 0
-            and age >= config.CONCERN_NEGLECT_MIN_AGE_S
+            and age >= config.settings.concern_neglect_min_age_s
         ):
             observations.append(SelfObservation(
                 label=(
@@ -1160,10 +1160,10 @@ async def analyze_reliability(pool) -> list[SelfObservation]:
         return observations
     fulfilled, missed = int(row["fulfilled"]), int(row["missed"])
     total = fulfilled + missed
-    if total < config.RELIABILITY_MIN_OBSERVATIONS:
+    if total < config.settings.reliability_min_observations:
         return observations
     reliability = fulfilled / total
-    if reliability < config.RELIABILITY_CONCERN_THRESHOLD:
+    if reliability < config.settings.reliability_concern_threshold:
         observations.append(SelfObservation(
             label=(f"I'm becoming unreliable — {fulfilled} obligations fulfilled "
                    f"but {missed} missed ({reliability:.0%})"),
@@ -1527,7 +1527,7 @@ async def synthesize_causal_self_understanding(
             causal_factors.append(f"avg LTP {float(avg_ltp):.2f} (weak connections)")
 
         # Factor 3: Negative somatic markers (if enabled)
-        if config.SELF_MODEL_SOMATIC_MARKERS:
+        if config.settings.self_model_somatic_markers:
             neg_markers = await pool.fetchval("""
                 SELECT COUNT(*) FROM symbol_edges e
                 JOIN symbol_nodes n ON n.id = e.source_id
@@ -1537,7 +1537,7 @@ async def synthesize_causal_self_understanding(
                 causal_factors.append(f"{neg_markers} edges with negative somatic markers (past failures)")
 
         # Factor 4: Dead ends in recent traces (if enabled)
-        if config.SELF_MODEL_GAP_AWARENESS:
+        if config.settings.self_model_gap_awareness:
             try:
                 dead_end_count = await pool.fetchval("""
                     SELECT COUNT(*) FROM activation_traces
@@ -1706,7 +1706,7 @@ class SelfModelPlugin:
         if hasattr(bridge, '_drives') and bridge._drives:
             self._drives = bridge._drives
             # Register tick handler for attention pattern logging
-            if config.SELF_MODEL_ATTENTION_PATTERNS:
+            if config.settings.self_model_attention_patterns:
                 self._drives.on_tick(self._log_drive_tick)
         log.info("Self-model: registered dreamstate hook (depends_on prediction_ground)")
 
@@ -1785,12 +1785,12 @@ class SelfModelPlugin:
         result.trends_detected = len(trends)
 
         # Step 6b: Analyze somatic markers (if enabled)
-        if config.SELF_MODEL_SOMATIC_MARKERS:
+        if config.settings.self_model_somatic_markers:
             somatic_obs = await analyze_somatic_markers(pool)
             result.observations_recorded += len(somatic_obs)
 
         # Step 6c: Analyze attention patterns (if enabled)
-        if config.SELF_MODEL_ATTENTION_PATTERNS:
+        if config.settings.self_model_attention_patterns:
             attention_obs = await analyze_attention_patterns(pool)
             result.observations_recorded += len(attention_obs)
 
@@ -1815,7 +1815,7 @@ class SelfModelPlugin:
                     drive = self._drives.drives.get(obs.data['drive'])
                     if drive is not None:
                         self._drives.concerns.boost(
-                            obs.data['key'], config.CONCERN_NEGLECT_BOOST,
+                            obs.data['key'], config.settings.concern_neglect_boost,
                             drive.params.max_pressure,
                         )
                         log.info("Self-model: boosting neglected concern '%s'",
@@ -1823,7 +1823,7 @@ class SelfModelPlugin:
 
         # Step 6c-ii: Reliability dimension (0.9.0) — chronic obligation breaches
         # are a self-observed limitation; nudge competence to try harder.
-        if config.OBLIGATIONS_ENABLED:
+        if config.settings.obligations_enabled:
             reliability_obs = await analyze_reliability(pool)
             result.observations_recorded += len(reliability_obs)
             if reliability_obs and self._drives is not None:
@@ -1832,7 +1832,7 @@ class SelfModelPlugin:
                     "self-model: low reliability to requestors")
 
         # Step 6d: Analyze agent perception (if enabled)
-        if config.SELF_MODEL_AGENT_PERCEPTION:
+        if config.settings.self_model_agent_perception:
             agent_obs = await analyze_agent_profiles(pool, self._graph.embedder)
             result.observations_recorded += len(agent_obs)
 
@@ -1856,13 +1856,13 @@ class SelfModelPlugin:
 
         # Step 8b: Counterfactual self-reflection (if enabled)
         counterfactual_obs = []
-        if config.SELF_MODEL_COUNTERFACTUAL:
+        if config.settings.self_model_counterfactual:
             counterfactual_obs = await run_counterfactual_analysis(pool, self._graph)
             result.observations_recorded += len(counterfactual_obs)
 
         # Step 8c: Causal self-understanding (if enabled — synthesis layer)
         causal_results = []
-        if config.SELF_MODEL_CAUSAL_SELF:
+        if config.settings.self_model_causal_self:
             causal_results = await synthesize_causal_self_understanding(pool, self._graph.embedder)
 
         # Step 9: Update snapshot with derived data

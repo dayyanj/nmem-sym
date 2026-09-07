@@ -237,7 +237,7 @@ class TestConcurrencyGuard:
     async def test_semaphore_caps_concurrent_requests(self, monkeypatch):
         """When EXTRACT_MAX_PARALLEL=2, at most 2 LLM calls overlap even
         when many extract_triples_llm coroutines run concurrently."""
-        monkeypatch.setattr(config, "EXTRACT_MAX_PARALLEL", 2)
+        monkeypatch.setattr(config.settings, "extract_max_parallel", 2)
         # Clear cached per-loop semaphores so the new limit takes effect
         # in this test's event loop.
         from nmem_sym import extract
@@ -275,7 +275,7 @@ class TestConcurrencyGuard:
     @pytest.mark.asyncio
     async def test_semaphore_disabled_when_zero(self, monkeypatch):
         """EXTRACT_MAX_PARALLEL=0 disables the semaphore entirely."""
-        monkeypatch.setattr(config, "EXTRACT_MAX_PARALLEL", 0)
+        monkeypatch.setattr(config.settings, "extract_max_parallel", 0)
         from nmem_sym import extract
         sem = extract._get_extract_semaphore()
         assert sem is None
@@ -287,7 +287,7 @@ class TestConcurrencyGuard:
         that restart their loop) will hit
         'Semaphore is bound to a different event loop' on the second call.
         """
-        monkeypatch.setattr(config, "EXTRACT_MAX_PARALLEL", 4)
+        monkeypatch.setattr(config.settings, "extract_max_parallel", 4)
         from nmem_sym import extract
         import weakref
         monkeypatch.setattr(extract, "_extract_semaphores", weakref.WeakKeyDictionary())
@@ -389,7 +389,7 @@ class TestSubstrateDistribution:
                 client,
                 content=MECHANISM_RICH_TEXT,
                 ltm_id=999,
-                backend_url=config.VLLM_BACKENDS[0],
+                backend_url=config.settings.vllm_backends[0],
                 edge_types=config.DEFAULT_EDGE_TYPES,
                 domain="pharmacology",
             )
@@ -421,7 +421,7 @@ class TestSubstrateDistribution:
                 client,
                 content=MECHANISM_RICH_TEXT,
                 ltm_id=998,
-                backend_url=config.VLLM_BACKENDS[0],
+                backend_url=config.settings.vllm_backends[0],
                 edge_types=config.DEFAULT_EDGE_TYPES,
                 domain="pharmacology",
             )

@@ -15,7 +15,7 @@ returns the best addressee + its relevance. With no recipient registered the mod
 permissive (relevance 1.0, no addressee), so the consumer still works standalone.
 
 Decoupling mirrors surprise.py/episodes.py: pure `(pool, dict)` in, a dict out, no import
-of the executor or any host. Opt-in via `config.PENDING_UTTERANCES_ENABLED`; the
+of the executor or any host. Opt-in via `config.settings.pending_utterances_enabled`; the
 SymbolBridge wires a dedicated `outcome.surprising` subscriber when it is set.
 """
 from __future__ import annotations
@@ -133,7 +133,7 @@ async def _llm_post(payload: dict, template: str, backends: list[str], model: st
                 "max_tokens": 120,
                 "chat_template_kwargs": {"enable_thinking": False},
             },
-            timeout=config.PENDING_UTTERANCE_LLM_TIMEOUT_MS / 1000,
+            timeout=config.settings.pending_utterance_llm_timeout_ms / 1000,
         )
         resp.raise_for_status()
     return resp.json()["choices"][0]["message"].get("content", "")
@@ -164,7 +164,7 @@ async def render_utterance(payload: dict, *, llm=None) -> str:
     it naturally, falling back to the template on any failure / empty backends. Async because
     the LLM path is; the fire-and-forget surprise handler already isolates it from the loop."""
     template = _template_utterance(payload)
-    if not (llm and config.PENDING_UTTERANCE_LLM_PHRASING):
+    if not (llm and config.settings.pending_utterance_llm_phrasing):
         return template
     backends, model = llm
     if not backends or not model:
@@ -218,14 +218,14 @@ async def consider_utterance(pool, payload: dict, *, emit: bool = True,
         "id": None,
     }
 
-    if relevance < config.PENDING_UTTERANCE_MIN_RELEVANCE:
+    if relevance < config.settings.pending_utterance_min_relevance:
         # Not worth saying to this recipient (per the relevance term) — drop, don't store.
         return result
 
     # Embed the utterance text for opportune context-recall at dispatch — only when the
     # context-boost feature is on (else the vector is never read; don't pay to compute/store it).
     trig_emb = None
-    if embedder is not None and config.PENDING_UTTERANCE_CONTEXT_BOOST > 0:
+    if embedder is not None and config.settings.pending_utterance_context_boost > 0:
         vec = recipients._embed(embedder, text)
         if vec is not None:
             trig_emb = json.dumps(vec)

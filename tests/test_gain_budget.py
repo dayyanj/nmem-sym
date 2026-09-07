@@ -39,7 +39,7 @@ def _reset_table(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_disabled_always_runs_without_querying(monkeypatch):
-    monkeypatch.setattr(gcfg, "DREAMSTATE_GAIN_BUDGET_ENABLED", False)
+    monkeypatch.setattr(gcfg.settings, "dreamstate_gain_budget_enabled", False)
     pool = _Pool(row=_row(gain=0.0))
     assert await should_run_op(pool, "op") is True
     assert pool.execs == []                              # gated before any DDL/query
@@ -47,28 +47,28 @@ async def test_disabled_always_runs_without_querying(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_never_seen_and_warmup_run(monkeypatch):
-    monkeypatch.setattr(gcfg, "DREAMSTATE_GAIN_BUDGET_ENABLED", True)
+    monkeypatch.setattr(gcfg.settings, "dreamstate_gain_budget_enabled", True)
     assert await should_run_op(_Pool(row=None), "op") is True          # never seen
     assert await should_run_op(_Pool(row=_row(runs=1)), "op", warmup=3) is True  # warming up
 
 
 @pytest.mark.asyncio
 async def test_forced_remeasure_after_max_skips(monkeypatch):
-    monkeypatch.setattr(gcfg, "DREAMSTATE_GAIN_BUDGET_ENABLED", True)
+    monkeypatch.setattr(gcfg.settings, "dreamstate_gain_budget_enabled", True)
     # low gain but too many consecutive skips → forced re-measurement run
     assert await should_run_op(_Pool(row=_row(gain=0.0, skips=5)), "op", max_skips=5) is True
 
 
 @pytest.mark.asyncio
 async def test_gain_floor_decides(monkeypatch):
-    monkeypatch.setattr(gcfg, "DREAMSTATE_GAIN_BUDGET_ENABLED", True)
+    monkeypatch.setattr(gcfg.settings, "dreamstate_gain_budget_enabled", True)
     assert await should_run_op(_Pool(row=_row(gain=1.0)), "op", floor=0.5) is True
     assert await should_run_op(_Pool(row=_row(gain=0.1)), "op", floor=0.5) is False
 
 
 @pytest.mark.asyncio
 async def test_should_run_fails_open(monkeypatch):
-    monkeypatch.setattr(gcfg, "DREAMSTATE_GAIN_BUDGET_ENABLED", True)
+    monkeypatch.setattr(gcfg.settings, "dreamstate_gain_budget_enabled", True)
     assert await should_run_op(_Pool(raise_on="fetchrow"), "op") is True   # error → run
 
 
@@ -76,7 +76,7 @@ async def test_should_run_fails_open(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_record_disabled_is_noop(monkeypatch):
-    monkeypatch.setattr(gcfg, "DREAMSTATE_GAIN_BUDGET_ENABLED", False)
+    monkeypatch.setattr(gcfg.settings, "dreamstate_gain_budget_enabled", False)
     pool = _Pool()
     await record_op_outcome(pool, "op", ran=True, yield_count=3)
     assert pool.execs == []
@@ -84,7 +84,7 @@ async def test_record_disabled_is_noop(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_record_ran_updates_ewma_with_yield_and_alpha(monkeypatch):
-    monkeypatch.setattr(gcfg, "DREAMSTATE_GAIN_BUDGET_ENABLED", True)
+    monkeypatch.setattr(gcfg.settings, "dreamstate_gain_budget_enabled", True)
     pool = _Pool()
     await record_op_outcome(pool, "hypgen", ran=True, yield_count=4)
     ins = [c for c in pool.execs if "INSERT INTO dreamstate_op_gain" in c[0]]
@@ -94,7 +94,7 @@ async def test_record_ran_updates_ewma_with_yield_and_alpha(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_record_skip_increments_counter(monkeypatch):
-    monkeypatch.setattr(gcfg, "DREAMSTATE_GAIN_BUDGET_ENABLED", True)
+    monkeypatch.setattr(gcfg.settings, "dreamstate_gain_budget_enabled", True)
     pool = _Pool()
     await record_op_outcome(pool, "hypgen", ran=False)
     ins = [c for c in pool.execs if "INSERT INTO dreamstate_op_gain" in c[0]]
@@ -104,5 +104,5 @@ async def test_record_skip_increments_counter(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_record_fails_open(monkeypatch):
-    monkeypatch.setattr(gcfg, "DREAMSTATE_GAIN_BUDGET_ENABLED", True)
+    monkeypatch.setattr(gcfg.settings, "dreamstate_gain_budget_enabled", True)
     await record_op_outcome(_Pool(raise_on="execute"), "op", ran=True, yield_count=1)  # no raise

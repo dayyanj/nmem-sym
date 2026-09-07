@@ -77,10 +77,10 @@ class TestConfigDefaults:
         ):
             monkeypatch.delenv(var, raising=False)
         importlib.reload(config)
-        assert config.HYPOTHESIS_AUTO_GROUND is True
-        assert config.HYPOTHESIS_GROUNDING_SIMILARITY == 0.6
-        assert config.HYPOTHESIS_GROUNDING_MIN_AGE_HOURS == 24
-        assert config.HYPOTHESIS_GROUNDING_TTL_HOURS == 168
+        assert config.settings.hypothesis_auto_ground is True
+        assert config.settings.hypothesis_grounding_similarity == 0.6
+        assert config.settings.hypothesis_grounding_min_age_hours == 24
+        assert config.settings.hypothesis_grounding_ttl_hours == 168
 
 
 # ──────────────────────────────────────────────────────────────

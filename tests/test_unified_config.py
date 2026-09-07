@@ -107,21 +107,21 @@ class TestBridgeConfigShape:
 class TestApplyConfigOverrides:
 
     def test_empty_bridge_config_makes_no_changes(self):
-        original_drives = config.DRIVES_ENABLED
+        original_drives = config.settings.drives_enabled
         applied = _apply_config_overrides(config, BridgeConfig())
         assert applied == {}
-        assert config.DRIVES_ENABLED == original_drives
+        assert config.settings.drives_enabled == original_drives
 
     def test_tier_2_typed_field_overrides_module_value(self):
         # The env-var default for DRIVES_ENABLED is False (no env set in
         # this test). Setting drives_enabled=True via BridgeConfig should
         # flip the module-level value to True.
-        assert config.DRIVES_ENABLED is False  # baseline
+        assert config.settings.drives_enabled is False  # baseline
         applied = _apply_config_overrides(
             config, BridgeConfig(drives_enabled=True),
         )
-        assert config.DRIVES_ENABLED is True
-        assert applied == {"DRIVES_ENABLED": True}
+        assert config.settings.drives_enabled is True
+        assert applied == {"drives_enabled": True}
 
     def test_multiple_tier_2_fields_apply_independently(self):
         applied = _apply_config_overrides(
@@ -133,23 +133,24 @@ class TestApplyConfigOverrides:
                 prediction_grounding_similarity=0.75,
             ),
         )
-        assert config.DRIVES_ENABLED is True
-        assert config.SCHEMAS_ENABLED is True
-        assert config.HYPOTHESIS_MIN_HOPS == 5
-        assert config.PREDICTION_GROUNDING_SIMILARITY == 0.75
-        # And the applied dict reflects all four
+        assert config.settings.drives_enabled is True
+        assert config.settings.schemas_enabled is True
+        assert config.settings.hypothesis_min_hops == 5
+        assert config.settings.prediction_grounding_similarity == 0.75
+        # And the applied dict reflects all four (canonical lowercase field names)
         assert set(applied.keys()) == {
-            "DRIVES_ENABLED", "SCHEMAS_ENABLED",
-            "HYPOTHESIS_MIN_HOPS", "PREDICTION_GROUNDING_SIMILARITY",
+            "drives_enabled", "schemas_enabled",
+            "hypothesis_min_hops", "prediction_grounding_similarity",
         }
 
     def test_overrides_dict_writes_arbitrary_attributes(self):
+        # Override keys are canonical lowercase settings field names.
         applied = _apply_config_overrides(
             config,
-            BridgeConfig(overrides={"EMOTION_INERTIA": 0.5}),
+            BridgeConfig(overrides={"emotion_inertia": 0.5}),
         )
-        assert config.EMOTION_INERTIA == 0.5
-        assert applied == {"EMOTION_INERTIA": 0.5}
+        assert config.settings.emotion_inertia == 0.5
+        assert applied == {"emotion_inertia": 0.5}
 
     def test_overrides_dict_applies_after_typed_fields(self):
         """When both Tier-2 typed and Tier-3 overrides set the same
@@ -159,23 +160,24 @@ class TestApplyConfigOverrides:
             config,
             BridgeConfig(
                 drives_enabled=True,
-                overrides={"DRIVES_ENABLED": False},
+                overrides={"drives_enabled": False},
             ),
         )
-        assert config.DRIVES_ENABLED is False
+        assert config.settings.drives_enabled is False
         # The applied dict has the final value
-        assert applied["DRIVES_ENABLED"] is False
+        assert applied["drives_enabled"] is False
 
-    def test_unknown_override_key_still_applied(self):
-        """Forward-compat: unknown keys are written to the module
-        (so custom plugins / future configs work) but the helper logs
-        a warning so typos surface."""
+    def test_unknown_override_key_is_ignored(self):
+        """An override key that isn't a known settings field is ignored
+        (the settings model rejects undeclared attributes) and a warning
+        is logged so typos surface. This tightened from the pre-alignment
+        "apply anyway" behaviour now that config is a typed model."""
         applied = _apply_config_overrides(
             config,
-            BridgeConfig(overrides={"SOME_FUTURE_FLAG": "value"}),
+            BridgeConfig(overrides={"some_future_flag": "value"}),
         )
-        assert config.SOME_FUTURE_FLAG == "value"
-        assert applied == {"SOME_FUTURE_FLAG": "value"}
+        assert not hasattr(config.settings, "some_future_flag")
+        assert applied == {}
 
 
 # ──────────────────────────────────────────────────────────────
@@ -192,13 +194,13 @@ class TestEffectiveConfig:
             BridgeConfig(
                 drives_enabled=True,
                 hypothesis_min_hops=4,
-                overrides={"EMOTION_INERTIA": 0.6},
+                overrides={"emotion_inertia": 0.6},
             ),
         )
         effective = bridge.effective_config()
-        assert effective["DRIVES_ENABLED"] is True
-        assert effective["HYPOTHESIS_MIN_HOPS"] == 4
-        assert effective["EMOTION_INERTIA"] == 0.6
+        assert effective["drives_enabled"] is True
+        assert effective["hypothesis_min_hops"] == 4
+        assert effective["emotion_inertia"] == 0.6
 
     def test_effective_config_empty_for_default_bridge_config(self):
         graph = MagicMock()
@@ -215,9 +217,9 @@ class TestEffectiveConfig:
             BridgeConfig(drives_enabled=True),
         )
         effective = bridge.effective_config()
-        effective["DRIVES_ENABLED"] = "tampered"
+        effective["drives_enabled"] = "tampered"
         # Second call returns the original value
-        assert bridge.effective_config()["DRIVES_ENABLED"] is True
+        assert bridge.effective_config()["drives_enabled"] is True
 
 
 # ──────────────────────────────────────────────────────────────
@@ -233,16 +235,16 @@ class TestBridgeInitAppliesOverrides:
         We approximate this by checking the module state immediately
         after SymbolBridge(...) returns — before any test even tries
         to call connect()."""
-        assert config.DRIVES_ENABLED is False
+        assert config.settings.drives_enabled is False
         SymbolBridge(MagicMock(), BridgeConfig(drives_enabled=True))
         # The module-level value is flipped without ever calling connect()
-        assert config.DRIVES_ENABLED is True
+        assert config.settings.drives_enabled is True
 
     def test_bridge_init_does_not_touch_unspecified_fields(self):
         """Fields the BridgeConfig left as None must not be written —
         the env-var-driven default must still hold."""
-        original_inertia = config.EMOTION_INERTIA
+        original_inertia = config.settings.emotion_inertia
         SymbolBridge(MagicMock(), BridgeConfig(drives_enabled=True))
         # EMOTION_INERTIA was not in the BridgeConfig; its value must be
         # exactly what the env-var default produced.
-        assert config.EMOTION_INERTIA == original_inertia
+        assert config.settings.emotion_inertia == original_inertia

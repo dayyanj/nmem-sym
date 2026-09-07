@@ -78,7 +78,7 @@ async def should_run_op(pool, op_name: str, *, floor: float = _GAIN_FLOOR,
     byte-identical). When on: run during warm-up, after too many consecutive skips (forced
     re-measurement), or when the rolling yield is at/above ``floor``. Fails OPEN on any error
     — a storage glitch must never starve cognition."""
-    if not getattr(config, "DREAMSTATE_GAIN_BUDGET_ENABLED", False):
+    if not getattr(config.settings, "dreamstate_gain_budget_enabled", False):
         return True
     try:
         if not await _ensure_table(pool):
@@ -100,7 +100,7 @@ async def record_op_outcome(pool, op_name: str, *, ran: bool, yield_count: float
     """Fold an op's result into its rolling gain (``ran`` True → EWMA update with
     ``yield_count``; ``ran`` False → count a skip). No-op unless the feature is on;
     best-effort, never raises."""
-    if not getattr(config, "DREAMSTATE_GAIN_BUDGET_ENABLED", False):
+    if not getattr(config.settings, "dreamstate_gain_budget_enabled", False):
         return
     try:
         if not await _ensure_table(pool):

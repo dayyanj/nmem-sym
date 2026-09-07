@@ -88,4 +88,4 @@ Symbolic cognition layer for the nmem cognitive stack. Extracts a typed knowledg
 | Temporal | `NMEM_SYM_TEMPORAL_AWARENESS_ENABLED` | 0 | Time as pressure source |
 | Goals | `NMEM_SYM_GOALS_ENABLED` | 0 | Goal decomposition/tracking |
 | Viz Events | `NMEM_SYM_VIZ_ENABLED` | 0 | Real-time event emission |
-| Sensory Context | `NMEM_SYM_SENSORY_CONTEXT` | 0 | Grounding from sensor DB |
+| Sensory Context | `NMEM_SYM_SENSORY_CONTEXT_ENABLED` | 0 | Grounding from sensor DB |

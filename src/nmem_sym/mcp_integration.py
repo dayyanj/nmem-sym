@@ -253,7 +253,7 @@ async def wire_into_mcp(
 
     # Step 5: drive tick loop (only when drives are enabled)
     drive_task: asyncio.Task | None = None
-    if config.DRIVES_ENABLED:
+    if config.settings.drives_enabled:
         # Codex P2 (0.7.0 Stage C): defensively parse the interval so
         # a bad env value can't escape the wire_into_mcp no-raise
         # contract. On parse failure we log and fall back to 1.0s;
@@ -322,7 +322,7 @@ async def _drive_tick_loop(bridge: Any, interval: float) -> None:
     # Event-wake works WITH obligations now: _run_meta_arbiter is event-aware (settles
     # pressure lazily + tick(0.0)), and min_maintenance_interval caps the sleep at the
     # obligation-check cadence so the ledger still ticks for deadlines/breaches.
-    event_mode = config.DRIVES_WAKE_MODE == "event" and acc is not None
+    event_mode = config.settings.drives_wake_mode == "event" and acc is not None
     # In event mode, still wake often enough to service the time-based maintenance that
     # tick_drives also runs (temporal awareness, curiosity mirroring, concern persistence)
     # — else a quiet period could delay those by minutes. The bridge reports the shortest

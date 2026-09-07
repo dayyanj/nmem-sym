@@ -46,7 +46,7 @@ The module is read-only (no writes to either DB), lazy-connecting (first call on
 
 **Configuration**:
 ```bash
-export NMEM_SYM_SENSORY_CONTEXT=1                # enable (default: off)
+export NMEM_SYM_SENSORY_CONTEXT_ENABLED=1                # enable (default: off)
 export NMEM_SYM_SENSORY_DB_DSN=postgresql://...   # sensory DB connection
 ```
 

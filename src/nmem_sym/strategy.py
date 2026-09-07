@@ -130,7 +130,7 @@ async def induce_strategies(pool, *, agent_id: str = "", min_instances: int = 2,
                             min_length: int = 2) -> dict:
     """Sweep active procedures → promote recurring edge-type shapes into symbol_strategies.
     No-op (``enabled=False``) unless ``STRATEGY_MEMORY_ENABLED``. Best-effort; never raises."""
-    if not getattr(config, "STRATEGY_MEMORY_ENABLED", False):
+    if not getattr(config.settings, "strategy_memory_enabled", False):
         return {"enabled": False, "strategies": 0}
     if not await _ensure_table(pool):
         return {"strategies": 0, "error": "ensure_failed"}
@@ -163,7 +163,7 @@ async def induce_strategies(pool, *, agent_id: str = "", min_instances: int = 2,
 async def format_strategy_context(pool, *, agent_id: str = "", limit: int = 5) -> str:
     """Surface the best portable strategies (trial-weighted reward, then breadth) so a
     proposer can reuse a proven way of approaching things. '' if disabled/empty/error."""
-    if not getattr(config, "STRATEGY_MEMORY_ENABLED", False):
+    if not getattr(config.settings, "strategy_memory_enabled", False):
         return ""
     try:
         rows = await pool.fetch(

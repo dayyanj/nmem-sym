@@ -93,7 +93,7 @@ async def test_reward_procedures_noop_on_empty():
 
 @pytest.mark.asyncio
 async def test_reward_procedures_uses_config_alpha_default(monkeypatch):
-    monkeypatch.setattr(sym_config, "UTILITY_REWARD_ALPHA", 0.42)
+    monkeypatch.setattr(sym_config.settings, "utility_reward_alpha", 0.42)
     pool = RecordingPool()
     await reward_procedures(pool, [1], utility=0.5)
     _, args = pool.execute_calls[0]
@@ -104,7 +104,7 @@ async def test_reward_procedures_uses_config_alpha_default(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_resolve_goal_rewards_procedures_when_flag_on(monkeypatch):
-    monkeypatch.setattr(sym_config, "UTILITY_PLASTICITY_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "utility_plasticity_enabled", True)
     rp = AsyncMock()
     monkeypatch.setattr("nmem_sym.procedural.reward_procedures", rp)
     pool = RecordingPool(
@@ -122,7 +122,7 @@ async def test_resolve_goal_rewards_procedures_when_flag_on(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_resolve_goal_no_reward_when_flag_off(monkeypatch):
-    monkeypatch.setattr(sym_config, "UTILITY_PLASTICITY_ENABLED", False)
+    monkeypatch.setattr(sym_config.settings, "utility_plasticity_enabled", False)
     rp = AsyncMock()
     monkeypatch.setattr("nmem_sym.procedural.reward_procedures", rp)
     pool = RecordingPool(
@@ -135,7 +135,7 @@ async def test_resolve_goal_no_reward_when_flag_off(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_resolve_goal_no_reward_without_procedures(monkeypatch):
-    monkeypatch.setattr(sym_config, "UTILITY_PLASTICITY_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "utility_plasticity_enabled", True)
     rp = AsyncMock()
     monkeypatch.setattr("nmem_sym.procedural.reward_procedures", rp)
     pool = RecordingPool(
@@ -148,7 +148,7 @@ async def test_resolve_goal_no_reward_without_procedures(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_resolve_goal_utility_defaults_to_full_when_no_progress(monkeypatch):
-    monkeypatch.setattr(sym_config, "UTILITY_PLASTICITY_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "utility_plasticity_enabled", True)
     rp = AsyncMock()
     monkeypatch.setattr("nmem_sym.procedural.reward_procedures", rp)
     pool = RecordingPool(
@@ -163,7 +163,7 @@ async def test_resolve_goal_utility_defaults_to_full_when_no_progress(monkeypatc
 async def test_resolve_goal_abandoned_penalizes_when_flag_on(monkeypatch):
     """Abandonment records a FAILED trial (success=False, utility=0) for the goal's
     procedures — the failure signal that makes reward a rate."""
-    monkeypatch.setattr(sym_config, "UTILITY_PLASTICITY_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "utility_plasticity_enabled", True)
     rp = AsyncMock()
     monkeypatch.setattr("nmem_sym.procedural.reward_procedures", rp)
     pool = RecordingPool(
@@ -184,7 +184,7 @@ async def test_resolve_goal_failed_penalizes_when_flag_on(monkeypatch):
     trial for its procedures too — same A2 signal as abandonment. Closes the actuation-bridge
     failure path (codex P2): 'failed' must reinforce achieved-utility RATE, not silently store
     procedure_ids with no learning."""
-    monkeypatch.setattr(sym_config, "UTILITY_PLASTICITY_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "utility_plasticity_enabled", True)
     rp = AsyncMock()
     monkeypatch.setattr("nmem_sym.procedural.reward_procedures", rp)
     pool = RecordingPool(
@@ -208,7 +208,7 @@ async def test_resolve_goal_credit_procedures_false_suppresses_a2(monkeypatch, s
     not an actuator trial — crediting/penalising its stored procedures would train A2 on
     retention, not on what a procedure did. procedure_ids=None PRESERVES the row's IDs, so the
     flag is the only safe suppressor."""
-    monkeypatch.setattr(sym_config, "UTILITY_PLASTICITY_ENABLED", True)
+    monkeypatch.setattr(sym_config.settings, "utility_plasticity_enabled", True)
     rp = AsyncMock()
     monkeypatch.setattr("nmem_sym.procedural.reward_procedures", rp)
     pool = RecordingPool(
@@ -221,7 +221,7 @@ async def test_resolve_goal_credit_procedures_false_suppresses_a2(monkeypatch, s
 
 @pytest.mark.asyncio
 async def test_resolve_goal_abandoned_no_reward_when_flag_off(monkeypatch):
-    monkeypatch.setattr(sym_config, "UTILITY_PLASTICITY_ENABLED", False)
+    monkeypatch.setattr(sym_config.settings, "utility_plasticity_enabled", False)
     rp = AsyncMock()
     monkeypatch.setattr("nmem_sym.procedural.reward_procedures", rp)
     pool = RecordingPool(
@@ -239,8 +239,8 @@ _EMB = [0.1] * 384
 
 @pytest.mark.asyncio
 async def test_find_orders_by_reward_and_filters_threshold_when_flag_on(monkeypatch):
-    monkeypatch.setattr(sym_config, "UTILITY_PLASTICITY_ENABLED", True)
-    monkeypatch.setattr(sym_config, "PROCEDURE_SIMILARITY_THRESHOLD", 0.55)
+    monkeypatch.setattr(sym_config.settings, "utility_plasticity_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "procedure_similarity_threshold", 0.55)
     pool = RecordingPool(fetch_ret=[])
     await find_matching_procedures(pool, _EMB, limit=3)
     sql, args = pool.fetch_calls[0]
@@ -255,7 +255,7 @@ async def test_find_orders_by_reward_and_filters_threshold_when_flag_on(monkeypa
 
 @pytest.mark.asyncio
 async def test_find_ignores_reward_when_flag_off(monkeypatch):
-    monkeypatch.setattr(sym_config, "UTILITY_PLASTICITY_ENABLED", False)
+    monkeypatch.setattr(sym_config.settings, "utility_plasticity_enabled", False)
     pool = RecordingPool(fetch_ret=[])
     await find_matching_procedures(pool, _EMB, limit=3)
     sql, args = pool.fetch_calls[0]

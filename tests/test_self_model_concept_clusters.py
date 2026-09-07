@@ -88,7 +88,7 @@ class TestClusterConceptNodes:
 
     @pytest.mark.asyncio
     async def test_singleton_clusters_are_dropped(self, monkeypatch):
-        monkeypatch.setattr(config, "SELF_MODEL_CLUSTER_MIN_SIZE", 3)
+        monkeypatch.setattr(config.settings, "self_model_cluster_min_size", 3)
         rows = []
         # One nice cluster of 4
         for i in range(4):
@@ -133,7 +133,7 @@ class TestClusterConceptNodes:
 
     @pytest.mark.asyncio
     async def test_undersized_input_returns_empty(self, monkeypatch):
-        monkeypatch.setattr(config, "SELF_MODEL_CLUSTER_MIN_SIZE", 3)
+        monkeypatch.setattr(config.settings, "self_model_cluster_min_size", 3)
         rows = [
             _row(1, "a", 1, _make_embedding(1, 0)),
             _row(2, "b", 1, _make_embedding(2, 0)),
@@ -191,9 +191,9 @@ class TestDeriveAssessmentsConceptPath:
 
     @pytest.mark.asyncio
     async def test_both_paths_emit_assessments(self, monkeypatch):
-        monkeypatch.setattr(config, "SELF_MODEL_MIN_EVIDENCE", 5)
-        monkeypatch.setattr(config, "SELF_MODEL_CAPABILITY_THRESHOLD", 0.7)
-        monkeypatch.setattr(config, "SELF_MODEL_LIMITATION_THRESHOLD", 0.3)
+        monkeypatch.setattr(config.settings, "self_model_min_evidence", 5)
+        monkeypatch.setattr(config.settings, "self_model_capability_threshold", 0.7)
+        monkeypatch.setattr(config.settings, "self_model_limitation_threshold", 0.3)
 
         stats = {
             # Existing node_type path
@@ -246,7 +246,7 @@ class TestDeriveAssessmentsConceptPath:
     async def test_low_total_concept_clusters_dropped(self, monkeypatch):
         """Concept clusters whose total < SELF_MODEL_MIN_EVIDENCE must
         be skipped (not enough data to claim a capability)."""
-        monkeypatch.setattr(config, "SELF_MODEL_MIN_EVIDENCE", 5)
+        monkeypatch.setattr(config.settings, "self_model_min_evidence", 5)
         stats = {
             "domain_accuracy": {},
             "node_types": {},
@@ -275,7 +275,7 @@ class TestDeriveAssessmentsConceptPath:
     async def test_self_prefixed_cluster_labels_skipped(self, monkeypatch):
         """Cluster labels starting with `self_` come from the self-model
         itself; we shouldn't recurse into recursive capability claims."""
-        monkeypatch.setattr(config, "SELF_MODEL_MIN_EVIDENCE", 1)
+        monkeypatch.setattr(config.settings, "self_model_min_evidence", 1)
         stats = {
             "domain_accuracy": {},
             "node_types": {},
@@ -314,8 +314,8 @@ class TestCentralNodeEdgeWiring:
 
     @pytest.mark.asyncio
     async def test_cluster_path_links_via_central_node_id(self, monkeypatch):
-        monkeypatch.setattr(config, "SELF_MODEL_MIN_EVIDENCE", 5)
-        monkeypatch.setattr(config, "SELF_MODEL_CAPABILITY_THRESHOLD", 0.7)
+        monkeypatch.setattr(config.settings, "self_model_min_evidence", 5)
+        monkeypatch.setattr(config.settings, "self_model_capability_threshold", 0.7)
 
         stats = {
             "domain_accuracy": {},
@@ -401,8 +401,8 @@ class TestCentralNodeEdgeWiring:
         """Belt-and-braces: the legacy node-type aggregation path must
         keep using the WHERE node_type lookup so existing behaviour is
         unaffected."""
-        monkeypatch.setattr(config, "SELF_MODEL_MIN_EVIDENCE", 5)
-        monkeypatch.setattr(config, "SELF_MODEL_CAPABILITY_THRESHOLD", 0.7)
+        monkeypatch.setattr(config.settings, "self_model_min_evidence", 5)
+        monkeypatch.setattr(config.settings, "self_model_capability_threshold", 0.7)
 
         stats = {
             "domain_accuracy": {
@@ -448,7 +448,7 @@ class TestEnvGating:
         """SELF_MODEL_CONCEPT_CLUSTERS=False must bypass the new
         aggregation path entirely so the pre-0.5.2 stats shape is
         reproducible bit-for-bit."""
-        monkeypatch.setattr(config, "SELF_MODEL_CONCEPT_CLUSTERS", False)
+        monkeypatch.setattr(config.settings, "self_model_concept_clusters", False)
 
         pool = MagicMock()
         # Just enough to make collect_stats not throw — the cluster

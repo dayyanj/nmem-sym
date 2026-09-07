@@ -1,126 +1,97 @@
 #!/usr/bin/env python3
-"""Generate the environment-variable reference tables for docs/configuration.md.
+"""Generate the environment-variable reference table for docs/configuration.md.
 
-config.py is the authoritative source: every ``NAME = ... os.environ.get("NMEM_SYM_...",
-default)`` (and every ``_temperament_axis("NMEM_SYM_...")``) carries an inline comment
-stating the flag's purpose. This script extracts each flag — its env var, default, type,
-section (from the ``# ── … ──`` dividers), and the first sentence of its comment — and emits
-grouped markdown tables. Paste the output into the "Complete environment variable reference"
-section of docs/configuration.md when flags change so the doc can't drift from the code.
+``SymSettings`` (src/nmem_sym/config.py) is the authoritative source: every field
+carries its canonical env var (``NMEM_SYM_`` + FIELD upper-cased), default, type,
+and a ``description``. This script introspects the model directly, so the reference
+can't drift from the code.
 
-    python scripts/gen_config_reference.py src/nmem_sym/config.py
+    python scripts/gen_config_reference.py
 """
+import importlib.util
 import re
 import sys
+from pathlib import Path
+from typing import get_args, get_origin
 
-SEC = re.compile(r"#\s*[─-]{2,}\s*(.+?)\s*[─-]*\s*$")
-ASSIGN = re.compile(r"^([A-Z][A-Z0-9_]+)\s*=\s*(.*)$")
-KEY = re.compile(r'os\.environ\.get\(\s*"([^"]+)"')          # first env key in a statement
-STR = re.compile(r'"([^"]*)"')                                # any quoted string
-TEMP = re.compile(r'_temperament_axis\(\s*"([^"]+)"')
+from pydantic_core import PydanticUndefined
 
-SECTION_RENAME = {"General": "Core & tracing"}
+_CONFIG_PATH = Path(__file__).resolve().parents[1] / "src/nmem_sym/config.py"
 
+# Import the config module WITHOUT triggering the heavy package __init__.
+_spec = importlib.util.spec_from_file_location("nmem_sym_config", _CONFIG_PATH)
+config = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(config)
 
-def _unbalanced(s: str) -> bool:
-    return s.count("(") > s.count(")") or s.count("[") > s.count("]")
+_TEMPERAMENT_AXES = set(config._TEMPERAMENT_AXES)
 
-
-def _first_sentence(c: str) -> str:
-    if not c:
-        return "—"
-    parts = re.split(r"(?<=[.!?])\s+", c)
-    s = parts[0].strip()
-    if len(s) < 25 and len(parts) > 1:
-        s = (s + " " + parts[1]).strip()
-    return s[:182].rstrip() + "…" if len(s) > 185 else s
+# Section dividers (# ── Title ──) and field definitions, in source order, so the
+# generated tables keep the same grouping as the config file.
+_SEC = re.compile(r"^\s*#\s*[─-]{2,}\s*(.+?)\s*[─-]*\s*$")
+_FIELD = re.compile(r"^    ([a-z][a-z0-9_]*)\s*:")
 
 
-def _default_and_type(stmt: str, key: str) -> tuple[str | None, str]:
-    s = stmt.strip()
-    typ = ("bool" if ('== "1"' in s or "== '1'" in s) else
-           "int" if s.startswith("int(") else
-           "float" if s.startswith("float(") else
-           "list" if (s.startswith("[") or "split(" in s) else "str")
-    # The default is the SECOND arg of this get() call, read right after the key's comma —
-    # a quoted string → that string; a nested os.environ.get(...) → its innermost (last)
-    # string; otherwise a bare token (int/float/name). Reading the immediate arg (not the
-    # last string in the whole statement) avoids grabbing a trailing .split(",") delimiter.
-    parts = stmt.split(f'"{key}"', 1)
-    if len(parts) < 2:
-        return None, typ
-    rest = parts[1].lstrip()
-    if not rest.startswith(","):
-        return None, typ                                   # no default supplied → unset
-    rest = rest[1:].lstrip()
-    if rest[:1] in ('"', "'"):
-        m = re.match(r'"([^"]*)"' if rest[0] == '"' else r"'([^']*)'", rest)
-        return (m.group(1) if m else None), typ
-    if rest.startswith("os.environ.get"):
-        strings = STR.findall(rest)
-        return (strings[-1] if strings else None), typ     # nested fallback → innermost
-    return re.split(r"[,)]", rest, 1)[0].strip() or None, typ
-
-
-def parse(path: str):
-    lines = open(path).read().split("\n")
-    flags, section, comment = [], "General", []
-    i, n = 0, len(lines)
-    while i < n:
-        line, st = lines[i], lines[i].strip()
-        m = SEC.match(st)
-        if m and st.startswith("#"):
-            section, comment = m.group(1).strip(), []
-            i += 1
+def _field_sections() -> dict[str, str]:
+    """Map each field name → the divider section it is declared under."""
+    section, out = "General", {}
+    for line in _CONFIG_PATH.read_text().splitlines():
+        m = _SEC.match(line)
+        if m and line.lstrip().startswith("#"):
+            section = m.group(1).strip()
             continue
-        if st.startswith("#"):
-            comment.append(st.lstrip("#").strip())
-            i += 1
-            continue
-        if st == "":
-            comment = []
-            i += 1
-            continue
-        am = ASSIGN.match(line)
-        if am:
-            stmt, j = am.group(2), i
-            while _unbalanced(stmt) and j + 1 < n:
-                j += 1
-                stmt += " " + lines[j].strip()
-            km, tm = KEY.search(stmt), TEMP.search(stmt)
-            if km or tm:
-                if km:
-                    env = km.group(1)
-                    default, typ = _default_and_type(stmt, env)
-                else:
-                    env, default, typ = tm.group(1), "~0.5 (temperament base)", "float"
-                flags.append((section, env, default, typ,
-                              _first_sentence(" ".join(c for c in comment if c).strip())))
-            comment = []
-            i = j + 1
-            continue
-        comment = []
-        i += 1
-    return flags
+        fm = _FIELD.match(line)
+        if fm and fm.group(1) in config.SymSettings.model_fields:
+            out[fm.group(1)] = section
+    return out
+
+
+def _type_name(anno) -> str:
+    origin = get_origin(anno)
+    if origin is list:
+        return "list"
+    # Optional[X] / X | None -> the non-None member.
+    args = [a for a in get_args(anno) if a is not type(None)]
+    if args:
+        anno = args[0]
+    return getattr(anno, "__name__", str(anno))
+
+
+def _default(name: str, field) -> str:
+    if name in _TEMPERAMENT_AXES:
+        return "(temperament preset)"
+    if field.default_factory is not None:
+        return "(dynamic)"
+    d = field.default
+    if d is None or d is PydanticUndefined:
+        return "`(unset)`"
+    if d == "":
+        return '`""` (empty)'
+    return f"`{d}`"
 
 
 def main() -> None:
-    flags = parse(sys.argv[1])
-    order, groups = [], {}
-    for f in flags:
-        sec = SECTION_RENAME.get(f[0], f[0])
-        groups.setdefault(sec, []) or (sec in order or order.append(sec))
-        groups[sec].append(f)
-    print(f"<!-- {len(flags)} flags — generated by scripts/gen_config_reference.py -->\n")
+    prefix = config.SymSettings.model_config["env_prefix"]
+    fields = config.SymSettings.model_fields
+    sections = _field_sections()
+    order, grouped = [], {}
+    for name in fields:  # model_fields preserves declaration order
+        sec = sections.get(name, "General")
+        if sec not in grouped:
+            grouped[sec] = []
+            order.append(sec)
+        grouped[sec].append(name)
+
+    print(f"<!-- {len(fields)} env fields — generated by scripts/gen_config_reference.py -->\n")
     for sec in order:
         print(f"### {sec}\n")
         print("| Env var | Default | Type | Purpose |")
         print("|---|---|---|---|")
-        for (_, env, default, typ, purpose) in groups[sec]:
-            d = ("`(unset)`" if default is None
-                 else '`""` (empty)' if default == "" else f"`{default}`")
-            safe = purpose.replace("|", "\\|")
-            print(f"| `{env}` | {d} | {typ} | {safe} |")
+        for name in grouped[sec]:
+            field = fields[name]
+            env = prefix + name.upper()
+            typ = _type_name(field.annotation)
+            purpose = (field.description or "—").replace("|", "\\|")
+            print(f"| `{env}` | {_default(name, field)} | {typ} | {purpose} |")
         print()
 
 

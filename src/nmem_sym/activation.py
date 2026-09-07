@@ -102,7 +102,7 @@ async def find_seed_nodes(pool: asyncpg.Pool, query_embedding: list[float], top_
     comfortably recover the true weighted top_k.
     """
     top_k = top_k or config.SEED_TOP_K
-    candidate_pool = max(top_k * config.SEED_CANDIDATE_MULT, top_k)
+    candidate_pool = max(top_k * config.settings.seed_candidate_mult, top_k)
     rows = await pool.fetch(
         """
         WITH graph_stats AS (
@@ -304,7 +304,7 @@ async def spread_activation(
                 signal *= 1.5
             # Somatic marker modulation: edges with negative markers (past failures)
             # dampen signal; positive markers (past successes) amplify.
-            if config.SELF_MODEL_SOMATIC_MARKERS:
+            if config.settings.self_model_somatic_markers:
                 raw_marker = e.get("somatic_marker")
                 marker = float(raw_marker) if raw_marker is not None else 0.0
                 if marker != 0.0:  # explicit != comparison (0.0 is falsy in Python)
@@ -490,7 +490,7 @@ def main():
     parser.add_argument("--explore", action="store_true", help="Use exploration params (deeper, slower)")
     args = parser.parse_args()
 
-    dsn = args.db_dsn or config.DB_DSN
+    dsn = args.db_dsn or config.settings.db_dsn
     if not dsn:
         parser.error("--db-dsn required (or set NMEM_SYM_DB_DSN)")
 
@@ -498,7 +498,7 @@ def main():
 
     async def _run():
         pool = await asyncpg.create_pool(dsn)
-        embedder = SentenceTransformer(config.EMBED_MODEL, device="cpu")
+        embedder = SentenceTransformer(config.settings.embed_model, device="cpu")
         for query in args.queries:
             log.info(f'\nActivating: "{query}" ({"exploration" if args.explore else "query"} mode)')
             emb = embedder.encode(query).tolist()

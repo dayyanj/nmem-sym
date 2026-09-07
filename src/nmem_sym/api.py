@@ -63,15 +63,15 @@ class SymbolGraph:
         vllm_model: str | None = None,
         embed_model: str | None = None,
     ):
-        self.db_dsn = db_dsn or config.DB_DSN
+        self.db_dsn = db_dsn or config.settings.db_dsn
         if not self.db_dsn:
             raise ValueError("db_dsn required — set NMEM_SYM_DB_DSN or pass explicitly")
 
         self.edge_types: set[str] = (edge_types or set()) | config.DEFAULT_EDGE_TYPES
         self.domain = domain
-        self.vllm_backends = vllm_backends or config.VLLM_BACKENDS
-        self.vllm_model = vllm_model or config.VLLM_MODEL
-        self.embed_model_name = embed_model or config.EMBED_MODEL
+        self.vllm_backends = vllm_backends or config.settings.vllm_backends
+        self.vllm_model = vllm_model or config.settings.vllm_model
+        self.embed_model_name = embed_model or config.settings.embed_model
 
         self._pool: asyncpg.Pool | None = None
         self._embedder: SentenceTransformer | None = None
@@ -149,7 +149,7 @@ class SymbolGraph:
         if self._pool:
             await self._pool.close()
             self._pool = None
-        if config.SENSORY_CONTEXT_ENABLED:
+        if config.settings.sensory_context_enabled:
             from nmem_sym.sensory_context import close as close_sensory
             await close_sensory()
 
@@ -195,8 +195,8 @@ class SymbolGraph:
     async def activate(self, query: str) -> ActivationResult:
         """Run spreading activation for a query.
 
-        When `config.TRACE_PERSIST_ENABLED` is true and the call is sampled
-        in via `config.TRACE_SAMPLE_RATE`, attaches a TraceCollector observer
+        When `config.settings.trace_persist_enabled` is true and the call is sampled
+        in via `config.settings.trace_sample_rate`, attaches a TraceCollector observer
         and fire-and-forget inserts the resulting trace into
         activation_traces. Procedural memory, interoception, and the
         self-model all read from that table; without persistence they
@@ -204,7 +204,7 @@ class SymbolGraph:
         """
         emb = self.embedder.encode(query).tolist()
         collector: TraceCollector | None = None
-        if config.TRACE_PERSIST_ENABLED and random.random() < config.TRACE_SAMPLE_RATE:
+        if config.settings.trace_persist_enabled and random.random() < config.settings.trace_sample_rate:
             collector = TraceCollector(query=query)
         result = await spread_activation(self.pool, emb, query, observer=collector)
         if collector is not None:
@@ -255,7 +255,7 @@ class SymbolGraph:
         """
         base = format_symbol_context(result, min_activation=min_activation, max_symbols=max_symbols)
 
-        if not config.SENSORY_CONTEXT_ENABLED or not base:
+        if not config.settings.sensory_context_enabled or not base:
             return base
 
         # Inject sensory context asynchronously — but format_context is sync.
@@ -273,7 +273,7 @@ class SymbolGraph:
         This is opt-in and non-blocking — if the sensory DB is unavailable,
         the original context is returned unchanged.
         """
-        if not config.SENSORY_CONTEXT_ENABLED:
+        if not config.settings.sensory_context_enabled:
             return context
 
         from nmem_sym.sensory_context import get_sensory_context

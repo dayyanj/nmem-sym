@@ -87,7 +87,7 @@ def _embedder():
     global _EMBEDDER
     if _EMBEDDER is None:
         from sentence_transformers import SentenceTransformer
-        _EMBEDDER = SentenceTransformer(C.EMBED_MODEL, device="cpu")
+        _EMBEDDER = SentenceTransformer(C.settings.embed_model, device="cpu")
     return _EMBEDDER
 
 
@@ -124,7 +124,7 @@ async def _seed_synthetic(conn, rng: random.Random):
 
 
 async def _run_arm_synthetic(conn, *, utility: bool, rng: random.Random) -> list[float]:
-    C.UTILITY_PLASTICITY_ENABLED = utility
+    C.settings.utility_plasticity_enabled = utility
     effective, vectors, candidates = await _seed_synthetic(conn, rng)
     curve: list[float] = []
     for _ep in range(ARGS.episodes):
@@ -161,7 +161,7 @@ def _build_real_situations(rng: random.Random):
 async def _run_arm_real(conn, situations, *, utility: bool, rng: random.Random) -> list[float]:
     """Per-situation isolation: for each situation, only its M candidates are in the
     table, so find() is scoped to a matched set with graded real similarity."""
-    C.UTILITY_PLASTICITY_ENABLED = utility
+    C.settings.utility_plasticity_enabled = utility
     per_ep = [0.0] * ARGS.episodes
     for query_vec, cand_vecs, eff_idx in situations:
         await conn.execute("TRUNCATE symbol_procedures RESTART IDENTITY")
@@ -212,7 +212,7 @@ async def main() -> int:
     if ARGS.embeddings == "real":
         # Real texts are all somewhat similar; scope find() with a low threshold so
         # all M matched candidates are considered and reward/similarity ordering decide.
-        C.PROCEDURE_SIMILARITY_THRESHOLD = ARGS.similarity_threshold
+        C.settings.procedure_similarity_threshold = ARGS.similarity_threshold
         situations = _build_real_situations(random.Random(ARGS.seed))
 
     admin = await asyncpg.connect(dsn)

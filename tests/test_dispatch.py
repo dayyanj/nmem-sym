@@ -156,7 +156,7 @@ async def test_threshold_override():
 
 @pytest.mark.asyncio
 async def test_on_topic_boost_lifts_over_interrupt_cost(monkeypatch):
-    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_CONTEXT_BOOST", 1.0)
+    monkeypatch.setattr(sym_config.settings, "pending_utterance_context_boost", 1.0)
     # Base worth = 0.9·1.0 − 0.95 = −0.05 → would be HELD on presence alone.
     recipients.register_recipient(Recipient(id="dj", interests=["verify"],
                                             interrupt_cost=0.95))
@@ -172,7 +172,7 @@ async def test_on_topic_boost_lifts_over_interrupt_cost(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_off_topic_no_boost_still_held(monkeypatch):
-    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_CONTEXT_BOOST", 1.0)
+    monkeypatch.setattr(sym_config.settings, "pending_utterance_context_boost", 1.0)
     recipients.register_recipient(Recipient(id="dj", interests=["verify"],
                                             interrupt_cost=0.95))
     recipients.set_present("dj", True)
@@ -200,7 +200,7 @@ async def test_no_context_is_base_worth_unchanged():
 
 @pytest.mark.asyncio
 async def test_comms_value_suppresses_an_ignored_key(monkeypatch):
-    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_COMMS_VALUE", True)
+    monkeypatch.setattr(sym_config.settings, "pending_utterance_comms_value", True)
     recipients.register_recipient(Recipient(id="dj", interests=["verify"],
                                             interrupt_cost=0.5))
     recipients.set_present("dj", True)
@@ -215,7 +215,7 @@ async def test_comms_value_suppresses_an_ignored_key(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_comms_value_amplifies_a_landed_key(monkeypatch):
-    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_COMMS_VALUE", True)
+    monkeypatch.setattr(sym_config.settings, "pending_utterance_comms_value", True)
     recipients.register_recipient(Recipient(id="dj", interests=["verify"],
                                             interrupt_cost=0.95))
     recipients.set_present("dj", True)
@@ -229,7 +229,7 @@ async def test_comms_value_amplifies_a_landed_key(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_comms_value_neutral_with_no_history(monkeypatch):
-    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_COMMS_VALUE", True)
+    monkeypatch.setattr(sym_config.settings, "pending_utterance_comms_value", True)
     recipients.register_recipient(Recipient(id="dj", interests=["verify"],
                                             interrupt_cost=0.5))
     recipients.set_present("dj", True)
@@ -242,7 +242,7 @@ async def test_comms_value_neutral_with_no_history(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_comms_value_flag_off_builds_no_join(monkeypatch):
-    monkeypatch.setattr(sym_config, "PENDING_UTTERANCE_COMMS_VALUE", False)
+    monkeypatch.setattr(sym_config.settings, "pending_utterance_comms_value", False)
     recipients.register_recipient(Recipient(id="dj", interests=["verify"],
                                             interrupt_cost=0.5))
     recipients.set_present("dj", True)

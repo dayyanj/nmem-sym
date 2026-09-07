@@ -135,13 +135,13 @@ async def find_analogies_for_schema(
         # spelled two ways, not a cross-domain analogy — but _score_semantic
         # *rewards* it, so these would rank highest and crowd the per-cycle cap.
         # Reject before the (cheap) weight query to save the round-trip.
-        if candidate.semantic_score > config.ANALOGY_MAX_ALIGNED_SIM:
+        if candidate.semantic_score > config.settings.analogy_max_aligned_sim:
             continue
         # The ID-based disjointness test above cannot see that two nodes are
         # near-duplicates. Clustering can: it links such pairs with a
         # `related_to` alias edge. If any aligned pair is so linked, this
         # "analogy" is a duplicate the disjointness test let through.
-        if config.ANALOGY_REJECT_ALIAS_PAIRS and await _aligned_pair_is_aliased(
+        if config.settings.analogy_reject_alias_pairs and await _aligned_pair_is_aliased(
             pool, a['nodes'], b['nodes']
         ):
             continue
@@ -156,11 +156,11 @@ async def find_analogies_for_schema(
             config.ANALOGY_WEIGHT_WEIGHT * candidate.weight_score
         )
 
-        if candidate.overall_score >= config.ANALOGY_MIN_SCORE:
+        if candidate.overall_score >= config.settings.analogy_min_score:
             candidates.append(candidate)
 
     candidates.sort(key=lambda c: c.overall_score, reverse=True)
-    return candidates[:config.ANALOGY_MAX_PER_CYCLE]
+    return candidates[:config.settings.analogy_max_per_cycle]
 
 
 async def _score_semantic(
