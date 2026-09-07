@@ -1049,6 +1049,49 @@ class SymbolBridge:
             return False
         return await self._drives.discharge(drive_name, outcome_strength=outcome_strength)
 
+    def seed_recall(self, query: str, *, ref: dict | None = None,
+                    pressure: float | None = None) -> bool:
+        """Host-facing recall pressure source: seed a target-bearing recall concern
+        so the recall drive (NMEM_SYM_RECALL_DRIVE_ENABLED) has something concrete to
+        surface FOR.
+
+        The recall drive fires only on pressure that carries a TARGET (a query to
+        surface memory for). Diffuse inject_pressure() gives it none — the intent
+        would fire with target=None and _do_recall would raise ('no query'), so the
+        drive can never discharge. This is the "recall-routed concern" the drive's
+        design leaves to the host: call it with the thing you want memory surfaced
+        about (a goal objective, an open concern's subject, a user question) and the
+        drive will, on its own schedule, ask the connected nmem to surface relevant
+        memory/skills and emit `memory.surfaced` for a host consumer.
+
+        Uses concern *mirror* semantics — idempotent (re-seeding the same query
+        SETS pressure, doesn't stack) and resolve_on_action (one successful surface
+        clears it, so it fires once per seeded query, no re-fire loop). Default
+        pressure is just above threshold (fires once soon, self-clears, doesn't
+        permanently starve intrinsic drives); override via `pressure`.
+
+        No-op returning False when the recall drive isn't enabled or the concern
+        store isn't constructed (CONCERNS_ENABLED off) — byte-identical for agents
+        that don't opt in."""
+        if self._drives is None or self._drives.concerns is None:
+            return False
+        drive = self._drives.drives.get('recall')
+        if drive is None:            # recall_drive_enabled off
+            return False
+        q = (query or "").strip()
+        if not q:
+            return False
+        target_ref = dict(ref) if ref else {'query': q[:200]}
+        p = pressure if pressure is not None else drive.params.threshold + 0.02
+        self._drives.concerns.mirror(
+            'recall', 'recall_query', target_ref,
+            p, q, drive.params.max_pressure,
+        )
+        self._drives._request_wake()   # fire promptly in event wake mode
+        log.info("Recall seeded: '%s' (pressure=%.2f / thr=%.2f)",
+                 q[:80], p, drive.params.threshold)
+        return True
+
     async def tick_drives(self, dt: float) -> list:
         """Advance drives by dt seconds. Returns any intents that fired.
 
