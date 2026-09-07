@@ -2150,7 +2150,24 @@ class SymbolBridge:
         elif action == 'recall':
             # Retrieval belongs to nmem (the conscious layer). Reach back via
             # request_surface; nmem decides what to surface and emits the event.
-            ok = await self._safe("drive_recall", self._do_recall(target))
+            # _do_recall returns False on a BENIGN no-op (nothing to surface for, or
+            # nmem offered nothing) and raises only on a genuine surface failure. A
+            # no-match is the NORMAL outcome on a sparse store / a specific query —
+            # report it as an honest zero-discharge (keep the pressure, don't discharge
+            # for a no-op) WITHOUT counting it as a bridge error or tracebacking it
+            # (that corrupts the error metrics + floods the log on every sparse recall).
+            try:
+                surfaced = await self._do_recall(target)
+                ok = True
+                if not surfaced:
+                    strength = 0.0
+            except Exception:
+                ok = False   # genuine surface failure → a real error (deferred relief)
+                self._stats.errors += 1
+                self._stats.errors_by_subsystem["drive_recall"] = (
+                    self._stats.errors_by_subsystem.get("drive_recall", 0) + 1)
+                self._stats.last_error_at = datetime.now(timezone.utc)
+                log.warning("SymbolBridge.drive_recall failed", exc_info=True)
 
         elif action == 'communicate':
             # Communication drive fires (NMEM_SYM_COMMUNICATION_DRIVE=1).
@@ -2192,14 +2209,20 @@ class SymbolBridge:
         # A1: report how much was actually achieved (None → fully handled → 1.0).
         return strength
 
-    async def _do_recall(self, target: dict | None = None) -> None:
+    async def _do_recall(self, target: dict | None = None) -> bool:
         """Ask the connected nmem to proactively surface memory/skills for the
-        concern that fired this drive. nmem owns retrieval; we only decide when
-        to ask. Raises on a no-op so the deferred-relief contract keeps the
-        pressure (we haven't actually recalled anything yet)."""
+        concern that fired this drive. nmem owns retrieval; we only decide when to ask.
+
+        Returns True iff nmem offered something. Returns False on a BENIGN no-op —
+        nothing to ask for (no nmem / no query) or nmem surfaced nothing — so the
+        caller reports strength 0.0 (don't discharge the pressure for a no-op) WITHOUT
+        the no-op being counted as a bridge error or tracebacked. A no-match is the
+        normal outcome on a sparse store or a specific query; treating it as an error
+        corrupts the error metrics and floods the log. Only a genuine surface failure
+        (nmem itself raising) propagates so the caller records it as a real error."""
         mem = self._memory
         if mem is None or not hasattr(mem, "request_surface"):
-            raise RuntimeError("recall: no memory attached (or too old to surface)")
+            return False   # no nmem to surface from — benign no-op
         # Derive a query from the targeted concern: its description or the text
         # the pressure came from.
         query = ""
@@ -2211,12 +2234,9 @@ class SymbolBridge:
                      or "")
         query = (query or "").strip()
         if not query:
-            raise RuntimeError("recall: no query to surface")
-        offered = await mem.request_surface(
-            query, config.settings.recall_agent_id, reason="recall_drive")
-        if not offered:
-            # Nothing surfaced — don't discharge the pressure for a no-op.
-            raise RuntimeError("recall: nothing surfaced")
+            return False   # target-less recall pressure — nothing to surface for
+        return bool(await mem.request_surface(
+            query, config.settings.recall_agent_id, reason="recall_drive"))
 
     async def _do_exploration(self, target: dict | None = None) -> None:
         """Drive-triggered exploration.
