@@ -36,6 +36,11 @@ from nmem_sym.drive_events import drive_emit
 
 log = logging.getLogger(__name__)
 
+# Sentinel source id for hole-bridge edges (Q3): a bridged hole has no originating LTM
+# row, so upsert_edge's source_ref gets id 0; the honest provenance lives in the edge
+# metadata ("source":"dreamstate:hole_bridge").
+_HOLE_BRIDGE_SOURCE_ID = 0
+
 
 @dataclass
 class DreamstateStats:
@@ -47,7 +52,8 @@ class DreamstateStats:
     max_hops_reached: int = 0
     edges_traversed: int = 0
     holes_detected: int = 0
-    holes_bridged: int = 0
+    holes_bridged: int = 0        # holes turned into hypotheses (structural pointers)
+    edges_bridged: int = 0        # holes turned into a real EDGE (DREAMSTATE_BRIDGE_HOLES)
     hypotheses_generated: int = 0
     hypotheses_stored: int = 0
     hypotheses_archived: int = 0
@@ -654,6 +660,22 @@ class DreamstateScheduler:
                 except Exception as e:
                     log.warning("  Hole hypothesis generation failed: %s", e)
 
+            # Step 6b: BRIDGE structural holes into real edges (DREAMSTATE_BRIDGE_HOLES).
+            # The internal actuator for graph_hypothesis signals — self-organize the graph
+            # instead of only pointing at the gap (which re-fires every cycle). LLM-judges
+            # each pair, heuristic fallback when no backend. Best-effort; reuses the cycle's
+            # llm_client. A bridged hole stops being re-detected next cycle (self-limiting).
+            if holes and config.settings.dreamstate_bridge_holes:
+                try:
+                    n = await self._bridge_holes(
+                        holes[:config.settings.dreamstate_bridge_max_per_cycle],
+                        llm_client, llm_backend)
+                    stats.edges_bridged += n
+                    if n:
+                        log.info("  Bridged %d structural hole(s) into edges", n)
+                except Exception as e:
+                    log.warning("  Hole bridging failed: %s", e)
+
             # 0.6.0 Stage D: autonomous shape generators. Both run after
             # path_bridge so the cascade's outputs are visible to them
             # (mechanistic in particular looks at causal edges, which
@@ -842,6 +864,86 @@ class DreamstateScheduler:
             except Exception as e:
                 log.warning("  Failed to store hole hypothesis: %s", e)
         return stored_ids
+
+    async def _bridge_holes(self, holes: list[dict], client, backend) -> int:
+        """Create an edge for each GENUINELY-related structural hole (Q1: LLM judge with a
+        similarity-heuristic fallback). Only affirmed pairs are bridged, so similarity alone
+        can't over-connect the graph. Edges carry honest low groundedness + a
+        'dreamstate:hole_bridge' provenance (Q3: sentinel source id). Returns #edges created.
+        See docs/graph-hole-bridging.md."""
+        from nmem_sym.graph import upsert_edge
+        heur = config.settings.dreamstate_bridge_heuristic_similarity
+        created = 0
+        for hole in holes:
+            sim = float(hole.get("similarity", 0.0))
+            verdict = None
+            if client and backend and self._vllm_model:
+                verdict = await self._judge_hole(hole, client, backend)
+            if verdict is None:                       # no LLM / judge failed → heuristic
+                if sim >= heur:
+                    verdict = {"related": True, "edge_type": "related_to", "confidence": sim}
+            if not verdict or not verdict.get("related"):
+                continue
+            edge_type = (str(verdict.get("edge_type") or "related_to").strip()
+                         .replace(" ", "_").lower()[:60]) or "related_to"
+            try:
+                conf = max(0.0, min(1.0, float(verdict.get("confidence", sim))))
+            except (TypeError, ValueError):
+                conf = sim
+            try:
+                await upsert_edge(
+                    self._pool, hole["id_a"], hole["id_b"],
+                    edge_type=edge_type, confidence=conf,
+                    source_ltm_id=_HOLE_BRIDGE_SOURCE_ID,
+                    metadata={"source": "dreamstate:hole_bridge", "similarity": round(sim, 3),
+                              "judge": "llm" if (client and backend and self._vllm_model) else "heuristic"})
+                created += 1
+                log.info("  Bridged hole: [%s] -%s-> [%s] (sim=%.2f, conf=%.2f)",
+                         hole.get("label_a"), edge_type, hole.get("label_b"), sim, conf)
+            except Exception as e:
+                log.warning("  Hole-bridge upsert failed: %s", e)
+        return created
+
+    async def _judge_hole(self, hole: dict, client, backend) -> dict | None:
+        """Ask the LLM whether two similar-but-unconnected nodes are genuinely related and,
+        if so, with what edge type. Returns {related, edge_type, confidence} or None on any
+        failure (caller then applies the similarity heuristic)."""
+        system = (
+            "You judge whether two concepts in a knowledge graph are GENUINELY related enough "
+            "to warrant a directed knowledge edge A->B. Semantic similarity ALONE is not enough "
+            "— many similar-sounding concepts are not actually related. If related, give a short "
+            "snake_case edge type (e.g. is_a, part_of, relates_to, causes, used_by).")
+        user = (
+            f"A: [{hole.get('label_a')}] (type: {hole.get('type_a')})\n"
+            f"B: [{hole.get('label_b')}] (type: {hole.get('type_b')})\n"
+            f"Embedding similarity: {float(hole.get('similarity', 0)):.2f}\n\n"
+            "Are A and B genuinely related enough to link?")
+        schema = {"type": "object", "properties": {
+            "related": {"type": "boolean"}, "edge_type": {"type": "string"},
+            "confidence": {"type": "number"}},
+            "required": ["related", "edge_type", "confidence"]}
+        try:
+            resp = await client.post(
+                f"{backend}/chat/completions",
+                json={"model": self._vllm_model,
+                      "messages": [{"role": "system", "content": system},
+                                   {"role": "user", "content": user}],
+                      "temperature": 0.1, "max_tokens": 120,
+                      "chat_template_kwargs": {"enable_thinking": False},
+                      "response_format": {"type": "json_schema", "json_schema": {
+                          "name": "hole_judgment", "schema": schema}}},
+                timeout=8.0)
+            resp.raise_for_status()
+            content = resp.json()["choices"][0]["message"].get("content", "").strip()
+            if content.startswith("```"):
+                content = content.strip("`")
+                if content.startswith("json"):
+                    content = content[4:]
+            data = json.loads(content)
+            return data if isinstance(data, dict) and "related" in data else None
+        except Exception as e:  # noqa: BLE001
+            log.debug("  hole judge failed: %s", e)
+            return None
 
     # ── Convergence & diminishing returns ───────────────────
 
