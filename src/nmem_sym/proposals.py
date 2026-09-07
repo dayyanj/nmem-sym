@@ -226,6 +226,80 @@ async def cmd_promote(
         await pool.close()
 
 
+# ── autonomous promotion (sweep C.a / BL-1) ───────────────────────────────────
+
+async def promote_replay(pool, embedder, domain: str, label: str, canonical: str | None = None) -> int:
+    """Promote ONE proposed edge-type by the deterministic replay path (no LLM): register
+    the canonical row (so the extractor accepts it forward via _load_canonical_edge_types),
+    replay every held triple into real edges, and mark those proposals promoted_to. Returns
+    #triples replayed. This is the reusable core the manual CLI does inline; auto_promote_edge_
+    types drives it on recurrence. Best-effort per row; never raises out."""
+    canonical = canonical or label
+    await pool.execute(
+        "INSERT INTO symbol_canonical_edge_types (domain, label, promoted_from) "
+        "VALUES ($1, $2, $3) ON CONFLICT (domain, label) DO NOTHING",
+        domain, canonical, label if label != canonical else None)
+    proposals = await pool.fetch(
+        "SELECT id, source_ltm_id, triple_data FROM symbol_edge_type_proposals "
+        "WHERE domain = $1 AND proposed_label = $2 AND promoted_to IS NULL ORDER BY id",
+        domain, label)
+    replayed = 0
+    for p in proposals:
+        td = p["triple_data"]
+        if isinstance(td, str):
+            td = json.loads(td)
+        try:
+            subj, obj = td["subject"], td["object"]
+            conf = float(td.get("confidence", 0.5))
+            ltm_id = p["source_ltm_id"] or 0
+        except (KeyError, TypeError) as e:  # noqa: BLE001
+            log.warning("  proposal %s: malformed triple_data — skipping (%s)", p["id"], e)
+            continue
+        try:
+            src = await upsert_node(pool, subj["label"], subj.get("type", "entity"),
+                                    embedder.encode(subj["label"]).tolist(), ltm_id)
+            tgt = await upsert_node(pool, obj["label"], obj.get("type", "concept"),
+                                    embedder.encode(obj["label"]).tolist(), ltm_id)
+            meta = {k: td[k] for k in ("conditions", "mechanism", "causal_strength") if td.get(k)} or None
+            await upsert_edge(pool, src, tgt, canonical, conf, ltm_id, metadata=meta)
+            await pool.execute(
+                "UPDATE symbol_edge_type_proposals SET promoted_to = $1, promoted_at = NOW() "
+                "WHERE id = $2", canonical, p["id"])
+            replayed += 1
+        except Exception as e:  # noqa: BLE001
+            log.warning("  replay of proposal %s failed: %s", p["id"], e)
+    if replayed:
+        log.info("  auto-promoted '%s' → replayed %d triples as edges", label, replayed)
+    return replayed
+
+
+async def auto_promote_edge_types(pool, embedder, *, min_sources: int = 3) -> int:
+    """Autonomously promote proposed edge-types that have RECURRED across >= min_sources
+    distinct source entries (unproven one-offs never promote). Data-driven — the agent learns
+    its own domain vocabulary. Returns #labels promoted. Flag-gated at the call site
+    (NMEM_SYM_EXTRACT_AUTOPROMOTE_EDGE_TYPES_ENABLED); best-effort, never raises."""
+    try:
+        rows = await pool.fetch(
+            "SELECT domain, proposed_label FROM symbol_edge_type_proposals "
+            "WHERE promoted_to IS NULL "
+            "GROUP BY domain, proposed_label "
+            "HAVING count(DISTINCT source_ltm_id) >= $1", min_sources)
+    except Exception as e:  # noqa: BLE001
+        log.warning("auto_promote_edge_types: scan failed: %s", e)
+        return 0
+    promoted = 0
+    for r in rows:
+        try:
+            if await promote_replay(pool, embedder, r["domain"] or "", r["proposed_label"]):
+                promoted += 1
+        except Exception as e:  # noqa: BLE001
+            log.warning("auto_promote_edge_types: promote '%s' failed: %s", r["proposed_label"], e)
+    if promoted:
+        log.info("auto_promote_edge_types: promoted %d recurring edge-type(s) (min_sources=%d)",
+                 promoted, min_sources)
+    return promoted
+
+
 # ── demote ───────────────────────────────────────────────────────────────────
 
 async def cmd_demote(db_dsn: str | None, label: str, domain: str | None) -> None:

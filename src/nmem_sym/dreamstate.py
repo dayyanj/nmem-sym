@@ -518,6 +518,21 @@ class DreamstateScheduler:
         except Exception as e:
             log.warning("  Strategy induction failed: %s", e)
 
+        # Edge-type auto-promotion (BL-1 / C.a): admit proposed world relations that recurred
+        # across >= min_sources distinct entries into the canonical vocab (replays their held
+        # triples into edges + accepts forward). Self-gating — no-op unless
+        # NMEM_SYM_EXTRACT_AUTOPROMOTE_EDGE_TYPES_ENABLED. Lets the agent grow its own graph vocab.
+        if config.settings.extract_autopromote_edge_types_enabled:
+            try:
+                from nmem_sym.proposals import auto_promote_edge_types
+                n = await auto_promote_edge_types(
+                    self._pool, self._embedder,
+                    min_sources=config.settings.extract_autopromote_min_sources)
+                if n:
+                    log.info("  Edge-type auto-promotion: promoted %d recurring relation(s)", n)
+            except Exception as e:  # noqa: BLE001
+                log.warning("  Edge-type auto-promotion failed: %s", e)
+
         # Step 1: Compute budget
         budget = await compute_budget(self._pool)
         stats.targets_budget = budget

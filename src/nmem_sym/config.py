@@ -346,6 +346,10 @@ class SymSettings(BaseSettings):
     hypothesis_shape_max_tokens: int = Field(default=512, description="max_tokens for mechanistic/counterfactual/exception/analogical shapes.")
     procedural_enrich_max_tokens: int = Field(default=512, description="max_tokens for procedural enrichment.")
 
+    # ── Edge-type auto-promotion (BL-1 / sweep C.a) ──────────
+    extract_autopromote_edge_types_enabled: bool = Field(default=False, description="Dreamstate: autonomously promote proposed edge-types recurring across >= extract_autopromote_min_sources distinct sources into the canonical vocab (replays their held triples into edges + accepts forward via _load_canonical_edge_types). Lets an agent learn its own domain edge vocabulary. Off = proposals accumulate for manual review only.")
+    extract_autopromote_min_sources: int = Field(default=3, description="Min distinct source entries that must have proposed an edge-type before auto-promotion (unproven one-offs never promote).")
+
     # ── Multi-turn extraction (0.7.0 Stage B) ────────────────
     extract_multi_turn_enabled: bool = Field(default=False, description="Chunked multi-turn extraction for large source content.")
     extract_chunk_threshold_chars: int = Field(default=6000, description="Content shorter than this stays single-shot even when multi-turn is on.")
