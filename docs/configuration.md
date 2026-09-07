@@ -1,13 +1,52 @@
 # Configuration
 
-nmem-sym is configured via `SymbolGraph()` parameters or environment variables. There is no config file — all settings are explicit.
+nmem-sym is the symbolic cognition substrate. It has a large surface — 209 env-tunable flags
+across drives, hypotheses, predictions, obligations, self-model, and more — but **every flag
+is optional and off/inert by default** unless noted. This document is the complete reference
+plus recipes for common setups.
+
+## How configuration works
+
+All env-tunable settings live on one `pydantic-settings` model, `SymSettings`, in
+[src/nmem_sym/config.py](../src/nmem_sym/config.py), exposed as a singleton:
+
+```python
+from nmem_sym import config
+if config.settings.drives_enabled:
+    ...
+```
+
+- **One canonical name per flag.** The env var is always `NMEM_SYM_` + the field name
+  upper-cased — e.g. `hypothesis_min_hops` ⇄ `NMEM_SYM_HYPOTHESIS_MIN_HOPS`. There are **no
+  aliases**; rename the field and the env var moves with it.
+- **Precedence:** process environment variables override the built-in defaults; unknown
+  `NMEM_SYM_*` vars are ignored (`extra="ignore"`). There is no config file.
+- **Booleans** accept `1/0`, `true/false`, `yes/no`, `on/off` (case-insensitive); an invalid
+  value raises at startup, so prefer `1`/`0`.
+- **Two list flags** are comma-separated: `NMEM_SYM_RECIPIENT_INTERESTS="ai,bugs,code"`.
+- **The vLLM backend pool is discovered from indexed vars** `NMEM_SYM_VLLM_0`,
+  `NMEM_SYM_VLLM_1`, … (not a single JSON list) — see **Required settings › LLM backend**.
+- **Temperament axes seed from a preset.** `NMEM_SYM_TEMPERAMENT` (default `conscientious`)
+  seeds `conscientiousness`, `failure_valence_cost`, `failure_drive`, `self_care_floor`; set
+  any of those four env vars to override that axis individually.
+- **Not env-configurable:** engine constants (activation/plasticity/exploration defaults) and
+  the edge-type sets are module-level constants in `config.py` — edit the code to change them.
+- **`SymbolGraph()` / `BridgeConfig` still override** the corresponding flags at construction
+  time for the wired subsystems (a non-`None` `BridgeConfig` value writes through to
+  `config.settings` at bridge init), so kwargs win over env where they apply.
+
+Dump every resolved value:
+
+```bash
+python -c "from nmem_sym import config; import json; print(json.dumps(config.settings.model_dump(), indent=2))"
+```
 
 ## Configuration sources
 
 Priority (highest wins):
 
-1. **`SymbolGraph()` constructor**: `SymbolGraph(db_dsn="...", domain="healthcare")`
-2. **Environment variables**: `NMEM_SYM_DB_DSN=...`
+1. **`SymbolGraph()` / `BridgeConfig` constructor** (for the subsystems that accept it)
+2. **Environment variables**: `NMEM_SYM_DB_DSN=...` → `config.settings.db_dsn`
 
 ## Required settings
 
@@ -73,7 +112,78 @@ SymbolGraph(embed_model="sentence-transformers/all-MiniLM-L6-v2")
 
 Default: `all-MiniLM-L6-v2` (384 dimensions). Must match the dimensions in the `symbol_nodes` table schema. If you change this, you need to regenerate all node embeddings.
 
-## Enabling "desire to communicate" in production
+## Recipes
+
+Task-oriented setups. All feature flags are off by default; enable in dependency order.
+
+### Minimal production bring-up (extraction only)
+
+The smallest useful config — connect the DB + one LLM backend and nmem-sym extracts triples
+and answers queries, with the generative/drive machinery left off:
+
+```bash
+export NMEM_SYM_DB_DSN="postgresql://user:pass@host:5432/nmem"
+export NMEM_SYM_VLLM_0="http://gpu:8000/v1"
+export NMEM_SYM_VLLM_MODEL="Qwen/Qwen3-14B-AWQ"
+# hypotheses surfacing + retention are on by default; nothing else needed.
+```
+
+### Turn on the drive system (intrinsic motivation)
+
+Drives gate dreamstate/exploration/consolidation on homeostatic pressure. Goals and emotion
+build on drives:
+
+```bash
+export NMEM_SYM_DRIVES_ENABLED=1
+export NMEM_SYM_GOALS_ENABLED=1        # decompose objectives; needed for A5/A2 goal rewards
+export NMEM_SYM_EMOTION_ENABLED=1      # affective state (requires drives)
+# optional honest discharge + goal creation from drive intents:
+export NMEM_SYM_DRIVES_HONEST_DISCHARGE=1
+export NMEM_SYM_DRIVES_CREATE_GOALS=1  # requires goals_enabled
+```
+
+### Enable LLM-mediated causal prediction
+
+The prediction plugin is graph-only by default; add LLM reasoning + grounding for abstract
+outcomes:
+
+```bash
+export NMEM_SYM_PREDICTION_ENABLED=1                 # host gate to instantiate the plugin
+export NMEM_SYM_PREDICTION_LLM_REASONING_ENABLED=1
+export NMEM_SYM_PREDICTION_GROUNDING_LLM_ENABLED=1   # LLM-judged outcome grounding
+```
+
+### Enable extrinsic motivation (obligations)
+
+Deadline-driven commitments that compete with intrinsic drives (requires drives):
+
+```bash
+export NMEM_SYM_DRIVES_ENABLED=1
+export NMEM_SYM_OBLIGATIONS_ENABLED=1
+export NMEM_SYM_OBLIGATION_PERSISTENCE_ENABLED=1   # survive restart
+export NMEM_SYM_TEMPERAMENT=conscientious           # seeds how reliability feeds back
+```
+
+### Enable the self-model + procedural memory (metacognition)
+
+```bash
+export NMEM_SYM_SELF_MODEL_ENABLED=1
+export NMEM_SYM_PROCEDURES_ENABLED=1
+export NMEM_SYM_SCHEMAS_ENABLED=1     # promote recurring edge patterns to templates
+export NMEM_SYM_ANALOGY_ENABLED=1     # cross-domain structural analogies
+```
+
+### Enable normalize_label v2 dedup (⚠ needs a backfill)
+
+```bash
+export NMEM_SYM_NORMALIZE_V2=1
+```
+
+> ⚠ Enabling this changes the dedup key. It **must** be turned on atomically with the
+> backfill that recomputes `normalized_label` for existing rows, or a re-mention of an
+> existing node inserts a duplicate. See `docs/investigation-dedup-analogy-waste.md`.
+
+### Desire to communicate in production
 
 The desire-to-communicate pipeline (endogenous surprise → candidate utterance →
 recipient-scored → delivered into a live channel) is **entirely flag-gated and off by
@@ -97,12 +207,10 @@ See `docs/design/desire-to-communicate.md` (private) for the narrative design.
 
 ## Complete environment variable reference
 
-Derived from `src/nmem_sym/config.py`, which is the **authoritative source** — every flag
-there carries an inline comment stating its purpose and default. Precedence: `SymbolGraph()`
-constructor kwargs (where applicable) > environment variable > built-in default. Purposes
-below are the first sentence of each flag's `config.py` comment; read the source for full
-detail. Regenerate this reference after adding flags with
-`python scripts/gen_config_reference.py src/nmem_sym/config.py`.
+Introspected from the `SymSettings` model in `src/nmem_sym/config.py`, the **authoritative
+source** — each row is a field's canonical env var, default, type, and `description`.
+Regenerate after adding or renaming flags with `python scripts/gen_config_reference.py
+--write` (it re-splices the block below in place; the reference can't drift from the model).
 
 > `NMEM_SYM_VLLM_0` … `NMEM_SYM_VLLM_N` (the round-robin backend pool) and
 > `NMEM_SYM_VLLM_MODEL` are covered under **Required settings › LLM backend** above.
