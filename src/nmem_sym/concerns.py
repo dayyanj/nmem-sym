@@ -337,11 +337,19 @@ class ConcernStore:
         return c
 
     def decay_all(self, dt: float) -> None:
-        """Decay every concern; evict any that fall to/below the floor."""
+        """Decay every concern; evict any that fall to/below the floor.
+
+        A6: an IN-FLIGHT (acting) concern is NEVER evicted here — its action is running and its
+        two-stage settlement (discharge the remainder, or REFUND the start payment on failure)
+        still needs the row. A start payment can leave a concern a hair above the floor, and an
+        event arriving mid-action would otherwise decay it away before settlement, so the refund
+        would boost() a missing key and permanently lose an unmet need. It becomes evictable again
+        once the guard is released (settlement / discharge / acting-timeout) on a later pass.
+        """
         drained: list[str] = []
         for key, c in self._concerns.items():
             c.decay(dt, self._decay_rate)
-            if c.pressure <= self._floor:
+            if c.pressure <= self._floor and not c.acting:
                 drained.append(key)
         for key in drained:
             self._concerns.pop(key, None)

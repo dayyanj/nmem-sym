@@ -1069,17 +1069,18 @@ class DriveAccumulator:
                 elif outcome_strength > 0.0:
                     winner_drive.relieve(outcome_strength=outcome_strength)
 
-            # A6: release the in-flight guard once the work is done THIS tick. Completion is judged
-            # by the OUTCOME, not the action name: any action that achieved something in the tick
-            # (outcome_strength > 0 — a synchronous in-loop action, OR a registered host handler
-            # that did the work inside its awaited callback and returned a real strength) is done →
-            # release. The guard PERSISTS only for a genuinely-pending host-actuated action (an
-            # async_action whose in-loop stub reported 0.0, awaiting the host's later discharge()
-            # or the acting-timeout auto-release) — that is the only case where re-dispatch must be
-            # blocked while work is still outstanding.
+            # A6: release the in-flight guard once the work is done THIS tick.
+            #  • A SYNCHRONOUS in-loop action (reconcile/verify/extract/recall/…) completes in the
+            #    tick → always release.
+            #  • A HOST-ACTUATED (async) action completes only when a FULL outcome (1.0) is reported
+            #    this tick — i.e. a registered host handler actually did the whole job inside its
+            #    awaited callback. A PARTIAL positive outcome on an async action is just internal
+            #    side-effect credit (drives_internal_action_credit) while the host's real work is
+            #    still outstanding, so the guard PERSISTS (released later by discharge()/timeout).
+            #    This blocks a duplicate dispatch of an outstanding outward action.
             if (engine and top_concern is not None and self.concerns is not None
                     and action != 'defer'):
-                pending_host_work = async_action and outcome_strength <= 0.0
+                pending_host_work = async_action and outcome_strength < 1.0
                 if not pending_host_work:
                     self.concerns.clear_acting(top_concern.key)
 

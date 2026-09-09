@@ -251,6 +251,47 @@ async def test_outward_action_is_guarded_but_takes_no_start_payment(monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_outward_internal_credit_keeps_guard(monkeypatch):
+    """An outward action reporting only PARTIAL internal side-effect credit (<1.0) keeps its guard
+    — the host's real work is still outstanding, so the concern must not be re-dispatched (codex)."""
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
+    monkeypatch.setattr(sym_config.settings, "drives_relief_engine", True)
+    monkeypatch.setattr(sym_config.settings, "drives_outward_actions", ["explore"])
+    acc = DriveAccumulator()
+    acc.concerns.reinforce("novelty", "region", {"region": "x"}, 1.0, "gap", 3.0)
+    key = concern_key("novelty", "region", {"region": "x"})
+
+    async def internal_credit(_intent):
+        return 0.2                                    # side-effect credit; host work still pending
+
+    acc.on_intent(internal_credit)
+    await acc.tick(dt=0.0)
+    assert acc.concerns.get(key).acting is True       # guard PERSISTS (host work outstanding)
+
+
+@pytest.mark.asyncio
+async def test_outward_full_completion_releases_guard(monkeypatch):
+    """If a host handler does the whole outward job in its callback and reports a FULL outcome
+    (1.0), the guard is released — that is genuine completion, not partial internal credit."""
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
+    monkeypatch.setattr(sym_config.settings, "drives_relief_engine", True)
+    monkeypatch.setattr(sym_config.settings, "drives_outward_actions", ["explore"])
+    acc = DriveAccumulator()
+    acc.concerns.reinforce("novelty", "region", {"region": "x"}, 1.0, "gap", 3.0)
+    key = concern_key("novelty", "region", {"region": "x"})
+
+    async def full_completion(_intent):
+        return 1.0
+
+    acc.on_intent(full_completion)
+    await acc.tick(dt=0.0)
+    c = acc.concerns.get(key)
+    assert c is None or c.acting is False             # released (genuine completion)
+
+
+@pytest.mark.asyncio
 async def test_discharge_releases_the_named_in_flight_guard(monkeypatch):
     """The host reporting completion through discharge(concern_key=...) releases THAT concern's
     guard — and only that one, even when a higher-pressure concern has since arrived for the same
@@ -323,6 +364,20 @@ async def test_guarded_only_pressure_does_not_fire_spurious_diffuse(monkeypatch)
     assert intents == []                          # nothing fired (only guarded pressure over thr)
     assert fired == []
     assert acc.concerns.get(key).acting is True   # left in flight, untouched
+
+
+def test_decay_does_not_evict_in_flight_concern():
+    """A concern left barely above the floor by a start payment must survive decay while its action
+    is in flight — otherwise the failure refund would boost() a missing key and lose it (codex)."""
+    s = ConcernStore(floor=0.05, max_per_drive=50, decay_rate=0.1)
+    s.reinforce("coherence", "hypothesis", {"h": 1}, 0.0500001, "", 3.0)   # a hair above floor
+    key = concern_key("coherence", "hypothesis", {"h": 1})
+    s.mark_acting(key)
+    s.decay_all(dt=1.0)                              # would drop it below floor
+    assert s.get(key) is not None                    # protected while in flight
+    s.clear_acting(key)
+    s.decay_all(dt=1.0)
+    assert s.get(key) is None                        # evictable again once settled
 
 
 def test_guard_ignored_when_timeout_none_legacy():
