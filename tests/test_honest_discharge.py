@@ -159,7 +159,7 @@ async def test_max_outcome_strength_across_handlers(monkeypatch):
         return 0.0            # e.g. the bridge stub
 
     async def host(_intent):
-        return None           # e.g. a host handler that did the real work → 1.0
+        return 1.0            # a host handler that did the real work (explicit; None now = abstain)
 
     acc.on_intent(stub)
     acc.on_intent(host)
@@ -300,7 +300,7 @@ async def test_mirrored_concern_full_outcome_resolves(monkeypatch):
                         drive.params.max_pressure)
 
     async def full(_intent):
-        return None          # None → 1.0 fully handled
+        return 1.0           # fully handled (explicit; under honest discharge None now = abstain)
 
     acc.on_intent(full)
     await acc.tick(dt=0.0)

@@ -6,7 +6,67 @@ See .dev-notes/0.8.0-per-problem-concerns.md.
 """
 import pytest
 
+from nmem_sym import config as sym_config
 from nmem_sym.drives import Drive, DriveParams, DriveAccumulator
+
+
+# ── VALIDATION: does honest discharge actually hold pressure when no work was done? ──
+# Hypothesis: an abstaining handler returning None (e.g. comms.on_intent for a non-communicate
+# intent — always registered alongside _handle_drive_intent) is counted as "fully handled"
+# (strengths.append(1.0)), so max() forces full relief even when the acting handler honestly
+# returned 0.0. If true, honest discharge is defeated whenever any non-matching handler exists.
+
+@pytest.mark.asyncio
+async def test_control_honest_zero_discharge_holds_pressure_single_handler(monkeypatch):
+    """CONTROL: with a SINGLE honest handler returning 0.0 (acted, achieved nothing), the drive
+    must NOT be relieved. This is honest discharge working as intended."""
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
+    acc = DriveAccumulator()
+    acc.drives["coherence"].pressure = 2.0
+
+    async def did_no_work(_intent):
+        return 0.0
+
+    acc.on_intent(did_no_work)
+    await acc.tick(dt=0.0)
+    assert acc.drives["coherence"].pressure == pytest.approx(2.0)   # held — no work, no relief
+
+
+@pytest.mark.asyncio
+async def test_abstaining_none_handler_does_not_defeat_honest_discharge(monkeypatch):
+    """FIXED (Loop -1): a SECOND handler that abstains (returns None, as comms does for a
+    non-communicate intent) must NOT vote for relief. With the acting handler honestly returning
+    0.0, the drive stays fully pressured — the abstaining None no longer forces full relief.
+    (Pre-fix this fully relieved to 1.5, defeating honest discharge on any agent with >1 handler.)"""
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
+    acc = DriveAccumulator()
+    acc.drives["coherence"].pressure = 2.0
+
+    async def did_no_work(_intent):
+        return 0.0
+
+    async def abstains(_intent):
+        return None            # non-matching handler (comms on a dreamstate intent) → abstain
+
+    acc.on_intent(did_no_work)
+    acc.on_intent(abstains)
+    await acc.tick(dt=0.0)
+    assert acc.drives["coherence"].pressure == pytest.approx(2.0)   # HELD — abstain doesn't relieve
+
+
+@pytest.mark.asyncio
+async def test_all_handlers_abstain_no_relief(monkeypatch):
+    """Registered handlers that ALL abstain (none handled the action) → no relief (deferred)."""
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
+    acc = DriveAccumulator()
+    acc.drives["coherence"].pressure = 2.0
+
+    async def abstains(_intent):
+        return None
+
+    acc.on_intent(abstains)
+    await acc.tick(dt=0.0)
+    assert acc.drives["coherence"].pressure == pytest.approx(2.0)   # unhandled → held
 
 
 # ── Drive unit: mark_fired / relieve split ──────────────────────
@@ -67,7 +127,7 @@ async def test_successful_handler_relieves_pressure():
     _prime(acc, "coherence", 2.0)
 
     async def ok(_intent):
-        return None
+        return 1.0     # acted + fully handled (None now means ABSTAIN, not full relief)
 
     acc.on_intent(ok)
     intents = await acc.tick(dt=0.0)

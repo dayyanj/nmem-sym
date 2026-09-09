@@ -861,25 +861,34 @@ class DriveAccumulator:
             # non-raising handler fully discharges (1.0) — byte-identical to the
             # pre-A1 contract, even for handlers that return False/0/a status.
             honest = config.settings.drives_honest_discharge
-            handler_succeeded = not self._intent_handlers
+            no_handlers = not self._intent_handlers
+            handler_acted = False
             strengths: list[float] = []
             for handler in self._intent_handlers:
-                # The handler call and the outcome parse are separated: a handler
-                # that RAISES defers relief (handler_succeeded stays False for it),
-                # but a handler that RAN and merely returned an uninterpretable
-                # value must not fall back to full relief — under honest discharge
-                # that counts as "no measurable outcome" (0.0), never a silent
-                # discharge.
+                # A handler returns an outcome_strength in [0,1] if it HANDLED this action, or
+                # None to ABSTAIN — this action is not its concern (e.g. the comms handler on a
+                # non-communicate intent). Abstention is NOT relief: only handlers that actually
+                # acted vote, so a phantom None from a non-matching handler can no longer force
+                # full relief and silently defeat honest discharge (the bug: every registered
+                # non-matching handler used to append 1.0). A handler that RAISES also doesn't vote
+                # (relief deferred). An uninterpretable NON-None value counts as 0.0 — acted but no
+                # measurable outcome — never a silent full discharge.
                 try:
                     result = await handler(intent)
                 except Exception:
                     log.warning("Intent handler failed for %s/%s",
                                winner_name, action, exc_info=True)
                     continue
-                handler_succeeded = True
-                if not honest or result is None:
+                if not honest:
+                    # Flag OFF: legacy all-or-nothing — any non-raising handler fully discharges,
+                    # return value IGNORED (byte-identical to the pre-A1 contract). Abstention is a
+                    # HONEST-discharge concept; it does not apply here.
+                    handler_acted = True
                     strengths.append(1.0)
                     continue
+                if result is None:
+                    continue                      # ABSTAIN — not this handler's action
+                handler_acted = True
                 strength = _coerce_outcome_strength(result)
                 if strength is None:
                     log.warning(
@@ -889,9 +898,17 @@ class DriveAccumulator:
                     strengths.append(0.0)
                 else:
                     strengths.append(strength)
-            outcome_strength = max(strengths) if strengths else 1.0
+            # Relieve only if a handler ACTED. No handler registered at all → keep pre-0.8.0
+            # backward-compat (the caller consumes the returned intents → full relief). Handlers
+            # registered but ALL abstained → the action went unhandled → no relief (re-fires).
+            if handler_acted:
+                outcome_strength = max(strengths)
+            elif no_handlers:
+                outcome_strength = 1.0
+            else:
+                outcome_strength = 0.0
 
-            if handler_succeeded:
+            if handler_acted or no_handlers:
                 if top_concern is not None and self.concerns is not None:
                     top_concern.times_acted += 1  # for per-concern neglect analysis
                     if outcome_strength > 0.0:

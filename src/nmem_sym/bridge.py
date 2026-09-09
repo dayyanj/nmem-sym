@@ -2415,6 +2415,7 @@ class SymbolBridge:
 
         else:
             log.warning("Unknown drive action: %s", action)
+            strength = 0.0   # nothing handled it → no relief (not a phantom full discharge)
 
         # Deferred relief (0.8.0 Bug 1): the accumulator only relieves pressure /
         # resolves the concern if this handler returns without raising. _safe()
@@ -2438,7 +2439,12 @@ class SymbolBridge:
                 and strength is None):
             strength = config.settings.drives_internal_action_credit
 
-        # A1: report how much was actually achieved (None → fully handled → 1.0).
+        # A1: report how much was actually achieved. This is the PRIMARY handler — it has a branch
+        # per action, so it never abstains. Under honest discharge a None strength means "fully
+        # handled, owns its outcome" → vote 1.0 explicitly (None is read as ABSTAIN there). With the
+        # flag OFF the accumulator ignores the value anyway, so keep the legacy None return.
+        if strength is None and config.settings.drives_honest_discharge:
+            return 1.0
         return strength
 
     async def _do_recall(self, target: dict | None = None) -> bool:
