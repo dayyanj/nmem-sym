@@ -1,0 +1,192 @@
+"""A6 — the deliberative relief-action engine.
+
+Covers the three pieces that replace coherence→dreamstate:
+  1. the structural relief-action SELECTOR (relief.select_relief_action) — pure routing;
+  2. TWO-STAGE relief in the drive loop — a small start payment when the action begins, the
+     remainder on verified success, RESTORE on failure (outcome 0.0);
+  3. the in-flight GUARD — a concern with an action running is skipped by top() until it
+     completes or the guard times out.
+
+The churn-defining invariant: 'dreamstate' is not in the relief vocabulary and the selector
+never returns it.
+"""
+import pytest
+
+from nmem_sym import config as sym_config
+from nmem_sym.concerns import Concern, ConcernStore, concern_key
+from nmem_sym.drives import DriveAccumulator
+from nmem_sym import relief
+from nmem_sym.relief import (
+    select_relief_action, RELIEF_ACTIONS,
+    RECONCILE, SEEK_EXPLORE, VERIFY, EXTRACT, GROUND_SENSORY, RECALL, DEFER,
+)
+
+
+# ── 1. Selector — pure structural routing ────────────────────────────────
+
+def _concern(drive, kind, ref=None):
+    return Concern(drive=drive, target_kind=kind, target_ref=ref or {"id": 1})
+
+
+def test_dreamstate_is_not_a_relief_action():
+    """The whole point: sleep is never a relief action."""
+    assert "dreamstate" not in RELIEF_ACTIONS
+    # every drive default, on every concern kind, must avoid dreamstate
+    for d in relief.DRIVE_DEFAULT_RELIEF.values():
+        assert d != "dreamstate"
+
+
+@pytest.mark.parametrize("kind,expected", [
+    ("hypothesis", RECONCILE),
+    ("edge_pair", RECONCILE),
+    ("prediction", VERIFY),
+    ("capability", EXTRACT),
+    ("region", SEEK_EXPLORE),
+    ("link", GROUND_SENSORY),
+    ("sensory_cluster", GROUND_SENSORY),
+    ("recall_query", RECALL),
+    ("curiosity_signal", SEEK_EXPLORE),
+])
+def test_concern_kind_routes_to_real_action(kind, expected):
+    d = select_relief_action("coherence", _concern("coherence", kind))
+    assert d.action == expected
+    assert d.action in RELIEF_ACTIONS
+
+
+def test_coherence_diffuse_reconciles_not_sleeps():
+    d = select_relief_action("coherence", None)
+    assert d.action == RECONCILE           # was 'dreamstate'
+    assert d.ambiguous                      # diffuse coherence is a candidate for LLM refinement
+
+
+def test_unknown_concern_kind_falls_back_to_drive_default_and_flags_ambiguous():
+    d = select_relief_action("novelty", _concern("novelty", "some_new_kind"))
+    assert d.action == SEEK_EXPLORE         # novelty's default
+    assert d.ambiguous
+
+
+def test_unknown_drive_defers():
+    d = select_relief_action("no_such_drive", None)
+    assert d.action == DEFER
+    assert d.ambiguous
+
+
+# ── 2. Two-stage relief in the drive loop ────────────────────────────────
+
+def _engine_acc(monkeypatch):
+    """A DriveAccumulator with concerns + honest discharge + the relief engine on."""
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
+    monkeypatch.setattr(sym_config.settings, "drives_relief_engine", True)
+    monkeypatch.setattr(sym_config.settings, "drives_start_fraction", 0.2)
+    return DriveAccumulator()
+
+
+def _seed_coherence_concern(acc, pressure=1.0):
+    # native coherence/hypothesis concern (resolve_on_action=False), over the 0.8 threshold
+    acc.concerns.reinforce("coherence", "hypothesis", {"hypothesis_id": 1},
+                           pressure, "disputed h1", 3.0)
+    return concern_key("coherence", "hypothesis", {"hypothesis_id": 1})
+
+
+@pytest.mark.asyncio
+async def test_start_payment_on_success_totals_full_satisfaction(monkeypatch):
+    """Stage 1 (0.2×0.5=0.1) + stage 2 remainder == satisfaction (0.5) on a full outcome.
+    1.0 → 0.5. And the in-flight guard is released."""
+    acc = _engine_acc(monkeypatch)
+    key = _seed_coherence_concern(acc, 1.0)
+
+    async def reconciled_fully(_intent):
+        return 1.0                          # the reconcile action succeeded
+
+    acc.on_intent(reconciled_fully)
+    await acc.tick(dt=0.0)
+
+    c = acc.concerns.get(key)
+    assert c is not None
+    assert c.pressure == pytest.approx(0.5)     # 1.0 − satisfaction(0.5)
+    assert c.acting is False                     # guard released on completion
+
+
+@pytest.mark.asyncio
+async def test_failure_restores_the_start_payment(monkeypatch):
+    """On a 0.0 outcome the start payment is restored — the concern re-pressurizes to where it
+    was, so it re-fires. Nothing was achieved, nothing is discharged."""
+    acc = _engine_acc(monkeypatch)
+    key = _seed_coherence_concern(acc, 1.0)
+
+    async def achieved_nothing(_intent):
+        return 0.0
+
+    acc.on_intent(achieved_nothing)
+    await acc.tick(dt=0.0)
+
+    c = acc.concerns.get(key)
+    assert c is not None
+    assert c.pressure == pytest.approx(1.0)     # start payment restored → back to original
+    assert c.acting is False
+
+
+@pytest.mark.asyncio
+async def test_partial_outcome_discharges_proportionally(monkeypatch):
+    """A 0.5 outcome discharges satisfaction×0.5 total (start 0.1 + remainder 0.15). 1.0 → 0.75."""
+    acc = _engine_acc(monkeypatch)
+    key = _seed_coherence_concern(acc, 1.0)
+
+    async def half(_intent):
+        return 0.5
+
+    acc.on_intent(half)
+    await acc.tick(dt=0.0)
+
+    c = acc.concerns.get(key)
+    assert c is not None
+    assert c.pressure == pytest.approx(0.75)    # 1.0 − 0.5×0.5
+
+
+@pytest.mark.asyncio
+async def test_engine_off_is_single_stage_legacy(monkeypatch):
+    """Flag off: no start payment, legacy single-stage relief (1.0 → 0.5 on full) — byte-identical
+    to the pre-A6 contract."""
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
+    monkeypatch.setattr(sym_config.settings, "drives_relief_engine", False)   # OFF
+    acc = DriveAccumulator()
+    key = _seed_coherence_concern(acc, 1.0)
+
+    async def reconciled_fully(_intent):
+        return 1.0
+
+    acc.on_intent(reconciled_fully)
+    await acc.tick(dt=0.0)
+
+    c = acc.concerns.get(key)
+    assert c.pressure == pytest.approx(0.5)
+    assert c.acting is False                      # never marked (engine off)
+
+
+# ── 3. In-flight guard (ConcernStore.top) ────────────────────────────────
+
+def test_guard_skips_acting_concern_then_re_eligible_after_timeout():
+    s = ConcernStore(floor=0.05, max_per_drive=50, decay_rate=0.1)
+    s.reinforce("coherence", "hypothesis", {"hypothesis_id": 1}, 1.0, "h1", 3.0)
+    key = concern_key("coherence", "hypothesis", {"hypothesis_id": 1})
+
+    # not guarded → selectable
+    assert s.top("coherence", exclude_guarded_timeout=600.0).key == key
+
+    s.mark_acting(key)
+    # guarded → skipped (no other concern → None)
+    assert s.top("coherence", exclude_guarded_timeout=600.0) is None
+    # but a zero timeout means the guard is already stale → re-eligible (and cleared)
+    assert s.top("coherence", exclude_guarded_timeout=0.0).key == key
+    assert s.get(key).acting is False              # stale guard was released
+
+
+def test_guard_ignored_when_timeout_none_legacy():
+    """exclude_guarded_timeout=None (engine off) → top() ignores the guard entirely."""
+    s = ConcernStore(floor=0.05, max_per_drive=50, decay_rate=0.1)
+    s.reinforce("coherence", "hypothesis", {"hypothesis_id": 1}, 1.0, "h1", 3.0)
+    key = concern_key("coherence", "hypothesis", {"hypothesis_id": 1})
+    s.mark_acting(key)
+    assert s.top("coherence").key == key           # legacy top() — guard not consulted

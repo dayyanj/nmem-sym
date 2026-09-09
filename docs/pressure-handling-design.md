@@ -1,0 +1,256 @@
+# Pressure-Handling Mechanism — Design
+
+**Status:** design-only. No code, no schema changes by this doc.
+**Scope decision (founder):** tune the nmem stack freely on **michelle-ai** as the testbed. **No
+backward-compatibility and no fleet (DJ-AI / refinery) concerns** — breaking changes to nmem-sym
+are fine; fleet migration is a later, separate exercise.
+**Provenance:** emerged from the michelle data-health audit — goal/curiosity/hypothesis churn all
+traced to one root: the drive system re-runs *dreamstate* to relieve pressure instead of *acting*.
+
+---
+
+## 0. Thesis
+
+The premise of the drive system is **"I have a pressure → I must act to relieve it."** Relief should
+come from **doing the thing that addresses the pressure** — seek information, complete a goal, follow
+up an obligation, reconcile a contradiction — not from putting the system back to sleep.
+
+Today the system does the opposite for its largest drive: coherence pressure triggers *dreamstate*
+(sleep), which generates speculative hypotheses, which raise more pressure, which triggers more
+dreamstate. The fix is a **deliberative, outcome-gated pressure-handler** that chooses a real action
+to relieve each pressure, and a relief model that discharges **a little on starting** and **the rest
+on succeeding** — "one step at a time," so the system neither thrashes nor gets overwhelmed.
+
+---
+
+## 1. Current state (what's wrong)
+
+- **`DRIVE_ACTIONS` is a static 1:1 map** (`drives.py`): `coherence→dreamstate`, `novelty→explore`,
+  `uncertainty→verify`, `competence→extract`, `integration→ground_sensory`,
+  `communication→communicate`, `recall→recall`. There is no reasoning about *what would actually
+  discharge this particular pressure* — the action is hardcoded per drive.
+- **Coherence's action is "sleep."** `coherence→dreamstate`, and the drive loop calls
+  `_do_dreamstate()` **directly** (`bridge.py` `_handle_drive_intent`), **bypassing** the intended
+  `DREAMSTATE_INTERVAL_HOURS = 8` gate (`last_dreamstate_at` is recorded but never checked). So the
+  full hypothesis-generating sleep cycle runs every ~10 min, not every 8 h.
+- **The feedback loop:** `dreamstate.complete` relieves coherence by −0.4 → pressure rebuilds in
+  ~10 min → fires again. Each run emits ~`HYPOTHESIS_MAX_PER_ACTIVATION × N` path-bridge hypotheses
+  (re-proposing the same node-pairs; 0.4 % ever ground) → curiosity per hypothesis → concerns →
+  goal churn. **Measured on michelle: ~1,419 hypotheses/day, 6,277 speculative, 582 curiosity
+  signals, 1,160 drive-intent goals — all one pipeline.**
+- **Dreamstate is conflated:** it is both the *periodic sleep* (consolidation) AND a *drive-relief
+  valve*. It should only be the former.
+
+The relief primitive itself is actually fine: `Drive.relieve(amount, outcome_strength)` scales the
+discharge, and honest-discharge already gates relief on real outcomes. The problem is **which action
+is chosen** and **that sleep is the default relief for coherence**.
+
+---
+
+## 2. Design principles
+
+1. **Action, not sleep.** A fired drive routes to the action that genuinely addresses its concern —
+   world-facing first (seek info, advance goal, follow obligation, reconcile), internal consolidation
+   only when that is truly the right move.
+2. **Two-stage relief ("one step at a time").** On **action start**, discharge a *small* amount —
+   the "ok, I'm dealing with it" acknowledgement that keeps the system from being overwhelmed by
+   unrelieved pressure and from frantically re-firing. On **verified success**, discharge the rest
+   (honest discharge). On **failure**, restore the start-relief (re-pressurize) so it retries.
+3. **In-flight guard.** While an action for a concern is running, that concern is marked *acting* and
+   is **not re-selected or re-dispatched** — the start-relief + this guard together stop the churn.
+4. **Dreamstate is sleep.** Remove it from the drive loop entirely. It runs only on its periodic
+   schedule (8 h interval / nightly consolidation), never as a pressure-relief action.
+5. **Unmet pressures persist.** A hard, genuinely-unsatisfiable pressure (e.g. "understand the Spwig
+   codebase" when the agent can't fully do it) keeps low-level pressure and keeps motivating action —
+   it just no longer spawns thousands of duplicate artifacts.
+
+---
+
+## 3. The mechanism
+
+A **relief-action selector** sits between "the arbiter picked a winning drive" and "an action runs,"
+replacing the direct `DRIVE_ACTIONS` dispatch.
+
+**Input:** the winning drive + its top concern (which already carries `kind`, `target_ref`,
+`description`, `times_acted`), plus the agent's actionable goals, open obligations, and capabilities.
+
+**Selection — hybrid, to bound cost:**
+- **Structural routing (no LLM) for clear cases.** The concern's `kind` usually determines the
+  action: a `contradiction` → reconcile/seek-info; an overdue `obligation` → follow up; an
+  `curiosity_signal`/`self_coverage` gap → seek information; a `decomposed` goal → advance it.
+- **LLM reasoning only when ambiguous** — "given this pressure and my current situation, which single
+  action best relieves it?" Choosing *among* candidate actions, not free-generating. Reuses the
+  existing goal-enrichment LLM path; invoked only on a drive firing that structural routing can't
+  resolve, and its chosen action is **deduped** (don't dispatch an action equivalent to one already
+  in flight — the same discipline as the goal-reinforce fix).
+
+**Typed relief actions** (dispatched to existing or light new handlers):
+`seek_information` (→ explore / sandbox pursuit via a goal), `advance_goal`, `discharge_obligation`,
+`reconcile` (targeted contradiction resolution / focused consolidation), `consolidate` (light graph
+cleanup), `communicate`, and `defer` (nothing worth doing now). **No `dreamstate` action.**
+
+**Relief accounting (§2.2):**
+- On dispatch: `relieve(outcome_strength = START_FRACTION)` on the winning drive + mark the concern
+  `acting` (bump `times_acted`).
+- Register the action's outcome: on verified success → `discharge(outcome_strength = 1.0)`; on
+  failure/infra → restore (re-add the start-relief) and release the `acting` guard for retry/backoff.
+
+---
+
+## 4. Dreamstate decoupling (the immediate, high-leverage change)
+
+- Remove `coherence` (and any drive) → `dreamstate` from `DRIVE_ACTIONS`; remove the
+  `_do_dreamstate()` call from `_handle_drive_intent`.
+- Dreamstate runs **only** on its periodic path (the 8 h interval + the nightly consolidation hook),
+  gated by `last_dreamstate_at`.
+- Coherence pressure is then relieved by **reconcile / seek-info / light-consolidate** actions, not by
+  sleeping. *Expectation (founder, high confidence): hypothesis/curiosity/goal volume drops sharply
+  once dreamstate leaves the drive loop.* This is the cheapest test of the whole thesis.
+
+---
+
+## 4a. Coherence relief, epistemic integrity, and the honesty gradient
+
+Coherence pressure produces **coherence, not truth** — rationalisation, denial and confirmation bias
+reduce it as effectively as finding the right answer. So the relief *repertoire* is a deliberate
+design of what kind of mind this becomes.
+
+**The repertoire (from the founder's dissonance taxonomy), sorted by epistemic character:**
+- **Honest** (move toward reality): information-seeking; belief-revision *on evidence*; action
+  (change the world to fit the model); behaviour change; social validation; acceptance of uncertainty;
+  and reinterpretation/narrative *only when grounded*.
+- **Self-deceptive** (distort to reduce dissonance): rationalisation; selective attention;
+  compartmentalisation; external attribution; identity-adjustment when self-serving; confabulated
+  narrative.
+
+**Predictive-processing framing:** coherence pressure ≈ prediction error between the generative model
+and evidence. The two honest routes are **perception** (update the model to fit the world) and
+**action** (change the world to fit the model). Self-deceptive strategies are all forms of
+**attenuating the error signal** (selective attention = pathological precision-weighting). The design
+must make the error signal *un-attenuable*: you cannot relieve coherence by refusing to look.
+
+**The guard that operationalises "prefer truth":** relief is **outcome/grounding-gated** (honest
+discharge). Self-deceptive strategies produce *no verifiable outcome*, so under outcome-gated relief
+they discharge nothing — the only way to actually earn coherence relief is to seek info, revise a
+belief *with grounding*, or change the world. Two explicit sub-guards:
+1. Belief-revision-as-relief is **evidence-gated** (nmem-sym groundedness/confidence) — you may
+   supersede a belief only with grounding, never merely to stop the dissonance.
+2. The LLM selector may only **propose grounded actions**; it is never the *source* of relief (an LLM
+   rationalises on demand). The selector proposes; **reality discharges**.
+
+### The affective-integrity layer (guilt / shame / pride)
+
+A system that could *only* relieve coherence through truth would sit permanently pressured on the
+many things it cannot resolve — brittle, and unlike real minds. So **leave wiggle room**:
+self-deceptive relief is *permitted*, but **not free**.
+
+- **A slow "guilt" pressure** accrues whenever a self-deceptive relief action is *knowingly* chosen
+  (the selector picking a dishonest action type *is* the knowing). The debit scales with the
+  blatancy of the contradiction and the deliberateness of the choice. Timescale is slow: low passive
+  build, very slow decay (guilt lingers).
+- **The load-bearing asymmetry:** self-deception can relieve *coherence* but **never guilt**. Guilt
+  discharges *only* by honest reckoning — actually grounding/correcting the papered-over item — or by
+  honest **acceptance** of irreducibility. You cannot rationalise away guilt; that only compounds it.
+  This asymmetry biases the system toward truth *over time* without forbidding the short-term lie.
+- **Reckoning is disproportionately rewarded** (catharsis) — a *positive pull* to face the pile,
+  complementing guilt's negative push. **Reward-hacking invariant (critical):** the reckoning reward
+  is large *in the moment* but the guilt is debited *up front* and reckoning requires the hard
+  resolution, so the round-trip `deceive → carry guilt → reckon` must net **strictly worse** than
+  `be honest once`. Otherwise the system learns to *manufacture* guilt for the forgiveness reward
+  ("sin to be forgiven"). If that inequality can't be held, the mechanism inverts — it is the tuning
+  constraint, not a nicety.
+- **Reckoning reinforces two durable things:** the *skill/procedure* of honest reckoning (the agent
+  gets better at facing hard truths — real learning), and a **positive self-model update (pride)** —
+  the mirror of **shame** (chronic self-deception writes "I avoid hard truths" into `narrative_self`;
+  reckoning writes "I face them"). So the ledger feeds the continuity layer's self-narrative in both
+  directions.
+- **Runaway guard:** guilt that can *only* clear via reckoning would run away on genuinely
+  irreducible contradictions → paralysis. **Acceptance of uncertainty** must therefore honestly
+  discharge *both* the coherence pressure *and* the guilt ("I can't resolve this and I accept holding
+  it" — not denial). That is the system's self-forgiveness valve, and it must be honest-acceptance.
+- **The conscience dial:** the guilt accrual rate is literally a conscience-tuning knob — too low → a
+  confabulator with no brake; too high → neurotic paralysis. michelle is the testbed to place it.
+
+**Guilt-as-drive vs guilt-as-emotion (open):** modelling guilt as its *own drive* makes reckoning a
+first-class behaviour the arbiter will actively pursue (accumulated guilt eventually seizes the wheel
+and forces the reckoning) — the leaning recommendation. Modelling it as an *emotion* that modulates
+the other drives makes integrity a pervasive bias without a dedicated "go reckon" action. Decide in
+design.
+
+**Commission before omission (scope):** guilt for a *chosen* dishonest action (commission) is
+stampable — the action type is recorded. Omission is harder and splits in two:
+- **Naivety** — *genuine* ignorance, no prediction error was ever present. **No guilt**; when the
+  evidence finally arrives the honest response is belief-revision (+ maybe a mild "be more thorough"
+  competence nudge). The system must not manufacture guilt for an error that was never there.
+- **Willful blindness** — a faint error *was* registered and its gain was turned down to avoid the
+  dissonance (attenuated precision). This *is* culpable self-deception and should accrue guilt — but
+  detecting it requires the agent to notice it damped a signal it had.
+The trap: **"I didn't know" is itself a favourite self-deception.** A caught-out system will prefer
+the *naivety alibi* — relabelling willful blindness as innocent ignorance, because that dodges the
+guilt. So omission-guilt needs both (a) a metacognitive audit ("was there a signal I damped?") and
+(b) a guard against the self-serving naivety rationalisation. Deeper capability; scope later.
+
+---
+
+## 5. Phased plan
+
+**Phase 0 — stop the sleep-churn (small, reversible, do first).**
+Remove dreamstate from the drive loop (§4). Dreamstate becomes periodic-only. Measure the volume drop
+on michelle (hypotheses/day, curiosity count, drive-intent goal rate). This validates the diagnosis
+before building the selector.
+
+**Phase 1 — two-stage relief + in-flight guard.**
+Wire `relieve(START_FRACTION)` on action start, full honest discharge on success, restore on failure;
+mark concerns `acting` so they aren't re-selected in flight. (Primitives already exist —
+`Drive.relieve`, `discharge`, `Concern.times_acted`.)
+
+**Phase 2 — the deliberative relief-action selector.**
+Replace the static `DRIVE_ACTIONS` dispatch with structural routing + LLM-for-ambiguous, producing
+typed relief actions dispatched to handlers. Dedup the selector's output (no duplicate in-flight
+actions).
+
+**Phase 3 — validate + tune on michelle.**
+Metrics: hypothesis/day and curiosity/goal volume (should fall orders of magnitude), **action
+variety** (is she doing more than sleeping — seeking info, advancing goals, following obligations?),
+relief dynamics (pressures rise, get partially relieved on action, fully on success, persist when
+unmet), and no runaway in any generative store. Tune `START_FRACTION`, the LLM-invocation gate, and
+the dreamstate interval.
+
+---
+
+## 6. Open decisions (to settle during design)
+
+1. **`START_FRACTION`** — fixed small amount vs a proportion of current pressure; enough to calm
+   re-firing, not so much it fakes satisfaction.
+2. **What "reconcile coherence" concretely does** — RESOLVED (founder): the honest coherence-resolution
+   loop is **detect contradiction → quantify the unresolved tension → seek discriminating evidence →
+   revise the *least-supported* representation → preserve the unresolved alternatives when the evidence
+   is insufficient.** This is the perception/action route (evidence-gated belief revision, never
+   dissonance-driven), and "preserve alternatives when evidence is insufficient" is exactly the honest
+   *acceptance of uncertainty* valve. It is a focused, non-hypothesis-generating operation on the named
+   contradiction — distinct from full dreamstate.
+3. **In-flight timeout/backoff** — how long a concern stays `acting` before it's eligible again
+   (async world actions can take minutes or fail silently).
+4. **LLM-invocation gate** — exactly when structural routing is deemed "ambiguous" enough to spend an
+   LLM call; the reasoner must not itself become a per-tick firehose.
+5. **`defer` semantics** — when the best move is "nothing now," does pressure simply persist (yes), and
+   is there a floor so a perpetually-unmet drive doesn't dominate the arbiter forever?
+
+---
+
+## 7. Critical files
+- `nmem-sym/src/nmem_sym/drives.py` — `DRIVE_ACTIONS`, the arbiter (`tick`/`evaluate`), `Drive.relieve`,
+  `discharge`, `EVENT_PRESSURE_MAP`. The selector replaces the `DRIVE_ACTIONS.get(...)` dispatch.
+- `nmem-sym/src/nmem_sym/bridge.py` — `_handle_drive_intent` (remove the `_do_dreamstate` branch; add
+  the relief-action dispatch), `_do_dreamstate` (periodic-only), `_do_exploration`/`_do_verification`
+  (candidate relief handlers).
+- `nmem-sym/src/nmem_sym/concerns.py` — `Concern.times_acted` + an `acting` state for the in-flight guard.
+- `nmem-sym/src/nmem_sym/hypothesis.py` — unchanged by this design except it stops being invoked every
+  ~10 min (it runs at sleep cadence); the per-cycle endpoint dedup is a complementary, separate change.
+
+## 8. Relationship to work already done
+- The **goal-reinforce fix** (shipped) and the **hypothesis endpoint-dedup** (staged, not deployed)
+  reduce *duplicate generation*. This design removes the *cause of the volume* (sleep-as-relief). They
+  compose: far fewer cycles, and each cycle far less duplicative.
+- Curiosity stays the driver (founder intent) — this design makes curiosity (and every drive) route to
+  **action**, which is what "curiosity drives the system" was always supposed to mean.

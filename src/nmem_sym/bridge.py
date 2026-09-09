@@ -2413,6 +2413,30 @@ class SymbolBridge:
             if config.settings.drives_honest_discharge:
                 strength = 0.0  # bridge only emits viz; real speech is host's job
 
+        elif action == 'reconcile':
+            # A6 coherence relief (replaces coherence→dreamstate): resolve a NAMED contradiction
+            # by evidence-gated belief revision, generating nothing. Reports an honest strength
+            # (1.0 decisive revision / partial acceptance / 0.0 nothing-to-do). A genuine failure
+            # raises → deferred relief (start payment restored in the drive loop).
+            try:
+                strength = await self._do_reconcile(target)
+                ok = True
+            except Exception:
+                ok = False
+                self._stats.errors += 1
+                self._stats.errors_by_subsystem["drive_reconcile"] = (
+                    self._stats.errors_by_subsystem.get("drive_reconcile", 0) + 1)
+                self._stats.last_error_at = datetime.now(timezone.utc)
+                log.warning("SymbolBridge.drive_reconcile failed", exc_info=True)
+
+        elif action == 'defer':
+            # A6: the selector judged nothing worth doing now — the pressure honestly persists
+            # (no relief, no generation, no sleep). Report a zero outcome.
+            log.debug("Drive defer: no relief action for '%s' — pressure persists honestly",
+                      intent.drive_name)
+            ok = True
+            strength = 0.0
+
         else:
             log.warning("Unknown drive action: %s", action)
             strength = 0.0   # nothing handled it → no relief (not a phantom full discharge)
@@ -2515,6 +2539,140 @@ class SymbolBridge:
         self._stats.last_exploration_at = datetime.now(timezone.utc)
         log.info("Drive exploration: activated %d underexplored nodes", len(rows))
 
+    # ── A6 reconcile — coherence's real relief (replaces dreamstate) ─────────
+
+    @staticmethod
+    def _edges_contradict(type_a: str, type_b: str) -> bool:
+        """Symmetric check against config.CONTRADICTING_EDGE_PAIRS."""
+        return ((type_a, type_b) in config.CONTRADICTING_EDGE_PAIRS
+                or (type_b, type_a) in config.CONTRADICTING_EDGE_PAIRS)
+
+    async def _do_reconcile(self, target: dict | None = None) -> float:
+        """A6 coherence relief — resolve a NAMED contradiction WITHOUT generating hypotheses.
+
+        Implements the honest coherence-resolution loop (design §6.2):
+          detect contradiction → quantify the unresolved tension → weigh the EXISTING
+          discriminating evidence → revise the least-supported representation → preserve the
+          unresolved alternatives when the evidence is insufficient (honest acceptance of
+          uncertainty — the self-forgiveness valve).
+
+        Deliberately NOT routed through the abductive machinery (_run_abductive /
+        _trigger_abductive_*), which GENERATES new speculative path_bridge hypotheses — the very
+        churn this engine exists to stop. It operates only on existing rows: supersede a losing
+        hypothesis (evidence-gated) or LTD-weaken a losing edge; otherwise preserve both.
+
+        Returns an honest outcome_strength in [0, 1]:
+          • decisive revision (a loser superseded / a weak edge weakened) → 1.0
+          • honest acceptance (alternatives preserved, evidence insufficient) → partial
+          • nothing to reconcile → 0.0 (pressure honestly persists; nothing generated)
+        """
+        # coherence writes on the shared graph → keeper-only (is_keeper=None ⇒ isolated ⇒ proceeds).
+        if not self._keeper_permits_global():
+            return 0.0
+        pool = self._graph.pool
+        kind = (target or {}).get('kind')
+        ref = (target or {}).get('ref') or {}
+        if kind == 'hypothesis':
+            return await self._reconcile_hypothesis(pool, ref.get('hypothesis_id'))
+        if kind == 'edge_pair':
+            return await self._reconcile_edge_pair(pool, ref)
+        # Diffuse coherence: work the single most-pressing EXISTING contradiction, if any.
+        return await self._reconcile_diffuse(pool)
+
+    async def _reconcile_hypothesis(self, pool, hyp_id) -> float:
+        """Resolve a disputed/competing hypothesis set on EXISTING evidence only."""
+        if hyp_id is None:
+            return await self._reconcile_diffuse(pool)
+        row = await pool.fetchrow(
+            "SELECT id, status, evidence_score, competes_with FROM symbol_hypotheses WHERE id = $1",
+            int(hyp_id))
+        if row is None:
+            return 0.0
+        competitors = list(row['competes_with'] or [])
+        if not competitors:
+            return 0.0                       # no contradiction to resolve
+        ids = [int(row['id'])] + [int(c) for c in competitors]
+        members = await pool.fetch(
+            "SELECT id, status, evidence_score FROM symbol_hypotheses WHERE id = ANY($1::bigint[])",
+            ids)
+        speculative = [m for m in members if m['status'] == 'speculative']
+        if len(speculative) < 2:
+            return 0.0                       # already resolved (a member grounded/superseded)
+        # Quantify tension + weigh EXISTING discriminating evidence (evidence_score =
+        # confirming − 0.5·refuting, accumulated by the grounding watchers).
+        ranked = sorted(speculative, key=lambda m: (m['evidence_score'] or 0.0), reverse=True)
+        top_score = ranked[0]['evidence_score'] or 0.0
+        runner_score = ranked[1]['evidence_score'] or 0.0
+        margin = top_score - runner_score
+        # Revise the least-supported ONLY on decisive, positive discriminating evidence —
+        # evidence-gated belief revision, never merely to reduce dissonance.
+        if top_score > 0.0 and margin >= config.settings.reconcile_evidence_margin:
+            from .hypothesis import supersede_competitors
+            n = await supersede_competitors(pool, int(ranked[0]['id']))
+            log.info("Reconcile(hypothesis): #%s wins its competing set (evidence %.2f vs %.2f, "
+                     "margin %.2f) → superseded %d competitor(s)",
+                     ranked[0]['id'], top_score, runner_score, margin, n)
+            return 1.0
+        # Preserve alternatives — evidence insufficient to discriminate. Honest acceptance.
+        log.info("Reconcile(hypothesis): competing set around #%s lacks discriminating evidence "
+                 "(top %.2f, margin %.2f) — preserving alternatives (accepted uncertainty)",
+                 hyp_id, top_score, margin)
+        return config.settings.reconcile_acceptance_strength
+
+    async def _reconcile_edge_pair(self, pool, ref: dict) -> float:
+        """Resolve two contradicting edges on EXISTING grounding — weaken the loser via LTD."""
+        cols = ("id, source_id, target_id, edge_type, confidence, groundedness, "
+                "jsonb_array_length(source_ids) AS n_sources")
+        ids = [int(e) for e in (ref.get('existing_edge_id'), ref.get('new_edge_id'))
+               if e is not None]
+        rows = (await pool.fetch(
+            f"SELECT {cols} FROM symbol_edges WHERE id = ANY($1::bigint[])", ids)) if ids else []
+        # The concern's ref often carries only existing_edge_id (the new edge id isn't known at
+        # emit time) — recover the opposing edge(s) from the graph: same ordered pair, opposite
+        # polarity edge_type.
+        if len(rows) < 2 and rows:
+            base = rows[0]
+            opp = await pool.fetch(
+                f"SELECT {cols} FROM symbol_edges "
+                "WHERE source_id = $1 AND target_id = $2 AND id <> $3",
+                base['source_id'], base['target_id'], base['id'])
+            rows = [base] + [o for o in opp
+                             if self._edges_contradict(base['edge_type'], o['edge_type'])]
+        if len(rows) < 2:
+            return 0.0                       # can't identify the contradiction
+        # Quantify tension + weigh support: groundedness, then source count, then confidence.
+        def support(e):
+            return (e['groundedness'] or 0, e['n_sources'] or 0, e['confidence'] or 0.0)
+        strong, weak = sorted(rows[:2], key=support, reverse=True)
+        grounded_gap = (strong['groundedness'] or 0) - (weak['groundedness'] or 0)
+        source_gap = (strong['n_sources'] or 0) - (weak['n_sources'] or 0)
+        conf_gap = (strong['confidence'] or 0.0) - (weak['confidence'] or 0.0)
+        # Decisive if the stronger edge is genuinely better-grounded, or clearly higher-confidence.
+        if (grounded_gap > 0 and source_gap >= 0) or conf_gap >= config.settings.reconcile_edge_conf_margin:
+            from .plasticity import apply_ltd
+            await apply_ltd(pool, [int(weak['id'])])   # soft-weaken (no hard delete / no status col)
+            log.info("Reconcile(edge): #%s (%s) better-supported than contradicting #%s (%s) — "
+                     "LTD-weakened the loser (grounded Δ%d, sources Δ%d, conf Δ%.2f)",
+                     strong['id'], strong['edge_type'], weak['id'], weak['edge_type'],
+                     grounded_gap, source_gap, conf_gap)
+            return 1.0
+        log.info("Reconcile(edge): contradicting #%s/#%s have comparable support — preserving "
+                 "both as parallel edges (accepted uncertainty)", strong['id'], weak['id'])
+        return config.settings.reconcile_acceptance_strength
+
+    async def _reconcile_diffuse(self, pool) -> float:
+        """Diffuse coherence: pick the single most-pressing EXISTING contradiction (no generation)."""
+        row = await pool.fetchrow("""
+            SELECT id FROM symbol_hypotheses
+            WHERE status = 'speculative' AND competes_with IS NOT NULL
+              AND jsonb_array_length(competes_with) > 0
+            ORDER BY abs(coalesce(evidence_score, 0.0)) DESC, id DESC
+            LIMIT 1
+        """)
+        if row is not None:
+            return await self._reconcile_hypothesis(pool, row['id'])
+        return 0.0     # no contradiction anywhere — nothing to reconcile (pressure persists)
+
     async def _do_verification(self, target: dict | None = None) -> None:
         """Drive-triggered verification of speculative hypotheses.
 
@@ -2596,8 +2754,13 @@ class SymbolBridge:
         self._stats.last_verification_at = datetime.now(timezone.utc)
         if count > 0:
             log.info("Drive verify: %d low-confidence hypotheses need attention", count)
-            # Run dreamstate which includes hypothesis evaluation
-            await self._do_dreamstate()
+            if not config.settings.drives_relief_engine:
+                # Legacy (engine off): run dreamstate for hypothesis evaluation.
+                await self._do_dreamstate()
+            # A6 (engine on): do NOT escalate a diffuse verify into a full dreamstate — that is
+            # the self-amplifying churn (dreamstate's own speculative path_bridge hypotheses
+            # re-raise uncertainty, which re-triggers verify, which slept again). Dreamstate is
+            # periodic-only now; the nightly cycle evaluates low-confidence hypotheses.
 
     async def _do_extraction(self, target: dict | None = None) -> None:
         """Drive-triggered extraction from unprocessed LTM entries."""

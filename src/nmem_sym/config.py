@@ -150,6 +150,24 @@ class SymSettings(BaseSettings):
     drives_outward_actions: Annotated[list[str], NoDecode] = Field(default_factory=list, description="A1: comma-separated drive actions a HOST actuates outward (e.g. 'explore' via nmem-act). Under honest discharge, the internal handler for these credits only drives_internal_action_credit and defers the rest to the host's discharge(). Empty = today's behavior (internal handling fully discharges).")
     drives_internal_action_credit: float = Field(default=0.0, description="A1: relief the INTERNAL handler still claims for an outward-actuated action (its own side-effect, e.g. graph activation). 0.0 mirrors communicate/ground_sensory; a small value (~0.2) avoids pinning pressure between outward completions.")
 
+    # ── A6 — deliberative relief-action engine ───────────────
+    # Replaces the static DRIVE_ACTIONS 1:1 dispatch (esp. coherence→dreamstate) with a
+    # relief-action SELECTOR: a fired drive routes to the action that genuinely addresses its
+    # concern (reconcile / seek-information / advance-goal / discharge-obligation / …), never to
+    # sleep. Relief is TWO-STAGE: a small discharge when the action STARTS ("one step at a time")
+    # + an in-flight guard so the concern isn't re-selected while acting, then the rest on VERIFIED
+    # completion (via bridge.discharge/…_concern). Off = legacy DRIVE_ACTIONS dispatch (byte-identical).
+    drives_relief_engine: bool = Field(default=False, description="A6: route a fired drive through the deliberative relief-action selector instead of the static DRIVE_ACTIONS map; dreamstate leaves the drive loop entirely (periodic-only).")
+    drives_start_fraction: float = Field(default=0.2, description="A6: fraction of the drive's satisfaction discharged the moment a relief action STARTS ('ok, I'm dealing with it') — enough to calm re-firing, not so much it fakes satisfaction. The rest discharges on verified completion.")
+    drives_acting_timeout_s: float = Field(default=600.0, description="A6: how long a concern stays marked 'acting' (in-flight guard, not re-selected) before it is eligible again — covers async world actions that take minutes or fail silently. On timeout the start-relief is NOT auto-restored; the concern simply becomes re-selectable.")
+    # 'reconcile' (coherence's real relief, replacing dreamstate) resolves a NAMED contradiction
+    # by evidence-gated belief revision — never by generating hypotheses. These knobs govern when
+    # the evidence is 'decisive' enough to revise the least-supported representation vs. honestly
+    # preserving the alternatives (accepted uncertainty — the self-forgiveness valve).
+    reconcile_evidence_margin: float = Field(default=0.5, description="A6 reconcile: minimum evidence_score gap between the front-runner and the runner-up of a competing hypothesis set required to supersede the losers. Below this the alternatives are preserved (accepted uncertainty).")
+    reconcile_edge_conf_margin: float = Field(default=0.2, description="A6 reconcile: confidence gap between two contradicting edges (absent a groundedness/source-count difference) required to weaken the least-supported one via LTD.")
+    reconcile_acceptance_strength: float = Field(default=0.6, description="A6 reconcile: honest outcome_strength when a contradiction can't be discriminated on current evidence and the alternatives are preserved — a real (partial) coherence discharge for the honest acceptance of irreducible uncertainty, leaving residual pressure that decays.")
+
     # ── A2 — utility-weighted plasticity ─────────────────────
     utility_plasticity_enabled: bool = Field(default=False, description="Reinforce procedures by achieved goal utility; blend a reward EWMA into ranking.")
     utility_reward_alpha: float = Field(default=0.3, description="EWMA smoothing for the procedure reward signal.")

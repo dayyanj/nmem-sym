@@ -791,12 +791,31 @@ class DriveAccumulator:
             winner_name, winner_drive = ready_drives[0]
             winner_total = totals[winner_name]
 
-            action = DRIVE_ACTIONS.get(winner_name, 'dreamstate')
+            # A6: the deliberative relief engine picks the action that genuinely
+            # discharges this pressure (reconcile a contradiction, seek info, verify …) —
+            # never sleep. It needs the target concern first, so compute that here. The
+            # in-flight guard (exclude_guarded_timeout) skips a concern whose action is
+            # already running, so it is neither re-selected nor re-dispatched while acting.
+            # Engine OFF → the legacy static DRIVE_ACTIONS dispatch, byte-identical.
+            engine = config.settings.drives_relief_engine
 
             # Targeting: the winner's highest-pressure concern (if any) names the
             # specific problem the action should address.
-            top_concern = (self.concerns.top(winner_name)
-                           if self.concerns is not None else None)
+            top_concern = (
+                self.concerns.top(
+                    winner_name,
+                    exclude_guarded_timeout=(config.settings.drives_acting_timeout_s
+                                             if engine else None),
+                )
+                if self.concerns is not None else None
+            )
+
+            if engine:
+                from .relief import select_relief_action
+                decision = select_relief_action(winner_name, top_concern)
+                action = decision.action
+            else:
+                action = DRIVE_ACTIONS.get(winner_name, 'dreamstate')
             context: dict = {
                 'competing_drives': {
                     n: round(p, 3) for n, p in totals.items() if p > 0
@@ -826,6 +845,25 @@ class DriveAccumulator:
 
             intents.append(intent)
             winner_drive.mark_fired()  # cooldown starts now; relief deferred
+
+            # A6 two-stage relief — STAGE 1 ("ok, one step at a time"): the moment an
+            # action starts, discharge a small fraction of the pressure and mark the
+            # concern in-flight (guard), so the system neither feels overwhelmed by
+            # unrelieved pressure nor frantically re-fires the same concern while its
+            # action runs. The REST is discharged on verified completion (stage 2, below).
+            # Native concerns only — a mirrored concern (resolve_on_action) keeps its
+            # resolve-on-one-full-action semantics and takes no start payment. On failure
+            # (stage 2, outcome 0.0) the start payment is restored. A start payment can't
+            # by itself resolve a just-fired concern (start_fraction ≪ 1), so the guard
+            # always attaches.
+            start_amount = 0.0
+            if (engine and top_concern is not None and self.concerns is not None
+                    and action != 'defer' and not top_concern.resolve_on_action):
+                start_amount = (winner_drive.params.satisfaction
+                                * config.settings.drives_start_fraction)
+                if start_amount > 0:
+                    self.concerns.mark_acting(top_concern.key)
+                    self.concerns.relieve(top_concern.key, start_amount)
 
             log.info(
                 "Drive '%s' fired → action '%s' (total %.3f, %d competing%s)",
@@ -911,25 +949,51 @@ class DriveAccumulator:
             if handler_acted or no_handlers:
                 if top_concern is not None and self.concerns is not None:
                     top_concern.times_acted += 1  # for per-concern neglect analysis
-                    if outcome_strength > 0.0:
+                    if engine and start_amount > 0.0:
+                        # A6 two-stage relief — STAGE 2 (native concern that took a start
+                        # payment). Release the in-flight guard, then settle the balance
+                        # against what the action actually achieved (honest discharge):
+                        #   • failure / no-op (outcome 0.0) → RESTORE the start payment so
+                        #     the concern re-pressurizes and re-fires (nothing was achieved);
+                        #   • otherwise discharge only the REMAINDER beyond the start payment,
+                        #     so start + remainder == satisfaction × outcome_strength (the
+                        #     same total the legacy single-stage path would have applied).
+                        self.concerns.clear_acting(top_concern.key)
+                        if outcome_strength <= 0.0:
+                            self.concerns.boost(
+                                top_concern.key, start_amount,
+                                winner_drive.params.max_pressure)
+                        else:
+                            remaining = max(
+                                0.0,
+                                winner_drive.params.satisfaction * outcome_strength
+                                - start_amount)
+                            if remaining > 0.0:
+                                survived = self.concerns.relieve(top_concern.key, remaining)
+                                if survived is None:  # drained below floor → resolved
+                                    await self._emit_concern_resolved(top_concern)
+                    elif outcome_strength > 0.0:
                         if top_concern.resolve_on_action and outcome_strength >= 1.0:
                             # Mirrored concern (e.g. an nmem curiosity signal),
                             # FULLY handled: one complete targeted action resolves
                             # it (the pre-A1 contract; with the flag off strength is
-                            # always 1.0, so this stays byte-identical).
+                            # always 1.0, so this stays byte-identical). Engine-on
+                            # mirrored concerns land here too (they take no start payment).
                             self.concerns.resolve(top_concern.key)
                             await self._emit_concern_resolved(top_concern)
                         else:
-                            # Native concern, OR a mirrored concern only PARTIALLY
-                            # handled under honest discharge: relieve proportionally
-                            # so a weak action can't fully clear it; resolves only if
-                            # it drains below the floor.
+                            # Native concern (engine off), OR a mirrored concern only
+                            # PARTIALLY handled under honest discharge: relieve
+                            # proportionally so a weak action can't fully clear it;
+                            # resolves only if it drains below the floor.
                             survived = self.concerns.relieve(
                                 top_concern.key,
                                 winner_drive.params.satisfaction * outcome_strength,
                             )
                             if survived is None:  # drained below floor → resolved
                                 await self._emit_concern_resolved(top_concern)
+                    # else (engine off / no start payment, outcome 0.0): keep the
+                    # pressure — the need was fired at but not met, so it re-fires.
                 elif outcome_strength > 0.0:
                     winner_drive.relieve(outcome_strength=outcome_strength)
 

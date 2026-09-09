@@ -83,10 +83,38 @@ class Concern:
     # reinforced many times but never acted on (times_acted == 0) is *neglected*
     # — the object-level analogue of drive neglect (self-model #4).
     times_acted: int = 0
+    # A6 in-flight guard (in-memory only — NOT persisted; an in-flight action does
+    # not survive a restart). While an action for this concern is running the concern
+    # is 'acting' and is skipped by top(), so it is neither re-selected nor
+    # re-dispatched — the start-relief + this guard together stop the churn. Cleared
+    # on completion, or auto-expired after drives_acting_timeout_s (an async world
+    # action can fail silently; the concern must not stay guarded forever).
+    acting: bool = False
+    acting_since: float = 0.0
 
     @property
     def key(self) -> str:
         return concern_key(self.drive, self.target_kind, self.target_ref)
+
+    def mark_acting(self) -> None:
+        self.acting = True
+        self.acting_since = time.monotonic()
+
+    def clear_acting(self) -> None:
+        self.acting = False
+        self.acting_since = 0.0
+
+    def is_guarded(self, timeout_s: float) -> bool:
+        """True while an in-flight action guards this concern (within the timeout)."""
+        if not self.acting:
+            return False
+        if time.monotonic() - self.acting_since >= timeout_s:
+            # Stale guard — the action never reported back. Release so the concern
+            # becomes re-selectable (start-relief is NOT auto-restored; it re-fires
+            # and, if still unmet, gets re-dispatched fresh).
+            self.clear_acting()
+            return False
+        return True
 
     def reinforce(self, amount: float, max_pressure: float) -> None:
         self.pressure = max(0.0, min(max_pressure, self.pressure + amount))
@@ -290,6 +318,24 @@ class ConcernStore:
     def resolve_target(self, drive: str, target_kind: str, target_ref: dict) -> Concern | None:
         return self.resolve(concern_key(drive, target_kind, target_ref))
 
+    def get(self, key: str) -> Concern | None:
+        """Fetch a concern by key (None if resolved/evicted)."""
+        return self._concerns.get(key)
+
+    def mark_acting(self, key: str) -> Concern | None:
+        """A6: mark a concern's action in flight (in-flight guard). No-op if gone."""
+        c = self._concerns.get(key)
+        if c is not None:
+            c.mark_acting()
+        return c
+
+    def clear_acting(self, key: str) -> Concern | None:
+        """A6: release the in-flight guard once the action completed/failed. No-op if gone."""
+        c = self._concerns.get(key)
+        if c is not None:
+            c.clear_acting()
+        return c
+
     def decay_all(self, dt: float) -> None:
         """Decay every concern; evict any that fall to/below the floor."""
         drained: list[str] = []
@@ -307,11 +353,22 @@ class ConcernStore:
         total = sum(c.pressure for c in self._concerns.values() if c.drive == drive)
         return min(max_pressure, total)
 
-    def top(self, drive: str) -> Concern | None:
-        """Highest-pressure concern for a drive, or None."""
+    def top(self, drive: str, *, exclude_guarded_timeout: float | None = None) -> Concern | None:
+        """Highest-pressure concern for a drive, or None.
+
+        A6 in-flight guard: when `exclude_guarded_timeout` is given (the relief engine
+        is on), a concern with an action in flight — `is_guarded(timeout)` — is skipped,
+        so it is not re-selected or re-dispatched while its action runs. Passing None
+        (engine off) preserves the legacy behaviour byte-identically.
+        """
         best: Concern | None = None
         for c in self._concerns.values():
-            if c.drive == drive and (best is None or c.pressure > best.pressure):
+            if c.drive != drive:
+                continue
+            if (exclude_guarded_timeout is not None
+                    and c.is_guarded(exclude_guarded_timeout)):
+                continue
+            if best is None or c.pressure > best.pressure:
                 best = c
         return best
 
