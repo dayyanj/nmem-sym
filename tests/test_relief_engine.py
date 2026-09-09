@@ -145,6 +145,63 @@ async def test_partial_outcome_discharges_proportionally(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_start_payment_never_evicts_low_pressure_concern(monkeypatch):
+    """A drive fires on AGGREGATE pressure, so its top concern can carry less than the nominal
+    start payment. The payment must be capped to headroom so the concern is never evicted — else
+    a 0.0 outcome could not refund it and the unmet need would be permanently lost (codex P2)."""
+    acc = _engine_acc(monkeypatch)
+    acc.drives["coherence"].pressure = 0.8          # diffuse pushes the drive over threshold
+    key = _seed_coherence_concern(acc, 0.1)          # but the concern itself is tiny (floor 0.05)
+
+    async def achieved_nothing(_intent):
+        return 0.0
+
+    acc.on_intent(achieved_nothing)
+    await acc.tick(dt=0.0)
+
+    c = acc.concerns.get(key)
+    assert c is not None                              # NOT evicted — the need survives
+    assert c.pressure == pytest.approx(0.1)           # start payment fully refunded on failure
+    assert c.acting is False
+
+
+@pytest.mark.asyncio
+async def test_all_handlers_abstain_refunds_and_clears_guard(monkeypatch):
+    """When every handler abstains (outcome 0.0 but handler_acted False), the start payment must
+    still be refunded and the guard released — the settlement runs unconditionally (codex P2)."""
+    acc = _engine_acc(monkeypatch)
+    key = _seed_coherence_concern(acc, 1.0)
+
+    async def abstains(_intent):
+        return None                                   # not this handler's action
+
+    acc.on_intent(abstains)
+    await acc.tick(dt=0.0)
+
+    c = acc.concerns.get(key)
+    assert c is not None
+    assert c.pressure == pytest.approx(1.0)           # refunded despite no handler acting
+    assert c.acting is False                          # guard released (not stuck until timeout)
+
+
+@pytest.mark.asyncio
+async def test_small_positive_outcome_refunds_excess_start_payment(monkeypatch):
+    """0 < outcome < start_fraction: net relief must equal what was EARNED (satisfaction×outcome),
+    not the larger start payment — refund the difference (codex P2)."""
+    acc = _engine_acc(monkeypatch)
+    key = _seed_coherence_concern(acc, 1.0)
+
+    async def barely(_intent):
+        return 0.1                                    # earned 0.5×0.1 = 0.05 < start payment 0.1
+
+    acc.on_intent(barely)
+    await acc.tick(dt=0.0)
+
+    c = acc.concerns.get(key)
+    assert c.pressure == pytest.approx(0.95)          # 1.0 − earned(0.05), not 1.0 − start(0.1)
+
+
+@pytest.mark.asyncio
 async def test_engine_off_is_single_stage_legacy(monkeypatch):
     """Flag off: no start payment, legacy single-stage relief (1.0 → 0.5 on full) — byte-identical
     to the pre-A6 contract."""

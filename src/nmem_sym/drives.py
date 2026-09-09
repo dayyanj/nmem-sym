@@ -856,14 +856,23 @@ class DriveAccumulator:
             # (stage 2, outcome 0.0) the start payment is restored. A start payment can't
             # by itself resolve a just-fired concern (start_fraction ≪ 1), so the guard
             # always attaches.
+            # OUTWARD actions (drives_outward_actions) are host-actuated and report their real
+            # outcome later via discharge(), so they take NO start payment here — the host owns
+            # completion. The payment is also CAPPED to the concern's headroom above the floor so
+            # it can never drain the concern to eviction: a start payment must not resolve a need
+            # before the work is done (the drive fires on AGGREGATE pressure, so the concern's own
+            # pressure can be smaller than the nominal payment), and it must stay refundable.
             start_amount = 0.0
             if (engine and top_concern is not None and self.concerns is not None
-                    and action != 'defer' and not top_concern.resolve_on_action):
-                start_amount = (winner_drive.params.satisfaction
-                                * config.settings.drives_start_fraction)
+                    and action != 'defer' and not top_concern.resolve_on_action
+                    and action not in config.settings.drives_outward_actions):
+                headroom = max(0.0, top_concern.pressure - self.concerns.floor - 1e-6)
+                start_amount = min(
+                    winner_drive.params.satisfaction * config.settings.drives_start_fraction,
+                    headroom)
                 if start_amount > 0:
                     self.concerns.mark_acting(top_concern.key)
-                    self.concerns.relieve(top_concern.key, start_amount)
+                    self.concerns.relieve(top_concern.key, start_amount)  # capped → never evicts
 
             log.info(
                 "Drive '%s' fired → action '%s' (total %.3f, %d competing%s)",
@@ -946,54 +955,52 @@ class DriveAccumulator:
             else:
                 outcome_strength = 0.0
 
-            if handler_acted or no_handlers:
+            # A6 two-stage relief — STAGE 2 (settle a native concern that took a start payment).
+            # This settles UNCONDITIONALLY — independent of handler_acted/no_handlers — because a
+            # payment was already deducted in stage 1: if every handler abstained or failed
+            # (outcome_strength == 0.0) it must still be refunded and the guard released, else the
+            # concern keeps unearned relief and stays guarded until timeout. outcome_strength is
+            # already 0.0 in exactly those cases.
+            if (engine and start_amount > 0.0
+                    and top_concern is not None and self.concerns is not None):
+                self.concerns.clear_acting(top_concern.key)
+                top_concern.times_acted += 1
+                earned = winner_drive.params.satisfaction * max(0.0, outcome_strength)
+                delta = earned - start_amount
+                if delta > 0.0:
+                    # discharge the REMAINDER beyond the start payment (start + remainder == earned)
+                    survived = self.concerns.relieve(top_concern.key, delta)
+                    if survived is None:  # drained below floor → resolved
+                        await self._emit_concern_resolved(top_concern)
+                elif delta < 0.0:
+                    # earned LESS than the start payment (incl. a 0.0 failure / all-abstained) →
+                    # refund the difference so total relief == earned (0.0 on failure fully
+                    # restores the payment so the concern re-fires).
+                    self.concerns.boost(top_concern.key, -delta,
+                                        winner_drive.params.max_pressure)
+                # delta == 0: the start payment was exactly earned — nothing more to settle.
+            elif handler_acted or no_handlers:
                 if top_concern is not None and self.concerns is not None:
                     top_concern.times_acted += 1  # for per-concern neglect analysis
-                    if engine and start_amount > 0.0:
-                        # A6 two-stage relief — STAGE 2 (native concern that took a start
-                        # payment). Release the in-flight guard, then settle the balance
-                        # against what the action actually achieved (honest discharge):
-                        #   • failure / no-op (outcome 0.0) → RESTORE the start payment so
-                        #     the concern re-pressurizes and re-fires (nothing was achieved);
-                        #   • otherwise discharge only the REMAINDER beyond the start payment,
-                        #     so start + remainder == satisfaction × outcome_strength (the
-                        #     same total the legacy single-stage path would have applied).
-                        self.concerns.clear_acting(top_concern.key)
-                        if outcome_strength <= 0.0:
-                            self.concerns.boost(
-                                top_concern.key, start_amount,
-                                winner_drive.params.max_pressure)
-                        else:
-                            remaining = max(
-                                0.0,
-                                winner_drive.params.satisfaction * outcome_strength
-                                - start_amount)
-                            if remaining > 0.0:
-                                survived = self.concerns.relieve(top_concern.key, remaining)
-                                if survived is None:  # drained below floor → resolved
-                                    await self._emit_concern_resolved(top_concern)
-                    elif outcome_strength > 0.0:
+                    if outcome_strength > 0.0:
                         if top_concern.resolve_on_action and outcome_strength >= 1.0:
-                            # Mirrored concern (e.g. an nmem curiosity signal),
-                            # FULLY handled: one complete targeted action resolves
-                            # it (the pre-A1 contract; with the flag off strength is
-                            # always 1.0, so this stays byte-identical). Engine-on
-                            # mirrored concerns land here too (they take no start payment).
+                            # Mirrored concern (e.g. an nmem curiosity signal), FULLY handled:
+                            # one complete targeted action resolves it (the pre-A1 contract; with
+                            # the flag off strength is always 1.0, so this stays byte-identical).
+                            # Engine-on mirrored concerns land here (they take no start payment).
                             self.concerns.resolve(top_concern.key)
                             await self._emit_concern_resolved(top_concern)
                         else:
-                            # Native concern (engine off), OR a mirrored concern only
-                            # PARTIALLY handled under honest discharge: relieve
-                            # proportionally so a weak action can't fully clear it;
-                            # resolves only if it drains below the floor.
+                            # Native concern (engine off), OR a mirrored concern only PARTIALLY
+                            # handled under honest discharge: relieve proportionally so a weak
+                            # action can't fully clear it; resolves only if it drains below floor.
                             survived = self.concerns.relieve(
                                 top_concern.key,
                                 winner_drive.params.satisfaction * outcome_strength,
                             )
                             if survived is None:  # drained below floor → resolved
                                 await self._emit_concern_resolved(top_concern)
-                    # else (engine off / no start payment, outcome 0.0): keep the
-                    # pressure — the need was fired at but not met, so it re-fires.
+                    # else (outcome 0.0, no start payment): keep the pressure — fired at, not met.
                 elif outcome_strength > 0.0:
                     winner_drive.relieve(outcome_strength=outcome_strength)
 

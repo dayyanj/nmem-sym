@@ -2365,8 +2365,22 @@ class SymbolBridge:
             ok = await self._safe("drive_explore", self._do_exploration(target))
 
         elif action == 'verify':
-            # Ground speculative hypotheses via rechallenge
-            ok = await self._safe("drive_verify", self._do_verification(target))
+            # Ground speculative hypotheses / overdue predictions. _do_verification returns an
+            # honest outcome_strength (0.0 when, under the relief engine, a diffuse verify finds
+            # low-confidence hypotheses but does no real grounding — so uncertainty isn't fully
+            # discharged for no work) or None to mean "fully handled" (legacy / real grounding).
+            try:
+                vr = await self._do_verification(target)
+                ok = True
+                if config.settings.drives_honest_discharge and vr is not None:
+                    strength = max(0.0, min(1.0, float(vr)))
+            except Exception:
+                ok = False
+                self._stats.errors += 1
+                self._stats.errors_by_subsystem["drive_verify"] = (
+                    self._stats.errors_by_subsystem.get("drive_verify", 0) + 1)
+                self._stats.last_error_at = datetime.now(timezone.utc)
+                log.warning("SymbolBridge.drive_verify failed", exc_info=True)
 
         elif action == 'extract':
             # Extract triples from unprocessed LTM entries
@@ -2588,7 +2602,11 @@ class SymbolBridge:
             int(hyp_id))
         if row is None:
             return 0.0
-        competitors = list(row['competes_with'] or [])
+        raw = row['competes_with']
+        if isinstance(raw, str):             # asyncpg default JSONB codec returns text, e.g. '[2]'
+            import json
+            raw = json.loads(raw)
+        competitors = list(raw or [])
         if not competitors:
             return 0.0                       # no contradiction to resolve
         ids = [int(row['id'])] + [int(c) for c in competitors]
@@ -2608,10 +2626,22 @@ class SymbolBridge:
         # evidence-gated belief revision, never merely to reduce dissonance.
         if top_score > 0.0 and margin >= config.settings.reconcile_evidence_margin:
             from .hypothesis import supersede_competitors
-            n = await supersede_competitors(pool, int(ranked[0]['id']))
+            winner_id = int(ranked[0]['id'])
+            n = await supersede_competitors(pool, winner_id)
+            if n <= 0:
+                # supersede_competitors swallows DB errors and returns 0 — no mutation means no
+                # real resolution, so credit nothing (the pressure persists / is refunded).
+                log.info("Reconcile(hypothesis): #%s had decisive evidence but superseded 0 "
+                         "competitors (no-op / write failed) — no relief credited", winner_id)
+                return 0.0
+            # Clear the winner's now-stale competition so a later DIFFUSE reconcile does not keep
+            # re-selecting this already-resolved set (its losers are superseded, so it would score
+            # first yet resolve to nothing, starving other unresolved contradictions).
+            await pool.execute(
+                "UPDATE symbol_hypotheses SET competes_with = '[]'::jsonb WHERE id = $1", winner_id)
             log.info("Reconcile(hypothesis): #%s wins its competing set (evidence %.2f vs %.2f, "
                      "margin %.2f) → superseded %d competitor(s)",
-                     ranked[0]['id'], top_score, runner_score, margin, n)
+                     winner_id, top_score, runner_score, margin, n)
             return 1.0
         # Preserve alternatives — evidence insufficient to discriminate. Honest acceptance.
         log.info("Reconcile(hypothesis): competing set around #%s lacks discriminating evidence "
@@ -2621,7 +2651,7 @@ class SymbolBridge:
 
     async def _reconcile_edge_pair(self, pool, ref: dict) -> float:
         """Resolve two contradicting edges on EXISTING grounding — weaken the loser via LTD."""
-        cols = ("id, source_id, target_id, edge_type, confidence, groundedness, "
+        cols = ("id, source_id, target_id, edge_type, confidence, groundedness, ltd_score, "
                 "jsonb_array_length(source_ids) AS n_sources")
         ids = [int(e) for e in (ref.get('existing_edge_id'), ref.get('new_edge_id'))
                if e is not None]
@@ -2650,12 +2680,28 @@ class SymbolBridge:
         # Decisive if the stronger edge is genuinely better-grounded, or clearly higher-confidence.
         if (grounded_gap > 0 and source_gap >= 0) or conf_gap >= config.settings.reconcile_edge_conf_margin:
             from .plasticity import apply_ltd
-            await apply_ltd(pool, [int(weak['id'])])   # soft-weaken (no hard delete / no status col)
-            log.info("Reconcile(edge): #%s (%s) better-supported than contradicting #%s (%s) — "
-                     "LTD-weakened the loser (grounded Δ%d, sources Δ%d, conf Δ%.2f)",
-                     strong['id'], strong['edge_type'], weak['id'], weak['edge_type'],
-                     grounded_gap, source_gap, conf_gap)
-            return 1.0
+            weak_id = int(weak['id'])
+            before_ltd = weak['ltd_score'] or 0.0
+            # apply_ltd soft-weakens (no hard delete / no status column) but SWALLOWS write
+            # failures — so verify the mutation actually took before crediting relief.
+            await apply_ltd(pool, [weak_id])
+            after_ltd = await pool.fetchval(
+                "SELECT ltd_score FROM symbol_edges WHERE id = $1", weak_id)
+            if after_ltd is not None and after_ltd > before_ltd:
+                log.info("Reconcile(edge): #%s (%s) better-supported than contradicting #%s (%s) — "
+                         "LTD-weakened the loser (grounded Δ%d, sources Δ%d, conf Δ%.2f)",
+                         strong['id'], strong['edge_type'], weak['id'], weak['edge_type'],
+                         grounded_gap, source_gap, conf_gap)
+                return 1.0
+            if before_ltd >= 1.0:
+                # already maximally weakened — can't discriminate further; honestly accept the
+                # parallel edges rather than claim a fresh resolution.
+                log.info("Reconcile(edge): loser #%s already LTD-saturated — preserving both "
+                         "(accepted uncertainty)", weak_id)
+                return config.settings.reconcile_acceptance_strength
+            log.info("Reconcile(edge): LTD on #%s did not take (no-op / write failed) — no relief "
+                     "credited", weak_id)
+            return 0.0
         log.info("Reconcile(edge): contradicting #%s/#%s have comparable support — preserving "
                  "both as parallel edges (accepted uncertainty)", strong['id'], weak['id'])
         return config.settings.reconcile_acceptance_strength
@@ -2673,7 +2719,7 @@ class SymbolBridge:
             return await self._reconcile_hypothesis(pool, row['id'])
         return 0.0     # no contradiction anywhere — nothing to reconcile (pressure persists)
 
-    async def _do_verification(self, target: dict | None = None) -> None:
+    async def _do_verification(self, target: dict | None = None) -> float | None:
         """Drive-triggered verification of speculative hypotheses.
 
         If the intent targets a specific hypothesis (0.8.0), rechallenge *that*
@@ -2755,12 +2801,16 @@ class SymbolBridge:
         if count > 0:
             log.info("Drive verify: %d low-confidence hypotheses need attention", count)
             if not config.settings.drives_relief_engine:
-                # Legacy (engine off): run dreamstate for hypothesis evaluation.
+                # Legacy (engine off): run dreamstate for hypothesis evaluation (fully handled).
                 await self._do_dreamstate()
+                return None
             # A6 (engine on): do NOT escalate a diffuse verify into a full dreamstate — that is
             # the self-amplifying churn (dreamstate's own speculative path_bridge hypotheses
             # re-raise uncertainty, which re-triggers verify, which slept again). Dreamstate is
-            # periodic-only now; the nightly cycle evaluates low-confidence hypotheses.
+            # periodic-only now; the nightly cycle evaluates low-confidence hypotheses. Report an
+            # honest ZERO — nothing was verified here, so uncertainty must not fully discharge.
+            return 0.0
+        return None
 
     async def _do_extraction(self, target: dict | None = None) -> None:
         """Drive-triggered extraction from unprocessed LTM entries."""
