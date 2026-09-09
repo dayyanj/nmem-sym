@@ -305,6 +305,7 @@ class SymSettings(BaseSettings):
     goal_impasse_threshold: int = Field(default=3, description="Failed attempts before a goal is declared in impasse.")
     goal_priority_abandon_threshold: float = Field(default=0.2, description="Priority below which a goal is abandoned.")
     goal_max_sub_goals: int = Field(default=6, description="Maximum sub-goals per decomposition.")
+    goal_reinforce_similarity: float = Field(default=0.85, description="Before creating a drive_intent goal, if the nearest OPEN drive_intent goal (owner-scoped) is at least this cosine-similar to the new intent's target, REINFORCE it (bump priority) and SKIP create+LLM-enrich — fixes per-signal-id goal churn where a stream of near-duplicate curiosity/recall signals each spawn a fresh goal. Fail-open: below threshold falls through to normal creation (never worse than today). >=1.0 disables. Conservative default; lower (~0.72) for agents whose drive goals cluster tightly on one topic.")
     goal_decomposition_min_similarity: float = Field(default=0.4, description="Minimum similarity for graph-driven goal decomposition.")
 
     # ── Emotional architecture ───────────────────────────────

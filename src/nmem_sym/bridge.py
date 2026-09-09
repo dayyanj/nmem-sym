@@ -2232,6 +2232,85 @@ class SymbolBridge:
         )
         if existing:
             return
+        # Semantic reinforce (fix for per-signal-id goal churn): the target_key above embeds the
+        # EPHEMERAL signal id (e.g. 'novelty:curiosity_signal:curiosity_signal_id=586'), so a
+        # stream of near-duplicate curiosity/recall signals about ONE unresolved topic each get a
+        # distinct key → the exact check never matches → we spawn (and LLM-enrich) a fresh goal
+        # every firing (observed: 1000+ near-dup 'map the codebase' goals). Before enriching, if an
+        # OPEN drive_intent goal is already ~this topic, REINFORCE it (bump priority) instead —
+        # saving the enrichment compute and bounding the pool. FAIL-OPEN: below threshold (incl.
+        # weak-embedding misses) this falls through to normal creation, so it is never worse than
+        # today. Tuned by goal_reinforce_similarity (>=1.0 disables).
+        thr = config.settings.goal_reinforce_similarity
+        # Match the SAME representation stored at creation (create_goal_from_intent persists the
+        # target-description embedding in source_ref.target_emb) so the comparison is
+        # apples-to-apples — target-emb vs target-emb, which scores ~1.0 for identical concerns —
+        # rather than target-desc vs enriched-objective (which scores low even for true dups).
+        # Only semantic-dedup EPHEMERAL FREE-TEXT TOPIC concerns — ones whose near-duplicate
+        # descriptions genuinely mean "the same topic re-detected" (the churn: a stream of
+        # curiosity/recall/coverage signals about one unresolved topic). NOT identity-bound
+        # kinds like 'prediction'/'entity', whose descriptions are degenerate id-only strings
+        # ("prediction {'prediction_id': 1002}") that embed ~0.98 to any sibling id and would be
+        # wrongly merged, orphaning independent work (codex P2). Exact target_key dedup still
+        # applies to those above.
+        from nmem_sym.goals import REINFORCE_TOPIC_KINDS
+        kind = (target or {}).get("kind")
+        # Prefer the FULL activation text, matching create_goal_from_intent's stored target_emb —
+        # the display 'description' is truncated (summary[:80]) so distinct signals sharing a
+        # prefix would embed identically and falsely dedup (codex P2).
+        desc = ((target or {}).get("activation") or (target or {}).get("description")
+                or (intent.context or {}).get("reason") or "").strip()
+        if thr < 1.0 and desc and kind in REINFORCE_TOPIC_KINDS:
+            try:
+                import json as _json
+                import math
+                q = self._graph._embedder.encode(desc).tolist()
+                qn = math.sqrt(sum(x * x for x in q)) or 1.0
+                # EXACT cosine over the eligible subset only (open, owner-scoped drive_intent goals
+                # carrying a target_emb). No approximate HNSW ordering — its top-k could be entirely
+                # filtered out by status/owner and miss a real open duplicate (codex P2). The subset
+                # is bounded (pre-existing goals lack target_emb and are excluded → drained anyway).
+                # Scope candidates to the SAME drive + action: a novelty 'explore' goal and a
+                # recall 'recall' goal on the same topic require DIFFERENT work, so merging them by
+                # topic alone would lose one drive's work (codex P2). Same-(drive,action) still
+                # catches the churn (all novelty:explore signals on one topic).
+                rows = await pool.fetch(
+                    """
+                    SELECT id, source_ref->'target_emb' AS te
+                    FROM symbol_goals
+                    WHERE source_type = 'drive_intent'
+                      AND status NOT IN ('achieved', 'failed', 'abandoned')
+                      AND source_ref ? 'target_emb'
+                      AND source_ref->>'drive' = $2
+                      AND source_ref->>'action' = $3
+                      AND ($1::text IS NULL OR owner_agent = $1)
+                    """,
+                    self._agent_id, intent.drive_name, intent.action,
+                )
+                best_id, best_sim = None, 0.0
+                for r in rows:
+                    te = r["te"]
+                    if te is None:
+                        continue
+                    v = te if isinstance(te, list) else _json.loads(te)
+                    if not v:
+                        continue
+                    vn = math.sqrt(sum(b * b for b in v)) or 1.0
+                    sim = sum(a * b for a, b in zip(q, v)) / (qn * vn)
+                    if sim > best_sim:
+                        best_sim, best_id = sim, r["id"]
+                if best_id is not None and best_sim >= thr:
+                    await pool.execute(
+                        "UPDATE symbol_goals SET priority = GREATEST(priority, $2), "
+                        "updated_at = now() WHERE id = $1",
+                        best_id, float(intent.pressure))
+                    log.info("drive-goal dedup: reinforced #%d (sim=%.2f) for '%s' — "
+                             "skipped create+enrich", best_id, best_sim, desc[:60])
+                    await viz_emit("goal.reinforced",
+                                   {"goal_id": best_id, "similarity": round(best_sim, 3)})
+                    return
+            except Exception as e:  # noqa: BLE001 — dedup is best-effort; never block creation
+                log.warning("goal reinforce check failed (→ create): %s", e)
         # A5 DRIVES_GOAL_LLM_ENRICH: enrich the templated objective into a concrete,
         # actuator-appropriate one (best-effort; None → create_goal_from_intent uses
         # its template). Isolated so an enrichment failure never blocks goal creation.

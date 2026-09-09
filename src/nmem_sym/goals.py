@@ -196,6 +196,15 @@ async def create_goal(
     return goal_id
 
 
+# Concern kinds eligible for semantic goal reinforcement (dedup). ONLY ephemeral free-text topic
+# concerns, whose near-duplicate descriptions genuinely mean "the same topic re-detected" (the
+# churn source). Identity-bound kinds (prediction/entity/obligation) are EXCLUDED — their
+# descriptions are degenerate id-only strings that embed near-identically to siblings and would be
+# wrongly merged. Used symmetrically: the producer only stores target_emb for these kinds (so
+# identity-bound goals never enter the candidate set) AND only reinforces for these incoming kinds.
+REINFORCE_TOPIC_KINDS = frozenset({"curiosity_signal", "recall_query", "self_coverage"})
+
+
 async def create_goal_from_intent(
     pool, embedder, intent: "Intent", *, objective: str | None = None,
     owner_agent: str | None = None,
@@ -221,6 +230,24 @@ async def create_goal_from_intent(
     target = context.get("target")
     if target and target.get("key"):
         source_ref["target_key"] = target["key"]
+    # Persist the TARGET-DESCRIPTION embedding (a stable topic anchor, independent of how the
+    # objective is later worded/enriched) so the producer can dedup near-duplicate drive goals
+    # apples-to-apples (target-emb vs target-emb) rather than target-desc vs enriched-objective,
+    # which scores low even for identical concerns. See bridge._maybe_create_goal_from_intent.
+    # Prefer the FULL activation text over the display 'description' (which is truncated to
+    # summary[:80] for curiosity signals) — otherwise distinct signals sharing the first 80
+    # chars would embed identically and wrongly dedup each other's goals (codex P2). Must match
+    # the precedence used by the producer's dedup query in bridge._maybe_create_goal_from_intent.
+    desc = ((target or {}).get("activation") or (target or {}).get("description")
+            or context.get("reason") or "").strip()
+    # Only topic concerns get a target_emb — so identity-bound goals (prediction/entity) never
+    # become semantic-dedup candidates (symmetric with the producer's incoming-kind gate).
+    if desc and (target or {}).get("kind") in REINFORCE_TOPIC_KINDS:
+        source_ref["target_desc"] = desc[:300]
+        try:
+            source_ref["target_emb"] = embedder.encode(desc).tolist()
+        except Exception:  # noqa: BLE001 — embedding is best-effort; goal still created
+            pass
     return await create_goal(
         pool, embedder,
         objective=objective,
