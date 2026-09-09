@@ -2634,11 +2634,22 @@ class SymbolBridge:
         kind = (target or {}).get('kind')
         ref = (target or {}).get('ref') or {}
         if kind == 'hypothesis':
-            return await self._reconcile_hypothesis(pool, ref.get('hypothesis_id'))
-        if kind == 'edge_pair':
-            return await self._reconcile_edge_pair(pool, ref)
-        # Diffuse coherence: work the single most-pressing EXISTING contradiction, if any.
-        return await self._reconcile_diffuse(pool)
+            strength = await self._reconcile_hypothesis(pool, ref.get('hypothesis_id'))
+        elif kind == 'edge_pair':
+            strength = await self._reconcile_edge_pair(pool, ref)
+        else:
+            # Diffuse coherence: work the single most-pressing EXISTING contradiction, if any.
+            return await self._reconcile_diffuse(pool)
+        # A6: a FULL resolution (1.0 — a hypothesis superseded / an edge weakened) genuinely SOLVED
+        # the named problem, so RESOLVE its concern outright rather than leave it lingering with a
+        # fixed satisfaction deduction (a high-pressure concern would otherwise keep out-competing
+        # lower-pressure unresolved concerns for cycles, each returning 0.0 on the now-resolved
+        # target, until natural decay). Acceptance (partial) leaves the concern — the contradiction
+        # is real and unresolved. Only for a targeted concern (diffuse has no concern to resolve).
+        key = (target or {}).get('key')
+        if strength >= 1.0 and key and self._drives is not None and self._drives.concerns is not None:
+            self._drives.concerns.resolve(key)
+        return strength
 
     async def _reconcile_hypothesis(self, pool, hyp_id) -> float:
         """Resolve a disputed/competing hypothesis set on EXISTING evidence only."""
@@ -2810,10 +2821,14 @@ class SymbolBridge:
         # re-select an already-resolved set — status transitions don't clear competes_with). The
         # cursor is the (score, id) of the last-examined set; pick the next one STRICTLY BELOW it in
         # (abs(evidence_score) DESC, id DESC) order — keyset pagination over the whole eligible set.
+        # Eligible targets are SPECULATIVE (Case 2 — resolve the competing set) OR DISPUTED (Case 1
+        # — promote a better-supported speculative competitor over the refuted target). Both are
+        # actionable by _reconcile_hypothesis, and with concerns disabled a hypothesis.disputed
+        # event surfaces here as diffuse pressure, so excluding disputed would leave it unaddressed.
         query = """
             SELECT h.id, abs(coalesce(h.evidence_score, 0.0)) AS score
             FROM symbol_hypotheses h
-            WHERE h.status = 'speculative' AND h.competes_with IS NOT NULL
+            WHERE h.status IN ('speculative', 'disputed') AND h.competes_with IS NOT NULL
               AND jsonb_array_length(h.competes_with) > 0
               AND ($1::float8 IS NULL
                    OR abs(coalesce(h.evidence_score, 0.0)) < $1
