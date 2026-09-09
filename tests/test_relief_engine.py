@@ -271,6 +271,30 @@ async def test_outward_internal_credit_keeps_guard(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_outward_partial_credit_does_not_evict_small_concern(monkeypatch):
+    """An outward action's partial internal credit must not drain a small concern below the floor
+    and drop its in-flight guard while the host's real work is still pending (codex)."""
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
+    monkeypatch.setattr(sym_config.settings, "drives_relief_engine", True)
+    monkeypatch.setattr(sym_config.settings, "drives_outward_actions", ["explore"])
+    acc = DriveAccumulator()
+    acc.drives["novelty"].pressure = 0.7                       # diffuse pushes over threshold
+    acc.concerns.reinforce("novelty", "region", {"region": "x"}, 0.1, "gap", 3.0)  # tiny concern
+    key = concern_key("novelty", "region", {"region": "x"})
+
+    async def partial(_intent):
+        return 0.5                                             # relief (0.4×0.5=0.2) exceeds 0.1
+
+    acc.on_intent(partial)
+    await acc.tick(dt=0.0)
+
+    c = acc.concerns.get(key)
+    assert c is not None                                       # NOT evicted despite over-relief
+    assert c.acting is True                                    # guard preserved (host work pending)
+
+
+@pytest.mark.asyncio
 async def test_outward_full_completion_releases_guard(monkeypatch):
     """If a host handler does the whole outward job in its callback and reports a FULL outcome
     (1.0), the guard is released — that is genuine completion, not partial internal credit."""

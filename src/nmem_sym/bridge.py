@@ -2775,16 +2775,28 @@ class SymbolBridge:
                  "both as parallel edges (accepted uncertainty)", strong['id'], weak['id'])
         return config.settings.reconcile_acceptance_strength
 
+    def _reconcile_recent(self):
+        """A bounded ring of hypothesis ids examined by recent DIFFUSE reconciliations, so the
+        selector ROTATES instead of picking the same highest-scoring set forever. Without it, an
+        unresolvable set (e.g. a 10/10 tie that always outranks a resolvable 1/0 pair) would be
+        re-examined every firing and starve every other contradiction."""
+        recent = getattr(self, '_reconcile_recent_ring', None)
+        if recent is None:
+            from collections import deque
+            recent = self._reconcile_recent_ring = deque(maxlen=64)
+        return recent
+
     async def _reconcile_diffuse(self, pool) -> float:
-        """Diffuse coherence: pick the single most-pressing EXISTING contradiction (no generation)."""
+        """Diffuse coherence: pick a most-pressing EXISTING contradiction (no generation), rotating
+        past recently-examined sets so one unresolvable set can't starve the others."""
         # Require a LIVE speculative competitor so we never re-select an already-resolved set
         # (status transitions don't clear competes_with, so a set whose competitors are all
-        # disputed/grounded/superseded would otherwise be picked forever, returning a no-op and
-        # starving other live contradictions).
-        row = await pool.fetchrow("""
+        # disputed/grounded/superseded would otherwise be picked forever, returning a no-op).
+        query = """
             SELECT h.id FROM symbol_hypotheses h
             WHERE h.status = 'speculative' AND h.competes_with IS NOT NULL
               AND jsonb_array_length(h.competes_with) > 0
+              AND h.id <> ALL($1::bigint[])
               AND EXISTS (
                   SELECT 1 FROM jsonb_array_elements_text(h.competes_with) AS cid
                   JOIN symbol_hypotheses c ON c.id = cid::bigint
@@ -2792,8 +2804,16 @@ class SymbolBridge:
               )
             ORDER BY abs(coalesce(h.evidence_score, 0.0)) DESC, h.id DESC
             LIMIT 1
-        """)
+        """
+        recent = self._reconcile_recent()
+        row = await pool.fetchrow(query, list(recent))
+        if row is None and recent:
+            # Every live set was examined recently → the rotation has cycled; start over so a
+            # newly-resolvable set (or the same ones again) can be revisited.
+            recent.clear()
+            row = await pool.fetchrow(query, [])
         if row is not None:
+            recent.append(int(row['id']))          # advance the rotation
             return await self._reconcile_hypothesis(pool, row['id'])
         return 0.0     # no contradiction anywhere — nothing to reconcile (pressure persists)
 

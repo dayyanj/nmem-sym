@@ -439,7 +439,11 @@ class ConcernSpec:
 
 EVENT_CONCERN_MAP: dict[str, ConcernSpec] = {
     'hypothesis.disputed':            ConcernSpec('coherence', 'hypothesis', 0.15, ('hypothesis_id',), ('description',)),
-    'extraction.contradiction':       ConcernSpec('coherence', 'edge_pair', 0.15, ('new_edge_id', 'existing_edge_id'), ('subject_label', 'object_label')),
+    # Keyed on existing_edge_id only — that is all extract.py actually emits (the new edge id
+    # isn't known at emit time). Requiring new_edge_id meant these concerns NEVER formed and edge
+    # contradictions fell through to diffuse coherence; _reconcile_edge_pair recovers the opposing
+    # edge from the existing one, so existing_edge_id is a sufficient, stable target key.
+    'extraction.contradiction':       ConcernSpec('coherence', 'edge_pair', 0.15, ('existing_edge_id',), ('subject_label', 'object_label')),
     'temporal.prediction_overdue':    ConcernSpec('uncertainty', 'prediction', 0.15, ('prediction_id',), ()),
     'self_model.limitation_discovered': ConcernSpec('competence', 'capability', 0.2, ('capability',), ('capability',)),
     'self_model.capability_degraded': ConcernSpec('competence', 'capability', 0.15, ('capability',), ('capability',)),
@@ -1028,6 +1032,21 @@ class DriveAccumulator:
             else:
                 outcome_strength = 0.0
 
+            # A6: release the in-flight guard BEFORE settlement, so a concern whose work is DONE
+            # this tick evicts/resolves normally, while a genuinely-pending async concern stays
+            # guarded and is thereby protected from settlement/decay eviction (relieve()/decay_all
+            # never evict an acting concern — so partial internal credit can't drop its guard).
+            # Release rule: a SYNCHRONOUS in-loop action always completes this tick; a HOST-ACTUATED
+            # (async) action completes only on a FULL 1.0 outcome (a host handler that did the whole
+            # job in its callback) — a partial positive outcome is just internal side-effect credit
+            # while host work is outstanding, so the guard PERSISTS (released later by
+            # discharge()/timeout), blocking a duplicate dispatch.
+            if (engine and top_concern is not None and self.concerns is not None
+                    and action != 'defer'):
+                pending_host_work = async_action and outcome_strength < 1.0
+                if not pending_host_work:
+                    self.concerns.clear_acting(top_concern.key)
+
             # A6 two-stage relief — STAGE 2 (settle a native concern that took a start payment).
             # This settles UNCONDITIONALLY — independent of handler_acted/no_handlers — because a
             # payment was already deducted in stage 1: if every handler abstained or failed
@@ -1075,21 +1094,6 @@ class DriveAccumulator:
                     # else (outcome 0.0, no start payment): keep the pressure — fired at, not met.
                 elif outcome_strength > 0.0:
                     winner_drive.relieve(outcome_strength=outcome_strength)
-
-            # A6: release the in-flight guard once the work is done THIS tick.
-            #  • A SYNCHRONOUS in-loop action (reconcile/verify/extract/recall/…) completes in the
-            #    tick → always release.
-            #  • A HOST-ACTUATED (async) action completes only when a FULL outcome (1.0) is reported
-            #    this tick — i.e. a registered host handler actually did the whole job inside its
-            #    awaited callback. A PARTIAL positive outcome on an async action is just internal
-            #    side-effect credit (drives_internal_action_credit) while the host's real work is
-            #    still outstanding, so the guard PERSISTS (released later by discharge()/timeout).
-            #    This blocks a duplicate dispatch of an outstanding outward action.
-            if (engine and top_concern is not None and self.concerns is not None
-                    and action != 'defer'):
-                pending_host_work = async_action and outcome_strength < 1.0
-                if not pending_host_work:
-                    self.concerns.clear_acting(top_concern.key)
 
         # Periodic viz emit (every 5s) so the brain display shows drive state
         now = time.monotonic()

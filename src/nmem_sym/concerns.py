@@ -306,7 +306,11 @@ class ConcernStore:
         if c is None:
             return None
         c.pressure = max(0.0, c.pressure - amount)
-        if c.pressure <= self._floor:
+        # A6: never evict an IN-FLIGHT (acting) concern — its action is still outstanding (e.g. an
+        # outward action reporting partial internal credit while the host works), and evicting it
+        # would drop the in-flight guard and permit a duplicate dispatch. It becomes evictable once
+        # the guard is released (completion / discharge / acting-timeout). Mirrors decay_all().
+        if c.pressure <= self._floor and not c.acting:
             self._concerns.pop(key, None)
             return None
         return c
