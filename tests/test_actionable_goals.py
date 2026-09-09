@@ -51,7 +51,7 @@ async def test_get_actionable_goals_maps_filters_and_parses_json():
     # actionable set only: excludes 'pursuing' (in-flight) and terminal statuses
     assert "status IN ('pending', 'active', 'decomposed')" in sql
     assert "ORDER BY priority DESC" in sql
-    assert args == (0.1, "drive_intent", 5)
+    assert args == (0.1, "drive_intent", 5, None)   # owner_agent $4 defaults None (unscoped)
 
 
 @pytest.mark.asyncio
@@ -59,7 +59,7 @@ async def test_get_actionable_goals_source_type_none_passes_null():
     pool = _Pool(fetch_ret=[])
     await get_actionable_goals(pool, source_type=None, limit=3)
     _, args = pool.fetch_calls[0]
-    assert args == (0.0, None, 3)   # NULL source_type -> no filter (the $2 IS NULL branch)
+    assert args == (0.0, None, 3, None)   # NULL source_type -> no filter; owner_agent $4 None
 
 
 @pytest.mark.asyncio
@@ -67,7 +67,7 @@ async def test_mark_goal_pursuing_wins_claim_when_row_transitions():
     pool = _Pool(fetchrow_ret={"id": 7})
     assert await mark_goal_pursuing(pool, 7) is True
     sql, args = pool.execute_calls[0]
-    assert "status = 'pursuing'" in sql and args == (7,)
+    assert "status = 'pursuing'" in sql and args == (7, None)   # owner_agent $2 defaults None
 
 
 @pytest.mark.asyncio

@@ -56,10 +56,17 @@ CREATE TABLE IF NOT EXISTS symbol_goals (
     created_at            TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
     updated_at            TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
     resolved_at           TIMESTAMP WITH TIME ZONE,
-    metadata              JSONB NOT NULL DEFAULT '{}'
+    metadata              JSONB NOT NULL DEFAULT '{}',
+    owner_agent           TEXT
 );
+-- Backfill for a pre-B-i table (CREATE TABLE IF NOT EXISTS is a no-op if it already exists,
+-- so the owner index below would fail on the missing column). Idempotent; mirrors migration 017.
+ALTER TABLE symbol_goals ADD COLUMN IF NOT EXISTS owner_agent TEXT;
 CREATE INDEX IF NOT EXISTS idx_goals_status
     ON symbol_goals (status)
+    WHERE status IN ('pending', 'active', 'decomposed', 'pursuing');
+CREATE INDEX IF NOT EXISTS idx_goals_owner_status
+    ON symbol_goals (owner_agent, status)
     WHERE status IN ('pending', 'active', 'decomposed', 'pursuing');
 CREATE INDEX IF NOT EXISTS idx_goals_parent
     ON symbol_goals (parent_id) WHERE parent_id IS NOT NULL;
@@ -126,11 +133,15 @@ async def create_goal(
     source_ref: dict | None = None,
     parent_id: int | None = None,
     deadline=None,
+    owner_agent: str | None = None,
 ) -> int:
     """Create a new goal.
 
     `deadline` (a timezone-aware datetime) is finally wired here (0.9.0) so
     obligation-sourced goals carry their due date.
+
+    `owner_agent` (Path B / B-i) stamps the goal's owner so a shared-graph agent's
+    owner-scoped pursuit sees only its own goals; `None` = unscoped/legacy (additive).
 
     Returns the goal ID.
     """
@@ -154,8 +165,8 @@ async def create_goal(
     row = await pool.fetchrow("""
         INSERT INTO symbol_goals
             (objective, objective_embedding, priority, parent_id, depth,
-             source_type, source_ref, deadline)
-        VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
+             source_type, source_ref, deadline, owner_agent)
+        VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9)
         RETURNING id
     """,
         objective,
@@ -166,6 +177,7 @@ async def create_goal(
         source_type,
         json.dumps(source_ref or {}),
         deadline,
+        owner_agent,
     )
 
     goal_id = row["id"]
@@ -186,6 +198,7 @@ async def create_goal(
 
 async def create_goal_from_intent(
     pool, embedder, intent: "Intent", *, objective: str | None = None,
+    owner_agent: str | None = None,
 ) -> int:
     """Create a goal from a drive intent (A5 — reconnects the drives->goals edge).
 
@@ -214,6 +227,7 @@ async def create_goal_from_intent(
         priority=intent.pressure,
         source_type="drive_intent",
         source_ref=source_ref,
+        owner_agent=owner_agent,
     )
 
 
@@ -229,7 +243,7 @@ async def decompose_goal(pool, graph: "SymbolGraph", goal_id: int) -> GoalDecomp
     result = GoalDecomposition(parent_goal_id=goal_id)
 
     goal = await pool.fetchrow(
-        "SELECT objective, objective_embedding, depth FROM symbol_goals WHERE id = $1",
+        "SELECT objective, objective_embedding, depth, owner_agent FROM symbol_goals WHERE id = $1",
         goal_id,
     )
     if not goal:
@@ -286,6 +300,7 @@ async def decompose_goal(pool, graph: "SymbolGraph", goal_id: int) -> GoalDecomp
             source_type="decomposition",
             source_ref={"parent_goal_id": goal_id, "target_node_id": node.id},
             parent_id=goal_id,
+            owner_agent=goal["owner_agent"],
         )
         if sub_id > 0:
             result.sub_goals_created += 1
@@ -324,12 +339,16 @@ async def decompose_goal(pool, graph: "SymbolGraph", goal_id: int) -> GoalDecomp
     return result
 
 
-async def update_goal_progress(pool, goal_id: int) -> float:
+async def update_goal_progress(pool, goal_id: int, owner_agent: str | None = None) -> float:
     """Recompute goal progress from sub-goal status.
 
     Progress = achieved_sub_goals / total_sub_goals.
     Returns the new progress value.
-    """
+
+    Hive agency scoping (Path B / B-i): `owner_agent` is carried into the terminal
+    `resolve_goal` so recursive parent-of-parent propagation stays owner-scoped — a scoped
+    child can never resolve a foreign/NULL-owner ancestor up the chain. `None` = unscoped
+    (byte-identical)."""
     rows = await pool.fetch("""
         SELECT status FROM symbol_goals WHERE parent_id = $1
     """, goal_id)
@@ -352,9 +371,10 @@ async def update_goal_progress(pool, goal_id: int) -> float:
         "progress": round(progress, 3),
     })
 
-    # If all sub-goals achieved, mark parent as achieved
+    # If all sub-goals achieved, mark parent as achieved (owner-scoped so the resolve's own
+    # upward propagation cannot cross into a foreign ancestor).
     if progress >= 1.0:
-        await resolve_goal(pool, goal_id, "achieved")
+        await resolve_goal(pool, goal_id, "achieved", owner_agent=owner_agent)
 
     return progress
 
@@ -364,6 +384,7 @@ async def resolve_goal(
     procedure_ids: list[int] | None = None,
     *,
     credit_procedures: bool = True,
+    owner_agent: str | None = None,
 ) -> None:
     """Mark a goal as achieved, failed, or abandoned.
 
@@ -376,7 +397,11 @@ async def resolve_goal(
     would otherwise be rewarded from ``_reward_goal_procedures`` reading them off the row —
     the flag is the safe way to say "resolve, but do not touch A2".
     """
-    await pool.execute("""
+    # Hive agency scoping (Path B / B-i): when `owner_agent` is given, only the owning
+    # agent may resolve its goal; if the row isn't ours the UPDATE matches nothing and we
+    # emit/reward/propagate NOTHING. `owner_agent=None` = legacy unscoped (byte-identical:
+    # the UPDATE runs the same and we always proceed).
+    resolved = await pool.fetchrow("""
         UPDATE symbol_goals
         SET status = $2,
             procedure_ids = CASE WHEN $3::jsonb IS NOT NULL
@@ -384,9 +409,14 @@ async def resolve_goal(
             resolved_at = NOW(),
             updated_at = NOW()
         WHERE id = $1
+          AND ($4::text IS NULL OR owner_agent = $4)
+        RETURNING id
     """, goal_id, status,
         json.dumps(procedure_ids) if procedure_ids else None,
+        owner_agent,
     )
+    if owner_agent is not None and resolved is None:
+        return   # not our goal on the shared graph — resolve/emit/reward nothing
 
     if status == "achieved":
         await viz_emit("goal.achieved", {
@@ -417,12 +447,18 @@ async def resolve_goal(
         if credit_procedures and config.settings.utility_plasticity_enabled:
             await _reward_goal_procedures(pool, goal_id, success=False)
 
-    # Propagate to parent
-    parent_id = await pool.fetchval(
-        "SELECT parent_id FROM symbol_goals WHERE id = $1", goal_id,
+    # Propagate to parent — but NEVER across owners on a shared graph. When this resolve is
+    # owner-scoped, only propagate into a parent WE own; a foreign (or NULL-owner) parent must not
+    # have its progress mutated or be auto-resolved by our child. `owner_agent=None` = legacy
+    # unscoped → propagate unconditionally (byte-identical). Owner-preserved trees (decompose
+    # stamps children with the parent's owner) satisfy the same-owner check and propagate as before.
+    parent = await pool.fetchrow(
+        "SELECT parent_id, (SELECT owner_agent FROM symbol_goals p WHERE p.id = g.parent_id) "
+        "AS parent_owner FROM symbol_goals g WHERE g.id = $1", goal_id,
     )
-    if parent_id is not None:
-        await update_goal_progress(pool, parent_id)
+    if parent and parent["parent_id"] is not None:
+        if owner_agent is None or parent["parent_owner"] == owner_agent:
+            await update_goal_progress(pool, parent["parent_id"], owner_agent=owner_agent)
 
 
 async def _reward_goal_procedures(pool, goal_id: int, *, success: bool) -> None:
@@ -597,8 +633,13 @@ async def resolve_impasse(
 
 async def find_active_goals(
     pool, query_embedding: list[float], *, limit: int = 3,
+    owner_agent: str | None = None,
 ) -> list[Goal]:
-    """Find active goals relevant to a query."""
+    """Find active goals relevant to a query.
+
+    Hive agency scoping (Path B / B-i): when `owner_agent` is given, only that agent's
+    goals surface into its context — never another agent's on a shared graph.
+    `owner_agent=None` = unscoped = today's behavior (additive)."""
     rows = await pool.fetch("""
         SELECT id, objective, priority, status, parent_id, depth,
                progress, impasse_cycles, impasse_type, procedure_ids,
@@ -607,9 +648,10 @@ async def find_active_goals(
         FROM symbol_goals
         WHERE status IN ('pending', 'active', 'decomposed', 'pursuing')
           AND objective_embedding IS NOT NULL
+          AND ($3::text IS NULL OR owner_agent = $3)
         ORDER BY (1 - (objective_embedding <=> $1::vector)) DESC
         LIMIT $2
-    """, json.dumps(query_embedding), limit)
+    """, json.dumps(query_embedding), limit, owner_agent)
 
     result = []
     for r in rows:
@@ -638,6 +680,7 @@ async def find_active_goals(
 
 async def get_actionable_goals(
     pool, *, source_type: str | None = None, limit: int = 5, min_priority: float = 0.0,
+    owner_agent: str | None = None,
 ) -> list[Goal]:
     """Actionable goals for a host actuator to pursue, ranked by PRIORITY (not query
     similarity, unlike find_active_goals). Filters to the active status set and, optionally,
@@ -645,6 +688,9 @@ async def get_actionable_goals(
 
     Excludes 'pursuing' so a goal already in flight isn't picked up again — the actuator
     should transition a goal to 'pursuing' while it works and resolve() it when done.
+
+    Hive agency scoping (Path B / B-i): when `owner_agent` is given, returns ONLY that
+    agent's goals (strict `= :me`); `None` = unscoped = today's behavior (additive).
     """
     rows = await pool.fetch("""
         SELECT id, objective, priority, status, parent_id, depth, progress,
@@ -653,9 +699,10 @@ async def get_actionable_goals(
         WHERE status IN ('pending', 'active', 'decomposed')
           AND priority >= $1
           AND ($2::text IS NULL OR source_type = $2)
+          AND ($4::text IS NULL OR owner_agent = $4)
         ORDER BY priority DESC, created_at ASC
         LIMIT $3
-    """, min_priority, source_type, limit)
+    """, min_priority, source_type, limit, owner_agent)
 
     return [
         Goal(
@@ -673,18 +720,23 @@ async def get_actionable_goals(
     ]
 
 
-async def mark_goal_pursuing(pool, goal_id: int) -> bool:
+async def mark_goal_pursuing(pool, goal_id: int, owner_agent: str | None = None) -> bool:
     """Atomically claim a goal for pursuit (pending/active/decomposed -> pursuing).
 
     Returns True iff this caller won the claim (the row transitioned); False if the goal
     was already pursuing or resolved — so concurrent/overlapping actuator cycles never
     double-pursue the same goal. The actuator then does the work and calls resolve_goal().
+
+    Hive agency scoping (Path B / B-i): when `owner_agent` is given, the claim also requires
+    the goal to be owned by that agent — one agent can never claim another's goal. `None` =
+    unscoped = today's behavior (additive).
     """
     row = await pool.fetchrow("""
         UPDATE symbol_goals SET status = 'pursuing', updated_at = NOW()
         WHERE id = $1 AND status IN ('pending', 'active', 'decomposed')
+          AND ($2::text IS NULL OR owner_agent = $2)
         RETURNING id
-    """, goal_id)
+    """, goal_id, owner_agent)
     return row is not None
 
 

@@ -450,11 +450,19 @@ CREATE TABLE IF NOT EXISTS symbol_goals (
     created_at            TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
     updated_at            TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
     resolved_at           TIMESTAMP WITH TIME ZONE,
-    metadata              JSONB NOT NULL DEFAULT '{}'
+    metadata              JSONB NOT NULL DEFAULT '{}',
+    owner_agent           TEXT
 );
+
+-- Backfill for a pre-B-i table (CREATE TABLE IF NOT EXISTS is a no-op if it already exists,
+-- so the owner index below would fail on the missing column). Idempotent; mirrors migration 017.
+ALTER TABLE symbol_goals ADD COLUMN IF NOT EXISTS owner_agent TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_goals_status
     ON symbol_goals (status)
+    WHERE status IN ('pending', 'active', 'decomposed', 'pursuing');
+CREATE INDEX IF NOT EXISTS idx_goals_owner_status
+    ON symbol_goals (owner_agent, status)
     WHERE status IN ('pending', 'active', 'decomposed', 'pursuing');
 CREATE INDEX IF NOT EXISTS idx_goals_parent
     ON symbol_goals (parent_id) WHERE parent_id IS NOT NULL;

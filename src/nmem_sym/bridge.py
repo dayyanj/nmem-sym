@@ -224,9 +224,15 @@ class SymbolBridge:
         self,
         graph: SymbolGraph,
         config: BridgeConfig | None = None,
+        *,
+        agent_id: str | None = None,
     ):
         self._graph = graph
         self._config = config or BridgeConfig()
+        # Path B / B-i: the owning agent for AGENCY scoping on a shared graph. Threaded into
+        # agency writes (goal creation, …) so a shared-graph agent's rows are owner-stamped.
+        # None = unscoped/legacy (additive) — isolated agents and today's callers are unchanged.
+        self._agent_id = agent_id
         self._memory: Any = None
         self._connected = False
         # A5 DRIVES_GOAL_LLM_ENRICH: host-registered grounding (objectives + world
@@ -1675,6 +1681,7 @@ class SymbolBridge:
             source_type="obligation",
             source_ref={"obligation_id": obl.id, "requester_id": obl.requester_id},
             deadline=obl.deadline,
+            owner_agent=self._agent_id,
         )
         if goal_id and goal_id > 0:
             obl.goal_id = goal_id
@@ -1870,6 +1877,7 @@ class SymbolBridge:
                 self._graph.pool, self._graph._embedder,
                 objective=objective, priority=priority,
                 source_type=source_type, source_ref=source_ref, deadline=deadline,
+                owner_agent=self._agent_id,
             )
         except Exception as e:
             log.warning("inject_goal failed: %s", e)
@@ -2074,9 +2082,10 @@ class SymbolBridge:
             WHERE source_type = 'drive_intent'
               AND status NOT IN ('achieved', 'failed', 'abandoned')
               AND source_ref->>'target_key' = $1
+              AND ($2::text IS NULL OR owner_agent = $2)
             LIMIT 1
             """,
-            key,
+            key, self._agent_id,
         )
         if existing:
             return
@@ -2090,7 +2099,8 @@ class SymbolBridge:
             except Exception as e:  # noqa: BLE001
                 log.warning("goal enrichment failed (→ templated objective): %s", e)
         from .goals import create_goal_from_intent
-        await create_goal_from_intent(pool, self._graph._embedder, intent, objective=objective)
+        await create_goal_from_intent(pool, self._graph._embedder, intent, objective=objective,
+                                      owner_agent=self._agent_id)
 
     async def _handle_drive_intent(self, intent) -> float | None:
         """Execute an intent emitted by the drive system.
@@ -3006,7 +3016,7 @@ class SymbolBridge:
             from nmem_sym.goals import find_active_goals, format_goal_context
             query_emb = await self._graph._embedder.encode(query)
             goals = await find_active_goals(
-                self._graph.pool, query_emb, limit=3,
+                self._graph.pool, query_emb, limit=3, owner_agent=self._agent_id,
             )
             return format_goal_context(goals)
         except Exception as e:
