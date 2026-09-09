@@ -210,6 +210,17 @@ def _apply_config_overrides(cfg_mod, bc: BridgeConfig) -> dict[str, Any]:
         setattr(settings, name, value)
         applied[name] = value
 
+    # A6: overrides use setattr, which bypasses the SymSettings model validator (assignment
+    # validation isn't enabled), so re-enforce the engine ⇒ honest-discharge dependency here too —
+    # otherwise enabling the engine via overrides would run it silently-defeated (every non-raising
+    # handler counted as full success; outward guards released without work).
+    if getattr(settings, "drives_relief_engine", False) and not getattr(
+            settings, "drives_honest_discharge", False):
+        log.warning("drives_relief_engine override requires drives_honest_discharge — "
+                    "enabling it (the engine's settlement is outcome-gated).")
+        setattr(settings, "drives_honest_discharge", True)
+        applied["drives_honest_discharge"] = True
+
     return applied
 
 
@@ -1232,6 +1243,14 @@ class SymbolBridge:
         # Reconcile: drop mirrored concerns whose signal is no longer eligible
         # (resolved elsewhere, decayed below threshold, or gone).
         for key in store.keys_of_kind("curiosity_signal") - seen:
+            c = store.get(key)
+            # A6: don't drop a mirrored concern whose action is IN FLIGHT — its absence here often
+            # only reflects the bounded/rate-limited pending-signal window, not real resolution.
+            # Resolving it would lose the guard, and when the still-pending signal reappears mirror()
+            # would recreate it unguarded → duplicate dispatch. Keep it until its action completes
+            # (discharge()/acting-timeout releases the guard, then a later sync can drop it).
+            if c is not None and c.acting:
+                continue
             store.resolve(key)
 
         if signals:

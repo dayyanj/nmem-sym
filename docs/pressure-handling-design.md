@@ -254,3 +254,16 @@ the dreamstate interval.
   compose: far fewer cycles, and each cycle far less duplicative.
 - Curiosity stays the driver (founder intent) — this design makes curiosity (and every drive) route to
   **action**, which is what "curiosity drives the system" was always supposed to mean.
+
+## 9. Known limitation — outward-async guard (deferred, non-regressive)
+The in-flight guard is fully correct for **synchronous** in-loop actions (reconcile/verify/extract/recall)
+— which is the entire coherence-churn fix. For **host-actuated outward** actions (michelle: only
+`explore`) one edge case remains deferred: if an outward action exceeds `drives_acting_timeout_s` and the
+concern re-dispatches a **retry**, a late completion from the *original* attempt (same `concern_key`)
+would clear the *retry's* guard, permitting a duplicate dispatch. The proper fix is a **dispatch
+generation token** threaded through the intent's target and the `discharge(concern_key, generation=…)`
+API so only the matching attempt's guard is released. Deferred because (a) it needs a host-API change and
+michelle's host does not yet pass `concern_key` at all (it completes via `discharge(drive_name)` and relies
+on the acting-timeout), and (b) the worst case degrades to a **duplicate outward dispatch — exactly the
+pre-guard behaviour**, so it is not a regression. Track as a follow-up when the outward-completion API is
+generation-aware.
