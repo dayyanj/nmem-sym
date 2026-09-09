@@ -2625,22 +2625,30 @@ class SymbolBridge:
         # Revise the least-supported ONLY on decisive, positive discriminating evidence —
         # evidence-gated belief revision, never merely to reduce dissonance.
         if top_score > 0.0 and margin >= config.settings.reconcile_evidence_margin:
-            from .hypothesis import supersede_competitors
             winner_id = int(ranked[0]['id'])
-            n = await supersede_competitors(pool, winner_id)
+            # Supersede ONLY the EXAMINED losers — the members we actually ranked below the
+            # winner (all ≥ margin below it, since the winner beat the runner-up decisively). Do
+            # NOT use supersede_competitors(winner), which supersedes the winner's WHOLE
+            # competes_with list: competition is symmetric but not transitive (A↔B↔C), so that
+            # could supersede an unexamined competitor stronger than the winner. The direct UPDATE
+            # also returns a real row count (no swallowed failure), gated on still-speculative.
+            loser_ids = [int(m['id']) for m in ranked[1:]]
+            status = await pool.execute(
+                "UPDATE symbol_hypotheses SET status = 'superseded', superseded_by = $1, "
+                "evaluated_at = NOW() WHERE id = ANY($2::bigint[]) AND status = 'speculative'",
+                winner_id, loser_ids)
+            n = int(status.split()[-1]) if status and status.split()[-1].isdigit() else 0
             if n <= 0:
-                # supersede_competitors swallows DB errors and returns 0 — no mutation means no
-                # real resolution, so credit nothing (the pressure persists / is refunded).
+                # nothing actually changed (already resolved / write failed) — credit nothing.
                 log.info("Reconcile(hypothesis): #%s had decisive evidence but superseded 0 "
-                         "competitors (no-op / write failed) — no relief credited", winner_id)
+                         "examined losers (no-op / write failed) — no relief credited", winner_id)
                 return 0.0
-            # Clear the winner's now-stale competition so a later DIFFUSE reconcile does not keep
-            # re-selecting this already-resolved set (its losers are superseded, so it would score
-            # first yet resolve to nothing, starving other unresolved contradictions).
-            await pool.execute(
-                "UPDATE symbol_hypotheses SET competes_with = '[]'::jsonb WHERE id = $1", winner_id)
-            log.info("Reconcile(hypothesis): #%s wins its competing set (evidence %.2f vs %.2f, "
-                     "margin %.2f) → superseded %d competitor(s)",
+            # NB: we deliberately leave the winner's competes_with untouched. Stale superseded ids
+            # are harmless because the DIFFUSE selector requires a LIVE speculative competitor; if
+            # the winner still has an unexamined SPECULATIVE competitor, re-selecting it is correct
+            # (a real contradiction remains).
+            log.info("Reconcile(hypothesis): #%s wins its examined set (evidence %.2f vs %.2f, "
+                     "margin %.2f) → superseded %d examined loser(s)",
                      winner_id, top_score, runner_score, margin, n)
             return 1.0
         # Preserve alternatives — evidence insufficient to discriminate. Honest acceptance.
@@ -2708,11 +2716,20 @@ class SymbolBridge:
 
     async def _reconcile_diffuse(self, pool) -> float:
         """Diffuse coherence: pick the single most-pressing EXISTING contradiction (no generation)."""
+        # Require a LIVE speculative competitor so we never re-select an already-resolved set
+        # (status transitions don't clear competes_with, so a set whose competitors are all
+        # disputed/grounded/superseded would otherwise be picked forever, returning a no-op and
+        # starving other live contradictions).
         row = await pool.fetchrow("""
-            SELECT id FROM symbol_hypotheses
-            WHERE status = 'speculative' AND competes_with IS NOT NULL
-              AND jsonb_array_length(competes_with) > 0
-            ORDER BY abs(coalesce(evidence_score, 0.0)) DESC, id DESC
+            SELECT h.id FROM symbol_hypotheses h
+            WHERE h.status = 'speculative' AND h.competes_with IS NOT NULL
+              AND jsonb_array_length(h.competes_with) > 0
+              AND EXISTS (
+                  SELECT 1 FROM jsonb_array_elements_text(h.competes_with) AS cid
+                  JOIN symbol_hypotheses c ON c.id = cid::bigint
+                  WHERE c.status = 'speculative' AND c.id <> h.id
+              )
+            ORDER BY abs(coalesce(h.evidence_score, 0.0)) DESC, h.id DESC
             LIMIT 1
         """)
         if row is not None:
