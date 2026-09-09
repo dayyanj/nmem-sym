@@ -3,6 +3,50 @@
 All notable changes to nmem-sym are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.0.0] — 2026-09-08
+
+**First stable release.** nmem-sym's reasoning graph, world-model, and the
+drives→goals→pursuit agency surface are now stable — breaking changes bump the major
+version from here. Promoted to Production/Stable; rolls up everything since 0.10.2.
+
+### Added
+
+- **Actuation-bridge surface** — `get_actionable_goals` + `mark_goal_pursuing`: the seam a
+  host actuator (nmem-act's `GoalPursuit`) drives to turn goals into observed action, plus
+  drive_intent goal-lifecycle fixes (reap orphaned/resolved verify goals; `resolve_goal
+  ('failed')` records a real failed trial rather than a bare 'abandoned').
+- **Drives → goals, richer-grounded** — `DRIVES_GOAL_LLM_ENRICH` (LLM-enriched goal
+  objectives) and **honest discharge** for outward-actuated drives: a drive discharges by
+  how its action actually landed, not on a fixed timer.
+- **World-model & offline cognition** — typed P(S′|S,A) over observed transitions,
+  expected-gain budgeting over dreamstate, portable strategy memory above procedures, and a
+  conditional self-model (`self_capability_stats`).
+- **Graph substrate** — autonomous edge-type promotion in dreamstate and structural-hole
+  bridging (`DREAMSTATE_BRIDGE_HOLES`), so the graph grows its own relation vocabulary.
+- **Recall-drive host seam** + a **comms return-loop** (learn communication value; relief
+  binds to the response).
+
+### Changed
+
+- **Config migrated to pydantic-settings** (`SymSettings`, `NMEM_SYM_*`), unifying the full
+  flag surface behind typed settings.
+- **Declares its `nmem>=1.0` dependency explicitly** (previously imported but unpinned).
+
+### Fixed
+
+- Prediction novelty gate + confidence floor stop runaway generation; firing-threshold
+  `UPDATE` scoped to touched nodes to kill deadlocks; grounding naive-vs-aware datetime crash.
+
+### Known limitation (multi-agent)
+
+- Owner-scoping is **in progress, not complete.** `symbol_goals` now carries an `owner_agent`
+  column (migration 017) and its full goal-lifecycle — pursuit, decompose, resolve, abandon,
+  reap, impasse — is owner-scoped (`owner_agent=None` = legacy unscoped, byte-identical). But
+  the rest of the agency surface (`symbol_concerns`, `symbol_pending_utterances`, obligations,
+  interoception) is **not yet scoped**, so a shared graph with multiple autonomous agents is
+  **still not safe** — run one agent per graph until scoping completes. Tracked in the nmem
+  hive-migration plan.
+
 ## [0.10.2] — 2026-08-20
 
 **Fix: grounding crashed on naive-vs-aware datetime comparison.**

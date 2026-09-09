@@ -2,6 +2,8 @@
 
 **Symbolic Cognition**: associative reasoning layer for AI agents.
 
+**Status: 1.0 — stable.** The reasoning graph, world-model, and drives→goals→pursuit agency surface are stable; breaking changes bump the major version. See the [changelog](CHANGELOG.md). Multi-agent note: goal-agency is owner-scoped, but the rest of the agency surface is not yet — run one agent per graph for now (see the changelog's multi-agent note).
+
 nmem-sym extracts a typed knowledge graph from memory entries, then uses spreading activation to surface connections the LLM would not find from unstructured context alone. It is a companion to [nmem](https://github.com/dayyanj/nmem) — Layer 3 (reasoning) alongside Layer 2 (memory).
 
 ## When you need this
