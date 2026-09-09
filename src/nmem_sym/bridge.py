@@ -1056,7 +1056,8 @@ class SymbolBridge:
             caps.append(30.0)
         return min(caps)
 
-    async def discharge_drive(self, drive_name: str, outcome_strength: float = 1.0) -> bool:
+    async def discharge_drive(self, drive_name: str, outcome_strength: float = 1.0,
+                              *, concern_key: str | None = None) -> bool:
         """Host-facing A1 honest discharge: report that the host performed the REAL
         outward work a drive was pressing for (e.g. DJ-AI ran a real web_research for the
         integration/ground_sensory drive) so the drive discharges proportionally to what
@@ -1064,11 +1065,17 @@ class SymbolBridge:
         outward-intent handlers retain the pressure (report strength 0.0), so this host
         report is the ONLY real relief — closing drive → real action → honest discharge.
 
+        A6: pass `concern_key` (from the dispatched intent's context['target']['key']) so the
+        completion settles and unguards the EXACT concern that was dispatched — robust to a
+        higher-pressure concern arriving for the same drive meanwhile. Omit it for the legacy
+        top()-concern behaviour (which then leaves any in-flight guard to the acting-timeout).
+
         No-op returning False if the drive system isn't running or the drive is unknown.
         See DriveAccumulator.discharge for the semantics (incl. concern-backed relief)."""
         if self._drives is None:
             return False
-        return await self._drives.discharge(drive_name, outcome_strength=outcome_strength)
+        return await self._drives.discharge(
+            drive_name, outcome_strength=outcome_strength, concern_key=concern_key)
 
     def seed_recall(self, query: str, *, ref: dict | None = None,
                     pressure: float | None = None) -> bool:

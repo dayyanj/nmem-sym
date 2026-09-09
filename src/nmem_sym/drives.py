@@ -694,7 +694,7 @@ class DriveAccumulator:
                 drive.pressure, drive.params.threshold)
 
     async def discharge(self, drive_name: str, outcome_strength: float = 1.0,
-                        amount: float | None = None) -> bool:
+                        amount: float | None = None, *, concern_key: str | None = None) -> bool:
         """Host-facing A1 honest discharge: report that the host performed the REAL
         outward work a drive was pressing for (e.g. DJ-AI actually ran a web_research
         for the integration/ground_sensory drive), so the drive drops proportionally to
@@ -720,29 +720,36 @@ class DriveAccumulator:
                        drive_name, list(self.drives.keys()))
             return False
         self._settle_for_event()             # fold in lazy drift so we relieve current pressure
-        top_concern = self.concerns.top(drive_name) if self.concerns is not None else None
-        if top_concern is not None:
+        # A6: settle the SPECIFIC concern the host is completing when it names one (concern_key,
+        # passed back from the dispatched intent's target key) — so async completion unguards and
+        # relieves the RIGHT concern even if a higher-pressure concern has since arrived for the
+        # same drive. Without a key, fall back to top() (legacy) but do NOT clear any guard blind:
+        # clearing top()'s guard could release a DIFFERENT concern whose own action is still
+        # running; that guard is left to the acting-timeout instead.
+        target_concern = None
+        if self.concerns is not None:
+            target_concern = (self.concerns.get(concern_key) if concern_key is not None
+                              else self.concerns.top(drive_name))
+        if target_concern is not None:
             # Concern-backed: relieve/resolve the concern so _total_pressure actually
             # drops (mirrors the winner-drive concern branch in tick()).
             base = drive.params.satisfaction if amount is None else amount
-            top_concern.times_acted += 1
-            # A6: the host has reported completion of the outward work this concern was dispatched
-            # for → release its in-flight guard so it becomes eligible again (the drive loop kept
-            # it guarded across ticks precisely so it wasn't re-dispatched while this ran).
-            self.concerns.clear_acting(top_concern.key)
+            target_concern.times_acted += 1
+            if concern_key is not None:          # the host identified what it completed → unguard it
+                self.concerns.clear_acting(target_concern.key)
             if outcome_strength > 0.0:
-                if top_concern.resolve_on_action and outcome_strength >= 1.0:
-                    self.concerns.resolve(top_concern.key)
-                    await self._emit_concern_resolved(top_concern)
+                if target_concern.resolve_on_action and outcome_strength >= 1.0:
+                    self.concerns.resolve(target_concern.key)
+                    await self._emit_concern_resolved(target_concern)
                 else:
                     survived = self.concerns.relieve(
-                        top_concern.key, base * max(0.0, min(1.0, outcome_strength)))
+                        target_concern.key, base * max(0.0, min(1.0, outcome_strength)))
                     if survived is None:          # drained below floor → resolved
-                        await self._emit_concern_resolved(top_concern)
+                        await self._emit_concern_resolved(target_concern)
         else:
             drive.relieve(amount=amount, outcome_strength=outcome_strength)
         log.info("Drive discharged by host work: %s (strength=%.2f, concern=%s). Now: %.3f / %.3f",
-                drive_name, outcome_strength, top_concern is not None,
+                drive_name, outcome_strength, target_concern is not None,
                 drive.pressure, drive.params.threshold)
         return True
 
@@ -772,6 +779,18 @@ class DriveAccumulator:
                 name, drive.params.max_pressure, exclude_guarded_timeout=guard_timeout),
         )
 
+    def _fire_pressure(self, name: str, drive: "Drive") -> float:
+        """The pressure that governs FIRING decisions — actionable (guard-excluding) when the
+        relief engine is on, else the full total. Used by tick(), peek_ready() AND next_deadline()
+        so scheduling, arbitration and firing all agree: a drive whose only over-threshold pressure
+        is in-flight (guarded) work is NOT considered ready (no every-ms wake, no spurious diffuse
+        dispatch, not advertised to the meta-arbiter). The acting timeout bounds the guard, so the
+        max_sleep cap in next_deadline still guarantees a wake once a stale guard would expire."""
+        if config.settings.drives_relief_engine:
+            return self._actionable_pressure(
+                name, drive, config.settings.drives_acting_timeout_s)
+        return self._total_pressure(name, drive)
+
     # ── Tick (called periodically) ────────────────────────
 
     async def tick(self, dt: float, allow_fire: bool = True) -> list[Intent]:
@@ -800,7 +819,6 @@ class DriveAccumulator:
         # pressure (reconcile / seek-info / verify …) instead of the static DRIVE_ACTIONS map.
         # Engine OFF → legacy dispatch, byte-identical.
         engine = config.settings.drives_relief_engine
-        guard_to = config.settings.drives_acting_timeout_s if engine else None
 
         # Total pressure = diffuse + saturating concern aggregate (== diffuse when concerns are
         # disabled/empty, preserving 0.7.0 behaviour). This FULL total drives the viz / competing
@@ -811,10 +829,10 @@ class DriveAccumulator:
         # FIRING eligibility uses an ACTIONABLE total that excludes GUARDED (in-flight) concern
         # pressure — otherwise a drive whose only over-threshold pressure is work already
         # dispatched would re-fire and produce a spurious diffuse action (e.g. a second untargeted
-        # explore while the first is still outstanding). Engine off → identical to `totals`.
-        fire_totals = ({name: self._actionable_pressure(name, drive, guard_to)
-                        for name, drive in self.drives.items()}
-                       if engine else totals)
+        # explore while the first is still outstanding). _fire_pressure keeps this consistent with
+        # peek_ready()/next_deadline(). Engine off → identical to `totals`.
+        fire_totals = {name: self._fire_pressure(name, drive)
+                       for name, drive in self.drives.items()}
 
         # Ready = actionable total over threshold AND cooldown elapsed
         now = time.monotonic()
@@ -1051,13 +1069,19 @@ class DriveAccumulator:
                 elif outcome_strength > 0.0:
                     winner_drive.relieve(outcome_strength=outcome_strength)
 
-            # A6: release the in-flight guard for actions that COMPLETED this tick (synchronous,
-            # in-loop — reconcile/verify/extract/recall/…). Host-actuated (async) actions are
-            # finished later by the host via discharge() (or the acting-timeout auto-release), so
-            # their guard MUST persist to block a duplicate dispatch while work is outstanding.
+            # A6: release the in-flight guard once the work is done THIS tick. Completion is judged
+            # by the OUTCOME, not the action name: any action that achieved something in the tick
+            # (outcome_strength > 0 — a synchronous in-loop action, OR a registered host handler
+            # that did the work inside its awaited callback and returned a real strength) is done →
+            # release. The guard PERSISTS only for a genuinely-pending host-actuated action (an
+            # async_action whose in-loop stub reported 0.0, awaiting the host's later discharge()
+            # or the acting-timeout auto-release) — that is the only case where re-dispatch must be
+            # blocked while work is still outstanding.
             if (engine and top_concern is not None and self.concerns is not None
-                    and action != 'defer' and not async_action):
-                self.concerns.clear_acting(top_concern.key)
+                    and action != 'defer'):
+                pending_host_work = async_action and outcome_strength <= 0.0
+                if not pending_host_work:
+                    self.concerns.clear_acting(top_concern.key)
 
         # Periodic viz emit (every 5s) so the brain display shows drive state
         now = time.monotonic()
@@ -1219,7 +1243,7 @@ class DriveAccumulator:
         now = time.monotonic()
         best_name, best_total = None, 0.0
         for name, drive in self.drives.items():
-            tp = self._total_pressure(name, drive)
+            tp = self._fire_pressure(name, drive)   # actionable (guard-aware) when engine on
             if (tp >= drive.params.threshold
                     and (now - drive.last_triggered) >= drive.params.cooldown
                     and tp > best_total):
@@ -1256,7 +1280,12 @@ class DriveAccumulator:
         only via events and otherwise decays down)."""
         deadlines = [max(1e-3, max_sleep)]
         for name, drive in self.drives.items():
-            total = self._total_pressure(name, drive)
+            # Use ACTIONABLE (guard-aware) pressure so a drive that is over threshold only because
+            # of in-flight (guarded) work isn't treated as instantly-ready — that would return
+            # cd_left≈0 and spin the event loop every ms until the guard expires. With guarded
+            # pressure excluded such a drive falls to the rising/flat branch and the max_sleep cap
+            # (≥ how long until the acting timeout releases the guard) bounds the wait.
+            total = self._fire_pressure(name, drive)
             thr = drive.params.threshold
             cd_left = max(0.0, drive.params.cooldown - (now - drive.last_triggered))
             if total >= thr:

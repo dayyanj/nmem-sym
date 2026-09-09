@@ -251,20 +251,25 @@ async def test_outward_action_is_guarded_but_takes_no_start_payment(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_discharge_releases_the_in_flight_guard(monkeypatch):
-    """The host reporting completion through discharge() releases the concern's in-flight guard."""
+async def test_discharge_releases_the_named_in_flight_guard(monkeypatch):
+    """The host reporting completion through discharge(concern_key=...) releases THAT concern's
+    guard — and only that one, even when a higher-pressure concern has since arrived for the same
+    drive (concern identity is preserved through the completion API, codex P2)."""
     monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
     monkeypatch.setattr(sym_config.settings, "drives_relief_engine", True)
     acc = DriveAccumulator()
-    acc.concerns.reinforce("novelty", "region", {"region": "x"}, 1.0, "gap", 3.0)
-    key = concern_key("novelty", "region", {"region": "x"})
-    acc.concerns.mark_acting(key)
-    assert acc.concerns.get(key).acting is True
+    acc.concerns.reinforce("novelty", "region", {"region": "x"}, 1.0, "gapx", 3.0)   # dispatched
+    key_x = concern_key("novelty", "region", {"region": "x"})
+    acc.concerns.mark_acting(key_x)
+    # a HIGHER-pressure concern arrives for novelty AFTER x was dispatched, and is itself in flight
+    acc.concerns.reinforce("novelty", "region", {"region": "y"}, 2.0, "gapy", 3.0)
+    key_y = concern_key("novelty", "region", {"region": "y"})
+    acc.concerns.mark_acting(key_y)
 
-    await acc.discharge("novelty", outcome_strength=1.0)
+    await acc.discharge("novelty", outcome_strength=1.0, concern_key=key_x)
 
-    c = acc.concerns.get(key)
-    assert c is not None and c.acting is False        # guard released on host completion
+    assert acc.concerns.get(key_x).acting is False    # the completed concern is unguarded
+    assert acc.concerns.get(key_y).acting is True     # the other in-flight concern is untouched
 
 
 # ── 3. In-flight guard (ConcernStore.top) ────────────────────────────────
