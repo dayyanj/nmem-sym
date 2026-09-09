@@ -1861,6 +1861,91 @@ class SymbolBridge:
             return self._drives.peek_ready()
         return None
 
+    async def continuity_inputs(self) -> dict:
+        """Read-only continuity projection for a waking agent (the continuity-layer
+        seam). Owner-scoped to this bridge's ``agent_id``.
+
+        Returns a plain dict the host folds into its wake snapshot — deliberately
+        NOT a typed object, so nmem-sym keeps zero runtime coupling to nmem:
+          - ``self_model_summary``: durable capability/limitation self-knowledge,
+            or None;
+          - ``drive_state_prose``: current internal state as a CONSEQUENCE in
+            prose (never raw scalars), or None when drives are off;
+          - ``active_goals``: the agent's own currently-actionable goal objectives.
+
+        Fail-open and crash-safe (same contract as ``augment_search``): every
+        sub-read degrades independently to None/[] and the method never raises.
+        This method only READS — it never touches the owner-scoped agency tables'
+        write paths.
+        """
+        out: dict = {"self_model_summary": None, "drive_state_prose": None,
+                     "active_goals": []}
+
+        # Active goals — owner-scoped, priority-ranked (not query-driven).
+        try:
+            from nmem_sym.goals import get_actionable_goals
+            goals = await get_actionable_goals(
+                self._graph.pool, limit=5, owner_agent=self._agent_id)
+            out["active_goals"] = [g.objective[:100] for g in goals if g.objective]
+        except Exception as e:
+            log.debug("continuity_inputs: goals read failed: %s", e)
+
+        # Durable self-knowledge — capability summary (returns "" when the
+        # self-capability subsystem is disabled). Read UNSCOPED (agent_id="") to
+        # match the current write path: record_capability_outcome stores stats
+        # under "" (the recording path is not yet owner-scoped), and the existing
+        # augment_search C8 surface reads unscoped too. A scoped read would find
+        # nothing. Per-agent capability scoping is a Path B follow-up — switch the
+        # agent_id here once the capability WRITE path is owner-scoped.
+        try:
+            from nmem_sym.capability import format_capability_context
+            summary = await format_capability_context(self._graph.pool)
+            out["self_model_summary"] = (summary or "").strip() or None
+        except Exception as e:
+            log.debug("continuity_inputs: self-model read failed: %s", e)
+
+        # Internal state as prose (never numeric pressures).
+        try:
+            out["drive_state_prose"] = self._drive_state_prose()
+        except Exception as e:
+            log.debug("continuity_inputs: drive prose failed: %s", e)
+
+        return out
+
+    def _drive_state_prose(self) -> str | None:
+        """Current internal state as a consequence in prose, or None when drives
+        are disabled. Surfaces the dominant drive NAME + the description of the
+        concern it is bound to (+ emotion category) — never the raw pressures."""
+        if not self._drives:
+            return None
+        dom = self.dominant_drive()
+        if not dom:
+            return None
+        name, _pressure = dom  # discard the scalar — prose only, never numbers
+
+        clause = None
+        try:
+            concerns = getattr(self._drives, "concerns", None)
+            if concerns is not None:
+                top = (concerns.snapshot(limit_per_drive=1).get(name) or [])
+                if top:
+                    clause = (top[0].get("description") or "").strip() or None
+        except Exception:
+            clause = None
+
+        prose = (
+            f"a drive toward {name} is pulling attention — {clause}"
+            if clause else
+            f"a drive toward {name} is currently dominant"
+        )
+        try:
+            emo = self.emotion_state()
+            if emo and emo.get("category"):
+                prose += f" (feeling {emo['category']})"
+        except Exception:
+            pass
+        return prose
+
     def on_drive_intent(self, handler) -> None:
         """Register a host handler to receive fired drive intents (A3).
 
