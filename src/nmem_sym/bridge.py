@@ -1912,32 +1912,62 @@ class SymbolBridge:
 
         return out
 
-    def _drive_state_prose(self) -> str | None:
-        """Current internal state as a consequence in prose, or None when drives
-        are disabled. Surfaces the dominant drive NAME + the description of the
-        concern it is bound to (+ emotion category) — never the raw pressures."""
+    def _drive_state_prose(self, top_n: int = 3) -> str | None:
+        """Current internal state as a consequence in prose, or None when drives are
+        disabled. Surfaces the DOMINANT drive (name + the description of the concern it is
+        bound to) and — so continuity reflects the agent's real multi-pressure state rather
+        than a single axis — any SECONDARY drives that are themselves over threshold
+        ("a drive toward novelty is pulling attention …; uncertainty is also high"), plus
+        the emotion category. Never the raw pressures: prose consequence only. Fail-open —
+        if the ranked-state read is unavailable it degrades to the dominant-only readout."""
         if not self._drives:
             return None
         dom = self.dominant_drive()
-        if not dom:
+        if not dom or not dom[0]:
             return None
-        name, _pressure = dom  # discard the scalar — prose only, never numbers
+        dom_name = dom[0]  # discard the scalar — prose only, never numbers
 
-        clause = None
-        try:
-            concerns = getattr(self._drives, "concerns", None)
-            if concerns is not None:
-                top = (concerns.snapshot(limit_per_drive=1).get(name) or [])
-                if top:
-                    clause = (top[0].get("description") or "").strip() or None
-        except Exception:
-            clause = None
+        def _concern_clause(drive_name: str) -> str | None:
+            try:
+                concerns = getattr(self._drives, "concerns", None)
+                if concerns is not None:
+                    top = (concerns.snapshot(limit_per_drive=1).get(drive_name) or [])
+                    if top:
+                        return (top[0].get("description") or "").strip() or None
+            except Exception:
+                return None
+            return None
 
+        clause = _concern_clause(dom_name)
         prose = (
-            f"a drive toward {name} is pulling attention — {clause}"
+            f"a drive toward {dom_name} is pulling attention — {clause}"
             if clause else
-            f"a drive toward {name} is currently dominant"
+            f"a drive toward {dom_name} is currently dominant"
         )
+
+        # Secondary pressures: other drives ALSO over their own threshold (genuinely
+        # pressing, not noise), ranked by total pressure, capped at top_n-1. Prose only.
+        try:
+            state = self._drives.state()
+            ranked = sorted(
+                ((n, (d.get("total", d.get("pressure", 0.0)) or 0.0),
+                  (d.get("threshold", 1.0) or 1.0))
+                 for n, d in state.items()
+                 if not n.startswith("_") and isinstance(d, dict)),
+                key=lambda t: t[1], reverse=True)
+            secondary = []
+            for n, total, thr in ranked:
+                if n == dom_name or total < thr:
+                    continue
+                c = _concern_clause(n)
+                secondary.append(f"{n} is also high ({c})" if c else f"{n} is also high")
+                if len(secondary) >= max(0, top_n - 1):
+                    break
+            if secondary:
+                prose += "; " + ", ".join(secondary)
+        except Exception:
+            pass  # degrade to dominant-only
+
         try:
             emo = self.emotion_state()
             if emo and emo.get("category"):

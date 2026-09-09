@@ -31,6 +31,50 @@ def _fake_drives(drive="coherence", concern="two sources disagree on the release
     return drives
 
 
+def _fake_multi_drives(dominant="novelty", dom_total=1.8):
+    """A drives fake whose state() reports several drives so the prose can surface
+    SECONDARY pressures (those over their own threshold), not just the dominant one."""
+    drives = MagicMock()
+    drives.dominant_drive.return_value = (dominant, dom_total)
+    drives.state.return_value = {
+        "novelty": {"total": 1.8, "threshold": 1.0},
+        "uncertainty": {"total": 1.4, "threshold": 1.0},     # over threshold → secondary
+        "coherence": {"total": 0.3, "threshold": 1.0},       # under threshold → omitted
+        "_concerns": {"ignored": "underscore keys skipped"},
+    }
+    concerns = MagicMock()
+    concerns.snapshot.return_value = {
+        "novelty": [{"description": "a new API surface is unexplored"}],
+        "uncertainty": [{"description": "unsure which schema is canonical"}],
+    }
+    drives.concerns = concerns
+    return drives
+
+
+@pytest.mark.asyncio
+async def test_drive_prose_surfaces_secondary_pressures_over_threshold(monkeypatch):
+    import nmem_sym.capability as cap_mod
+    import nmem_sym.goals as goals_mod
+    monkeypatch.setattr(goals_mod, "get_actionable_goals", AsyncMock(return_value=[]))
+    monkeypatch.setattr(cap_mod, "format_capability_context", AsyncMock(return_value=""))
+
+    b = SymbolBridge(make_mock_graph(), agent_id="djai")
+    b._drives = _fake_multi_drives()
+    b._emotion = None
+
+    out = await b.continuity_inputs()
+    prose = out["drive_state_prose"]
+    # Dominant drive + its bound concern lead the readout.
+    assert "a drive toward novelty is pulling attention" in prose
+    assert "a new API surface is unexplored" in prose
+    # A secondary drive over its own threshold also surfaces (multi-pressure picture)...
+    assert "uncertainty is also high" in prose
+    assert "unsure which schema is canonical" in prose
+    # ...but a drive UNDER threshold does not, and no raw scalars ever appear.
+    assert "coherence" not in prose
+    assert "1.8" not in prose and "1.4" not in prose
+
+
 @pytest.mark.asyncio
 async def test_continuity_inputs_composes_owner_scoped(monkeypatch):
     import nmem_sym.capability as cap_mod
