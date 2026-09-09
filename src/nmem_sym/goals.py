@@ -805,16 +805,35 @@ async def reap_orphaned_drive_goals(pool, owner_agent: str | None = None) -> int
 async def run_goal_lifecycle(pool, graph, *, owner_agent: str | None = None) -> dict:
     """Per-agent goal-lifecycle tick (Path B / B-ii Decision 2).
 
-    Runs ONE agent's goal maintenance, owner-scoped: impasse-cycle tick → decompose pending →
-    detect + resolve impasses → abandon stale → reap orphaned verify goals. This is the single
-    entrypoint the runtime drives per-agent (agent_core `_lifecycle_loop`), so goal-lifecycle is
-    AGENCY (per-agent) — it no longer rides the keeper's global dreamstate cycle.
+    Runs ONE agent's goal maintenance, owner-scoped, in the EXACT order the pre-D2 dreamstate
+    cycle ran it: reap orphaned verify goals → impasse-cycle tick → decompose pending →
+    detect + resolve impasses → abandon stale. This is the single entrypoint the runtime drives
+    per-agent (agent_core `_lifecycle_loop`), so goal-lifecycle is AGENCY (per-agent) — it no
+    longer rides the keeper's global dreamstate cycle.
+
+    ORDER IS LOAD-BEARING (reap FIRST): pre-D2, the reap ran inside `dreamstate_once()` (Step 9b,
+    dreamstate.py) and `_dreamstate_goals` ran AFTER it as a post-dreamstate hook — so reap
+    resolved orphaned verify goals BEFORE the tick/detect/abandon could touch them. Reaping last
+    would let `abandon_stale`/`resolve_impasse` grab a low-priority impassed verify goal (whose
+    prediction resolved) and abandon it — `abandoned` (credit_procedures=True → a false A2 failure
+    trial) instead of the old `achieved` (credit_procedures=False). The §7 parity gate
+    (`test_lifecycle_parity_unscoped_equals_old_dreamstate_set`) asserts this equivalence.
 
     `owner_agent=None` runs the EXACT unscoped set that runs inside dreamstate today (isolated /
     legacy, byte-identical). Returns a small stats dict. Idempotent-safe EXCEPT the impasse-cycle
     tick (a monotonic counter): this must be the SOLE driver of that increment — the dreamstate-
     embedded copy is removed in the same round the runtime starts calling this (co-land)."""
-    # 1. impasse-cycle tick on this agent's active goals
+    # 1. reap this agent's orphaned/resolved verify goals FIRST (as Step 9b did, pre-tick).
+    #    Bounded EXACTLY as pre-D2 Step 9b was (dreamstate.py: try/except around the reap): a reap
+    #    failure must NOT abort the rest of the lifecycle — pre-D2 the tick/decompose/detect/abandon
+    #    (the _dreamstate_goals post-hook) still ran after a caught reap error, so we preserve that.
+    try:
+        reaped = await reap_orphaned_drive_goals(pool, owner_agent=owner_agent)
+    except Exception as e:
+        log.warning("run_goal_lifecycle: reap failed, continuing lifecycle: %s", e)
+        reaped = 0
+
+    # 2. impasse-cycle tick on this agent's active goals (reaped goals are now terminal → excluded)
     await pool.execute("""
         UPDATE symbol_goals
         SET impasse_cycles = impasse_cycles + 1, updated_at = NOW()
@@ -822,7 +841,7 @@ async def run_goal_lifecycle(pool, graph, *, owner_agent: str | None = None) -> 
           AND ($1::text IS NULL OR owner_agent = $1)
     """, owner_agent)
 
-    # 2. activate + decompose this agent's pending goals (children inherit the parent's owner)
+    # 3. activate + decompose this agent's pending goals (children inherit the parent's owner)
     pending = await pool.fetch("""
         SELECT id FROM symbol_goals
         WHERE status = 'pending'
@@ -835,14 +854,13 @@ async def run_goal_lifecycle(pool, graph, *, owner_agent: str | None = None) -> 
             "UPDATE symbol_goals SET status='active', updated_at=NOW() WHERE id=$1", row["id"])
         await decompose_goal(pool, graph, row["id"])
 
-    # 3. detect + resolve this agent's impasses
+    # 4. detect + resolve this agent's impasses
     impasses = await detect_impasses(pool, owner_agent=owner_agent)
     for goal in impasses:
         await resolve_impasse(pool, graph, goal, owner_agent=owner_agent)
 
-    # 4. abandon this agent's stale goals; 5. reap this agent's orphaned verify goals
+    # 5. abandon this agent's stale goals
     abandoned = await abandon_stale_goals(pool, owner_agent=owner_agent)
-    reaped = await reap_orphaned_drive_goals(pool, owner_agent=owner_agent)
 
     return {"decomposed": len(pending), "impasses": len(impasses),
             "abandoned": abandoned, "reaped": reaped}

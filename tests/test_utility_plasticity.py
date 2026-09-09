@@ -38,6 +38,11 @@ class RecordingPool:
         return self._fetch_ret
 
     async def fetchrow(self, sql, *args):
+        # resolve_goal's B-i parent-propagation probe is the only fetchrow whose SQL mentions
+        # parent_id; these unit tests model "no parent goal" (fetchval_ret=None), so answer that
+        # probe with a no-parent row → `parent["parent_id"] is None` → no upward propagation.
+        if "parent_id" in sql:
+            return {"parent_id": None, "parent_owner": None}
         return self._fetchrow_ret
 
     async def fetchval(self, sql, *args):
