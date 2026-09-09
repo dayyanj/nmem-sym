@@ -155,20 +155,39 @@ async def main() -> None:
                 "(normalized_label, node_type) WHERE NOT archived is missing. "
                 "Run the migration first (see docs/investigation-dedup-analogy-waste.md)."
             )
+        # Survivor (keeper) id -> final v2 key, one per (v2, type) group.
+        survivors = []  # (id, v2_key)
+        for (v2, ntype), members in groups.items():
+            keeper = min(members, key=lambda m: (-m["ground"], len(m["label"]))) \
+                if len(members) > 1 else members[0]
+            survivors.append((keeper["id"], v2))
+
         async with pool.acquire() as conn:
             async with conn.transaction():
                 for keeper, loser in merges:
                     await cluster.merge_nodes(conn, keeper["id"], loser["id"], dry_run=False)
-                # Rewrite every surviving active node's normalized_label to v2.
-                # Survivors have unique (v2, type) by construction, so no collision.
-                for (v2, ntype), members in groups.items():
-                    keeper = min(members, key=lambda m: (-m["ground"], len(m["label"]))) \
-                        if len(members) > 1 else members[0]
-                    await conn.execute(
-                        "UPDATE symbol_nodes SET normalized_label = $1, updated_at = NOW() "
-                        "WHERE id = $2 AND normalized_label IS DISTINCT FROM $1",
-                        v2, keeper["id"],
-                    )
+
+                # Relabel survivors to their v2 key in TWO passes via a temp
+                # table. A single-pass, group-by-group relabel transiently
+                # violates the unique index: v1->v2 is a permutation, so a node
+                # not yet relabeled can still hold a key another group is about
+                # to claim (e.g. "linkedin post" while "LinkedIn post" -> "linked
+                # in post" hasn't moved yet). Pass 1 parks every survivor at a
+                # guaranteed-unique temp key ('v2tmp:'||id); pass 2 then assigns
+                # final keys with no live key to collide against.
+                await conn.execute(
+                    "CREATE TEMP TABLE _relabel (id BIGINT PRIMARY KEY, nl TEXT NOT NULL) "
+                    "ON COMMIT DROP"
+                )
+                await conn.copy_records_to_table("_relabel", records=survivors)
+                await conn.execute(
+                    "UPDATE symbol_nodes s SET normalized_label = 'v2tmp:' || s.id "
+                    "FROM _relabel r WHERE s.id = r.id AND s.normalized_label IS DISTINCT FROM r.nl"
+                )
+                await conn.execute(
+                    "UPDATE symbol_nodes s SET normalized_label = r.nl, updated_at = NOW() "
+                    "FROM _relabel r WHERE s.id = r.id AND s.normalized_label IS DISTINCT FROM r.nl"
+                )
         print(f"\nAPPLIED: merged {len(merges)} nodes, relabeled survivors to v2.")
     finally:
         await pool.close()
