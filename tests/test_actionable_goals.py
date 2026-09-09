@@ -103,7 +103,8 @@ async def test_reap_orphaned_drive_goals(monkeypatch):
 
     calls = []
 
-    async def fake_resolve(pool, goal_id, status, procedure_ids=None, *, credit_procedures=True):
+    async def fake_resolve(pool, goal_id, status, procedure_ids=None, *,
+                           credit_procedures=True, owner_agent=None):
         calls.append((goal_id, status, procedure_ids, credit_procedures))
 
     monkeypatch.setattr(goals_mod, "resolve_goal", fake_resolve)

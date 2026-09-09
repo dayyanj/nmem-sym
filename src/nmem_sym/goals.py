@@ -492,8 +492,12 @@ async def _reward_goal_procedures(pool, goal_id: int, *, success: bool) -> None:
         log.warning("utility reinforcement for goal #%s failed: %s", goal_id, e)
 
 
-async def abandon_stale_goals(pool, max_impasse_cycles: int | None = None) -> int:
-    """Abandon goals that have been in impasse too long."""
+async def abandon_stale_goals(pool, max_impasse_cycles: int | None = None,
+                              owner_agent: str | None = None) -> int:
+    """Abandon goals that have been in impasse too long.
+
+    Hive agency scoping (Path B / B-ii, driven per-agent by run_goal_lifecycle): when owner_agent is
+    set, only THAT agent's stale goals are abandoned. None = unscoped = today's behavior (additive)."""
     threshold = max_impasse_cycles or config.settings.goal_impasse_threshold
     abandon_priority = config.settings.goal_priority_abandon_threshold
 
@@ -503,10 +507,11 @@ async def abandon_stale_goals(pool, max_impasse_cycles: int | None = None) -> in
         WHERE status IN ('active', 'decomposed', 'pursuing')
           AND impasse_cycles >= $1
           AND priority < $2
-    """, threshold, abandon_priority)
+          AND ($3::text IS NULL OR owner_agent = $3)
+    """, threshold, abandon_priority, owner_agent)
 
     for row in rows:
-        await resolve_goal(pool, row["id"], "abandoned")
+        await resolve_goal(pool, row["id"], "abandoned", owner_agent=owner_agent)
         log.info("Abandoned stale goal #%d (impasse_cycles=%d, priority=%.2f): %s",
                  row["id"], row["impasse_cycles"], row["priority"],
                  row["objective"][:80])
@@ -517,8 +522,11 @@ async def abandon_stale_goals(pool, max_impasse_cycles: int | None = None) -> in
 # ── Impasse detection and resolution ──────────────────────
 
 
-async def detect_impasses(pool) -> list[Goal]:
-    """Find goals in impasse (active but not progressing)."""
+async def detect_impasses(pool, owner_agent: str | None = None) -> list[Goal]:
+    """Find goals in impasse (active but not progressing).
+
+    Hive agency scoping (Path B / B-ii): when owner_agent is set, only THAT agent's impassed goals
+    are returned. None = unscoped = today's behavior (additive)."""
     rows = await pool.fetch("""
         SELECT id, objective, priority, status, parent_id, depth,
                progress, impasse_cycles, impasse_type, procedure_ids,
@@ -526,9 +534,10 @@ async def detect_impasses(pool) -> list[Goal]:
         FROM symbol_goals
         WHERE status IN ('active', 'decomposed', 'pursuing')
           AND impasse_cycles >= $1
+          AND ($2::text IS NULL OR owner_agent = $2)
         ORDER BY priority DESC
         LIMIT 20
-    """, config.settings.goal_impasse_threshold)
+    """, config.settings.goal_impasse_threshold, owner_agent)
 
     result = []
     for r in rows:
@@ -556,11 +565,13 @@ async def detect_impasses(pool) -> list[Goal]:
 async def resolve_impasse(
     pool, graph: "SymbolGraph", goal: Goal,
     drives: "DriveAccumulator | None" = None,
+    owner_agent: str | None = None,
 ) -> str:
     """Attempt to resolve a goal impasse.
 
-    Returns the resolution strategy used.
-    """
+    Returns the resolution strategy used. Hive agency scoping (Path B / B-ii): `owner_agent` is
+    forwarded into the abandon path's `resolve_goal` so a scoped lifecycle can't resolve/propagate
+    into a foreign-owned goal. None = unscoped = today's behavior (additive)."""
     # Classify impasse
     sub_goals = await pool.fetch("""
         SELECT id, status, procedure_ids
@@ -604,7 +615,7 @@ async def resolve_impasse(
 
     if goal.priority < config.settings.goal_priority_abandon_threshold:
         # Priority too low — abandon
-        await resolve_goal(pool, goal.id, "abandoned")
+        await resolve_goal(pool, goal.id, "abandoned", owner_agent=owner_agent)
         return "abandoned"
 
     # Otherwise — re-decompose (try again with fresh activation)
@@ -740,8 +751,11 @@ async def mark_goal_pursuing(pool, goal_id: int, owner_agent: str | None = None)
     return row is not None
 
 
-async def reap_orphaned_drive_goals(pool) -> int:
+async def reap_orphaned_drive_goals(pool, owner_agent: str | None = None) -> int:
     """Resolve drive_intent verify goals whose target prediction is gone or already resolved.
+
+    Hive agency scoping (Path B / B-ii): when owner_agent is set, only THAT agent's orphaned verify
+    goals are reaped. None = unscoped = today's behavior (additive).
 
     A5 mints an uncertainty/verify goal when a prediction goes overdue, but the prediction can
     then be pruned by retention (pending TTL) or resolved by grounding — leaving the goal pointing
@@ -761,7 +775,8 @@ async def reap_orphaned_drive_goals(pool) -> int:
             WHERE source_type = 'drive_intent'
               AND status IN ('pending', 'active', 'decomposed', 'pursuing')
               AND source_ref->>'target_key' LIKE '%prediction_id=%'
-        """)
+              AND ($1::text IS NULL OR owner_agent = $1)
+        """, owner_agent)
     except Exception as e:
         log.warning("reap_orphaned_drive_goals: fetch failed: %s", e)
         return 0
@@ -779,12 +794,58 @@ async def reap_orphaned_drive_goals(pool) -> int:
         # credit_procedures=False: this is a retention/grounding outcome, not an actuator
         # trial — never let a reaped goal's stored procedure_ids earn/lose A2 credit.
         await resolve_goal(pool, r["id"], "achieved" if st else "abandoned",
-                           credit_procedures=False)
+                           credit_procedures=False, owner_agent=owner_agent)
         reaped += 1
 
     if reaped:
         log.info("Reaped %d orphaned/resolved drive_intent verify goal(s)", reaped)
     return reaped
+
+
+async def run_goal_lifecycle(pool, graph, *, owner_agent: str | None = None) -> dict:
+    """Per-agent goal-lifecycle tick (Path B / B-ii Decision 2).
+
+    Runs ONE agent's goal maintenance, owner-scoped: impasse-cycle tick → decompose pending →
+    detect + resolve impasses → abandon stale → reap orphaned verify goals. This is the single
+    entrypoint the runtime drives per-agent (agent_core `_lifecycle_loop`), so goal-lifecycle is
+    AGENCY (per-agent) — it no longer rides the keeper's global dreamstate cycle.
+
+    `owner_agent=None` runs the EXACT unscoped set that runs inside dreamstate today (isolated /
+    legacy, byte-identical). Returns a small stats dict. Idempotent-safe EXCEPT the impasse-cycle
+    tick (a monotonic counter): this must be the SOLE driver of that increment — the dreamstate-
+    embedded copy is removed in the same round the runtime starts calling this (co-land)."""
+    # 1. impasse-cycle tick on this agent's active goals
+    await pool.execute("""
+        UPDATE symbol_goals
+        SET impasse_cycles = impasse_cycles + 1, updated_at = NOW()
+        WHERE status IN ('active', 'decomposed', 'pursuing')
+          AND ($1::text IS NULL OR owner_agent = $1)
+    """, owner_agent)
+
+    # 2. activate + decompose this agent's pending goals (children inherit the parent's owner)
+    pending = await pool.fetch("""
+        SELECT id FROM symbol_goals
+        WHERE status = 'pending'
+          AND ($1::text IS NULL OR owner_agent = $1)
+        ORDER BY priority DESC
+        LIMIT 5
+    """, owner_agent)
+    for row in pending:
+        await pool.execute(
+            "UPDATE symbol_goals SET status='active', updated_at=NOW() WHERE id=$1", row["id"])
+        await decompose_goal(pool, graph, row["id"])
+
+    # 3. detect + resolve this agent's impasses
+    impasses = await detect_impasses(pool, owner_agent=owner_agent)
+    for goal in impasses:
+        await resolve_impasse(pool, graph, goal, owner_agent=owner_agent)
+
+    # 4. abandon this agent's stale goals; 5. reap this agent's orphaned verify goals
+    abandoned = await abandon_stale_goals(pool, owner_agent=owner_agent)
+    reaped = await reap_orphaned_drive_goals(pool, owner_agent=owner_agent)
+
+    return {"decomposed": len(pending), "impasses": len(impasses),
+            "abandoned": abandoned, "reaped": reaped}
 
 
 def format_goal_context(goals: list[Goal]) -> str:

@@ -442,6 +442,10 @@ class SymbolGraph:
                         "kind": "user_question",
                         "description": question,
                     }
+                    # B-ii: store=False → FOREGROUND, on-demand (a human-paced question), persists
+                    # NOTHING to the shared graph → NOT keeper-gated (design §21 ruling). If this is
+                    # ever flipped to store, it MUST move behind the keeper gate (the autonomous
+                    # abductive sink _run_abductive is already gated).
                     abd = await generate_abductive_hypotheses(
                         self.pool, result, observation,
                         client=client, backend_url=backend, model=model,

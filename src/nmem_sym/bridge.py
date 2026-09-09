@@ -1875,6 +1875,19 @@ class SymbolBridge:
         else:
             log.warning("Drives not enabled — set NMEM_SYM_DRIVES_ENABLED=1")
 
+    async def run_goal_lifecycle(self, *, owner_agent: str | None = None) -> dict:
+        """B-ii Decision 2 entrypoint: run THIS agent's goal-lifecycle tick, owner-scoped
+        (impasse-tick → decompose → detect/resolve impasses → abandon stale → reap orphaned).
+
+        Driven per-agent by the runtime (`agent_core._lifecycle_loop`) for EVERY mode, so
+        goal-lifecycle is agency (per-agent) and no longer rides the keeper's global dreamstate.
+        `owner_agent=None` = the exact unscoped set that runs in dreamstate today (isolated/legacy).
+        Returns {} if the graph is unavailable."""
+        if self._graph is None:
+            return {}
+        from nmem_sym.goals import run_goal_lifecycle as _run
+        return await _run(self._graph.pool, self._graph, owner_agent=owner_agent)
+
     async def inject_goal(
         self, objective: str, *, priority: float = 0.5,
         source_type: str = "external", source_ref: dict | None = None,
