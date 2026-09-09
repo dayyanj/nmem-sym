@@ -942,7 +942,15 @@ class GoalPlugin:
         2. Decompose pending goals
         3. Detect and resolve impasses
         4. Abandon stale goals
+
+        B-ii D2: when an EXTERNAL per-agent driver owns goal-lifecycle (agent_core `_lifecycle_loop`
+        → `bridge.run_goal_lifecycle`, owner-scoped), the dreamstate-embedded copy MUST NOT also run
+        — the impasse-tick is a monotonic counter, so double-running double-increments it. Default
+        (goal_lifecycle_external=False) keeps today's behavior; a non-agent_core consumer (e.g. DJ-AI)
+        or a loop-off process never sets the flag and is unchanged.
         """
+        if config.settings.goal_lifecycle_external:
+            return
         pool = self._graph.pool
         t0 = time.monotonic()
 

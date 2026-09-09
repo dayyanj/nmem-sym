@@ -335,6 +335,7 @@ class SymSettings(BaseSettings):
     dreamstate_bridge_max_per_cycle: int = Field(default=5, description="Max holes bridged per dreamstate cycle (bounds LLM cost + edge growth).")
     emit_curiosity_for_hypotheses: bool = Field(default=True, description="Emit curiosity signals for hypotheses (BridgeConfig default source).")
     drive_tick_seconds: float = Field(default=5.0, description="Drive-loop tick cadence (seconds), read by the host drive_loop.")
+    goal_lifecycle_external: bool = Field(default=False, description="B-ii D2: when True, SKIP the dreamstate-embedded goal-lifecycle (impasse-tick / decompose / detect+resolve / abandon in _dreamstate_goals + the orphaned-verify-goal reap in dreamstate) because an EXTERNAL per-agent driver owns it (agent_core _lifecycle_loop -> bridge.run_goal_lifecycle, owner-scoped). Default False = today's dreamstate-embedded lifecycle (byte-identical). Set True together with agent_core goal_lifecycle.loop_enabled at the D2 cutover so the lifecycle has exactly ONE driver (the impasse-tick is a monotonic counter). A non-agent_core consumer (e.g. DJ-AI) or a loop-off process leaves this False and keeps the dreamstate-embedded lifecycle unchanged.")
     prediction_enabled: bool = Field(default=False, description="Host gate for whether to instantiate the prediction plugin.")
 
     # ── LLM max_tokens budgets ───────────────────────────────

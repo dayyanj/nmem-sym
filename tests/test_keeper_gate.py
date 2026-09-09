@@ -62,3 +62,25 @@ def test_work_gate_fails_closed():
     def boom():
         raise RuntimeError("lock check failed")
     assert _bridge(boom)._keeper_permits_global() is False
+
+
+# ── D2 co-land: goal_lifecycle_external skips the dreamstate-embedded lifecycle ──
+
+def test_dreamstate_goals_skips_when_external(monkeypatch):
+    """B-ii D2: with goal_lifecycle_external=True the dreamstate-embedded lifecycle early-returns
+    (the external per-agent loop owns it) → the monotonic impasse-tick has exactly ONE driver.
+    Default False keeps today's behavior (the pool WOULD be touched)."""
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+    import nmem_sym.config as symconfig
+    from nmem_sym.goals import GoalPlugin
+
+    plugin = GoalPlugin.__new__(GoalPlugin)      # skip __init__
+    graph = MagicMock()
+    graph.pool = AsyncMock()
+    plugin._graph = graph
+
+    monkeypatch.setattr(symconfig.settings, "goal_lifecycle_external", True)
+    asyncio.run(plugin._dreamstate_goals())
+    graph.pool.execute.assert_not_called()       # impasse-tick UPDATE never issued
+    graph.pool.fetch.assert_not_called()
