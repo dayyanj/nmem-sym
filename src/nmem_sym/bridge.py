@@ -2627,25 +2627,22 @@ class SymbolBridge:
             return 0.0
         target_id = int(row['id'])
         competitors = self._decode_ids(row['competes_with'])
-        if not competitors:
-            return 0.0                       # no contradiction to resolve
-        # Load the target + its competitors WITH their own competes_with, so supersession can be
-        # restricted to hypotheses that ACTUALLY compete with the winner (competition is symmetric
-        # but NOT transitive — A↔B, A↔C does not imply B↔C).
+        # Load the target + any competitors WITH their own competes_with, so Case 2 can restrict
+        # supersession to hypotheses that ACTUALLY compete with the winner (competition is symmetric
+        # but NOT transitive — A↔B, A↔C does not imply B↔C). Cheap when there are no competitors.
         ids = [target_id] + competitors
         members = await pool.fetch(
             "SELECT id, status, evidence_score, competes_with "
             "FROM symbol_hypotheses WHERE id = ANY($1::bigint[])", ids)
         by_id = {int(m['id']): m for m in members}
 
-        # Case 1 — the TARGET itself is DISPUTED. The grounding watcher refuted it and emitted the
-        # hypothesis.disputed event that raised this very concern, so the belief was ALREADY
-        # revised against the target. Resolve by promoting its best-supported speculative
-        # competitor over it (supersede the disputed target); if none is supported, accept the
-        # recorded dispute. (Without this, the <2-speculative filter below would exclude the
-        # disputed target and the concern could never be handled — it would just retry until decay.)
-        target = by_id.get(target_id)
-        if target is not None and target['status'] == 'disputed':
+        # Case 1 — the TARGET is DISPUTED. Handled REGARDLESS of whether it has competitors, because
+        # hypothesis.disputed raises a coherence concern either way. The grounding watcher refuted
+        # it, so the belief was ALREADY revised against the target. Promote its best-supported
+        # speculative competitor over it if one exists; otherwise accept the recorded dispute. (This
+        # MUST precede the competitor gate below — a disputed hypothesis with no/only-resolved
+        # competitors would otherwise get zero relief forever and just retry until decay.)
+        if row['status'] == 'disputed':
             specs = [by_id[c] for c in competitors
                      if c in by_id and by_id[c]['status'] == 'speculative']
             best = max(specs, key=lambda m: (m['evidence_score'] or 0.0), default=None)
@@ -2669,8 +2666,10 @@ class SymbolBridge:
                      "— accepting the recorded dispute (belief already revised)", target_id)
             return config.settings.reconcile_acceptance_strength
 
-        # Case 2 — a speculative competing set. Rank the speculative members by existing evidence
-        # (evidence_score = confirming − 0.5·refuting, accumulated by the grounding watchers).
+        # Case 2 — a speculative target with a competing set. Rank the speculative members by
+        # existing evidence (evidence_score = confirming − 0.5·refuting, from the grounding watchers).
+        if not competitors:
+            return 0.0                       # no contradiction to resolve
         speculative = [m for m in members if m['status'] == 'speculative']
         if len(speculative) < 2:
             return 0.0                       # already resolved (a member grounded/superseded)

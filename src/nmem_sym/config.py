@@ -399,6 +399,23 @@ class SymSettings(BaseSettings):
                     data[axis] = preset[axis]
         return data
 
+    @model_validator(mode="after")
+    def _relief_engine_requires_honest_discharge(self) -> "SymSettings":
+        """A6: the relief engine's whole point is OUTCOME-gated settlement (two-stage relief,
+        guard release, reconcile crediting). With honest discharge off, tick() converts every
+        non-raising handler to full success — a reconcile returning 0.0 would still relieve, and
+        outward stubs would release their guards without doing the work. Rather than run a
+        silently-defeated engine, coerce honest discharge ON (with a warning) so the dependency
+        can't be misconfigured."""
+        if self.drives_relief_engine and not self.drives_honest_discharge:
+            import warnings
+            warnings.warn(
+                "drives_relief_engine requires drives_honest_discharge — the engine's settlement "
+                "is outcome-gated; enabling drives_honest_discharge automatically.",
+                stacklevel=2)
+            self.drives_honest_discharge = True
+        return self
+
 
 # The singleton every consumer reads: `from nmem_sym import config; config.settings.<field>`.
 settings = SymSettings()

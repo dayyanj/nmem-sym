@@ -313,6 +313,34 @@ async def test_discharge_releases_the_named_in_flight_guard(monkeypatch):
     assert acc.concerns.get(key_y).acting is True     # the other in-flight concern is untouched
 
 
+@pytest.mark.asyncio
+async def test_discharge_missing_named_concern_is_noop(monkeypatch):
+    """A keyed completion for an ALREADY-RESOLVED concern (e.g. a grounding event removed it first)
+    must be a no-op — it must NOT fall through to relieve unrelated diffuse pressure (codex)."""
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "drives_relief_engine", True)
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
+    acc = DriveAccumulator()
+    acc.drives["novelty"].pressure = 0.5
+
+    ok = await acc.discharge("novelty", outcome_strength=1.0, concern_key="does-not-exist")
+
+    assert ok is True
+    assert acc.drives["novelty"].pressure == pytest.approx(0.5, abs=0.01)   # diffuse NOT relieved
+
+
+def test_relief_engine_coerces_honest_discharge_on():
+    """The engine's settlement is outcome-gated, so enabling it without honest discharge is a
+    misconfiguration; the dependency is enforced by coercing honest discharge ON (codex)."""
+    from nmem_sym.config import SymSettings
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        s = SymSettings(drives_relief_engine=True, drives_honest_discharge=False)
+    assert s.drives_relief_engine is True
+    assert s.drives_honest_discharge is True         # coerced on — engine settlement is outcome-gated
+
+
 # ── 3. In-flight guard (ConcernStore.top) ────────────────────────────────
 
 def test_guard_skips_acting_concern_then_re_eligible_after_timeout():

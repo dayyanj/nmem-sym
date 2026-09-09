@@ -726,10 +726,17 @@ class DriveAccumulator:
         # same drive. Without a key, fall back to top() (legacy) but do NOT clear any guard blind:
         # clearing top()'s guard could release a DIFFERENT concern whose own action is still
         # running; that guard is left to the acting-timeout instead.
-        target_concern = None
-        if self.concerns is not None:
-            target_concern = (self.concerns.get(concern_key) if concern_key is not None
-                              else self.concerns.top(drive_name))
+        if concern_key is not None:
+            # The host named the concern it completed. If it was ALREADY resolved (e.g. a
+            # grounding event removed the link concern before this late/duplicate completion
+            # arrived), do NOT fall through to a diffuse relieve() — that would discharge unrelated
+            # pressure. A named-but-missing concern is simply a no-op.
+            target_concern = self.concerns.get(concern_key) if self.concerns is not None else None
+            if target_concern is None:
+                log.debug("discharge: named concern '%s' already resolved — no-op", concern_key)
+                return True
+        else:
+            target_concern = self.concerns.top(drive_name) if self.concerns is not None else None
         if target_concern is not None:
             # Concern-backed: relieve/resolve the concern so _total_pressure actually
             # drops (mirrors the winner-drive concern branch in tick()).
