@@ -2561,6 +2561,22 @@ class SymbolBridge:
         return ((type_a, type_b) in config.CONTRADICTING_EDGE_PAIRS
                 or (type_b, type_a) in config.CONTRADICTING_EDGE_PAIRS)
 
+    @staticmethod
+    def _decode_ids(raw) -> list[int]:
+        """Decode a competes_with value (asyncpg returns JSONB as text) to a list of ints."""
+        if isinstance(raw, str):
+            import json
+            raw = json.loads(raw)
+        return [int(x) for x in (raw or [])]
+
+    @staticmethod
+    def _rowcount(status) -> int:
+        """Parse asyncpg execute() status ('UPDATE N') into an affected-row count."""
+        if not status:
+            return 0
+        tail = status.split()[-1]
+        return int(tail) if tail.isdigit() else 0
+
     async def _do_reconcile(self, target: dict | None = None) -> float:
         """A6 coherence relief — resolve a NAMED contradiction WITHOUT generating hypotheses.
 
@@ -2602,59 +2618,85 @@ class SymbolBridge:
             int(hyp_id))
         if row is None:
             return 0.0
-        raw = row['competes_with']
-        if isinstance(raw, str):             # asyncpg default JSONB codec returns text, e.g. '[2]'
-            import json
-            raw = json.loads(raw)
-        competitors = list(raw or [])
+        target_id = int(row['id'])
+        competitors = self._decode_ids(row['competes_with'])
         if not competitors:
             return 0.0                       # no contradiction to resolve
-        ids = [int(row['id'])] + [int(c) for c in competitors]
+        # Load the target + its competitors WITH their own competes_with, so supersession can be
+        # restricted to hypotheses that ACTUALLY compete with the winner (competition is symmetric
+        # but NOT transitive — A↔B, A↔C does not imply B↔C).
+        ids = [target_id] + competitors
         members = await pool.fetch(
-            "SELECT id, status, evidence_score FROM symbol_hypotheses WHERE id = ANY($1::bigint[])",
-            ids)
+            "SELECT id, status, evidence_score, competes_with "
+            "FROM symbol_hypotheses WHERE id = ANY($1::bigint[])", ids)
+        by_id = {int(m['id']): m for m in members}
+
+        # Case 1 — the TARGET itself is DISPUTED. The grounding watcher refuted it and emitted the
+        # hypothesis.disputed event that raised this very concern, so the belief was ALREADY
+        # revised against the target. Resolve by promoting its best-supported speculative
+        # competitor over it (supersede the disputed target); if none is supported, accept the
+        # recorded dispute. (Without this, the <2-speculative filter below would exclude the
+        # disputed target and the concern could never be handled — it would just retry until decay.)
+        target = by_id.get(target_id)
+        if target is not None and target['status'] == 'disputed':
+            specs = [by_id[c] for c in competitors
+                     if c in by_id and by_id[c]['status'] == 'speculative']
+            best = max(specs, key=lambda m: (m['evidence_score'] or 0.0), default=None)
+            if best is not None and (best['evidence_score'] or 0.0) > 0.0:
+                status = await pool.execute(
+                    "UPDATE symbol_hypotheses SET superseded_by = $1, evaluated_at = NOW() "
+                    "WHERE id = $2 AND status = 'disputed'", int(best['id']), target_id)
+                if self._rowcount(status) > 0:
+                    log.info("Reconcile(hypothesis): disputed #%s superseded by better-supported "
+                             "competitor #%s (evidence %.2f)",
+                             target_id, best['id'], best['evidence_score'] or 0.0)
+                    return 1.0
+            log.info("Reconcile(hypothesis): #%s is disputed with no better-supported competitor "
+                     "— accepting the recorded dispute (belief already revised)", target_id)
+            return config.settings.reconcile_acceptance_strength
+
+        # Case 2 — a speculative competing set. Rank the speculative members by existing evidence
+        # (evidence_score = confirming − 0.5·refuting, accumulated by the grounding watchers).
         speculative = [m for m in members if m['status'] == 'speculative']
         if len(speculative) < 2:
             return 0.0                       # already resolved (a member grounded/superseded)
-        # Quantify tension + weigh EXISTING discriminating evidence (evidence_score =
-        # confirming − 0.5·refuting, accumulated by the grounding watchers).
         ranked = sorted(speculative, key=lambda m: (m['evidence_score'] or 0.0), reverse=True)
-        top_score = ranked[0]['evidence_score'] or 0.0
-        runner_score = ranked[1]['evidence_score'] or 0.0
-        margin = top_score - runner_score
+        winner = ranked[0]
+        winner_id = int(winner['id'])
+        # Only the winner's ACTUAL competitors are candidates to supersede (non-transitivity):
+        # a member that ranked below the winner but does not compete with it is left untouched.
+        winner_competitors = set(self._decode_ids(winner['competes_with']))
+        competing_losers = [m for m in ranked[1:] if int(m['id']) in winner_competitors]
+        if not competing_losers:
+            # The winner shares no live competition with the examined losers — nothing here to
+            # resolve on evidence; preserve (accepted uncertainty).
+            log.info("Reconcile(hypothesis): winner #%s doesn't compete with the examined losers "
+                     "— preserving alternatives (accepted uncertainty)", winner_id)
+            return config.settings.reconcile_acceptance_strength
+        top_score = winner['evidence_score'] or 0.0
+        best_loser_score = max((m['evidence_score'] or 0.0) for m in competing_losers)
+        margin = top_score - best_loser_score
         # Revise the least-supported ONLY on decisive, positive discriminating evidence —
         # evidence-gated belief revision, never merely to reduce dissonance.
         if top_score > 0.0 and margin >= config.settings.reconcile_evidence_margin:
-            winner_id = int(ranked[0]['id'])
-            # Supersede ONLY the EXAMINED losers — the members we actually ranked below the
-            # winner (all ≥ margin below it, since the winner beat the runner-up decisively). Do
-            # NOT use supersede_competitors(winner), which supersedes the winner's WHOLE
-            # competes_with list: competition is symmetric but not transitive (A↔B↔C), so that
-            # could supersede an unexamined competitor stronger than the winner. The direct UPDATE
-            # also returns a real row count (no swallowed failure), gated on still-speculative.
-            loser_ids = [int(m['id']) for m in ranked[1:]]
+            loser_ids = [int(m['id']) for m in competing_losers]
             status = await pool.execute(
                 "UPDATE symbol_hypotheses SET status = 'superseded', superseded_by = $1, "
                 "evaluated_at = NOW() WHERE id = ANY($2::bigint[]) AND status = 'speculative'",
                 winner_id, loser_ids)
-            n = int(status.split()[-1]) if status and status.split()[-1].isdigit() else 0
+            n = self._rowcount(status)
             if n <= 0:
-                # nothing actually changed (already resolved / write failed) — credit nothing.
                 log.info("Reconcile(hypothesis): #%s had decisive evidence but superseded 0 "
-                         "examined losers (no-op / write failed) — no relief credited", winner_id)
+                         "competitors (no-op / write failed) — no relief credited", winner_id)
                 return 0.0
-            # NB: we deliberately leave the winner's competes_with untouched. Stale superseded ids
-            # are harmless because the DIFFUSE selector requires a LIVE speculative competitor; if
-            # the winner still has an unexamined SPECULATIVE competitor, re-selecting it is correct
-            # (a real contradiction remains).
-            log.info("Reconcile(hypothesis): #%s wins its examined set (evidence %.2f vs %.2f, "
-                     "margin %.2f) → superseded %d examined loser(s)",
-                     winner_id, top_score, runner_score, margin, n)
+            log.info("Reconcile(hypothesis): #%s beats its competitors (evidence %.2f vs %.2f, "
+                     "margin %.2f) → superseded %d competitor(s)",
+                     winner_id, top_score, best_loser_score, margin, n)
             return 1.0
         # Preserve alternatives — evidence insufficient to discriminate. Honest acceptance.
         log.info("Reconcile(hypothesis): competing set around #%s lacks discriminating evidence "
                  "(top %.2f, margin %.2f) — preserving alternatives (accepted uncertainty)",
-                 hyp_id, top_score, margin)
+                 winner_id, top_score, margin)
         return config.settings.reconcile_acceptance_strength
 
     async def _reconcile_edge_pair(self, pool, ref: dict) -> float:

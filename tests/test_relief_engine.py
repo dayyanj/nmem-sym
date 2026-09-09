@@ -222,6 +222,51 @@ async def test_engine_off_is_single_stage_legacy(monkeypatch):
     assert c.acting is False                      # never marked (engine off)
 
 
+# ── 2b. Outward (host-actuated) actions — guarded, no payment, host completes ────
+
+@pytest.mark.asyncio
+async def test_outward_action_is_guarded_but_takes_no_start_payment(monkeypatch):
+    """A host-actuated OUTWARD action (drives_outward_actions) marks the concern in-flight (so it
+    isn't re-dispatched) but takes NO start payment, and the guard PERSISTS across the tick — the
+    host completes the work later via discharge(). This is what prevents duplicate outstanding
+    outward work (codex P2)."""
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
+    monkeypatch.setattr(sym_config.settings, "drives_relief_engine", True)
+    monkeypatch.setattr(sym_config.settings, "drives_outward_actions", ["explore"])
+    acc = DriveAccumulator()
+    acc.concerns.reinforce("novelty", "region", {"region": "x"}, 1.0, "gap", 3.0)  # → 'explore'
+    key = concern_key("novelty", "region", {"region": "x"})
+
+    async def outward_stub(_intent):
+        return 0.0                                   # internal stub; host does the real work later
+
+    acc.on_intent(outward_stub)
+    await acc.tick(dt=0.0)
+
+    c = acc.concerns.get(key)
+    assert c is not None
+    assert c.pressure == pytest.approx(1.0)          # no start payment taken for an outward action
+    assert c.acting is True                           # guard PERSISTS (host completes it async)
+
+
+@pytest.mark.asyncio
+async def test_discharge_releases_the_in_flight_guard(monkeypatch):
+    """The host reporting completion through discharge() releases the concern's in-flight guard."""
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "drives_relief_engine", True)
+    acc = DriveAccumulator()
+    acc.concerns.reinforce("novelty", "region", {"region": "x"}, 1.0, "gap", 3.0)
+    key = concern_key("novelty", "region", {"region": "x"})
+    acc.concerns.mark_acting(key)
+    assert acc.concerns.get(key).acting is True
+
+    await acc.discharge("novelty", outcome_strength=1.0)
+
+    c = acc.concerns.get(key)
+    assert c is not None and c.acting is False        # guard released on host completion
+
+
 # ── 3. In-flight guard (ConcernStore.top) ────────────────────────────────
 
 def test_guard_skips_acting_concern_then_re_eligible_after_timeout():

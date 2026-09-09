@@ -719,6 +719,10 @@ class DriveAccumulator:
             # drops (mirrors the winner-drive concern branch in tick()).
             base = drive.params.satisfaction if amount is None else amount
             top_concern.times_acted += 1
+            # A6: the host has reported completion of the outward work this concern was dispatched
+            # for → release its in-flight guard so it becomes eligible again (the drive loop kept
+            # it guarded across ticks precisely so it wasn't re-dispatched while this ran).
+            self.concerns.clear_acting(top_concern.key)
             if outcome_strength > 0.0:
                 if top_concern.resolve_on_action and outcome_strength >= 1.0:
                     self.concerns.resolve(top_concern.key)
@@ -856,23 +860,33 @@ class DriveAccumulator:
             # (stage 2, outcome 0.0) the start payment is restored. A start payment can't
             # by itself resolve a just-fired concern (start_fraction ≪ 1), so the guard
             # always attaches.
-            # OUTWARD actions (drives_outward_actions) are host-actuated and report their real
-            # outcome later via discharge(), so they take NO start payment here — the host owns
-            # completion. The payment is also CAPPED to the concern's headroom above the floor so
-            # it can never drain the concern to eviction: a start payment must not resolve a need
-            # before the work is done (the drive fires on AGGREGATE pressure, so the concern's own
-            # pressure can be smaller than the nominal payment), and it must stay refundable.
+            # Two SEPARATE things happen here — guarding and the start payment are independent:
+            #  (a) GUARD: mark the concern in-flight so it isn't re-selected/re-dispatched while
+            #      its action runs. Applies to EVERY engine dispatch that names a concern — native,
+            #      mirrored, AND host-actuated outward — because the guard is what actually prevents
+            #      duplicate outstanding work (most importantly for async OUTWARD actions the host
+            #      finishes later). Released on completion: this tick for in-loop actions (below),
+            #      or via discharge()/the acting-timeout for outward ones.
+            #  (b) START PAYMENT ("ok, one step at a time"): a small down-payment discharge, taken
+            #      ONLY for a native, in-loop (non-outward) action — outward actions are settled
+            #      entirely by the host's discharge(), and mirrored concerns resolve on one full
+            #      action. CAPPED to headroom so it can never evict the concern (a drive fires on
+            #      AGGREGATE pressure, so the concern's own pressure may be < the nominal payment),
+            #      and it stays refundable on failure.
             start_amount = 0.0
             if (engine and top_concern is not None and self.concerns is not None
-                    and action != 'defer' and not top_concern.resolve_on_action
-                    and action not in config.settings.drives_outward_actions):
-                headroom = max(0.0, top_concern.pressure - self.concerns.floor - 1e-6)
-                start_amount = min(
-                    winner_drive.params.satisfaction * config.settings.drives_start_fraction,
-                    headroom)
-                if start_amount > 0:
-                    self.concerns.mark_acting(top_concern.key)
-                    self.concerns.relieve(top_concern.key, start_amount)  # capped → never evicts
+                    and action != 'defer'):
+                self.concerns.mark_acting(top_concern.key)                     # (a) guard
+                if (not top_concern.resolve_on_action
+                        and action not in config.settings.drives_outward_actions):
+                    headroom = max(0.0, top_concern.pressure - self.concerns.floor - 1e-6)
+                    start_amount = min(
+                        winner_drive.params.satisfaction * config.settings.drives_start_fraction,
+                        headroom)
+                    if start_amount > 0:
+                        self.concerns.relieve(top_concern.key, start_amount)   # (b) capped payment
+                    else:
+                        start_amount = 0.0
 
             log.info(
                 "Drive '%s' fired → action '%s' (total %.3f, %d competing%s)",
@@ -963,7 +977,6 @@ class DriveAccumulator:
             # already 0.0 in exactly those cases.
             if (engine and start_amount > 0.0
                     and top_concern is not None and self.concerns is not None):
-                self.concerns.clear_acting(top_concern.key)
                 top_concern.times_acted += 1
                 earned = winner_drive.params.satisfaction * max(0.0, outcome_strength)
                 delta = earned - start_amount
@@ -1003,6 +1016,15 @@ class DriveAccumulator:
                     # else (outcome 0.0, no start payment): keep the pressure — fired at, not met.
                 elif outcome_strength > 0.0:
                     winner_drive.relieve(outcome_strength=outcome_strength)
+
+            # A6: release the in-flight guard for actions that COMPLETED this tick (synchronous,
+            # in-loop — reconcile/verify/extract/recall/…). OUTWARD actions are finished later by
+            # the host via discharge() (or the acting-timeout auto-release), so their guard MUST
+            # persist to block a duplicate dispatch while the host's work is still outstanding.
+            if (engine and top_concern is not None and self.concerns is not None
+                    and action != 'defer'
+                    and action not in config.settings.drives_outward_actions):
+                self.concerns.clear_acting(top_concern.key)
 
         # Periodic viz emit (every 5s) so the brain display shows drive state
         now = time.monotonic()
