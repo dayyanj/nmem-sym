@@ -413,6 +413,13 @@ DRIVE_ACTIONS: dict[str, str] = {
     'recall': 'recall',              # ask nmem to proactively surface memory/skills
 }
 
+# A6: actions whose REAL work is done asynchronously by the host (the bridge's built-in handler is
+# only a stub that reports 0.0 and defers to a host handler / discharge()). These are host-actuated
+# regardless of drives_outward_actions, so — like configured outward actions — they take no start
+# payment and KEEP their in-flight guard across ticks (released by discharge() or the acting
+# timeout), never cleared as if they completed synchronously in the loop.
+HOST_ACTUATED_ACTIONS: frozenset[str] = frozenset({'ground_sensory', 'communicate'})
+
 
 # ── Event → concern routing (0.8.0) ──────────────────────────
 #
@@ -752,6 +759,19 @@ class DriveAccumulator:
             drive.pressure + self.concerns.aggregate(name, drive.params.max_pressure),
         )
 
+    def _actionable_pressure(self, name: str, drive: "Drive",
+                             guard_timeout: float | None) -> float:
+        """A6: diffuse pressure plus the drive's concern aggregate EXCLUDING guarded (in-flight)
+        concerns — the pressure that can still be ACTED on this tick (used for firing eligibility
+        so a drive doesn't re-fire on work already dispatched). guard_timeout None → full total."""
+        if self.concerns is None:
+            return drive.pressure
+        return min(
+            drive.params.max_pressure,
+            drive.pressure + self.concerns.aggregate(
+                name, drive.params.max_pressure, exclude_guarded_timeout=guard_timeout),
+        )
+
     # ── Tick (called periodically) ────────────────────────
 
     async def tick(self, dt: float, allow_fire: bool = True) -> list[Intent]:
@@ -776,32 +796,42 @@ class DriveAccumulator:
         if self.concerns is not None:
             self.concerns.decay_all(dt)
 
-        # Total pressure = diffuse + saturating concern aggregate (== diffuse
-        # when concerns are disabled/empty, preserving 0.7.0 behaviour).
+        # A6: the deliberative relief engine picks the action that genuinely discharges each
+        # pressure (reconcile / seek-info / verify …) instead of the static DRIVE_ACTIONS map.
+        # Engine OFF → legacy dispatch, byte-identical.
+        engine = config.settings.drives_relief_engine
+        guard_to = config.settings.drives_acting_timeout_s if engine else None
+
+        # Total pressure = diffuse + saturating concern aggregate (== diffuse when concerns are
+        # disabled/empty, preserving 0.7.0 behaviour). This FULL total drives the viz / competing
+        # display so in-flight work is still visible.
         totals = {name: self._total_pressure(name, drive)
                   for name, drive in self.drives.items()}
 
-        # Ready = total over threshold AND cooldown elapsed
+        # FIRING eligibility uses an ACTIONABLE total that excludes GUARDED (in-flight) concern
+        # pressure — otherwise a drive whose only over-threshold pressure is work already
+        # dispatched would re-fire and produce a spurious diffuse action (e.g. a second untargeted
+        # explore while the first is still outstanding). Engine off → identical to `totals`.
+        fire_totals = ({name: self._actionable_pressure(name, drive, guard_to)
+                        for name, drive in self.drives.items()}
+                       if engine else totals)
+
+        # Ready = actionable total over threshold AND cooldown elapsed
         now = time.monotonic()
         ready_drives = [
             (name, drive) for name, drive in self.drives.items()
-            if totals[name] >= drive.params.threshold
+            if fire_totals[name] >= drive.params.threshold
             and (now - drive.last_triggered) >= drive.params.cooldown
         ]
 
         if allow_fire and ready_drives:
-            # Arbiter: highest TOTAL pressure wins (winner-take-all)
-            ready_drives.sort(key=lambda x: totals[x[0]], reverse=True)
+            # Arbiter: highest ACTIONABLE pressure wins (winner-take-all)
+            ready_drives.sort(key=lambda x: fire_totals[x[0]], reverse=True)
             winner_name, winner_drive = ready_drives[0]
-            winner_total = totals[winner_name]
+            winner_total = fire_totals[winner_name]
 
-            # A6: the deliberative relief engine picks the action that genuinely
-            # discharges this pressure (reconcile a contradiction, seek info, verify …) —
-            # never sleep. It needs the target concern first, so compute that here. The
-            # in-flight guard (exclude_guarded_timeout) skips a concern whose action is
+            # The in-flight guard (exclude_guarded_timeout) skips a concern whose action is
             # already running, so it is neither re-selected nor re-dispatched while acting.
-            # Engine OFF → the legacy static DRIVE_ACTIONS dispatch, byte-identical.
-            engine = config.settings.drives_relief_engine
 
             # Targeting: the winner's highest-pressure concern (if any) names the
             # specific problem the action should address.
@@ -820,6 +850,11 @@ class DriveAccumulator:
                 action = decision.action
             else:
                 action = DRIVE_ACTIONS.get(winner_name, 'dreamstate')
+            # Host-actuated (async) actions — configured outward OR the built-in stubs
+            # (ground_sensory/communicate) — take no start payment and keep their guard across
+            # ticks (the host completes them via discharge() / the acting timeout).
+            async_action = (action in config.settings.drives_outward_actions
+                            or action in HOST_ACTUATED_ACTIONS)
             context: dict = {
                 'competing_drives': {
                     n: round(p, 3) for n, p in totals.items() if p > 0
@@ -877,8 +912,7 @@ class DriveAccumulator:
             if (engine and top_concern is not None and self.concerns is not None
                     and action != 'defer'):
                 self.concerns.mark_acting(top_concern.key)                     # (a) guard
-                if (not top_concern.resolve_on_action
-                        and action not in config.settings.drives_outward_actions):
+                if not top_concern.resolve_on_action and not async_action:
                     headroom = max(0.0, top_concern.pressure - self.concerns.floor - 1e-6)
                     start_amount = min(
                         winner_drive.params.satisfaction * config.settings.drives_start_fraction,
@@ -1018,12 +1052,11 @@ class DriveAccumulator:
                     winner_drive.relieve(outcome_strength=outcome_strength)
 
             # A6: release the in-flight guard for actions that COMPLETED this tick (synchronous,
-            # in-loop — reconcile/verify/extract/recall/…). OUTWARD actions are finished later by
-            # the host via discharge() (or the acting-timeout auto-release), so their guard MUST
-            # persist to block a duplicate dispatch while the host's work is still outstanding.
+            # in-loop — reconcile/verify/extract/recall/…). Host-actuated (async) actions are
+            # finished later by the host via discharge() (or the acting-timeout auto-release), so
+            # their guard MUST persist to block a duplicate dispatch while work is outstanding.
             if (engine and top_concern is not None and self.concerns is not None
-                    and action != 'defer'
-                    and action not in config.settings.drives_outward_actions):
+                    and action != 'defer' and not async_action):
                 self.concerns.clear_acting(top_concern.key)
 
         # Periodic viz emit (every 5s) so the brain display shows drive state

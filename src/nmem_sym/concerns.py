@@ -348,9 +348,18 @@ class ConcernStore:
 
     # ── queries ───────────────────────────────────────────────
 
-    def aggregate(self, drive: str, max_pressure: float) -> float:
-        """Saturating sum of a drive's concern pressures."""
-        total = sum(c.pressure for c in self._concerns.values() if c.drive == drive)
+    def aggregate(self, drive: str, max_pressure: float, *,
+                  exclude_guarded_timeout: float | None = None) -> float:
+        """Saturating sum of a drive's concern pressures.
+
+        A6: with `exclude_guarded_timeout` given, concerns whose action is in flight
+        (`is_guarded`) are omitted — used for FIRING eligibility so a drive doesn't re-fire on
+        pressure that is only from already-dispatched (guarded) work. None → full sum (for viz).
+        """
+        total = sum(
+            c.pressure for c in self._concerns.values()
+            if c.drive == drive and not (
+                exclude_guarded_timeout is not None and c.is_guarded(exclude_guarded_timeout)))
         return min(max_pressure, total)
 
     def top(self, drive: str, *, exclude_guarded_timeout: float | None = None) -> Concern | None:

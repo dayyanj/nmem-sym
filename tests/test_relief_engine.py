@@ -285,6 +285,41 @@ def test_guard_skips_acting_concern_then_re_eligible_after_timeout():
     assert s.get(key).acting is False              # stale guard was released
 
 
+def test_aggregate_excludes_guarded_concerns():
+    s = ConcernStore(floor=0.05, max_per_drive=50, decay_rate=0.1)
+    s.reinforce("novelty", "region", {"r": "x"}, 1.0, "", 3.0)
+    key = concern_key("novelty", "region", {"r": "x"})
+    assert s.aggregate("novelty", 3.0) == pytest.approx(1.0)
+    s.mark_acting(key)
+    assert s.aggregate("novelty", 3.0) == pytest.approx(1.0)                    # full sum unchanged
+    assert s.aggregate("novelty", 3.0, exclude_guarded_timeout=600.0) == pytest.approx(0.0)
+
+
+@pytest.mark.asyncio
+async def test_guarded_only_pressure_does_not_fire_spurious_diffuse(monkeypatch):
+    """A drive whose over-threshold pressure is ENTIRELY from a guarded (in-flight) concern must
+    not fire — else it dispatches a spurious diffuse action while the original work runs (codex)."""
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "drives_relief_engine", True)
+    acc = DriveAccumulator()
+    acc.concerns.reinforce("novelty", "region", {"region": "x"}, 1.0, "gap", 3.0)
+    key = concern_key("novelty", "region", {"region": "x"})
+    acc.concerns.mark_acting(key)                # in-flight — its pressure isn't actionable
+
+    fired = []
+
+    async def handler(intent):
+        fired.append(intent.action)
+        return 1.0
+
+    acc.on_intent(handler)
+    intents = await acc.tick(dt=0.0)
+
+    assert intents == []                          # nothing fired (only guarded pressure over thr)
+    assert fired == []
+    assert acc.concerns.get(key).acting is True   # left in flight, untouched
+
+
 def test_guard_ignored_when_timeout_none_legacy():
     """exclude_guarded_timeout=None (engine off) → top() ignores the guard entirely."""
     s = ConcernStore(floor=0.05, max_per_drive=50, decay_rate=0.1)

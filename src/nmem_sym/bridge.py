@@ -2643,10 +2643,17 @@ class SymbolBridge:
                      if c in by_id and by_id[c]['status'] == 'speculative']
             best = max(specs, key=lambda m: (m['evidence_score'] or 0.0), default=None)
             if best is not None and (best['evidence_score'] or 0.0) > 0.0:
+                # Transition the target OUT of 'disputed' → 'superseded' (not just set
+                # superseded_by), so a repeat reconciliation of the same concern no longer matches
+                # this branch and can't re-credit full relief for an unchanged belief (idempotent).
                 status = await pool.execute(
-                    "UPDATE symbol_hypotheses SET superseded_by = $1, evaluated_at = NOW() "
-                    "WHERE id = $2 AND status = 'disputed'", int(best['id']), target_id)
+                    "UPDATE symbol_hypotheses SET status = 'superseded', superseded_by = $1, "
+                    "evaluated_at = NOW() WHERE id = $2 AND status = 'disputed'",
+                    int(best['id']), target_id)
                 if self._rowcount(status) > 0:
+                    if config.settings.hypothesis_posterior_enabled:
+                        from .hypothesis import renormalize_competitor_posteriors
+                        await renormalize_competitor_posteriors(pool, int(best['id']))
                     log.info("Reconcile(hypothesis): disputed #%s superseded by better-supported "
                              "competitor #%s (evidence %.2f)",
                              target_id, best['id'], best['evidence_score'] or 0.0)
@@ -2689,6 +2696,12 @@ class SymbolBridge:
                 log.info("Reconcile(hypothesis): #%s had decisive evidence but superseded 0 "
                          "competitors (no-op / write failed) — no relief credited", winner_id)
                 return 0.0
+            # Re-normalise the posterior over the winner's surviving competing set so superseded
+            # members' stale posteriors don't linger (exposed by the hypothesis MCP tools and
+            # consumed by select_discriminating_experiment) — same as the grounding path does.
+            if config.settings.hypothesis_posterior_enabled:
+                from .hypothesis import renormalize_competitor_posteriors
+                await renormalize_competitor_posteriors(pool, winner_id)
             log.info("Reconcile(hypothesis): #%s beats its competitors (evidence %.2f vs %.2f, "
                      "margin %.2f) → superseded %d competitor(s)",
                      winner_id, top_score, best_loser_score, margin, n)
