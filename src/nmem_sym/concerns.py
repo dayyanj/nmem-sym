@@ -258,7 +258,7 @@ class ConcernStore:
         drained: list[str] = []
         for key, c in self._concerns.items():
             c.pressure = max(0.0, c.pressure * factor)
-            if c.pressure <= self._floor:
+            if c.pressure <= self._floor and not c.acting:   # never evict an in-flight concern
                 drained.append(key)
         for key in drained:
             self._concerns.pop(key, None)
@@ -425,8 +425,12 @@ class ConcernStore:
         overflow = len(items) - self._max_per_drive
         if overflow <= 0:
             return
-        items.sort(key=lambda c: c.pressure)  # lowest pressure first
-        for c in items[:overflow]:
+        # Never evict an in-flight (acting) concern — its action is outstanding and dropping the
+        # row would lose the guard (a later reinforce/mirror would recreate it unguarded → duplicate
+        # dispatch). Enforce the cap among the evictable (non-acting) concerns, lowest pressure
+        # first; if too few are evictable, the cap is briefly exceeded until guards release.
+        evictable = sorted((c for c in items if not c.acting), key=lambda c: c.pressure)
+        for c in evictable[:overflow]:
             log.info(
                 "Concern cap for '%s' (%d > %d): evicting '%s' (pressure %.3f)",
                 drive, len(items), self._max_per_drive, c.key, c.pressure,
