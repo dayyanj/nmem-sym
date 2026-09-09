@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 from nmem_sym import config
 from nmem_sym.viz_events import viz_emit
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
     from nmem_sym.api import SymbolGraph
@@ -226,6 +226,7 @@ class SymbolBridge:
         config: BridgeConfig | None = None,
         *,
         agent_id: str | None = None,
+        is_keeper: Callable[[], bool] | None = None,
     ):
         self._graph = graph
         self._config = config or BridgeConfig()
@@ -233,6 +234,12 @@ class SymbolBridge:
         # agency writes (goal creation, …) so a shared-graph agent's rows are owner-stamped.
         # None = unscoped/legacy (additive) — isolated agents and today's callers are unchanged.
         self._agent_id = agent_id
+        # Path B / B-ii: live graph-keeper gate. The graph-global maintenance hooks (clustering +
+        # the whole dreamstate cycle) are registered UNCONDITIONALLY and gated in-body on this, so a
+        # keeper election/failover starts/stops them with NO reconnect. Called each cycle → reads
+        # runtime.is_keeper live. None = legacy: fall back to the static cluster_on_full_cycle /
+        # dreamstate_on_nightly flags (today's behavior, byte-identical).
+        self._is_keeper = is_keeper
         self._memory: Any = None
         self._connected = False
         # A5 DRIVES_GOAL_LLM_ENRICH: host-registered grounding (objectives + world
@@ -534,14 +541,17 @@ class SymbolBridge:
             async def _on_ltm_saved(data: dict) -> None:
                 await self._safe("extract", self._handle_ltm_saved(data))
 
-        # Register consolidation hooks
-        if self._config.cluster_on_full_cycle:
+        # Register the graph-global consolidation hooks (clustering + the full dreamstate cycle).
+        # B-ii: register them UNCONDITIONALLY (guard only on consolidation being present) so a keeper
+        # election/failover can start/stop them LIVE — the hook BODY gates on is_keeper() (see
+        # _should_run_global). When is_keeper is None the body falls back to the static
+        # cluster_on_full_cycle / dreamstate_on_nightly flags, so a contributor with the flag off just
+        # registers a hook that immediately returns = today's behavior (byte-identical, no work).
+        if getattr(memory, "consolidation", None) is not None:
             memory.consolidation.register_full_cycle_step(
                 "symbol_clustering",
                 self._handle_full_cycle,
             )
-
-        if self._config.dreamstate_on_nightly:
             memory.consolidation.register_nightly_step(
                 "symbol_dreamstate",
                 self._handle_nightly,
@@ -960,6 +970,11 @@ class SymbolBridge:
         off to the abductive generator. LLM access via the bridge's
         configured vLLM backends (same as dreamstate's hypothesis cascade).
         """
+        # B-ii: the single sink for ALL abductive hypothesis generation (event-triggered via the
+        # _trigger_abductive_for_* handlers AND drive-verify). Storing abductive hypotheses mutates
+        # the SHARED world-model → keeper-only. is_keeper=None → proceeds (isolated/legacy).
+        if not self._keeper_permits_global():
+            return
         import httpx
         from nmem_sym.activation import spread_activation, ActivationParams
         from nmem_sym.hypothesis import generate_abductive_hypotheses
@@ -2295,6 +2310,11 @@ class SymbolBridge:
         reflex uses — instead of a generic dreamstate over all low-confidence
         hypotheses.
         """
+        # B-ii: verification (prediction grounding incl. its overdue backlog sweep, abductive
+        # rechallenge, low-confidence dreamstate) is graph-global generative maintenance on the
+        # SHARED world-model → keeper-only. is_keeper=None → proceeds (isolated/legacy).
+        if not self._keeper_permits_global():
+            return
         pool = self._graph.pool
 
         if target and target.get('kind') == 'hypothesis':
@@ -2472,11 +2492,43 @@ class SymbolBridge:
 
     # ── Consolidation hooks ─────────────────────────────────
 
+    def _should_run_global(self, static_flag: bool) -> bool:
+        """Keeper gate for a graph-global maintenance hook (B-ii). When an is_keeper callable is
+        set (shared_world), only the live keeper runs; a broken check fails CLOSED (a contributor
+        must never run global loops on a flaky signal). is_keeper=None → the static config flag =
+        today's behavior (isolated/legacy, byte-identical)."""
+        if self._is_keeper is not None:
+            try:
+                return bool(self._is_keeper())
+            except Exception as e:  # noqa: BLE001 — fail closed
+                log.warning("is_keeper() check failed (→ skip global maintenance): %s", e)
+                return False
+        return static_flag
+
+    def _keeper_permits_global(self) -> bool:
+        """May this process do graph-global WORK right now? Guards the work functions
+        (`_do_cluster`/`_do_dreamstate`) so NO trigger — nightly, full-cycle, OR drive-pressure
+        (`_handle_drive_intent`/verify call `_do_dreamstate` directly, bypassing the hook gates) —
+        runs graph-global maintenance on a contributor. No static-flag fallback: `is_keeper=None`
+        → True (isolated/legacy; the caller already decided via the flag/drive). Fails CLOSED."""
+        if self._is_keeper is None:
+            return True
+        try:
+            return bool(self._is_keeper())
+        except Exception as e:  # noqa: BLE001 — fail closed
+            log.warning("is_keeper() check failed (→ skip global maintenance): %s", e)
+            return False
+
     async def _handle_full_cycle(self) -> None:
         """Run entity resolution clustering during consolidation."""
+        if not self._should_run_global(self._config.cluster_on_full_cycle):
+            return
         await self._safe("cluster", self._do_cluster())
 
     async def _do_cluster(self) -> None:
+        # B-ii: a contributor never clusters the shared graph, via ANY trigger.
+        if not self._keeper_permits_global():
+            return
         self._stats.clusters_run += 1
         # Pass last consolidation time for incremental clustering —
         # only compare new nodes vs existing, not all-pairs.
@@ -2500,10 +2552,21 @@ class SymbolBridge:
         log.debug("Bridge: clustering completed")
 
     async def _handle_nightly(self) -> None:
-        """Run dreamstate and emit curiosity signals for hypotheses."""
+        """Run dreamstate and emit curiosity signals for hypotheses.
+
+        B-ii: this hook drives the ENTIRE graph-global dreamstate cycle — dreamstate_once()
+        (hypotheses + hole-bridging + hebbian) AND every post-dreamstate plugin hook (prediction,
+        analogy, schema, self-model, edge-promote). Gating here gates all of it to the keeper."""
+        if not self._should_run_global(self._config.dreamstate_on_nightly):
+            return
         await self._safe("dreamstate", self._do_dreamstate())
 
     async def _do_dreamstate(self, target: dict | None = None) -> None:
+        # B-ii: a contributor never runs dreamstate on the shared graph — this also catches the
+        # DRIVE-triggered paths (_handle_drive_intent / verify) that call here directly, past the
+        # _handle_nightly hook gate. is_keeper=None → proceeds (isolated/legacy).
+        if not self._keeper_permits_global():
+            return
         if target:
             # 0.8.0: coherence concern targeting a specific contradiction. The
             # dreamstate cycle already reconciles the graph; we log the specific

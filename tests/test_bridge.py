@@ -168,9 +168,18 @@ class TestBridgeConnect:
         bridge = SymbolBridge(graph, config=config)
         bridge.connect(mem)
 
+        # ltm.saved is still flag-gated AT REGISTRATION (unchanged).
         assert "ltm.saved" not in mem._handlers
-        assert len(mem._full_cycle_steps) == 0
-        assert len(mem._nightly_steps) == 0
+        # B-ii: the graph-global consolidation hooks are now registered UNCONDITIONALLY (so a keeper
+        # election/failover can start them LIVE), but with the flags off + is_keeper=None the hook
+        # body early-returns → NO work. Byte-identical BEHAVIOR to the old "not registered" path.
+        assert len(mem._full_cycle_steps) == 1
+        assert len(mem._nightly_steps) == 1
+        import asyncio
+        asyncio.run(bridge._handle_full_cycle())
+        asyncio.run(bridge._handle_nightly())
+        graph.cluster.assert_not_awaited()
+        graph.dreamstate_once.assert_not_awaited()
 
 
 class TestBridgeExtraction:
