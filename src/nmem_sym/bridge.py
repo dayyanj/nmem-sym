@@ -2833,11 +2833,15 @@ class SymbolBridge:
               AND ($1::float8 IS NULL
                    OR abs(coalesce(h.evidence_score, 0.0)) < $1
                    OR (abs(coalesce(h.evidence_score, 0.0)) = $1 AND h.id < $2))
-              AND EXISTS (
+              -- The live-speculative-competitor requirement applies ONLY to a speculative target
+              -- (Case 2 needs a live set to discriminate). A DISPUTED target is actionable on its
+              -- own (Case 1: promote a supported competitor, else accept the recorded dispute), so
+              -- it must not be gated on having a still-speculative competitor.
+              AND (h.status = 'disputed' OR EXISTS (
                   SELECT 1 FROM jsonb_array_elements_text(h.competes_with) AS cid
                   JOIN symbol_hypotheses c ON c.id = cid::bigint
                   WHERE c.status = 'speculative' AND c.id <> h.id
-              )
+              ))
             ORDER BY abs(coalesce(h.evidence_score, 0.0)) DESC, h.id DESC
             LIMIT 1
         """

@@ -267,3 +267,13 @@ michelle's host does not yet pass `concern_key` at all (it completes via `discha
 on the acting-timeout), and (b) the worst case degrades to a **duplicate outward dispatch — exactly the
 pre-guard behaviour**, so it is not a regression. Track as a follow-up when the outward-completion API is
 generation-aware.
+
+**Diffuse edge-contradiction fallback (concerns-disabled only).** When `concerns_enabled=False`,
+`extraction.contradiction` surfaces as *diffuse* coherence pressure, but `_reconcile_diffuse` only
+searches competing *hypotheses* — so with contradictory edges and no eligible hypothesis set it
+returns 0.0 rather than invoking `_reconcile_edge_pair`. Deferred because it is **not reachable in
+michelle's config** (concerns are ENABLED, so every `extraction.contradiction` becomes a *targeted*
+`edge_pair` concern routed straight to `_reconcile_edge_pair`); it only matters for a
+concerns-disabled consumer. The fix is to add an edge-contradiction selection path to
+`_reconcile_diffuse` (find an opposing-polarity edge pair on the same node pair via
+`CONTRADICTING_EDGE_PAIRS`, with the same keyset rotation) when the hypothesis query is empty.
