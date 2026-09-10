@@ -2280,6 +2280,19 @@ class SymbolBridge:
         return await _run(self._graph.pool, self._graph,
                           owner_agent=owner_agent, drives=self._drives)
 
+    async def register_actuators(self, descriptors: list[dict],
+                                 *, agent_id: str | None = None) -> dict:
+        """G2a (§25.3): the host declares the actuators this agent actually has, as immutable,
+        versioned capability descriptors the planner may bind goals to. Idempotent (same descriptor =
+        no-op); a changed descriptor supersedes the live row (resolve-current-by-name stays valid).
+        Scopes to this bridge's agent_id by default. Returns {registered, updated, unchanged}; {} if
+        the graph is unavailable. nmem-sym STORES + binds — it never invents actuators."""
+        if self._graph is None:
+            return {}
+        from nmem_sym import planning
+        return await planning.register_actuators(
+            self._graph.pool, agent_id if agent_id is not None else self._agent_id, descriptors)
+
     async def inject_goal(
         self, objective: str, *, priority: float = 0.5,
         source_type: str = "external", source_ref: dict | None = None,

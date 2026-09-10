@@ -1,0 +1,272 @@
+"""Goal-planning G2a (docs/goal-planning-design.md §25/§26) — registry + actuator-bound planning.
+
+Planning-ONLY: deferred→planned when a validated plan binds a goal's requirements to LIVE registered
+actuators; else UNKNOWN→deferred (G1). Execution/dispatch (G2b) is not built. Mock-pool house style.
+Covers the codex §26 P1s that apply to the planning half:
+  - a live actuator NAME is necessary but not sufficient — invocation args are schema-checked;
+  - NO name-match fallback — no planner ⇒ no plan ⇒ defer (honest);
+  - validation rejects invented tools + dependency cycles;
+  - assess_and_defer plans-or-defers (never re-defers a planned goal);
+  - register_actuators is idempotent-on-hash and supersedes-on-change.
+"""
+import pytest
+
+from nmem_sym import config as sym_config
+from nmem_sym import planning
+from nmem_sym.planning import descriptor_hash, validate_plan, try_plan_goal, register_actuators
+
+
+# ── pure: descriptor hash ──────────────────────────────────
+
+def test_descriptor_hash_is_order_stable_and_content_sensitive():
+    a = {"name": "web", "action_schema": {"required": ["q"]}, "authority": "read"}
+    b = {"authority": "read", "action_schema": {"required": ["q"]}, "name": "web"}
+    assert descriptor_hash(a) == descriptor_hash(b)           # key order irrelevant
+    c = {**a, "authority": "write"}                           # semantic change
+    assert descriptor_hash(c) != descriptor_hash(a)
+
+
+# ── pure: plan validation ──────────────────────────────────
+
+def _desc(name, required=None, id=1):
+    return {"id": id, "name": name, "descriptor_hash": f"h_{name}",
+            "action_schema": {"required": required or []}}
+
+
+def _by_name(*descs):
+    return {d["name"]: d for d in descs}
+
+
+def test_validate_rejects_invented_actuator():
+    by_name = _by_name(_desc("web_search"))
+    steps = [{"step_index": 0, "actuator": "delete_database", "args": {}, "depends_on": []}]
+    valid, reason = validate_plan(steps, by_name)
+    assert valid is None and "invented" in reason
+
+
+def test_validate_rejects_missing_required_args():
+    by_name = _by_name(_desc("web_search", required=["query"]))
+    steps = [{"step_index": 0, "actuator": "web_search", "args": {}, "depends_on": []}]
+    valid, reason = validate_plan(steps, by_name)
+    assert valid is None and "missing required args" in reason
+
+
+def test_validate_rejects_cycle():
+    by_name = _by_name(_desc("a"), _desc("b", id=2))
+    steps = [
+        {"step_index": 0, "actuator": "a", "args": {}, "depends_on": [1]},
+        {"step_index": 1, "actuator": "b", "args": {}, "depends_on": [0]},
+    ]
+    valid, reason = validate_plan(steps, by_name)
+    assert valid is None and "cycle" in reason
+
+
+def test_validate_rejects_unknown_dependency():
+    by_name = _by_name(_desc("a"))
+    steps = [{"step_index": 0, "actuator": "a", "args": {}, "depends_on": [9]}]
+    valid, reason = validate_plan(steps, by_name)
+    assert valid is None and "depends_on" in reason
+
+
+def test_validate_accepts_and_binds():
+    by_name = _by_name(_desc("web_search", required=["query"], id=7),
+                       _desc("write_doc", id=8))
+    steps = [
+        {"step_index": 1, "actuator": "write_doc", "args": {}, "depends_on": [0]},
+        {"step_index": 0, "actuator": "web_search", "args": {"query": "x"},
+         "expected_effect": "found", "depends_on": []},
+    ]
+    valid, reason = validate_plan(steps, by_name)
+    assert reason == "" and valid is not None
+    assert [s["step_index"] for s in valid] == [0, 1]         # sorted
+    assert valid[0]["capability_id"] == 7 and valid[0]["expected_hash"] == "h_web_search"
+    assert valid[0]["invocation"]["args"] == {"query": "x"}
+
+
+# ── mock pool (acquire/transaction + substring-routed fetchval) ──
+
+class _Conn:
+    def __init__(self, parent):
+        self.p = parent
+
+    def transaction(self):
+        c = self
+
+        class _Tx:
+            async def __aenter__(s_): return c
+            async def __aexit__(s_, *a): return False
+        return _Tx()
+
+    async def execute(self, sql, *args):
+        self.p.execute_calls.append((sql, args))
+
+    async def fetchrow(self, sql, *args):
+        self.p.fetchrow_calls.append((sql, args))
+        return self.p.live_row
+
+    async def fetchval(self, sql, *args):
+        return self.p._route_fetchval(sql, args)
+
+
+class _Pool:
+    def __init__(self, *, descriptors=None, new_rows=None, live_row=None, caps=0, gen=0):
+        self._descriptors = descriptors or []
+        self._new_rows = new_rows or []
+        self.live_row = live_row
+        self._caps = caps
+        self._gen = gen
+        self.execute_calls = []
+        self.fetchrow_calls = []
+        self.fetch_calls = []
+
+    def _route_fetchval(self, sql, args):
+        if "MAX(registry_version)" in sql:
+            return self._gen
+        if "FROM self_capability_stats" in sql:
+            return self._caps
+        if "plan_state = 'planned'" in sql:
+            return 111            # moved goal id
+        if "INSERT INTO goal_plans" in sql:
+            return 222            # plan id
+        if "plan_state = 'deferred'" in sql:
+            return 111
+        return None
+
+    async def fetch(self, sql, *args):
+        self.fetch_calls.append((sql, args))
+        if "FROM capability_registry" in sql:
+            return self._descriptors
+        if "AND impasse_cycles >= $1" in sql:
+            return self._new_rows
+        if "plan_state = 'deferred'" in sql:
+            return []             # no re-assess cohort
+        return []
+
+    async def execute(self, sql, *args):
+        self.execute_calls.append((sql, args))
+
+    async def fetchval(self, sql, *args):
+        return self._route_fetchval(sql, args)
+
+    def acquire(self):
+        c = _Conn(self)
+
+        class _Acq:
+            async def __aenter__(s_): return c
+            async def __aexit__(s_, *a): return False
+        return _Acq()
+
+
+def _reg_descriptor(name, required=None, id=1):
+    return {"id": id, "name": name, "descriptor_hash": f"h_{name}",
+            "action_schema": {"required": required or []},
+            "parameters": {}, "quota": {}, "authority": "", "approval_required": False,
+            "availability": "available", "outcome_verifier": ""}
+
+
+async def _ok_planner(objective, descriptors):
+    return [{"step_index": 0, "actuator": descriptors[0]["name"], "args": {},
+             "requirement": "do it", "expected_effect": "done", "depends_on": []}]
+
+
+async def _invented_planner(objective, descriptors):
+    return [{"step_index": 0, "actuator": "nonexistent_tool", "args": {}, "depends_on": []}]
+
+
+# ── try_plan_goal ──────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_try_plan_off_when_registry_disabled(monkeypatch):
+    monkeypatch.setattr(sym_config.settings, "goal_registry_enabled", False)
+    pool = _Pool(descriptors=[_reg_descriptor("web")])
+    ok, reqs = await try_plan_goal(pool, None, 5, "obj", None, planner=_ok_planner)
+    assert ok is False and reqs == []
+
+
+@pytest.mark.asyncio
+async def test_try_plan_defers_when_no_actuators(monkeypatch):
+    monkeypatch.setattr(sym_config.settings, "goal_registry_enabled", True)
+    pool = _Pool(descriptors=[])            # empty registry
+    ok, _ = await try_plan_goal(pool, None, 5, "obj", None, planner=_ok_planner)
+    assert ok is False                      # no actuators ⇒ can't plan ⇒ defer (honest)
+
+
+@pytest.mark.asyncio
+async def test_try_plan_writes_plan_and_marks_planned(monkeypatch):
+    monkeypatch.setattr(sym_config.settings, "goal_registry_enabled", True)
+    pool = _Pool(descriptors=[_reg_descriptor("web", id=7)])
+    ok, reqs = await try_plan_goal(pool, None, 5, "research X", None, planner=_ok_planner)
+    assert ok is True and reqs and reqs[0]["capability_ref"] == "web"
+    sqls = " | ".join(s for s, _ in pool.execute_calls)
+    # plan + step rows written; goal moved to planned (the UPDATE RETURNING went through fetchval).
+    assert "INSERT INTO goal_plan_steps" in sqls
+
+
+@pytest.mark.asyncio
+async def test_try_plan_rejects_invented_tool_and_writes_nothing(monkeypatch):
+    monkeypatch.setattr(sym_config.settings, "goal_registry_enabled", True)
+    pool = _Pool(descriptors=[_reg_descriptor("web")])
+    ok, reqs = await try_plan_goal(pool, None, 5, "obj", None, planner=_invented_planner)
+    assert ok is False and reqs == []
+    assert not any("INSERT INTO goal_plan" in s for s, _ in pool.execute_calls)
+
+
+# ── assess_and_defer: plans-or-defers, never re-defers a planned goal ──
+
+@pytest.mark.asyncio
+async def test_assess_plans_when_registry_serves_goal(monkeypatch):
+    from nmem_sym.goals import assess_and_defer_goals
+    monkeypatch.setattr(sym_config.settings, "goal_planning_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "goal_registry_enabled", True)
+    pool = _Pool(descriptors=[_reg_descriptor("web", id=7)],
+                 new_rows=[{"id": 5, "objective": "research X"}])
+    res = await assess_and_defer_goals(pool, owner_agent=None, graph=None, planner=_ok_planner)
+    assert res["planned"] == 1 and res["deferred"] == 0
+    # A 'supported' assessment row was written (not a deferral).
+    assert any("goal_feasibility_assessments" in s for s, _ in pool.execute_calls)
+
+
+@pytest.mark.asyncio
+async def test_assess_defers_when_no_plan(monkeypatch):
+    from nmem_sym.goals import assess_and_defer_goals
+
+    async def _no_plan(objective, descriptors):
+        return None
+    monkeypatch.setattr(sym_config.settings, "goal_planning_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "goal_registry_enabled", True)
+    pool = _Pool(descriptors=[_reg_descriptor("web")],
+                 new_rows=[{"id": 5, "objective": "research X"}])
+    res = await assess_and_defer_goals(pool, owner_agent=None, graph=None, planner=_no_plan)
+    assert res["planned"] == 0 and res["deferred"] == 1
+
+
+# ── register_actuators: idempotent-on-hash, supersede-on-change ──
+
+@pytest.mark.asyncio
+async def test_register_actuators_unchanged_is_noop():
+    desc = {"name": "web", "action_schema": {"required": ["q"]}, "authority": "read"}
+    live = {"id": 1, "descriptor_hash": descriptor_hash(desc), "registry_version": 1}
+    pool = _Pool(live_row=live)
+    stats = await register_actuators(pool, "michelle", [desc])
+    assert stats == {"registered": 0, "updated": 0, "unchanged": 1}
+    assert not any("INSERT INTO capability_registry" in s for s, _ in pool.execute_calls)
+
+
+@pytest.mark.asyncio
+async def test_register_actuators_supersedes_on_change():
+    desc = {"name": "web", "action_schema": {"required": ["q"]}, "authority": "write"}
+    live = {"id": 1, "descriptor_hash": "STALE_DIFFERENT", "registry_version": 1}
+    pool = _Pool(live_row=live)
+    stats = await register_actuators(pool, "michelle", [desc])
+    assert stats == {"registered": 0, "updated": 1, "unchanged": 0}
+    sqls = [s for s, _ in pool.execute_calls]
+    assert any("superseded_at = NOW()" in s for s in sqls)           # old row retired
+    assert any("INSERT INTO capability_registry" in s for s in sqls)  # new version inserted
+
+
+@pytest.mark.asyncio
+async def test_register_actuators_new_is_registered():
+    pool = _Pool(live_row=None)                                      # no existing row
+    stats = await register_actuators(pool, "michelle",
+                                     [{"name": "web", "action_schema": {}}])
+    assert stats == {"registered": 1, "updated": 0, "unchanged": 0}

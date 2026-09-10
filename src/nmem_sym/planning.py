@@ -1,0 +1,399 @@
+"""Goal planning G2a — capability registry + actuator-bound planning.
+
+docs/goal-planning-design.md §25/§26. PLANNING-ONLY: produce a plan that binds a goal's requirements
+to LIVE registered host actuators and validate it deterministically (reject invented tools, DAG-check
+dependencies, schema-check invocations), then move the goal `deferred`→`planned`. The
+execution/dispatch protocol (G2b — leases, idempotency, verifier evidence, approval, advancement-from-
+steps) is REBUILD-COUPLED and deliberately NOT here; a `planned` goal parks (excluded from impasse-aging
+and abandon, §23.1) awaiting execution.
+
+Honesty (codex §26): there is NO name-match fallback — binding requires the LLM planner (or an injected
+planner in tests) to extract requirements and bind them; with no planner / no backend / no registered
+actuators, a goal stays `deferred` (can't plan ⇒ defer, never a hallucinated plan and never a
+self_limitation). A live actuator NAME is necessary but not sufficient: the step's invocation args are
+schema-checked against the descriptor's `action_schema` (concrete authority/verification is G2b/host).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+from typing import Awaitable, Callable
+
+from . import config
+
+log = logging.getLogger(__name__)
+
+
+# ── Schema (idempotent; the library's CREATE-TABLE-IF-NOT-EXISTS pattern) ──
+
+CAPABILITY_REGISTRY_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS capability_registry (
+    id                BIGSERIAL PRIMARY KEY,
+    agent_id          TEXT,
+    name              TEXT NOT NULL,
+    action_schema     JSONB NOT NULL DEFAULT '{}',
+    authority         TEXT NOT NULL DEFAULT '',
+    parameters        JSONB NOT NULL DEFAULT '{}',
+    quota             JSONB NOT NULL DEFAULT '{}',
+    approval_required  BOOLEAN NOT NULL DEFAULT FALSE,
+    availability      TEXT NOT NULL DEFAULT 'available',
+    outcome_verifier  TEXT NOT NULL DEFAULT '',
+    descriptor_hash   TEXT NOT NULL,
+    registry_version  INTEGER NOT NULL DEFAULT 1,
+    superseded_at     TIMESTAMP WITH TIME ZONE,
+    created_at        TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+-- Exactly one LIVE descriptor per (agent, actuator name) → supports resolve-current-by-name (§23.7).
+-- COALESCE so an unscoped (NULL agent) registry still enforces uniqueness.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_capreg_live_name
+    ON capability_registry (COALESCE(agent_id, ''), name) WHERE superseded_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_capreg_agent_live
+    ON capability_registry (agent_id) WHERE superseded_at IS NULL;
+"""
+
+GOAL_PLANS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS goal_plans (
+    id                  BIGSERIAL PRIMARY KEY,
+    goal_id             BIGINT NOT NULL REFERENCES symbol_goals(id) ON DELETE CASCADE,
+    agent_id            TEXT,
+    state               TEXT NOT NULL DEFAULT 'draft',   -- draft|accepted|executing|done|failed|superseded
+    registry_generation INTEGER NOT NULL DEFAULT 0,       -- registry state the plan was bound against (G2b supersession)
+    created_at          TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    accepted_at         TIMESTAMP WITH TIME ZONE,
+    superseded_at       TIMESTAMP WITH TIME ZONE
+);
+CREATE INDEX IF NOT EXISTS idx_goal_plans_goal ON goal_plans (goal_id, created_at DESC);
+"""
+
+GOAL_PLAN_STEPS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS goal_plan_steps (
+    id             BIGSERIAL PRIMARY KEY,
+    plan_id        BIGINT NOT NULL REFERENCES goal_plans(id) ON DELETE CASCADE,
+    step_index     INTEGER NOT NULL,
+    requirement    TEXT NOT NULL DEFAULT '',
+    actuator       TEXT NOT NULL,
+    invocation     JSONB NOT NULL DEFAULT '{}',          -- {args, expected_effect}
+    capability_id  BIGINT REFERENCES capability_registry(id) ON DELETE SET NULL,
+    expected_hash  TEXT NOT NULL DEFAULT '',             -- bound descriptor hash snapshot (§23.7)
+    depends_on     INTEGER[] NOT NULL DEFAULT '{}',
+    state          TEXT NOT NULL DEFAULT 'pending',      -- pending|ready|running|done|failed|blocked
+    attempts       INTEGER NOT NULL DEFAULT 0,
+    created_at     TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    updated_at     TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    UNIQUE (plan_id, step_index)
+);
+CREATE INDEX IF NOT EXISTS idx_plan_steps_plan ON goal_plan_steps (plan_id);
+"""
+
+# Semantic fields that define a descriptor's identity (canonical hash — codex §26 P3). A change to any
+# of these supersedes the live row; cosmetic/timestamp fields are excluded.
+_HASH_FIELDS = ("name", "action_schema", "authority", "parameters", "quota",
+                "approval_required", "availability", "outcome_verifier")
+
+
+async def ensure_tables(pool) -> None:
+    """Create the G2a tables (idempotent). Additive — unused when goal_registry_enabled is off."""
+    await pool.execute(CAPABILITY_REGISTRY_TABLE_SQL)
+    await pool.execute(GOAL_PLANS_TABLE_SQL)
+    await pool.execute(GOAL_PLAN_STEPS_TABLE_SQL)
+
+
+def descriptor_hash(desc: dict) -> str:
+    """Canonical content hash over the semantic fields only (stable across key order)."""
+    payload = {k: desc.get(k) for k in _HASH_FIELDS}
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:32]
+
+
+async def register_actuators(pool, agent_id: str | None, descriptors: list[dict]) -> dict:
+    """Host → nmem-sym: upsert actuator descriptors (§16/§25.3). Immutable+versioned: an unchanged
+    descriptor (same hash) is a no-op; a changed one supersedes the live row and inserts a new one at
+    registry_version+1 (resolve-current-by-name stays valid, §23.7). Serialized per-agent with an
+    advisory xact lock so concurrent multi-descriptor registration can't race the supersede+insert
+    (codex §26 P2). Returns {registered, updated, unchanged}."""
+    await ensure_tables(pool)
+    stats = {"registered": 0, "updated": 0, "unchanged": 0}
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            # Per-agent lock (hashtext is stable); NULL agent → '' bucket.
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", agent_id or "")
+            for desc in descriptors:
+                name = desc.get("name")
+                if not name:
+                    continue
+                h = descriptor_hash(desc)
+                live = await conn.fetchrow("""
+                    SELECT id, descriptor_hash, registry_version FROM capability_registry
+                    WHERE COALESCE(agent_id,'') = COALESCE($1,'') AND name = $2
+                      AND superseded_at IS NULL
+                """, agent_id, name)
+                if live and live["descriptor_hash"] == h:
+                    stats["unchanged"] += 1
+                    continue
+                next_ver = (live["registry_version"] + 1) if live else 1
+                if live:
+                    await conn.execute(
+                        "UPDATE capability_registry SET superseded_at = NOW() WHERE id = $1",
+                        live["id"])
+                await conn.execute("""
+                    INSERT INTO capability_registry
+                        (agent_id, name, action_schema, authority, parameters, quota,
+                         approval_required, availability, outcome_verifier, descriptor_hash,
+                         registry_version)
+                    VALUES ($1,$2,$3::jsonb,$4,$5::jsonb,$6::jsonb,$7,$8,$9,$10,$11)
+                """, agent_id, name,
+                    json.dumps(desc.get("action_schema") or {}),
+                    desc.get("authority") or "",
+                    json.dumps(desc.get("parameters") or {}),
+                    json.dumps(desc.get("quota") or {}),
+                    bool(desc.get("approval_required", False)),
+                    desc.get("availability") or "available",
+                    desc.get("outcome_verifier") or "",
+                    h, next_ver)
+                stats["updated" if live else "registered"] += 1
+    return stats
+
+
+async def registry_generation(pool, agent_id: str | None) -> int:
+    """A per-agent registry 'generation' = the max live registry_version (monotonic; bumps whenever any
+    actuator is (re)registered). Folded into the feasibility fingerprint (§23.4) so a registry change
+    re-opens deferred goals; and snapshotted on a plan for G2b supersession checks."""
+    try:
+        return await pool.fetchval("""
+            SELECT COALESCE(MAX(registry_version), 0) FROM capability_registry
+            WHERE COALESCE(agent_id,'') = COALESCE($1,'') AND superseded_at IS NULL
+        """, agent_id) or 0
+    except Exception:
+        return 0
+
+
+async def live_descriptors(pool, agent_id: str | None) -> list[dict]:
+    """The LIVE (non-superseded) descriptors for this agent — what the planner may bind to."""
+    try:
+        rows = await pool.fetch("""
+            SELECT id, name, action_schema, authority, parameters, quota,
+                   approval_required, availability, outcome_verifier, descriptor_hash
+            FROM capability_registry
+            WHERE COALESCE(agent_id,'') = COALESCE($1,'') AND superseded_at IS NULL
+              AND availability = 'available'
+            ORDER BY name
+        """, agent_id)
+    except Exception:
+        return []
+    out = []
+    for r in rows:
+        d = dict(r)
+        for k in ("action_schema", "parameters", "quota"):
+            if isinstance(d.get(k), str):
+                try:
+                    d[k] = json.loads(d[k])
+                except Exception:
+                    d[k] = {}
+        out.append(d)
+    return out
+
+
+def validate_plan(steps: list[dict], by_name: dict[str, dict]) -> tuple[list[dict] | None, str]:
+    """Deterministic post-LLM validation (codex §26: never trust the planner). Each step:
+    {step_index, requirement, actuator, args, expected_effect, depends_on}. Rules:
+      - actuator must resolve to a LIVE registry descriptor (reject invented tools);
+      - args must satisfy the descriptor's action_schema 'required' list (schema-check the invocation);
+      - step_index unique; depends_on reference only real, earlier-declared indices; DAG (no cycle).
+    Returns (normalized_steps, "") with capability_id + expected_hash bound, or (None, reason)."""
+    if not steps:
+        return None, "empty plan"
+    if len(steps) > config.settings.goal_plan_max_steps:
+        return None, f"plan exceeds max steps ({len(steps)} > {config.settings.goal_plan_max_steps})"
+
+    indices = [s.get("step_index") for s in steps]
+    if len(set(indices)) != len(indices) or any(not isinstance(i, int) for i in indices):
+        return None, "duplicate or non-integer step_index"
+    index_set = set(indices)
+
+    norm = []
+    for s in steps:
+        actuator = s.get("actuator")
+        desc = by_name.get(actuator)
+        if desc is None:
+            return None, f"invented/unregistered actuator: {actuator!r}"
+        args = s.get("args") or {}
+        if not isinstance(args, dict):
+            return None, f"step {s.get('step_index')}: args must be an object"
+        # Schema-check the invocation against the descriptor's action_schema 'required' params.
+        required = []
+        sch = desc.get("action_schema") or {}
+        if isinstance(sch, dict):
+            required = sch.get("required") or []
+        missing = [p for p in required if p not in args]
+        if missing:
+            return None, f"step {s.get('step_index')}: missing required args {missing} for {actuator}"
+        deps = s.get("depends_on") or []
+        if not isinstance(deps, list) or any(d not in index_set for d in deps):
+            return None, f"step {s.get('step_index')}: depends_on references unknown step(s)"
+        if s.get("step_index") in deps:
+            return None, f"step {s.get('step_index')}: self-dependency"
+        norm.append({
+            "step_index": s["step_index"],
+            "requirement": (s.get("requirement") or "")[:300],
+            "actuator": actuator,
+            "invocation": {"args": args, "expected_effect": (s.get("expected_effect") or "")[:300]},
+            "capability_id": desc["id"],
+            "expected_hash": desc["descriptor_hash"],
+            "depends_on": [int(d) for d in deps],
+        })
+
+    # Cycle check over depends_on (Kahn's algorithm on the declared indices).
+    incoming = {s["step_index"]: set(s["depends_on"]) for s in norm}
+    ready = [i for i, deps in incoming.items() if not deps]
+    seen = 0
+    while ready:
+        n = ready.pop()
+        seen += 1
+        for i, deps in incoming.items():
+            if n in deps:
+                deps.discard(n)
+                if not deps:
+                    ready.append(i)
+    if seen != len(norm):
+        return None, "dependency cycle"
+
+    return sorted(norm, key=lambda s: s["step_index"]), ""
+
+
+async def plan_goal_llm(backends: list[str], model: str, objective: str,
+                        descriptors: list[dict], *, max_steps: int,
+                        timeout_s: float = 12.0) -> list[dict] | None:
+    """Ask the LLM to extract the goal's requirements and bind each to a registered actuator, as an
+    ordered step list. Reuses the _enrich_goal_objective httpx + response_format pattern
+    (response_format is the only enforcing path; guided_json is a no-op). Returns raw steps (validated
+    by validate_plan) or None on no-backend / bad reply / error — never raises into the lifecycle."""
+    import httpx
+    if not backends:
+        return None
+    catalogue = [{
+        "name": d["name"],
+        "action_schema": d.get("action_schema") or {},
+        "authority": d.get("authority") or "",
+    } for d in descriptors]
+    system = (
+        "You are a planner. Given a GOAL and a CATALOGUE of the actuators the agent actually has, "
+        "produce the MINIMAL ordered plan of steps that achieves the goal using ONLY those actuators. "
+        "Bind every step to one actuator by its exact name and provide its args (satisfying that "
+        "actuator's action_schema). If the goal cannot be achieved with the available actuators, "
+        "return an EMPTY steps list — never invent an actuator. No preamble.")
+    user = (
+        f"GOAL: {objective}\n\nCATALOGUE (the ONLY actuators you may use):\n"
+        f"{json.dumps(catalogue, indent=2)}\n\n"
+        f"Return up to {max_steps} steps. Each step: step_index (int, from 0), requirement (what it "
+        "satisfies), actuator (exact name from the catalogue), args (object), expected_effect "
+        "(string), depends_on (list of earlier step_index it needs).")
+    schema = {
+        "type": "object",
+        "properties": {"steps": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "step_index": {"type": "integer"},
+                "requirement": {"type": "string"},
+                "actuator": {"type": "string"},
+                "args": {"type": "object"},
+                "expected_effect": {"type": "string"},
+                "depends_on": {"type": "array", "items": {"type": "integer"}},
+            },
+            "required": ["step_index", "actuator", "args"],
+        }}},
+        "required": ["steps"],
+    }
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.post(
+                f"{backends[0]}/chat/completions",
+                json={"model": model,
+                      "messages": [{"role": "system", "content": system},
+                                   {"role": "user", "content": user}],
+                      "response_format": {"type": "json_schema",
+                                          "json_schema": {"name": "plan", "schema": schema}},
+                      "temperature": 0.2, "max_tokens": 1200},
+                timeout=timeout_s)
+        resp.raise_for_status()
+        content = resp.json()["choices"][0]["message"]["content"]
+        data = json.loads(content)
+        steps = data.get("steps")
+        return steps if isinstance(steps, list) else None
+    except Exception as e:  # noqa: BLE001
+        log.debug("plan_goal_llm failed (→ no plan): %s", e)
+        return None
+
+
+async def try_plan_goal(pool, graph, goal_id: int, objective: str, owner_agent: str | None,
+                        *, planner: Callable[[str, list], Awaitable[list | None]] | None = None
+                        ) -> tuple[bool, list[dict]]:
+    """Attempt to PLAN one goal against the live registry (G2a). Returns (planned, requirements).
+    `planned=True` means a validated plan was written (goal_plans + goal_plan_steps) and the goal moved
+    to plan_state='planned', atomically. `planned=False` → caller defers (G1). `planner` is injectable
+    for tests (bypasses the LLM); otherwise the LLM planner runs iff goal_planner_llm_enabled + a
+    backend. Never raises into the lifecycle (returns (False, []) on any trouble)."""
+    if not config.settings.goal_registry_enabled:
+        return False, []
+    try:
+        descriptors = await live_descriptors(pool, owner_agent)
+        if not descriptors:
+            return False, []  # no actuators → can't plan → defer (honest)
+
+        raw_steps = None
+        if planner is not None:
+            raw_steps = await planner(objective, descriptors)
+        elif config.settings.goal_planner_llm_enabled:
+            backends = (getattr(graph, "vllm_backends", None) or config.settings.vllm_backends)
+            model = (getattr(graph, "vllm_model", None) or config.settings.vllm_model)
+            if backends:
+                raw_steps = await plan_goal_llm(
+                    backends, model, objective, descriptors,
+                    max_steps=config.settings.goal_plan_max_steps)
+        if not raw_steps:
+            return False, []
+
+        by_name = {d["name"]: d for d in descriptors}
+        valid, reason = validate_plan(raw_steps, by_name)
+        if valid is None:
+            log.info("Goal #%s plan rejected (→ defer): %s", goal_id, reason)
+            return False, []
+
+        requirements = [{
+            "requirement_id": f"s{s['step_index']}",
+            "text": s["requirement"] or s["invocation"].get("expected_effect", ""),
+            "bucket": "exists",
+            "basis": "registry",
+            "capability_ref": s["actuator"],
+            "method": None,
+        } for s in valid]
+
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                gen = await registry_generation(conn, owner_agent)
+                # Only transition a goal that is still un-planned (not raced into planned/terminal).
+                moved = await conn.fetchval("""
+                    UPDATE symbol_goals SET plan_state = 'planned', updated_at = NOW()
+                    WHERE id = $1 AND plan_state IN ('none','assessing','feasible','deferred')
+                    RETURNING id
+                """, goal_id)
+                if moved is None:
+                    return False, []  # raced — leave it; txn rolls back with nothing written
+                plan_id = await conn.fetchval("""
+                    INSERT INTO goal_plans (goal_id, agent_id, state, registry_generation, accepted_at)
+                    VALUES ($1, $2, 'accepted', $3, NOW()) RETURNING id
+                """, goal_id, owner_agent, gen)
+                for s in valid:
+                    await conn.execute("""
+                        INSERT INTO goal_plan_steps
+                            (plan_id, step_index, requirement, actuator, invocation, capability_id,
+                             expected_hash, depends_on)
+                        VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8)
+                    """, plan_id, s["step_index"], s["requirement"], s["actuator"],
+                        json.dumps(s["invocation"]), s["capability_id"], s["expected_hash"],
+                        s["depends_on"])
+        log.info("Goal #%s PLANNED: %d steps bound to registered actuators", goal_id, len(valid))
+        return True, requirements
+    except Exception as e:  # noqa: BLE001
+        log.warning("try_plan_goal failed for #%s (→ defer): %s", goal_id, e, exc_info=True)
+        return False, []

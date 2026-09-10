@@ -605,10 +605,9 @@ async def abandon_stale_goals(pool, max_impasse_cycles: int | None = None,
 
 async def _feasibility_fingerprint(pool, owner_agent: str | None) -> str:
     """The input_fingerprint that keys a feasibility assessment's cache (§23.5). A CHANGE here is
-    the real re-assessment trigger. In G1 there is no capability registry, so the only moving input
-    is the agent's accrued capability evidence; `reg0` encodes "registry version 0 / absent". G2
-    folds the registry_version in → a newly-registered actuator changes the fingerprint and forces
-    a re-assessment that can finally return `supported`."""
+    the real re-assessment trigger. Inputs: the agent's accrued capability evidence AND (G2a) the
+    registry generation — so a newly-registered/changed actuator bumps the fingerprint and re-opens
+    deferred goals promptly (they re-assess → may now PLAN, §25.4)."""
     caps = 0
     try:
         caps = await pool.fetchval(
@@ -616,7 +615,11 @@ async def _feasibility_fingerprint(pool, owner_agent: str | None) -> str:
             owner_agent or "") or 0
     except Exception:
         caps = 0
-    return f"reg0|caps{caps}"
+    gen = 0
+    if config.settings.goal_registry_enabled:
+        from . import planning
+        gen = await planning.registry_generation(pool, owner_agent)
+    return f"reg{gen}|caps{caps}"
 
 
 async def _assess_feasibility_g1(pool, goal_row, owner_agent: str | None) -> tuple:
@@ -651,26 +654,33 @@ async def _write_assessment(pool, *, goal_id, agent_id, verdict, requirements,
         fingerprint, supersedes_id, str(reassess_interval_s))
 
 
-async def assess_and_defer_goals(pool, *, owner_agent: str | None = None) -> dict:
-    """G1 (§23.2): assess feasibility of ALL impasse-visible, impassed goals and DEFER the unknown
-    ones BEFORE the abandon pass — so a no-route goal is parked honestly (plan_state='deferred')
-    instead of aged-then-abandoned (the churn at the heart of michelle's 112 no_procedure goals).
-    Unbounded over ALL eligible rows (NOT detect_impasses' LIMIT 20 — else only the top 20 defer
-    before abandon reaps the rest, §23.2).
+async def assess_and_defer_goals(pool, *, owner_agent: str | None = None, graph=None,
+                                 planner=None) -> dict:
+    """G1 (§23.2) + G2a (§25.4): assess feasibility of ALL impasse-visible, impassed goals BEFORE the
+    abandon pass. For each, try to PLAN it against the live capability registry (G2a, if
+    goal_registry_enabled) → plan_state='planned'; otherwise it's UNKNOWN → plan_state='deferred'
+    (G1). Either way it's parked (excluded from impasse-aging + abandon, §23.1) instead of aged-then-
+    abandoned (the churn at the heart of michelle's no_procedure goals). Unbounded over ALL eligible
+    rows (NOT detect_impasses' LIMIT 20, §23.2).
 
     Two cohorts:
       (1) NEW: impasse-visible (plan_state∈none/assessing/feasible) AND impasse_cycles≥threshold →
-          assess → unknown (G1) → plan_state='deferred' + assessment row.
-      (2) RE-ASSESS: plan_state='deferred' with next_assessment_at elapsed → recompute fingerprint;
-          re-confirm (G1 stays unknown) and push the clock. On current michelle nothing changes the
-          fingerprint, so deferred is stable by design (honest — nothing changed to re-decide).
-    Gated by the caller on goal_planning_enabled. Returns {'deferred': n, 'reassessed': m}."""
+          plan→planned, else unknown→deferred + assessment row.
+      (2) RE-ASSESS: plan_state='deferred' with next_assessment_at elapsed OR fingerprint changed
+          (e.g. a newly-registered actuator) → retry planning; plan→planned, else re-confirm unknown.
+    `graph` supplies the LLM planner's backends (threaded from the lifecycle); `planner` is an
+    injectable planner for tests. Gated by the caller on goal_planning_enabled. Returns
+    {'deferred', 'reassessed', 'planned'}."""
     threshold = config.settings.goal_impasse_threshold
     interval = config.settings.goal_feasibility_reassess_interval_s
+    registry_on = config.settings.goal_registry_enabled
     deferred = 0
     reassessed = 0
+    planned = 0
+    if registry_on:
+        from . import planning
 
-    # (1) NEW deferrals — assess every eligible row (paged, not LIMIT 20).
+    # (1) NEW — assess every eligible row (paged, not LIMIT 20).
     new_rows = await pool.fetch(f"""
         SELECT id, objective FROM symbol_goals
         WHERE status IN ('active', 'decomposed', 'pursuing')
@@ -680,14 +690,25 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None) -> dic
         ORDER BY priority DESC
     """, threshold, owner_agent)
     for row in new_rows:
+        # G2a: try to PLAN first (atomically moves goal→planned + writes plan). If it plans, record a
+        # `supported` assessment and move on; else fall through to the honest UNKNOWN→deferred path.
+        if registry_on:
+            ok, reqs = await planning.try_plan_goal(
+                pool, graph, row["id"], row["objective"], owner_agent, planner=planner)
+            if ok:
+                fp = await _feasibility_fingerprint(pool, owner_agent)
+                await _write_assessment(
+                    pool, goal_id=row["id"], agent_id=owner_agent, verdict="supported",
+                    requirements=reqs, confidence=0.6, fingerprint=fp,
+                    supersedes_id=None, reassess_interval_s=interval)
+                planned += 1
+                continue
         verdict, requirements, confidence, fp = await _assess_feasibility_g1(
             pool, row, owner_agent)
         # Atomic: park the goal AND record the assessment in one txn so the abandon pass in the
         # SAME lifecycle run can never see it still un-deferred (§23.2).
         async with pool.acquire() as conn:
             async with conn.transaction():
-                # UNKNOWN → deferred (keep the goal). A future `supported` verdict (G2) would set
-                # 'feasible' here instead; G1 only ever defers.
                 moved = await conn.fetchval(f"""
                     UPDATE symbol_goals SET plan_state = 'deferred', updated_at = NOW()
                     WHERE id = $1
@@ -696,7 +717,7 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None) -> dic
                     RETURNING id
                 """, row["id"])
                 if moved is None:
-                    continue  # raced (reaped/resolved) — skip
+                    continue  # raced (reaped/resolved/planned) — skip
                 await _write_assessment(
                     conn, goal_id=row["id"], agent_id=owner_agent, verdict=verdict,
                     requirements=requirements, confidence=confidence, fingerprint=fp,
@@ -723,20 +744,31 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None) -> dic
           AND ($1::text IS NULL OR g.owner_agent = $1)
     """, owner_agent, current_fp)
     for row in stale:
+        # G2a: a registry change (fingerprint bump) may mean this deferred goal can now be PLANNED.
+        if registry_on:
+            ok, reqs = await planning.try_plan_goal(
+                pool, graph, row["id"], row["objective"], owner_agent, planner=planner)
+            if ok:
+                await _write_assessment(
+                    pool, goal_id=row["id"], agent_id=owner_agent, verdict="supported",
+                    requirements=reqs, confidence=0.6, fingerprint=current_fp,
+                    supersedes_id=row["assess_id"], reassess_interval_s=interval)
+                planned += 1
+                continue
         verdict, requirements, confidence, fp = await _assess_feasibility_g1(
             pool, row, owner_agent)
-        # G1 verdict is always unknown → stays deferred; write a re-confirmation row (bounded to
-        # once/interval) that pushes the clock and records any fingerprint change for §20 audit.
+        # Still unknown → stays deferred; write a re-confirmation row (bounded to once/interval) that
+        # pushes the clock and records any fingerprint change for §20 audit.
         await _write_assessment(
             pool, goal_id=row["id"], agent_id=owner_agent, verdict=verdict,
             requirements=requirements, confidence=confidence, fingerprint=fp,
             supersedes_id=row["assess_id"], reassess_interval_s=interval)
         reassessed += 1
 
-    if deferred or reassessed:
-        log.info("Goal feasibility: deferred %d new, re-assessed %d (owner=%s)",
-                 deferred, reassessed, owner_agent or "-")
-    return {"deferred": deferred, "reassessed": reassessed}
+    if deferred or reassessed or planned:
+        log.info("Goal feasibility: planned %d, deferred %d new, re-assessed %d (owner=%s)",
+                 planned, deferred, reassessed, owner_agent or "-")
+    return {"deferred": deferred, "reassessed": reassessed, "planned": planned}
 
 
 # ── Impasse detection and resolution ──────────────────────
@@ -1091,10 +1123,11 @@ async def run_goal_lifecycle(pool, graph, *, owner_agent: str | None = None,
 
     # 3b. G1 (§23.2): assess feasibility of ALL impasse-visible impassed goals and defer the
     #     unknown ones BEFORE detect/abandon — so they park honestly instead of aging→abandon.
-    assessed = {"deferred": 0, "reassessed": 0}
+    assessed = {"deferred": 0, "reassessed": 0, "planned": 0}
     if planning:
         try:
-            assessed = await assess_and_defer_goals(pool, owner_agent=owner_agent)
+            assessed = await assess_and_defer_goals(
+                pool, owner_agent=owner_agent, graph=graph)
         except Exception as e:
             log.warning("run_goal_lifecycle: assess-and-defer failed, continuing: %s",
                         e, exc_info=True)
@@ -1111,7 +1144,8 @@ async def run_goal_lifecycle(pool, graph, *, owner_agent: str | None = None,
 
     return {"decomposed": len(pending), "impasses": len(impasses),
             "abandoned": abandoned, "reaped": reaped,
-            "deferred": assessed["deferred"], "reassessed": assessed["reassessed"]}
+            "deferred": assessed["deferred"], "reassessed": assessed["reassessed"],
+            "planned": assessed.get("planned", 0)}
 
 
 def format_goal_context(goals: list[Goal]) -> str:
@@ -1189,6 +1223,9 @@ class GoalPlugin:
         await self._graph.pool.execute(GOALS_TABLE_SQL)
         # G1 feasibility ledger (§23.5) — idempotent, additive (unused with goal_planning_enabled off).
         await self._graph.pool.execute(FEASIBILITY_ASSESSMENTS_TABLE_SQL)
+        # G2a registry + plan tables (§25) — idempotent, additive (unused with goal_registry_enabled off).
+        from . import planning
+        await planning.ensure_tables(self._graph.pool)
         log.info("Goal-directed reasoning: tables ready")
 
     def register_dreamstate(self, bridge: "SymbolBridge"):
@@ -1249,10 +1286,10 @@ class GoalPlugin:
             """, row["id"])
             await decompose_goal(pool, self._graph, row["id"])
 
-        # 2b. G1 (§23.2): assess+defer no-route goals before detect/abandon.
+        # 2b. G1 (§23.2) + G2a (§25.4): plan/defer no-route goals before detect/abandon.
         if config.settings.goal_planning_enabled:
             try:
-                await assess_and_defer_goals(pool)
+                await assess_and_defer_goals(pool, graph=self._graph)
             except Exception as e:
                 log.warning("dreamstate goals: assess-and-defer failed, continuing: %s",
                             e, exc_info=True)

@@ -394,6 +394,15 @@ class SymSettings(BaseSettings):
     emotion_dominance_weight_myelination: float = Field(default=0.35, description="G1 dominance weight on myelination_ratio (real structural competence). With weight_advancement sums to the [0,1] raw range (no shift needed, unlike the legacy formula).")
     emotion_dominance_weight_advancement: float = Field(default=0.65, description="G1 dominance weight on the absolute verified-advancement term. On a zero-actuator agent (no verified steps, no achievements) this is ~0 → honestly low dominance that rises only with EARNED advancement.")
 
+    # ── Goal planning G2a (registry + actuator-bound planning) ──
+    # Design §25/§26. G2a = capability registry + register_actuators + LLM planner → deferred→planned
+    # (validated against LIVE registry entries). Planning-ONLY: stops at plan_state='planned'; the
+    # execution/dispatch protocol (G2b: lease/idempotency/verifier/approval/advancement-from-steps) is
+    # rebuild-coupled and NOT built here. Needs goal_planning_enabled. Off = G1 behavior exactly.
+    goal_registry_enabled: bool = Field(default=False, description="G2a master flag (needs goal_planning_enabled): consult the capability registry during feasibility, and PLAN (bind a goal's requirements to LIVE registered actuators) → plan_state='planned' when a validated plan exists, else UNKNOWN→deferred (G1). No registry entries / no plan → deferred, unchanged. Execution/dispatch (G2b) is NOT included.")
+    goal_planner_llm_enabled: bool = Field(default=False, description="G2a: use the LLM planner (reuses vllm_backends + response_format) to extract a goal's requirements and bind them to registered actuators. OFF (or no backend) → no planning → goals stay deferred (honest: can't extract requirements ⇒ can't plan). There is deliberately NO name-match fallback (an objective never == an actuator name — codex §26). Tests inject a planner, so this need not be on to exercise validation/state transitions.")
+    goal_plan_max_steps: int = Field(default=8, description="G2a: max steps in a single plan (bounds planner cost + plan complexity).")
+
     # ── Emotional architecture ───────────────────────────────
     emotion_enabled: bool = Field(default=False, description="Synthesize internal signals into continuous affective state (needs drives_enabled).")
     emotion_arousal_weight_drives: float = Field(default=0.3, description="Arousal weight: drive pressure.")
