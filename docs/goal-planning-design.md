@@ -189,6 +189,208 @@ feasibility returns supported/unsupported/unknown; planning binds only to a pers
 dispatch contract; acquisition is a durable, correlated state machine; only THEN does success/decline/timeout
 data feed capability beliefs + calibration.
 
+---
+
+# V2 DESIGN (resolves the §10 + §11 agenda; codex-review target)
+
+## 13. The reframe — goal planning is a state machine over a capability registry
+V1 framed this as "bridge a goal to a procedure." Both passes killed that: procedures are *remembered
+approaches* (embedding-matched node/edge sequences + preconditions, [procedural.py:80](../src/nmem_sym/procedural.py#L80)),
+NOT callables — `find_matching_procedures` is similarity and never checks a precondition holds. **The real
+executors are HOST ACTUATORS** (the `context['actuators']` the metacog seam already consumes,
+[bridge.py:2126](../src/nmem_sym/bridge.py#L2126)). So v2 is four things, in dependency order:
+
+1. **A goal *plan-state* machine** (§14) orthogonal to `status`, with attempt-based (not tick-based) failure and
+   explicit awaiting-* states excluded from stale-abandon.
+2. **A feasibility model** (§15) returning **supported / unsupported / unknown** — never inferring "impossible"
+   from missing evidence (an LLM minting a `self_limitation` then terminating = manufacturing a durable false
+   self-belief, the exact honesty failure the affective arc guards against).
+3. **A persistent capability registry** (§16) of host-declared actuator *descriptors* (immutable, versioned) that
+   plans (§17) bind to — with ordering/dependency preserved in plan steps, not lost to child-goal priority.
+4. **A durable acquisition state machine** (§18) with a real host protocol (request→execute→register-back) and
+   immutable correlated records — which is *also* the measurement substrate (§20). Only verified advancement then
+   feeds capability beliefs, calibration, and the decoupled dominance signal (§19).
+
+**michelle-grounding:** §14 (state machine), §15 (feasibility→unknown/defer, which is the HONEST outcome when she
+has no actuators), §19 (dominance decouple), and the two wiring-bug fixes (§19.3) are buildable + testable on
+**current** michelle with zero actuators. §16–§18 (registry, actuator-bound planning, acquisition) align with the
+**rebuild** (computer_use + tools). That split is the build plan (§21).
+
+## 14. The goal plan-state machine (resolves §10-P1-states, §11 attempt-based)
+Do **not** overload `status` (its 4 active values drive indexes + every lifecycle query). Add an **orthogonal
+`plan_state`** column + an **`attempts`** counter on `symbol_goals`; `status` stays as-is.
+
+```
+plan_state:  none → assessing → { feasible | deferred | blocked } → planned → executing → { done | failed }
+                                       │
+  unsupported/unknown─────────────────┘ (deferred, NOT terminated)
+```
+- **none** — legacy / not yet touched by the planner (today's behavior; additive).
+- **assessing** — feasibility review in flight (§15).
+- **feasible** — assessment says *supported*; ready to plan (§17).
+- **deferred** — *unknown* feasibility (no evidence either way) OR *unsupported-but-acquirable*: keep the goal, do
+  NOT self-limit, do NOT abandon; re-assess on a cooldown or when inputs change (new actuator registered, new
+  capability evidence).
+- **blocked / awaiting_host / awaiting_approval** — a plan exists but a step needs host action (§18); **excluded
+  from stale-abandon and from the impasse tick** (it's not the agent's fault it's waiting).
+- **planned → executing → done/failed** — a validated plan is bound and steps dispatch (§17).
+
+**Attempt-based failure (not tick-based).** Today the lifecycle blindly does `impasse_cycles += 1` every run
+([goals.py:864](../src/nmem_sym/goals.py#L864)) — a goal that never got a real attempt still "ages." v2: the tick
+increments `impasse_cycles` **only for goals in `plan_state IN (none, assessing, feasible)`** (genuinely
+un-actioned) and `attempts` increments **only on a real dispatch outcome** (§17). `abandon_stale_goals` and
+`detect_impasses` gain `AND plan_state NOT IN ('deferred','blocked','awaiting_host','awaiting_approval','executing','planned')`
+so:
+- a **valid long/waiting plan never stale-abandons** (kills the high-priority-replans-forever churn + the
+  low-priority-instant-abandon asymmetry from §0);
+- an **unknown-feasibility goal defers** instead of looping `no_procedure` forever;
+- abandonment is reserved for goals that are *both* un-actionable *and* not deferrable (explicit
+  `plan_state='failed'` after attempt exhaustion, still priority-gated).
+
+## 15. Feasibility — supported / unsupported / unknown (resolves §10-P1-CANI, §11 trichotomy)
+Replaces §3's EXISTS/OBTAINABLE/UNOBTAINABLE. The verdict is a **trichotomy**, and **UNKNOWN is the default**:
+
+- **Stage 15a — structural pre-check (no LLM).** For each requirement the goal implies, consult (i) the scoped
+  **capability stance** ([capability.py:105](../src/nmem_sym/capability.py#L105)): `strong`→supported,
+  `weak`→unsupported-*with-evidence*, `unfamiliar`/absent→**unknown**; (ii) a **registry** hit (§16) →
+  supported-if-available; (iii) a `find_matching_procedures` hit as a *hint only* (remembered approach, not proof).
+  The common case (an available actuator or a known-strong capability) resolves here, off the LLM.
+- **Stage 15b — adversarial LLM review, ONLY on the unknowns.** Skeptical, honesty-first. It may reclassify
+  unknown→supported (evidence surfaced) or unknown→unsupported **only with a cited basis**; it may **NOT** assert
+  impossibility from absence. Output partitions requirements into **has / can-try-to-acquire(+method) / unknown**.
+- **The honesty invariant:** absence of evidence ⇒ **unknown ⇒ defer (keep the goal)**, NEVER a minted
+  `self_limitation` + terminate. A `self_limitation` node may be written **only** from *verified* repeated failure
+  (the existing `self_model` promotion path, [self_model.py:615](../src/nmem_sym/self_model.py#L615)), never from a
+  planning guess. (Symmetric with the arc: we don't manufacture guilt; we don't manufacture incapacity.)
+
+Every assessment is persisted immutably (§20) so OBTAINABLE→obtained and UNKNOWN-resolution rates are measurable.
+
+## 16. Capability registry — host actuator descriptors (resolves §11 full-descriptors, §10-P1-executors)
+A new **persistent, versioned registry** of what the agent can actually *do*. "An actuator named X exists" ≠
+authorized/suitable, so each entry is a full immutable **descriptor**:
+
+`capability_registry(id, agent_id, name, action_schema jsonb, authority, parameters jsonb, quota jsonb,
+approval_required bool, availability, outcome_verifier, registry_version int, descriptor_hash, created_at,
+superseded_at)`. Immutable rows: a changed actuator = a NEW row + bumped `registry_version` + `superseded_at` on
+the old one. **Revalidated at dispatch by `descriptor_hash`** — a plan bound to version N is rejected if the
+descriptor changed under it (bounces the step back to planning). Host registers/updates via a new bridge method
+`register_actuators(agent_id, descriptors)`; nmem-sym stays host-agnostic (it stores + binds, never invents).
+Generalizes the ephemeral `context['actuators']` name-set into a durable, describable contract.
+
+## 17. Planning — bind to actuators, preserve order (resolves §10-P1-executors, §10-P2-termination)
+For a `feasible` goal, produce a **plan** in two new tables (ordering + dependency live HERE, not in child-goal
+priority which the host selector can't honor — §10-P1):
+- `goal_plans(id, goal_id, state{draft|accepted|executing|done|failed|superseded}, registry_version, …)`
+- `goal_plan_steps(id, plan_id, step_index, requirement, capability_id→registry, depends_on int[], state{pending|
+  ready|running|done|failed|blocked}, attempts, last_outcome, …)`
+
+A step binds **only** to a registry `capability_id` (validated at accept AND re-validated at dispatch by hash, §16)
+or an acquisition request (§18) — **invented tools are rejected**. A step is **ready** when its `depends_on` are
+`done` (real dependency-readiness, not priority ranking). Dispatch runs ready steps via the host; the step outcome
+(success/failure) increments the GOAL's `attempts` (§14) and, on success, advances `progress`. Bounded: step count,
+depth, cost cap; the plan is cached until `registry_version` changes or an input the assessment cited changes
+(**not** ordinary `updated_at` churn — §10-P2).
+
+**Termination hygiene (§10-P2):** resolving a goal **cancels its descendant plan + acquisition requests**
+(no stuck tree); feasibility *rejection* calls `_reward_goal_procedures(..., credit=False)` (don't penalize a
+stored procedure never actually tried); a `failed`/terminal goal **closes its obligation** and writes a
+retry-suppression marker that survives terminalization (A5 dedups only vs OPEN goals → the same concern would
+respawn otherwise).
+
+## 18. Acquisition — durable state machine + host protocol (resolves §10-P1-protocol, §10-P1-compose/learn)
+V1's compose/learn were hand-wavy (procedures only come from promoted episodes, [procedural.py:559](../src/nmem_sym/procedural.py#L559)).
+V2 makes acquisition a **first-class, correlated state machine**, host-executed:
+
+`acquisition_requests(id, goal_id, plan_step_id, agent_id, capability_name, method{compose|learn|request_owner|
+self_install}, state{unattempted→pending_approval→{approved→executing→{verified_obtained|failed}} | denied},
+request_payload jsonb, host_ref, result jsonb, created_at, updated_at)` + an immutable `acquisition_events` log for
+every transition (the correlation/measurement trail, §20).
+
+- **compose** — nmem-sym-internal: synthesize a composite procedure from existing ones (the one route that does
+  *not* need the host); still only a *hint*, success proven by a real dispatch.
+- **learn** — emit the sub-plan of host-actuator steps whose repetition promotes a procedure
+  (`compile_procedures`); "learn" = "do it enough that it promotes," not LLM-invent.
+- **request_owner / self_install** — **host protocol**: nmem-sym emits a typed intent (the row @ `pending_approval`);
+  the host runs its approval path (founder-in-the-loop), executes (asks founder / installs via `computer_use`),
+  then calls back `register_actuators` (§16) + transitions the row to `verified_obtained`. The goal sits in
+  `awaiting_host`/`awaiting_approval` (§14) meanwhile — excluded from abandon. **Approval-gated** per §7.
+
+## 19. Dominance + competence — reward verified advancement (resolves §10-P2-dominance, §11 wiring)
+### 19.1 Decouple dominance from raw impasse-count
+Today `impasse_rate = goals(impasse_cycles>0)/active` ([interoception.py:249](../src/nmem_sym/interoception.py#L249))
+punishes valid long plans and **rewards abandonment** (terminal goals leave the denominator with zero execution).
+Replace the single `−0.35·impasse_rate` term with **earned agency**, computed from plan-state:
+- **stuck_rate** = goals in `plan_state IN (none,assessing,feasible)` with `attempts=0` **and** not `deferred` /
+  `blocked` / `awaiting_*`, over active goals → the genuine "I can't act" signal (negative weight).
+- **advancement_rate** = goals with a `done`/`running` plan step OR rising `progress` OR a live acquisition, over
+  active → **earned** control (positive weight).
+- Deferred/blocked/awaiting goals are **neutral** (neither stuck nor advancing — honest: waiting isn't helpless).
+- Terminal goals are **excluded from both** → abandonment can no longer inflate dominance. Dominance rises only
+  from *verified* advancement, not plan-creation and not abandonment.
+
+### 19.2 `procedure_match_rate` → `actuator_coverage`
+The dominance formula rewards `procedure_match_rate` (similarity hits), not whether the agent can actually execute.
+Add/副-weight **actuator_coverage** = fraction of active goals whose feasibility is `supported` by a *registry*
+entry. On current michelle (no actuators) this is 0 — faithfully low dominance — and rises as the rebuild registers
+tools. (Keep `myelination_ratio`; it's real.)
+
+### 19.3 Two wiring-bug fixes (both cheap, both on current michelle)
+- **Pass `drives` into `resolve_impasse`.** `run_goal_lifecycle` omits it ([goals.py:887](../src/nmem_sym/goals.py#L887))
+  so the competence/novelty nudge never fires; thread `self._drives` through the bridge wrapper
+  ([bridge.py:2256](../src/nmem_sym/bridge.py#L2256)). (In v2 the nudge is *subsumed* by an acquisition subgoal, but
+  the plumbing must exist.)
+- **Scope `self_capability_stats`.** The coarse writer omits `agent_id` → rows land at `agent_id=''`
+  ([bridge.py:2366](../src/nmem_sym/bridge.py#L2366)) while the reader queries scoped ([capability.py:172](../src/nmem_sym/capability.py#L172))
+  → the CAN-I check (§15a) would read nothing. Pass `agent_id=self._agent_id or ""`. Pre-existing bug the feasibility
+  check would inherit; fix before relying on it.
+
+## 20. Measurement substrate (resolves §10-P2-measurable)
+The immutable `goal_feasibility_assessments` (§15) + `acquisition_requests`/`acquisition_events` (§18) are the
+eval substrate. Derivable without new instrumentation:
+- **OBTAINABLE→obtained rate** = `verified_obtained / (attempted acquisitions)` per method — the core honesty metric
+  (does "can-try" actually pan out?).
+- **UNKNOWN-resolution** = how unknowns later resolve (supported vs unsupported-with-evidence) — detects an optimism
+  or pessimism bias in 15b.
+- **false-incapacity guard** = count of `self_limitation` writes that a later success contradicts → must trend to 0
+  (the honesty invariant, §15).
+- **feasibility calibration** = predicted `supported` vs realized dispatch success.
+
+## 21. Build phases
+**Phase G1 — state machine + honesty + dominance, on CURRENT michelle (no actuators).**
+`plan_state`/`attempts` columns + the tick/abandon/detect guards (§14); feasibility 15a→unknown/defer using
+capability stance (§15, LLM 15b optional/off first); `goal_feasibility_assessments` table (§20); the dominance
+decouple (§19.1) + both wiring fixes (§19.3). **Payoff even with zero actuators:** michelle's 112 `no_procedure`
+goals move to `deferred` (honest) instead of looping + aging; dominance stops being floored by impasse-count and
+stops rewarding abandonment. Fully testable now.
+
+**Phase G2 — registry + actuator-bound planning (aligns with the michelle rebuild).**
+`capability_registry` + `register_actuators` (§16); `goal_plans`/`goal_plan_steps` + validated binding + ordering
+(§17); `actuator_coverage` into dominance (§19.2). Needs host-declared actuators → lands with the rebuild.
+
+**Phase G3 — acquisition (needs host protocol + computer_use).**
+`acquisition_requests`/`acquisition_events` + the request→execute→register-back protocol + approval gates (§18);
+compose/learn routes. Closes the OBTAINABLE loop.
+
+**Schema note:** nmem-sym uses idempotent `CREATE TABLE IF NOT EXISTS …_SQL` ensured at setup (the migration-017/018
+pattern) — the library's normal path, NOT the refinery's alembic (refinery constraints untouched). New columns on
+`symbol_goals` via `ALTER TABLE … ADD COLUMN IF NOT EXISTS` (mirrors the existing `owner_agent` backfill,
+[goals.py:64](../src/nmem_sym/goals.py#L64)). **Codex adversarial review before G1 lands** (standing methodology).
+
+## 22. Open questions for the v2 codex pass
+1. **plan_state orthogonal to status** — is an orthogonal column the right call vs new top-level statuses? (chose
+   orthogonal to avoid touching the 4-active-status invariant everywhere; confirm it doesn't create a
+   status×plan_state combinatorial hole a query misses).
+2. **stuck vs deferred boundary (§14/§19.1)** — is "unknown⇒deferred⇒neutral-for-dominance" exploitable (defer
+   everything to avoid looking stuck)? Need the cooldown/re-assessment to force deferred→{feasible|failed}
+   eventually so `deferred` can't be a permanent hiding place.
+3. **registry revalidation granularity (§16)** — `descriptor_hash` per entry vs a global `registry_version`: which
+   invalidates plans correctly without thrashing?
+4. **attempt-based tick (§14)** — does gating the `impasse_cycles` increment on `plan_state` break the §7
+   lifecycle-parity gate (`test_lifecycle_parity_unscoped_equals_old_dreamstate_set`)? Likely yes → the parity test
+   must be re-baselined for the new increment rule (flagged, not silently broken).
+5. **feasibility LLM cost (§15b)** — per-goal adversarial review on every unknown could be expensive at michelle's
+   goal volume; confirm the 15a structural gate + cooldown bounds it.
+
 ## 12. Build order (founder, 2026-09-10)
 **Goal planning is the FIRST of the three parked designs to build**, then Loop 2h (ledger), then Loop 2g
 (repertoire). Immediate next step is NOT code: both codex passes said "don't build as written," so the next step
