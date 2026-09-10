@@ -731,8 +731,33 @@ actuators; stops there. **G2b (execution) stays deferred to the rebuild.**
 - **No LIVE change on michelle** (registry empty until the rebuilt host calls `register_actuators`); G2a's
   verification is the test suite. It lights up when actuators are registered.
 - **NEXT:** G2b (dispatch ledger + lease/idempotency + verifier + approval + advancement-from-steps +
-  `next_ready_steps`/`report_step_outcome`) with the rebuild's real host contract; then G3 (acquisition:
-  request_owner/self_install).
+  `next_ready_steps`/`report_step_outcome`) then G3 (acquisition: request_owner/self_install).
+
+## 28. CORRECTION — michelle already actuates; "rebuild" was a stale framing (2026-09-10)
+Verified michelle's real runtime (`/mnt/nas_projects/apps/michelle-ai`, `python -m service.server`, systemd
+`michelle-ai.service` on dj-ai-03). **She is NOT a tool-less skeleton and there is no from-scratch "rebuild"
+pending** — earlier notes (and §§21-27's "rebuild-coupled / aligns with the rebuild") were a stale assumption,
+now corrected:
+- **She has LIVE computer_use.** Actuation is built on **`nmem-act`**: the computer-use sandbox is a registered
+  nmem-act Action driven by its ReferenceRunner (`service/actuation.py`, `service/sandbox_client.py`).
+  `config/michelle.yaml`: `computer_use.enabled: true` (sandbox `127.0.0.1:8080`) + `cognition.actuation.enabled:
+  true` — "LIVE (founder go 2026-09-06) — michelle acts autonomously". The tooling was RE-HOMED from DJ-AI into
+  this architecture (sandbox_client: "copied verbatim from DJ-AI; slated for nmem-agent-core"), NOT lost.
+- **Division of labour:** nmem-sym owns goal selection/claim/resolve; **nmem-act owns actuation + outcome.** So the
+  "execution layer" I deferred as G2b ALREADY EXISTS and is live — G2b is INTEGRATION with nmem-act, not new host
+  construction.
+- **Her pursuit loop** (`nmem.agent_core.goal_store` → `get_actionable_goals`, `source_type='drive_intent'`) only
+  actuates DRIVE_INTENT goals (~89 resolved/24h via the sandbox). Her 4 seeded `external` objectives + 120
+  `decomposition` subgoals are a SEPARATE, currently-INERT track the actuator never touches — this IS the
+  "all-intention-no-action" finding.
+- **G1 deferral impact = none (verified):** the 124 goals G1 deferred were exactly those 120 `decomposition` + 4
+  `external` (ZERO `drive_intent`), so her live pursuit lost nothing; deferring her seeded objectives also shields
+  them from stale-abandon. The dominance fix (0.0089→0.65) stands.
+- **Real next step (buildable NOW, no rebuild):** (a) register michelle's sandbox as a `capability_registry`
+  descriptor so feasibility sees it; (b) bridge G2a's `planned` state into her pursuit path — either teach
+  `get_actionable_goals`/agent_core to dispatch `planned` goals, or route a planned `decomposition` goal into a
+  `drive_intent` pursuit. That connects her inert "Establish: X" objectives to the sandbox she already has. THIS is
+  the honest G2 integration (supersedes the "rebuild-coupled" language in §§21/24.1/25.1/27).
 
 ## 12. Build order (founder, 2026-09-10)
 **Goal planning is the FIRST of the three parked designs to build**, then Loop 2h (ledger), then Loop 2g
