@@ -791,3 +791,64 @@ the real sink is nmem `build_experiential_sink` (missed); reframe host/autonomou
 known/unknown scope with scope-at-goal-creation covering autonomous; define one
 recording owner + attempt identity. Consider: start with venture/domain + `capability=""`
 only, and gate 2c-complete on a read-after-write check.
+
+---
+
+## 13. Delivery roadmap (2026-09-10 — founder decisions: thin-slice-first, fixed-suite eval)
+
+Reframe from what the canary + Qwen repoint taught us, which reorders the naive
+build-order:
+- **Competence is empty until 2c** → every directive today is *pressure-only* (half
+  the self-model). Competence needs 2c to write + ~5 samples/scope to mature.
+- **Baseline pressure is low+flat** (~0.15 → deliberation ~0.07). The activation gate
+  is near-identity there (safe), but the reasoning_effort `'low'` band would *downgrade*
+  → a Phase-2 deadband decision.
+- **codex C14 is the top risk:** an `active` flip proves *causal control*, not
+  *self-model value*. Nothing ships `active`-and-"it-works" without the eval rig.
+
+**Chosen shape: prove the loop + eval methodology cheapest, then deepen.**
+
+### Phase 1 — Prove the loop, measured (safest surface)
+1. **Eval rig (linchpin, reusable):** a **fixed task suite** driven through michelle's
+   `/chat`, with RCT arms `{controller-off, on, randomized}` + equal-cost baselines
+   `{fixed, uncertainty-only, competence-shuffled}`. Reuse nmem-bench's variant dispatch
+   + dual-judge. Capture per turn: task, arm, **ambient drive pressure (covariate)**,
+   directive, outcome/judge-score, deliberation proxy (hops/tokens), deferral.
+2. **Run rig in CANARY** across the suite → collect the directive distribution →
+   **calibrate** the pressure→deliberation scale + band thresholds.
+3. **Flip the activation gate `active`** (in-stack, no consumer, pressure-driven =
+   safest first actuator) → re-run rig → measure effect vs baselines.
+   - *Open design point:* the activation-gate directive is driven by **ambient** drive
+     pressure, not the task — so a task suite conflates ambient state with task
+     difficulty. Handle by **RCT randomization** (averages ambient out) + logging
+     ambient pressure as a covariate; optionally *induce* pressure (seed a contradiction/
+     high-uncertainty state) for controlled high-deliberation cells.
+
+### Phase 2 — First consumer-facing actuator
+- **`reasoning_effort` wiring** into `converse`/brain-call `extra`, binary+token-budget
+  map for the Qwen endpoint (low→enable_thinking off; med/high→on + raise max_tokens).
+  Add the **band deadband** (below floor → emit nothing, don't downgrade below host
+  baseline; `'low'` downgrade deferred until competence can justify it). Measured via the
+  Phase-1 rig. Naturally task-coupled (ControlContext per turn), so it fits the suite
+  better than the activation gate.
+
+### Phase 3 — Make the self-model whole (competence)
+- **Build 2c** per revised §12. Scope provenance for autonomous goals = a **lightweight
+  deterministic venture tag** (match objective/target against a small known-venture
+  registry: Spwig / CocosBotanica / client-X), inherited by pursuit — NOT a fuzzy
+  classifier. Read-after-write gate.
+- Once competence matures, **re-run the rig with competence in the directive** — this is
+  where the self-model finally competes against the uncertainty-only + competence-shuffled
+  baselines. Pass or fail, we'll know (the C14 answer).
+
+### Phase 4 — Depth
+- Step 3 defer/obligation contract (§5-bis) → L5 drift monitor (§5) → L6 attribution
+  (§6) → L7 stub (§7). Each measured by the rig.
+
+### Sequencing rationale
+The eval rig retires the biggest risk (methodology / C14) first and is reused by every
+later phase. The activation gate is the safest possible first `active` flip (in-stack,
+baseline-near-identity). Competence (2c) deepens an *already-proven, already-measured*
+loop rather than being built on faith. Reasoning_effort precedes 2c because it's testable
+now (Qwen + /chat) and its task-coupling exercises the rig; 2c starts the slow
+competence-data clock once the loop is trusted.
