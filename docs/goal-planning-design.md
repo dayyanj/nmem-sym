@@ -709,6 +709,30 @@ dispatch ledger, lease+idempotency, verifier, approval, advancement-from-steps)*
 G2 to the rebuild and keep building elsewhere. The original build-order (§12) assumed G2 as one piece; codex shows
 the execution half is rebuild-coupled, so splitting G2a/G2b is the honest move.
 
+## 27. G2a BUILT (2026-09-10), gated off, codex-clean
+Founder chose **build G2a (planning) now**. Landed behind `goal_registry_enabled` (needs
+`goal_planning_enabled`; off = G1 byte-identical). Commits `cd78bde` (build) + `9de90d3` (codex P1 fixes).
+Full suite **1177 passed / 18 skipped**; 16 tests in `tests/test_goal_planning_g2a.py`. **Planning-ONLY** —
+turns a no-route `deferred` goal into `planned` when a validated plan binds its requirements to LIVE registered
+actuators; stops there. **G2b (execution) stays deferred to the rebuild.**
+- **`planning.py` (new):** `capability_registry` + `goal_plans` + `goal_plan_steps`; `register_actuators`
+  (immutable/versioned, idempotent-on-hash, supersede-on-change, per-agent advisory lock); canonical
+  `descriptor_hash`; `validate_plan` (reject invented actuators; **full action-schema check** —
+  type/enum/bounds/length/additionalProperties, not just `required`; DAG/cycle); the LLM planner
+  (`_enrich`-pattern httpx + `response_format`; **NO name-match fallback**); `try_plan_goal` (atomic
+  `deferred`→`planned`, injectable for tests).
+- **`goals.py`:** assess pass **plans-or-defers** (never re-defers a planned goal); **per-goal owner** in the
+  unscoped lifecycle (owner-scoped goals plan against their own agent's registry); `registry_generation`=`MAX(id)`
+  (bumps on EVERY mutation) folded into the feasibility fingerprint → a registered actuator re-opens deferred goals
+  promptly; supported assessments recorded `assessor_version='g2a'` + real generation.
+- **`bridge.py`:** `register_actuators(descriptors)` (host → nmem-sym).
+- **Codex:** spec pass (§26, 8 P1 → G2a/G2b split) + diff pass (3 P1 + 1 P2, all fixed in `9de90d3`).
+- **No LIVE change on michelle** (registry empty until the rebuilt host calls `register_actuators`); G2a's
+  verification is the test suite. It lights up when actuators are registered.
+- **NEXT:** G2b (dispatch ledger + lease/idempotency + verifier + approval + advancement-from-steps +
+  `next_ready_steps`/`report_step_outcome`) with the rebuild's real host contract; then G3 (acquisition:
+  request_owner/self_install).
+
 ## 12. Build order (founder, 2026-09-10)
 **Goal planning is the FIRST of the three parked designs to build**, then Loop 2h (ledger), then Loop 2g
 (repertoire). Immediate next step is NOT code: both codex passes said "don't build as written," so the next step
