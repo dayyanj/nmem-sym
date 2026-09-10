@@ -81,6 +81,11 @@ DEFAULT_STRATEGIES: dict[str, str] = {
     # Guilt (0.9.0): make amends → broaden context and put in more effort to
     # set things right (dedicated expedite/renegotiate strategies are a follow-on).
     "make_amends": "reappraise",
+    # Shame (A7b): withdraw → RAISE thresholds (act less, be more cautious — the behavioural
+    # correlate of shame's low dominance) via the 'avoid' strategy. Its small coherence nudge
+    # surfaces the very contradictions that were papered over, which the A7b conscience brake then
+    # steers toward honest reckoning rather than fresh self-deception.
+    "withdraw": "avoid",
 }
 
 # Categories where no regulation is needed (low intervention threshold)

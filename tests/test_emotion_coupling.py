@@ -43,6 +43,13 @@ def test_deeply_guilty_state_classifies_as_shame_not_guilt():
     assert _classify(guilt_state)[0] == "guilt"
 
 
+def test_shame_action_maps_to_a_real_regulation_strategy():
+    """shame's 'withdraw' action tendency must resolve to a real strategy (not the 'none' fallback),
+    so shame actually modulates the drives via the regulator (codex)."""
+    from nmem_sym.regulation import DEFAULT_STRATEGIES
+    assert DEFAULT_STRATEGIES.get("withdraw") == "avoid"   # raise thresholds = withdrawal/caution
+
+
 def _fake_bridge(emotion_category=None, intensity=1.0):
     coh = types.SimpleNamespace(params=types.SimpleNamespace(max_pressure=3.0))
     drives = types.SimpleNamespace(drives={"coherence": coh})
