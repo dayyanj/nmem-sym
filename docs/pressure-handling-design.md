@@ -490,3 +490,54 @@ config.py (`drives_omission_guilt` flag + validator coercing affective integrity
   cheap intake-time groundedness is available (today it needs an async DB read on_event can't do).
 - **Re-damp deepening** — let a recurrence be re-damped (conscience-gated) rather than auto-maturing,
   each additional damp accruing more guilt (the stubborn willful-blindness case).
+
+---
+
+## 13. Loop 2f — belief-fall maturation (completes omission guilt)
+
+Loop 2e matured a damped signal only by **recurrence** (the same signal knocking again), which is only
+reachable for `extraction.contradiction` — so `hypothesis.disputed` was excluded. This loop adds the
+second, more faithful maturation signal the founder named: the damped-against belief **actually falls**.
+That both completes the edge case for contradictions and **unlocks damping `hypothesis.disputed`**.
+
+### 13.1 The mechanism: a periodic belief-fall audit (not per-fall events)
+A belief falls in scattered, churny places — reconcile's supersession `UPDATE` (bridge), the nightly
+dreamstate archival/retention, `apply_ltd` on edges — with no single chokepoint, and the reconcile
+methods are under active concurrent edit. Emitting a `belief.fell` event at every site would be fragile
+and collision-prone. Instead, detection is a **read-only periodic audit** (`bridge._audit_damped_stamps`,
+on a cadence in `tick_drives`): scan the live `_damped` stamps and ask the DB whether each target belief
+has fallen. One method, no fall-site edits, robust to *how* the belief fell.
+
+Per stamp target:
+- **hypothesis** — `SELECT status`: `superseded`/`archived` (or row gone) → **fell** → mature omission
+  guilt. `grounded` → **vindicated** (the dispute was wrong; damping it was justified) → retire the stamp,
+  NO guilt. `disputed`/`speculative` → still contested → leave the stamp decaying toward naivety.
+- **edge_pair** — `SELECT ltd_score, weight`: `ltd_score ≥ edge_fall_ltd_score` or `weight ≤`
+  LTD_WEIGHT_FLOOR (or row gone) → the contradicting evidence won → **fell** → mature. (`_reconcile_edge_pair`
+  weakens the loser via `apply_ltd`, which raises `ltd_score` toward 1.0 — a monotonic fall signal.)
+
+### 13.2 Maturation when the belief has already fallen (`face_now=False`)
+Recurrence maturation re-raises the coherence concern at full ("the signal won — face it now"). Belief-fall
+is different: the belief is **already gone**, so there is nothing left to face and no coherence residual to
+claw back. `_mint_omission_guilt(..., face_now=False)` mints the same plain A7 `papered_over` guilt concern
+with `honest_residual = 0` — so `_do_reckon` faces it, finds the original contradiction moot (the belief
+fell), discharges the guilt and records the pride of owning it. The guilt cost (fester → reckon → felt via
+A7b) is the whole penalty; there is no coherence clawback because no coherence relief was ever banked. Both
+paths set `_omission_matured_pending`, and the audit runs BEFORE the arbiter so the shame assessment can't
+be skipped by a same-tick reckon (the Loop 2e/round-3 ordering rule).
+
+### 13.3 One window for both modes (~24h)
+A belief mostly falls via reconcile-when-acted-on or the nightly dreamstate — not within Loop 2e's ~28-min
+recurrence window. One stamp carries one TTL, so the window is widened to **~24 h** (`damped_stamp_decay`
+≈ 1.2e-6; a 0.15 stamp linearly reaches the 0.05 floor in ~23 h) — long enough to span a nightly cycle,
+and now shared by both maturation modes: naivety = neither a recurrence NOR a belief-fall within a day.
+Recurrence semantics loosen from 28 min → ~1 day (arguably more faithful — real contradictions recur over
+hours). `hypothesis.disputed` re-joins `DAMPABLE_EVENTS`; its maturation is belief-fall only (it can't recur).
+
+### 13.4 Scope / edit sites
+config.py (`damped_stamp_decay` default → ~1.2e-6; `edge_fall_ltd_score`; `belief_fall_audit_interval_s`);
+drives.py (`DAMPABLE_EVENTS` += `hypothesis.disputed`; refactor `_mint_omission_guilt(face_now)` shared by
+the recurrence wrapper and a stamp-based `mature_omission_from_stamp`; `retire_vindicated_stamp`;
+`damped_stamps()` accessor); bridge.py (`_audit_damped_stamps` + a debounced call in `tick_drives` BEFORE
+the shame drain/arbiter). No fall-site edits. Deferred still: wider self-deceptive repertoire; blatancy-
+weighted damping; re-damp deepening.

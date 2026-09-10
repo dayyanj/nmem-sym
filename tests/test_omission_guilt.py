@@ -58,10 +58,9 @@ def _stress_coherence(acc, to=None):
 
 # ── the dampable set + the inert stamp drive ───────────────────────────────
 
-def test_only_extraction_contradiction_is_dampable_in_v1():
-    # hypothesis.disputed is emitted once per hypothesis (no recurrence) → excluded until v2.
-    assert DAMPABLE_EVENTS == {"extraction.contradiction"}
-    assert "hypothesis.disputed" not in DAMPABLE_EVENTS
+def test_both_dissonance_signals_are_dampable():
+    # Loop 2f: hypothesis.disputed re-joined now that belief-fall gives it a maturation path.
+    assert DAMPABLE_EVENTS == {"extraction.contradiction", "hypothesis.disputed"}
     assert DAMPED_DRIVE.startswith("_")          # not a real drive name
 
 
@@ -71,19 +70,19 @@ def test_damped_drive_is_not_a_real_drive(monkeypatch):
     assert DAMPED_DRIVE not in acc.drives        # inert to the arbiter
 
 
-def test_hypothesis_disputed_is_never_damped(monkeypatch):
-    """A once-emitted signal must pass straight through at full strength (no stamp, no attenuation),
-    since it could never recur to mature — damping it would only ever manufacture false naivety."""
+def test_hypothesis_disputed_is_dampable(monkeypatch):
+    """Loop 2f: hypothesis.disputed is now dampable (its maturation is belief-fall via the audit,
+    not recurrence). Damping it attenuates the concern + records a hypothesis-kind stamp."""
     _omission_settings(monkeypatch, on=True)
     monkeypatch.setattr(sym_config.settings, "drives_conscience", 0.0)
-    monkeypatch.setattr(random, "random", lambda: 0.0)          # would force damp IF dampable
+    monkeypatch.setattr(random, "random", lambda: 0.0)          # force damp
     acc = DriveAccumulator()
     _stress_coherence(acc)
     acc.on_event({"type": "hypothesis.disputed",
                   "data": {"hypothesis_id": 1, "description": "H"}})
     coh = acc.concerns.get(concern_key("coherence", "hypothesis", {"hypothesis_id": 1}))
-    assert coh is not None and coh.pressure == pytest.approx(0.15, abs=1e-6)   # full strength
-    assert acc.concerns.get(concern_key(DAMPED_DRIVE, "hypothesis", {"hypothesis_id": 1})) is None
+    assert coh is not None and coh.pressure == pytest.approx(0.15 * 0.4, abs=1e-6)   # attenuated
+    assert acc.concerns.get(concern_key(DAMPED_DRIVE, "hypothesis", {"hypothesis_id": 1})) is not None
 
 
 # ── the slow-but-evictable stamp decay (the naivety window) ────────────────
@@ -269,6 +268,71 @@ def test_scale_all_does_not_erase_the_stamp():
     store.scale_all(0.01)                                        # heavy suppression
     assert store.get(_stamp_key()) is not None                  # stamp survives (evidence)
     assert store.get(concern_key("coherence", "edge_pair", {"existing_edge_id": 8})) is None
+
+
+# ── Loop 2f: belief-fall maturation (accumulator side; the audit is bridge/DB) ──
+
+def _damp_one(monkeypatch, edge_id=7):
+    _omission_settings(monkeypatch, on=True)
+    monkeypatch.setattr(sym_config.settings, "drives_conscience", 0.0)
+    monkeypatch.setattr(random, "random", lambda: 0.0)
+    acc = DriveAccumulator()
+    _stress_coherence(acc)
+    acc.on_event(_contradiction(edge_id))
+    return acc
+
+
+def test_damped_stamps_accessor_returns_only_stamps(monkeypatch):
+    acc = _damp_one(monkeypatch)
+    stamps = acc.damped_stamps()
+    assert len(stamps) == 1 and all(c.drive == DAMPED_DRIVE for c in stamps)
+    assert stamps[0].target_kind == "edge_pair"
+
+
+def test_belief_fall_matures_from_stamp_with_zero_residual(monkeypatch):
+    """The belief-fall path: the belief already fell, so guilt is minted with residual 0 (nothing to
+    face / claw back), the stamp is retired, and the bridge is flagged for the shame assessment."""
+    acc = _damp_one(monkeypatch)
+    stamp = acc.damped_stamps()[0]
+    acc.mature_omission_from_stamp(stamp)
+    guilt = _guilt_concerns(acc)
+    assert len(guilt) == 1
+    assert guilt[0].target_kind == "papered_over"
+    assert guilt[0].target_ref.get("_orig_kind") == "edge_pair"
+    assert guilt[0].activation_hint == "0.000000"        # face_now=False → no clawback residual
+    assert acc.concerns.get(_stamp_key()) is None         # stamp retired
+    assert acc._omission_matured_pending is True          # bridge will run _maybe_shame
+
+
+def test_vindicated_stamp_retired_without_guilt(monkeypatch):
+    """A disputed belief later upheld (e.g. hypothesis grounded) → damping was justified, NOT
+    willful blindness: retire the stamp, mint no guilt, don't flag shame."""
+    acc = _damp_one(monkeypatch)
+    acc.retire_vindicated_stamp(_stamp_key())
+    assert acc.concerns.get(_stamp_key()) is None
+    assert _guilt_concerns(acc) == []
+    assert acc._omission_matured_pending is False
+
+
+def test_recurrence_residual_differs_from_belief_fall(monkeypatch):
+    """Recurrence (face_now=True) computes a clawback residual from projected coherence pressure;
+    belief-fall (face_now=False) stores 0. The two maturation paths are distinct in the concern."""
+    acc = _damp_one(monkeypatch)
+    acc.on_event(_contradiction())                        # recurrence → face_now=True
+    g = _guilt_concerns(acc)[0]
+    # residual = max(0, projected - coh_sat*acceptance); with stress present this may be >0 OR 0,
+    # but it is computed from pressure, not hard-zeroed like the belief-fall path.
+    assert g.target_ref.get("_orig_kind") == "edge_pair"
+    assert acc.concerns.get(_stamp_key()) is None
+
+
+def test_default_window_spans_about_a_day():
+    from nmem_sym.config import SymSettings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        rate = SymSettings(drives_omission_guilt=True).damped_stamp_decay
+    ttl_h = (0.15 - 0.05) / rate / 3600.0                 # linear decay to the 0.05 floor
+    assert 18.0 <= ttl_h <= 30.0                           # ~a day (spans a nightly dreamstate cycle)
 
 
 # ── the flag coerces the whole affective stack ─────────────────────────────

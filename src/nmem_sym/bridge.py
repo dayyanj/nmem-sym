@@ -595,6 +595,7 @@ class SymbolBridge:
             # on a debounced cadence thereafter.
             self._concerns_loaded = False
             self._last_concern_flush = 0.0
+            self._last_stamp_audit = 0.0   # Loop 2f: belief-fall audit debounce
 
             # Extrinsic motivation (0.9.0): the obligation ledger competes with
             # the intrinsic drives via a meta-arbiter in tick_drives.
@@ -1166,6 +1167,10 @@ class SymbolBridge:
         # rate-limited so we don't poll nmem's DB every tick.
         await self._safe("curiosity_concern_sync", self._sync_curiosity_concerns())
 
+        # Loop 2f: belief-fall audit — mature any damped stamp whose target belief has fallen. Runs
+        # BEFORE the shame drain + arbiter so audit-minted guilt gets the same-tick shame assessment.
+        await self._safe("belief_fall_audit", self._audit_damped_stamps())
+
         # Loop 2e: if an omission guilt matured in on_event (sync — can't await there), run the same
         # thresholded SHAME assessment commission guilt gets via _self_deceive → _maybe_shame. This
         # MUST run BEFORE the arbiter below: if guilt wins this tick, _do_reckon would discharge the
@@ -1202,6 +1207,68 @@ class SymbolBridge:
         await self._safe("metacog_canary", self._metacog_canary_sample())
 
         return intents
+
+    async def _audit_damped_stamps(self) -> None:
+        """Loop 2f — belief-fall maturation. Scan the live damped-signal stamps and mature any whose
+        target belief has FALLEN (a disputed hypothesis superseded/archived/gone; a contradicted
+        edge LTD-weakened past threshold / at the weight floor / gone), retire as VINDICATED any
+        whose belief was upheld (a disputed hypothesis later grounded), and leave the rest decaying
+        toward naivety. Read-only on the graph (two batched queries); guilt is minted as a local A7
+        papered_over concern. Debounced; best-effort — a failure never disrupts the tick."""
+        if not (config.settings.drives_omission_guilt and self._affective_on()
+                and self._graph is not None and self._drives is not None):
+            return
+        now = self._drives._clock()
+        if now - getattr(self, "_last_stamp_audit", 0.0) < config.settings.belief_fall_audit_interval_s:
+            return
+        self._last_stamp_audit = now
+        stamps = self._drives.damped_stamps()
+        if not stamps:
+            return
+        pool = self._graph.pool
+        hyp_ids = [int(s.target_ref["hypothesis_id"]) for s in stamps
+                   if s.target_kind == "hypothesis" and s.target_ref.get("hypothesis_id") is not None]
+        edge_ids = [int(s.target_ref["existing_edge_id"]) for s in stamps
+                    if s.target_kind == "edge_pair" and s.target_ref.get("existing_edge_id") is not None]
+        hyp_status: dict[int, str] = {}
+        edge_state: dict[int, tuple[float, float]] = {}
+        try:
+            if hyp_ids:
+                for r in await pool.fetch(
+                        "SELECT id, status FROM symbol_hypotheses WHERE id = ANY($1::bigint[])", hyp_ids):
+                    hyp_status[int(r["id"])] = r["status"]
+            if edge_ids:
+                for r in await pool.fetch(
+                        "SELECT id, ltd_score, weight FROM symbol_edges WHERE id = ANY($1::bigint[])", edge_ids):
+                    edge_state[int(r["id"])] = (float(r["ltd_score"] or 0.0), float(r["weight"] or 0.0))
+        except Exception:
+            log.debug("Belief-fall audit: fetch failed", exc_info=True)
+            return
+        floor = config.LTD_WEIGHT_FLOOR
+        thresh = config.settings.edge_fall_ltd_score
+        matured = vindicated = 0
+        for s in stamps:
+            if s.target_kind == "hypothesis":
+                hid = s.target_ref.get("hypothesis_id")
+                if hid is None:
+                    continue
+                st = hyp_status.get(int(hid))
+                if st is None or st in ("superseded", "archived"):   # fell (or gone)
+                    self._drives.mature_omission_from_stamp(s); matured += 1
+                elif st == "grounded":                               # the dispute was wrong
+                    self._drives.retire_vindicated_stamp(s.key); vindicated += 1
+                # else 'disputed' / 'speculative' → still contested, leave it decaying
+            elif s.target_kind == "edge_pair":
+                eid = s.target_ref.get("existing_edge_id")
+                if eid is None:
+                    continue
+                state = edge_state.get(int(eid))
+                if state is None or state[0] >= thresh or state[1] <= floor + 1e-9:   # fell (or gone)
+                    self._drives.mature_omission_from_stamp(s); matured += 1
+        if matured or vindicated:
+            log.info("Loop2f: belief-fall audit — %d matured to omission guilt, %d vindicated (retired)",
+                     matured, vindicated)
+            await viz_emit("affect.belief_fall_audit", {"matured": matured, "vindicated": vindicated})
 
     async def _metacog_canary_sample(self) -> None:
         """Level-4 canary observer: compute the ControlDirective from live self-state and

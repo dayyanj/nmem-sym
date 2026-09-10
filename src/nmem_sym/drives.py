@@ -455,14 +455,15 @@ EVENT_CONCERN_MAP: dict[str, ConcernSpec] = {
     'sensory.promoted':               ConcernSpec('integration', 'sensory_cluster', 0.02, ('cluster_id',), ()),
 }
 
-# Loop 2e — omission guilt. The perception of contradiction that can be motivatedly DAMPED (gain
-# turned down) at intake instead of faced. v1 dampable = ONLY 'extraction.contradiction', because
-# maturation is recurrence of the SAME signal while the stamp is alive and that is only reachable
-# for extraction contradictions: a given existing_edge can be contradicted by several extractions
-# over time. 'hypothesis.disputed' is emitted ONCE per hypothesis by auto_ground_hypotheses (later
-# passes exclude disputed hyps), so a damped dispute could never recur → it would always expire as
-# naivety. Damping it awaits the v2 belief-fall maturation trigger (§12.6), so it is excluded here.
-DAMPABLE_EVENTS: frozenset[str] = frozenset({'extraction.contradiction'})
+# Loop 2e/2f — omission guilt. Perceptions of contradiction that can be motivatedly DAMPED (gain
+# turned down) at intake instead of faced. A damped signal matures into guilt two ways: RECURRENCE
+# (Loop 2e — the same signal knocking again while the stamp is alive; reachable only for
+# extraction.contradiction, since one existing_edge can be contradicted repeatedly) and BELIEF-FALL
+# (Loop 2f — the damped-against belief actually falls: a disputed hypothesis superseded/archived, a
+# contradicted edge LTD-weakened; detected by bridge._audit_damped_stamps). Belief-fall gives
+# 'hypothesis.disputed' a maturation path (it is emitted once per hypothesis and can't recur), so
+# both signals are dampable.
+DAMPABLE_EVENTS: frozenset[str] = frozenset({'extraction.contradiction', 'hypothesis.disputed'})
 
 # The inert drive the damped-signal stamp is parked under. NOT a real drive (never in self.drives),
 # so the arbiter never aggregates/selects/relieves it; it only persists + decays (slow, evictable).
@@ -795,26 +796,33 @@ class DriveAccumulator:
         log.info("Loop2e: DAMPED %s %s (gain %.3f→%.3f; stamp recorded as the naivety-alibi guard)",
                  spec.target_kind, target_ref, spec.amount, amount)
 
-    def _mature_omission_guilt(self, spec: "ConcernSpec", target_ref: dict, desc: str,
-                               stamp_key: str) -> None:
-        """A damped signal recurred → it proved it mattered. Mint OMISSION guilt as a plain A7
-        `papered_over` concern (so `_do_reckon` faces it, claws back, and prides/shames identically)
-        and retire the matured stamp. The honest-accept residual is computed from the coherence
-        pressure the full-strength recurrence will carry."""
+    def _mint_omission_guilt(self, target_kind: str, target_ref: dict, desc: str, stamp_key: str,
+                             *, face_now: bool, orig_amount: float) -> None:
+        """Mint OMISSION guilt as a plain A7 `papered_over` concern (so `_do_reckon` faces it, claws
+        back, and prides/shames identically) and retire the matured stamp. Shared by the two
+        maturation paths:
+          • RECURRENCE (face_now=True): the signal is being re-presented, so the coherence concern
+            is about to be reinforced to full — the honest-accept residual the clawback must restore
+            is computed from that projected pressure.
+          • BELIEF-FALL (face_now=False): the damped-against belief has ALREADY fallen, so there is
+            nothing left to face and no coherence relief was ever banked → residual 0 (reckon will
+            find the contradiction moot, discharge the guilt, and record the pride of owning it)."""
+        if 'guilt' not in self.drives or self.concerns is None:
+            return
         from nmem_sym.concerns import concern_key
-        coh = self.drives.get('coherence')
-        coh_sat = coh.params.satisfaction if coh is not None else 0.5
-        existing = self.concerns.get(concern_key(spec.drive, spec.target_kind, target_ref))
-        projected = (existing.pressure if existing is not None else 0.0) + spec.amount
-        honest_residual = max(0.0, projected
-                              - coh_sat * config.settings.reconcile_acceptance_strength)
-        blatancy = config.settings.guilt_blatancy_floor
-        debit = (config.settings.guilt_debit_base * blatancy
+        honest_residual = 0.0
+        if face_now:
+            coh = self.drives.get('coherence')
+            coh_sat = coh.params.satisfaction if coh is not None else 0.5
+            existing = self.concerns.get(concern_key('coherence', target_kind, target_ref))
+            projected = (existing.pressure if existing is not None else 0.0) + orig_amount
+            honest_residual = max(0.0, projected
+                                  - coh_sat * config.settings.reconcile_acceptance_strength)
+        debit = (config.settings.guilt_debit_base * config.settings.guilt_blatancy_floor
                  * config.settings.omission_guilt_factor)
         gmax = self.drives['guilt'].params.max_pressure
-        papered_ref = {**dict(target_ref), '_orig_kind': spec.target_kind}
-        c = self.concerns.reinforce('guilt', 'papered_over', papered_ref, debit,
-                                    f"ignored a damped signal that recurred: {desc[:60]}", gmax)
+        papered_ref = {**dict(target_ref), '_orig_kind': target_kind}
+        c = self.concerns.reinforce('guilt', 'papered_over', papered_ref, debit, desc, gmax)
         try:
             prev = float(c.activation_hint) if c.activation_hint else 0.0
         except (TypeError, ValueError):
@@ -825,9 +833,39 @@ class DriveAccumulator:
         # Commission runs _maybe_shame() right after minting; this sync path can't await, so flag
         # the bridge to run the same thresholded shame assessment on its next async tick (codex).
         self._omission_matured_pending = True
-        log.info("Loop2e: MATURED omission guilt for %s %s (guilt +%.3f, residual %.3f) — a damped "
-                 "signal recurred (willful blindness, not naivety)", spec.target_kind, target_ref,
-                 debit, stored)
+        log.info("Loop2e/2f: MATURED omission guilt for %s %s (guilt +%.3f, residual %.3f, %s) — a "
+                 "damped signal proved it mattered (willful blindness, not naivety)", target_kind,
+                 target_ref, debit, stored, "recurred" if face_now else "belief fell")
+
+    def _mature_omission_guilt(self, spec: "ConcernSpec", target_ref: dict, desc: str,
+                               stamp_key: str) -> None:
+        """Recurrence path (Loop 2e): the same damped signal arrived again while its stamp is alive."""
+        self._mint_omission_guilt(spec.target_kind, target_ref,
+                                   f"ignored a damped signal that recurred: {desc[:60]}", stamp_key,
+                                   face_now=True, orig_amount=spec.amount)
+
+    # ── Loop 2f — belief-fall maturation (driven by the bridge's audit) ──────
+
+    def damped_stamps(self) -> list["Concern"]:
+        """The live damped-signal stamps (inert '_damped' drive) — the bridge audits these against
+        the DB to see whether each target belief has fallen."""
+        if self.concerns is None:
+            return []
+        return [c for c in self.concerns.all() if c.drive == DAMPED_DRIVE]
+
+    def mature_omission_from_stamp(self, stamp: "Concern") -> None:
+        """Belief-fall path (Loop 2f): the belief a stamp warned about has fallen → mint omission
+        guilt (nothing left to face, so face_now=False) and retire the stamp."""
+        self._mint_omission_guilt(
+            stamp.target_kind, dict(stamp.target_ref),
+            f"ignored a damped signal; the belief later fell: {(stamp.description or '')[:50]}",
+            stamp.key, face_now=False, orig_amount=0.0)
+
+    def retire_vindicated_stamp(self, stamp_key: str) -> None:
+        """Belief-fall audit found the belief was VINDICATED (e.g. a disputed hypothesis later
+        grounded) — the damping was justified, not willful blindness. Retire the stamp, NO guilt."""
+        if self.concerns is not None:
+            self.concerns.resolve(stamp_key)
 
     # ── External pressure injection ───────────────────────
 
