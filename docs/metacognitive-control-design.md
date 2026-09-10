@@ -852,3 +852,30 @@ baseline-near-identity). Competence (2c) deepens an *already-proven, already-mea
 loop rather than being built on faith. Reasoning_effort precedes 2c because it's testable
 now (Qwen + /chat) and its task-coupling exercises the rig; 2c starts the slow
 competence-data clock once the loop is trusted.
+
+### 13.1 Correction (2026-09-10): activation gate ≠ chat retrieval — reorder Phase 1
+
+Verified during Phase-1 scoping: `converse` retrieves via `mem.prompt.build()` (nmem
+memory tiers) which **never** calls `SymbolGraph.activate()`. The gated `activate()` is
+only invoked bridge-internally — exploration (`bridge.py:2760/2774`) and `augment_search`
+(`bridge.py:3984`, the MCP/search surface). Consequences:
+
+- The **activation gate** actuates nmem-sym's **internal** cognition (exploration depth,
+  augment_search breadth) — it does **NOT** change `/chat` replies.
+- A **fixed `/chat` task suite therefore measures the `reasoning_effort` actuator**
+  (the brain call), not the activation gate.
+
+So the two don't compose, and Phase 1 is reordered:
+- **Phase 1 (revised) = the `reasoning_effort` actuator, measured via `/chat`.** Wire the
+  directive into `converse` (compute per-turn from ControlContext{task=message}; canary
+  log; in `active` map deliberation→enable_thinking + token budget on the brain call).
+  This is what the chosen `/chat` + Qwen + RCT-covariate rig actually measures. It is a
+  *host* actuator (converse) rather than the in-stack activation gate, but it is the one
+  the eval substrate can see.
+- **Activation gate keeps its own track (later):** evaluated on its *real* surface —
+  augment_search relevance / hypothesis-grounding / exploration yield with the gate
+  on/off — needing a graph-query ground-truth suite, not `/chat`. Stays canary until then.
+
+Net: the RCT+covariate rig + fixed `/chat` suite now target the reasoning_effort actuator
+(Phase 1), which is also the more visible/valuable lever. The in-stack activation gate is
+validated separately on internal cognition. Everything else in §13 holds.
