@@ -404,12 +404,18 @@ guilt of **omission**: a dissonance signal is turned down *at perception* so it 
 reckonable concern. This loop builds it without inventing a new guilt economy — omission guilt is just
 an A7 `papered_over` guilt concern minted at a different point in the pipeline.
 
-### 12.1 The intake chokepoint and the two dampable signals
+### 12.1 The intake chokepoint and the dampable signal
 Every dissonance signal becomes a coherence concern at one place: `DriveAccumulator.on_event`
-(`drives.py`), via `EVENT_CONCERN_MAP`. Two entries are the perception of contradiction:
+(`drives.py`), via `EVENT_CONCERN_MAP`. Two entries are perceptions of contradiction —
 `hypothesis.disputed` (a belief I hold is now contested) and `extraction.contradiction` (new evidence
-conflicts with an existing edge). These are the **dampable** events — the point where precision /
-attention gain is allocated to an incoming surprise.
+conflicts with an existing edge) — the point where precision / attention gain is allocated to an
+incoming surprise. **v1 damps only `extraction.contradiction`**, because maturation (§12.3) is
+*recurrence* of the same signal, and that is only reachable for extraction contradictions (one
+`existing_edge` can be contradicted by several extractions over time). `auto_ground_hypotheses`
+emits `hypothesis.disputed` exactly once per hypothesis (later passes exclude disputed hyps), so a
+damped dispute could never recur and would always expire as naivety — damping it is pointless until
+the v2 *belief-fall* maturation trigger (§12.6) exists, so it is explicitly excluded from
+`DAMPABLE_EVENTS` for now.
 
 ### 12.2 Damping = motivated attenuation at perception (the willful part)
 When omission guilt is on (flag, coerces affective integrity so the whole guilt stack exists), a
@@ -471,9 +477,11 @@ config.py (`drives_omission_guilt` flag + validator coercing affective integrity
 `_effective_conscience()` from `_should_self_deceive`; wire `self._drives.on_conscience(...)`).
 
 ### 12.6 Deferred (v2, documented — not stubs)
-- **Belief-fall maturation** — besides recurrence, mature a stamp when the damped-against belief
-  actually *falls* (the disputed hypothesis is superseded/archived; the existing edge is LTD-weakened
-  below grounding). Needs status-change hooks reconcile/dreamstate don't currently emit as events.
+- **Belief-fall maturation (unlocks damping `hypothesis.disputed`)** — besides recurrence, mature a
+  stamp when the damped-against belief actually *falls* (the disputed hypothesis is
+  superseded/archived; the existing edge is LTD-weakened below grounding). Needs status-change hooks
+  reconcile/dreamstate don't currently emit as events. This is the prerequisite for damping
+  `hypothesis.disputed` (a once-emitted signal with no recurrence path), which v1 therefore excludes.
 - **Cross-restart stamp persistence parity** — stamps persist as concerns (so they survive restart via
   the concern load), but verify the `_damped` inert drive round-trips cleanly through the persistence
   layer like guilt does; otherwise an un-matured stamp's window resets at restart.

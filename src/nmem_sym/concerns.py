@@ -297,8 +297,11 @@ class ConcernStore:
             # A7: concerns of a decay-override drive (guilt) are DURABLE obligations — exempt from
             # emotional suppression. You can't feel-good your way out of a conscience: emotion's
             # 'suppress' strategy (scale_all) must not erase a guilt concern (and its stored
-            # coherence residual) before it's honestly reckoned.
-            if c.drive in self._drive_decay_overrides:
+            # coherence residual) before it's honestly reckoned. Loop 2e: the '_damped' stamp (a
+            # slow-decay drive) is EVIDENCE, not a felt pressure, so it is likewise exempt — else an
+            # overwhelmed (suppressing) agent could shrink the naivety-alibi record and dodge the
+            # omission guilt it should incur (a reward-hacking hole).
+            if c.drive in self._drive_decay_overrides or c.drive in self._slow_decay_overrides:
                 continue
             c.pressure = max(0.0, c.pressure * factor)
             if c.pressure <= self._floor and not c.acting:   # never evict an in-flight concern

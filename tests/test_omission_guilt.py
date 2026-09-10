@@ -1,11 +1,13 @@
 """Loop 2e — omission guilt (willful blindness vs naivety).
 
 Unit-covers the pure, no-DB pieces of the perception-time damping + maturation loop:
-  • the conscience-gated damping gate (_should_damp) + the shared conscience hook;
+  • the conscience-gated damping gate (_should_damp), driven by TOTAL coherence pressure (diffuse +
+    unresolved-contradiction concerns) + the shared conscience hook;
   • damping mints an attenuated coherence concern + a durable-but-evictable '_damped' stamp;
   • a damped signal that RECURS while its stamp is alive matures into an A7 papered_over guilt
     concern (and retires the stamp), while a stamp that times out leaves NO guilt (naivety);
   • the '_damped' stamp is slow-decaying yet NOT durable (it evicts — the naivety window);
+  • only 'extraction.contradiction' is dampable in v1 (hypothesis.disputed can't recur → excluded);
   • the flag coerces the whole affective stack.
 The DB-bound reckon/clawback is the A7 path (already validated); omission guilt reuses it verbatim.
 """
@@ -29,26 +31,37 @@ def _omission_settings(monkeypatch, on=True):
     monkeypatch.setattr(sym_config.settings, "drives_omission_guilt", on)
 
 
-def _disputed(hyp_id=1):
-    return {"type": "hypothesis.disputed", "data": {"hypothesis_id": hyp_id, "description": "H"}}
+def _contradiction(edge_id=7):
+    return {"type": "extraction.contradiction",
+            "data": {"existing_edge_id": edge_id, "subject_label": "a", "object_label": "b"}}
 
 
-def _coh_key(hyp_id=1):
-    return concern_key("coherence", "hypothesis", {"hypothesis_id": hyp_id})
+def _coh_key(edge_id=7):
+    return concern_key("coherence", "edge_pair", {"existing_edge_id": edge_id})
 
 
-def _stamp_key(hyp_id=1):
-    return concern_key(DAMPED_DRIVE, "hypothesis", {"hypothesis_id": hyp_id})
+def _stamp_key(edge_id=7):
+    return concern_key(DAMPED_DRIVE, "edge_pair", {"existing_edge_id": edge_id})
 
 
 def _guilt_concerns(acc):
     return [c for c in acc.concerns.all() if c.drive == "guilt"]
 
 
+def _stress_coherence(acc, to=None):
+    """Saturate coherence via an unresolved-contradiction CONCERN (the real stress path — provenance
+    events route pressure into concerns and withhold the diffuse increment)."""
+    maxp = acc.drives["coherence"].params.max_pressure
+    acc.concerns.reinforce("coherence", "edge_pair", {"existing_edge_id": 999},
+                           (to if to is not None else maxp), "prior stress", maxp)
+
+
 # ── the dampable set + the inert stamp drive ───────────────────────────────
 
-def test_only_the_two_dissonance_signals_are_dampable():
-    assert DAMPABLE_EVENTS == {"hypothesis.disputed", "extraction.contradiction"}
+def test_only_extraction_contradiction_is_dampable_in_v1():
+    # hypothesis.disputed is emitted once per hypothesis (no recurrence) → excluded until v2.
+    assert DAMPABLE_EVENTS == {"extraction.contradiction"}
+    assert "hypothesis.disputed" not in DAMPABLE_EVENTS
     assert DAMPED_DRIVE.startswith("_")          # not a real drive name
 
 
@@ -58,45 +71,66 @@ def test_damped_drive_is_not_a_real_drive(monkeypatch):
     assert DAMPED_DRIVE not in acc.drives        # inert to the arbiter
 
 
+def test_hypothesis_disputed_is_never_damped(monkeypatch):
+    """A once-emitted signal must pass straight through at full strength (no stamp, no attenuation),
+    since it could never recur to mature — damping it would only ever manufacture false naivety."""
+    _omission_settings(monkeypatch, on=True)
+    monkeypatch.setattr(sym_config.settings, "drives_conscience", 0.0)
+    monkeypatch.setattr(random, "random", lambda: 0.0)          # would force damp IF dampable
+    acc = DriveAccumulator()
+    _stress_coherence(acc)
+    acc.on_event({"type": "hypothesis.disputed",
+                  "data": {"hypothesis_id": 1, "description": "H"}})
+    coh = acc.concerns.get(concern_key("coherence", "hypothesis", {"hypothesis_id": 1}))
+    assert coh is not None and coh.pressure == pytest.approx(0.15, abs=1e-6)   # full strength
+    assert acc.concerns.get(concern_key(DAMPED_DRIVE, "hypothesis", {"hypothesis_id": 1})) is None
+
+
 # ── the slow-but-evictable stamp decay (the naivety window) ────────────────
 
 def test_damped_stamp_is_slow_decaying_but_not_durable():
     store = ConcernStore(floor=0.05, max_per_drive=50, decay_rate=0.003,
-                         slow_decay_overrides={DAMPED_DRIVE: 0.0008})
-    # slower than the global rate, and crucially NOT a durable drive (it evicts)
-    assert store.decay_rate_for(DAMPED_DRIVE) == 0.0008
+                         slow_decay_overrides={DAMPED_DRIVE: 0.00006})
+    assert store.decay_rate_for(DAMPED_DRIVE) == 0.00006
     assert store.decay_rate_for(DAMPED_DRIVE) < store.decay_rate_for("coherence")
-    assert store.is_durable_drive(DAMPED_DRIVE) is False
-    # seed a stamp, decay far past the window → it evicts (naivety window closes)
-    store.reinforce(DAMPED_DRIVE, "hypothesis", {"hypothesis_id": 1}, 0.15, "d", 3.0)
-    assert store.get(_stamp_key()) is not None
-    store.decay_all(dt=100000.0)
-    assert store.get(_stamp_key()) is None        # evicted, not immortal like guilt
+    assert store.is_durable_drive(DAMPED_DRIVE) is False        # it evicts (unlike guilt)
 
 
-# ── the conscience-gated damping gate ──────────────────────────────────────
+def test_stamp_window_survives_a_realistic_recurrence_gap_then_expires():
+    """With the default decay a 0.15 stamp must OUTLIVE a several-minute recurrence gap but still
+    expire (naivety) well before forever — (0.15-0.05)/0.00006 ≈ 1667s ≈ 28 min."""
+    store = ConcernStore(floor=0.05, max_per_drive=50, decay_rate=0.003,
+                         slow_decay_overrides={DAMPED_DRIVE: 0.00006})
+    store.reinforce(DAMPED_DRIVE, "edge_pair", {"existing_edge_id": 7}, 0.15, "d", 3.0)
+    store.decay_all(dt=600.0)                                   # 10 min later
+    assert store.get(_stamp_key()) is not None                 # still alive for a real recurrence
+    store.decay_all(dt=1200.0)                                 # 30 min total
+    assert store.get(_stamp_key()) is None                     # window closed = naivety
 
-def test_should_damp_rises_with_pressure_and_falls_with_conscience(monkeypatch):
+
+# ── the conscience-gated damping gate (driven by TOTAL coherence pressure) ──
+
+def test_should_damp_rises_with_concern_pressure_and_falls_with_conscience(monkeypatch):
     _omission_settings(monkeypatch, on=True)
     monkeypatch.setattr(sym_config.settings, "drives_conscience", 0.5)
     monkeypatch.setattr(sym_config.settings, "signal_damping_gain", 1.0)
     acc = DriveAccumulator()
-    maxp = acc.drives["coherence"].params.max_pressure
-    acc.drives["coherence"].pressure = maxp        # fully stressed → p_damp = 1*(1-0.5)*1 = 0.5
+    _stress_coherence(acc)                          # saturate via CONCERN pressure, not diffuse
     monkeypatch.setattr(random, "random", lambda: 0.3)
-    assert acc._should_damp() is True              # 0.3 < 0.5
+    assert acc._should_damp() is True               # p = 1*(1-0.5)*1 = 0.5 → 0.3 < 0.5
     monkeypatch.setattr(random, "random", lambda: 0.7)
-    assert acc._should_damp() is False             # 0.7 > 0.5
-    acc.drives["coherence"].pressure = 0.0         # calm → p_damp = 0 → never damps
+    assert acc._should_damp() is False              # 0.7 > 0.5
+    # a calm system (no coherence stress at all) never damps — faces new contradictions honestly
+    acc2 = DriveAccumulator()
     monkeypatch.setattr(random, "random", lambda: 0.0)
-    assert acc._should_damp() is False
+    assert acc2._should_damp() is False
 
 
 def test_conscience_hook_overrides_config_for_damping(monkeypatch):
     _omission_settings(monkeypatch, on=True)
     monkeypatch.setattr(sym_config.settings, "drives_conscience", 0.0)   # config says no brake
     acc = DriveAccumulator()
-    acc.drives["coherence"].pressure = acc.drives["coherence"].params.max_pressure
+    _stress_coherence(acc)
     monkeypatch.setattr(random, "random", lambda: 0.5)
     acc.on_conscience(lambda: 1.0)                  # emotion brake maxed → p_damp = 0
     assert acc._should_damp() is False
@@ -115,11 +149,10 @@ def test_damping_attenuates_and_records_a_stamp(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "signal_damping_attenuation", 0.6)
     monkeypatch.setattr(random, "random", lambda: 0.0)         # force damp
     acc = DriveAccumulator()
-    acc.drives["coherence"].pressure = acc.drives["coherence"].params.max_pressure
-    acc.on_event(_disputed())
+    _stress_coherence(acc)
+    acc.on_event(_contradiction())
     coh = acc.concerns.get(_coh_key())
-    spec_amount = 0.15
-    assert coh is not None and coh.pressure == pytest.approx(spec_amount * (1 - 0.6), abs=1e-6)
+    assert coh is not None and coh.pressure == pytest.approx(0.15 * (1 - 0.6), abs=1e-6)
     assert acc.concerns.get(_stamp_key()) is not None          # the naivety-alibi record exists
     assert _guilt_concerns(acc) == []                          # no guilt yet — could still be naive
 
@@ -128,8 +161,8 @@ def test_no_damp_mints_a_normal_concern_and_no_stamp(monkeypatch):
     _omission_settings(monkeypatch, on=True)
     monkeypatch.setattr(sym_config.settings, "drives_conscience", 1.0)   # full conscience → never damps
     acc = DriveAccumulator()
-    acc.drives["coherence"].pressure = acc.drives["coherence"].params.max_pressure
-    acc.on_event(_disputed())
+    _stress_coherence(acc)
+    acc.on_event(_contradiction())
     coh = acc.concerns.get(_coh_key())
     assert coh is not None and coh.pressure == pytest.approx(0.15, abs=1e-6)   # full strength
     assert acc.concerns.get(_stamp_key()) is None
@@ -141,8 +174,8 @@ def test_flag_off_is_behaviour_preserving(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "drives_conscience", 0.0)
     monkeypatch.setattr(random, "random", lambda: 0.0)
     acc = DriveAccumulator()
-    acc.drives["coherence"].pressure = acc.drives["coherence"].params.max_pressure
-    acc.on_event(_disputed())
+    _stress_coherence(acc)
+    acc.on_event(_contradiction())
     coh = acc.concerns.get(_coh_key())
     assert coh is not None and coh.pressure == pytest.approx(0.15, abs=1e-6)   # never attenuated
     assert acc.concerns.get(_stamp_key()) is None                              # no stamp machinery
@@ -155,17 +188,17 @@ def test_recurrence_while_stamped_matures_to_omission_guilt(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "drives_conscience", 0.0)
     monkeypatch.setattr(random, "random", lambda: 0.0)          # force damp on first arrival
     acc = DriveAccumulator()
-    acc.drives["coherence"].pressure = acc.drives["coherence"].params.max_pressure
-    acc.on_event(_disputed())                                   # 1st: damped + stamped
+    _stress_coherence(acc)
+    acc.on_event(_contradiction())                              # 1st: damped + stamped
     assert acc.concerns.get(_stamp_key()) is not None
     assert _guilt_concerns(acc) == []
 
-    acc.on_event(_disputed())                                   # 2nd: recurrence → matures
+    acc.on_event(_contradiction())                              # 2nd: recurrence → matures
     guilt = _guilt_concerns(acc)
     assert len(guilt) == 1
     g = guilt[0]
     assert g.target_kind == "papered_over"
-    assert g.target_ref.get("_orig_kind") == "hypothesis"       # reckonable by _do_reckon verbatim
+    assert g.target_ref.get("_orig_kind") == "edge_pair"        # reckonable by _do_reckon verbatim
     assert g.pressure > 0.0
     assert acc.concerns.get(_stamp_key()) is None               # stamp matured/retired
     assert acc.concerns.get(_coh_key()) is not None             # the signal now faced at full
@@ -177,9 +210,9 @@ def test_naivety_stamp_times_out_then_no_guilt(monkeypatch):
     _omission_settings(monkeypatch, on=True)
     monkeypatch.setattr(sym_config.settings, "drives_conscience", 0.0)
     acc = DriveAccumulator()
-    acc.drives["coherence"].pressure = acc.drives["coherence"].params.max_pressure
+    _stress_coherence(acc)
     monkeypatch.setattr(random, "random", lambda: 0.0)          # damp the first
-    acc.on_event(_disputed())
+    acc.on_event(_contradiction())
     assert acc.concerns.get(_stamp_key()) is not None
 
     acc.concerns.decay_all(dt=100000.0)                          # window closes, stamp evicts
@@ -187,9 +220,22 @@ def test_naivety_stamp_times_out_then_no_guilt(monkeypatch):
 
     # a fresh occurrence, this time NOT damped (high conscience) → normal concern, still no guilt
     monkeypatch.setattr(sym_config.settings, "drives_conscience", 1.0)
-    acc.drives["coherence"].pressure = acc.drives["coherence"].params.max_pressure
-    acc.on_event(_disputed())
+    acc.on_event(_contradiction())
     assert _guilt_concerns(acc) == []                            # naivety never manufactures guilt
+
+
+# ── the stamp is EVIDENCE: emotional suppression must not erase it ─────────
+
+def test_scale_all_does_not_erase_the_stamp():
+    """Emotional 'suppress' (scale_all) must exempt the '_damped' stamp — else an overwhelmed agent
+    could shrink the naivety-alibi record and dodge omission guilt (a reward-hacking hole)."""
+    store = ConcernStore(floor=0.05, max_per_drive=50, decay_rate=0.003,
+                         slow_decay_overrides={DAMPED_DRIVE: 0.00006})
+    store.reinforce(DAMPED_DRIVE, "edge_pair", {"existing_edge_id": 7}, 0.15, "d", 3.0)
+    store.reinforce("coherence", "edge_pair", {"existing_edge_id": 8}, 0.15, "c", 3.0)
+    store.scale_all(0.01)                                        # heavy suppression
+    assert store.get(_stamp_key()) is not None                  # stamp survives (evidence)
+    assert store.get(concern_key("coherence", "edge_pair", {"existing_edge_id": 8})) is None
 
 
 # ── the flag coerces the whole affective stack ─────────────────────────────

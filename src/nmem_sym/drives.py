@@ -455,10 +455,14 @@ EVENT_CONCERN_MAP: dict[str, ConcernSpec] = {
     'sensory.promoted':               ConcernSpec('integration', 'sensory_cluster', 0.02, ('cluster_id',), ()),
 }
 
-# Loop 2e — omission guilt. The perception of contradiction: the two EVENT_CONCERN_MAP entries
-# where an incoming surprise can be motivatedly DAMPED (gain turned down) at intake instead of
-# faced. A damped signal that later RECURS while its stamp is alive matures into omission guilt.
-DAMPABLE_EVENTS: frozenset[str] = frozenset({'hypothesis.disputed', 'extraction.contradiction'})
+# Loop 2e — omission guilt. The perception of contradiction that can be motivatedly DAMPED (gain
+# turned down) at intake instead of faced. v1 dampable = ONLY 'extraction.contradiction', because
+# maturation is recurrence of the SAME signal while the stamp is alive and that is only reachable
+# for extraction contradictions: a given existing_edge can be contradicted by several extractions
+# over time. 'hypothesis.disputed' is emitted ONCE per hypothesis by auto_ground_hypotheses (later
+# passes exclude disputed hyps), so a damped dispute could never recur → it would always expire as
+# naivety. Damping it awaits the v2 belief-fall maturation trigger (§12.6), so it is excluded here.
+DAMPABLE_EVENTS: frozenset[str] = frozenset({'extraction.contradiction'})
 
 # The inert drive the damped-signal stamp is parked under. NOT a real drive (never in self.drives),
 # so the arbiter never aggregates/selects/relieves it; it only persists + decays (slow, evictable).
@@ -760,7 +764,11 @@ class DriveAccumulator:
         if coh is None:
             return False
         maxp = coh.params.max_pressure or 3.0
-        p = (coh.pressure / maxp) * (1.0 - self._conscience_for_damping()) \
+        # TOTAL coherence pressure (diffuse + unresolved-contradiction concerns) — the real stress.
+        # Provenance events route their pressure into concerns and withhold the diffuse increment,
+        # so coh.pressure alone is ~0 even when coherence is saturated with contradictions (codex).
+        pressure = self._total_pressure('coherence', coh)
+        p = (pressure / maxp) * (1.0 - self._conscience_for_damping()) \
             * config.settings.signal_damping_gain
         return random.random() < max(0.0, min(1.0, p))
 
