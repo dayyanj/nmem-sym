@@ -921,3 +921,91 @@ receipt, store-boundary isolation, backoff eligibility projection, typed outcome
 drive with the envelope OFF and no other producer touched. Generalize to the other drives only
 after the recall slice is proven on michelle against the Appendix-A baseline. This is the v4
 proposal to spec + review next.
+
+---
+
+## 10. v4 — the RECALL vertical slice (the canary contract)
+
+Founder-approved direction: build ONE drive's full contract end-to-end as the canary, not the
+generic machinery first. Recall is chosen (live 65% churn; newly-minted contract need per Q17;
+self-contained evidence). Astra's 7 must-fixes are applied *as they bite recall*; generic items
+that don't affect this slice are noted deferred, not solved here.
+
+### 10.1 The recall churn is COMPOUND (grounded, not just "missing backoff")
+Baseline: recall 160 achieved / 356 abandoned (65%). Mechanism, from the code:
+1. **Mis-routing.** With `drives_create_goals` on, a fired recall drive becomes a `drive_intent`
+   goal. michelle's `_build_pursuit_proposal` (cognition.py) turns **every** goal — including
+   recall-origin ones — into a **sandbox web-research** ActionProposal; it does not route by
+   `source_ref.action`. So a goal whose real action is `recall` (`_do_recall`→`request_surface`,
+   an internal nmem retrieval) is handed to the computer-use sandbox, which cannot surface nmem
+   memory → flails → abandons. The internal `_do_recall` handler never runs for a recall goal.
+2. **Re-seed pump.** `_build_pursuit_proposal` calls `seed_recall(obj)` on **every** pursuit
+   (bridge.py:1137, mirror/idempotent but re-set each pursuit), continuously refreshing recall
+   pressure regardless of whether prior recalls surfaced anything.
+3. **No typed outcome.** `_do_recall` and nmem `surface_now` return a **bare bool**
+   (bridge.py:2940, autonomy.py:236) conflating no-nmem / disabled-autonomy / no-query / no-match
+   / raised. Nothing can distinguish "searched, nothing there" from "couldn't search."
+4. **No backoff.** A dead query re-seeds and re-fires indefinitely; `resolve_on_action` mirror
+   clears on any "success," and abandonment (goals.py:590) retires the goal without recording
+   futility.
+
+### 10.2 The recall contract (vertical slice)
+Gated behind `NMEM_SYM_DRIVES_CONTRACT_RECALL` (requires relief_engine + recall_drive; default
+off; envelope stays OFF). Pieces, smallest-first:
+
+- **(P0, prerequisite — nmem side) typed retrieval receipt.** `surface_now`/`request_surface`
+  return a `RetrievalReceipt{outcome: surfaced|no_match|unavailable, result_ids, completeness,
+  corpus_revision, query_fingerprint}` instead of `bool` (legacy callers get `bool(receipt.outcome
+  == surfaced)` via a shim → byte-identical off). This is the evidence contract; nothing else in
+  the slice is sound without it. Distinguishes **no_match** (searched, empty — the only outcome
+  that accrues backoff) from **unavailable** (no nmem / disabled / raised — admission delay only,
+  never futility, preserving I5).
+- **(R1) route recall to its real action.** A recall-origin need must dispatch to
+  `_do_recall`/`request_surface`, NOT the sandbox. Cleanest for michelle: gate recall goal
+  *creation* off (let the recall drive run its internal handler on its own schedule) OR add
+  action-based routing in `_build_pursuit_proposal` (recall → an internal-surface proposal, not a
+  sandbox one). Decide during spec (Q18); both keep the sandbox for novelty untouched.
+- **(R2) contract identity + persisted marker.** The `recall_query` concern carries a persisted
+  `Attribution{owner(normalized isolated-owner), drive=recall, action=recall,
+  target=query_fingerprint (full normalized query + retrieval scope + policy version, NOT the
+  200-char truncation at bridge.py:1147), source_version=corpus_revision}` and an `is_contract`
+  marker. A malformed contract concern stays contract + fails closed (never silently legacy).
+- **(R3) claim/lease + transition-credit settlement.** A durable claim at dispatch; settlement
+  credited only on a `surfaced` receipt (a real retrieval transition), exactly-once by
+  `(query_fingerprint, corpus_revision)` transition id — not by attempt delivery. no_match/
+  unavailable never settle.
+- **(R4) backoff ledger.** `drive_backoff` keyed `(owner, query_fingerprint, action=recall,
+  corpus_revision)`; `no_match` → increment + exponential `next_retry_at`; `unavailable`/
+  cancelled/abandoned → admission delay only. Consulted at **re-seed** (`seed_recall` skips a
+  backed-off fingerprint — kills the pump) AND firing eligibility (a loaded in-memory projection,
+  not an async query inside `aggregate()`). Reopens only on a `corpus_revision` bump (new memory
+  ingested that could match). Bounded retry at expiry.
+- **(R5) isolation.** The recall contract concern skips the legacy relief paths (start-credit,
+  reconcile-accept, self-deception, no-handler relief, `scale_all` eviction, `resolve_target`) via
+  store-boundary authorization; only R3 settlement or R4 backoff-suspend may move it.
+
+### 10.3 Enablement + validation (envelope stays OFF)
+Sub-flags land inactive → shadow → enable on michelle only. **Success = recall abandonment drops
+from 65% toward the no_match-backoff floor, recall goal-creation rate falls (pump gated), and
+verified recall surfacing rises** — measured against Appendix A via the rich-signals gauge +
+goal-outcome queries. No other drive/producer touched; envelope off throughout.
+
+### 10.4 Explicitly deferred (generic, not this slice)
+The full Attribution/settlement machinery for OTHER drives; the typed source-transition predicate
+for hypothesis/prediction/capability/coverage (Q14 table); standing-pressure API + emotion-affect
+regulation (8.6/8.7); curiosity typed-target (8.5); the envelope event allowlist. These land only
+after the recall slice is proven — recall reuses the *minimal* shared primitives (Attribution row,
+backoff table, receipt pattern) so they generalize, but the slice does not build them out.
+
+### 10.5 Open questions for astra (recall slice)
+- **Q18:** R1 — gate recall goal-creation entirely (drive runs internal handler) vs action-route
+  in build_proposal? The former is simpler + kills the sandbox mis-route outright; does anything
+  depend on recall producing a durable goal?
+- **Q19:** `corpus_revision` — what concretely bumps it (any LTM/skill write for the owner? a
+  scoped counter?) and is a global monotonic counter cheap enough, or must it be scope-partitioned
+  so an unrelated write doesn't reopen every backed-off recall query?
+- **Q20:** is the RetrievalReceipt the right minimal nmem-side change, and does `_maybe_surface`
+  already have the information (result count, completeness) to populate it without a deeper
+  retrieval refactor?
+- **Q21:** exactly-once by `(query_fingerprint, corpus_revision)` — can the same corpus_revision
+  legitimately satisfy the query twice (re-ask after the results decayed from working memory)?
