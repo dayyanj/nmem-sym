@@ -766,6 +766,11 @@ debts on one target). Recorded here as the dependency that 2g must satisfy; no s
 > Crucially this is **not** a 2g-only prerequisite — it **retroactively hardens the shipped loops** (rationalize
 > commission + omission both store that fragile float today), so it stands on its own and lands *before* any new
 > strategy, independent of the still-open attribution question (§14.9 Q1).
+>
+> ⚠ **Codex pass-2 (2026-09-10) found §16 (this first draft) OVERCLAIMS.** The direction is right, but it does NOT
+> by itself close B3, and several claims below — "closes B3", "preserves §15 exactly", guilt-derived is "minor",
+> owner-scoping "matches concern persistence" — are **retracted**. Read **§16.10** for the honest scope and the
+> revised protocol agenda; it supersedes the optimistic phrasing in §16.3–§16.8.
 
 ### 16.1 The separation it introduces
 Today one artifact conflates two different things: the guilt `papered_over` concern carries BOTH the felt
@@ -847,3 +852,48 @@ outstanding entries); drives.py (guilt concern becomes derived — minor); confi
    (single source of truth, recommended), or keep dual-writing for a transition period?
 4. **Rollout flag** — land behind `NMEM_SYM_DRIVES_REPAYMENT_LEDGER` for a shadow period, or fold straight into the
    affective flag given michelle is the only consumer?
+
+### 16.10 Codex pass-2 outcome — honest scope + the protocol still to design
+Codex confirmed the **direction** (a dedicated ledger is right) but refuted §16's "closes B2/B3 / preserves §15
+exactly." B2 is *partially* addressed (payload separated from identity); **B3 remains open**. The corrections:
+
+**The crux — moving the debt to the DB does NOT close B3.** The guilt *pressure* and the coherence *restoration*
+both still live in the in-memory `ConcernStore`, flushed separately (~60 s). A crash between a ledger `settled`
+commit and the concern flush loses the restored pressure while the ledger reads paid; the reverse order frees
+relief. So fully closing B3 requires the ledger to **subsume the guilt-pressure lifecycle** (guilt excluded from
+`symbol_concerns`, *projected* from the ledger) **and** settlement to persist the restoration in its own
+transaction. That is a real redesign of the pressure lifecycle — *not* "drives.py … minor."
+
+**v1 scope restriction (resolves the multi-writer findings).** Restrict v1 to a **single isolated agent** —
+michelle is `hive:isolated`. This removes the owner-scoping blocker (concern `key` carries no owner; the bridge
+loads all rows + globally prunes — cross-agent overwrite is unsolved inherited infra debt, NOT something ledger
+rows fix) and the worker-fencing half of the `settling` state: single-writer → on boot, a `settling` row is just
+re-driven; no claim/fencing. Multi-agent owner-scoping is explicitly **out of v1**.
+
+**The four protocol areas a §16-v2 must specify before any code (codex):**
+1. **Creation boundary + idempotency.** The ledger insert is authoritative; the in-memory guilt concern +
+   coherence suppression become **projections re-derived from it**, so insert-then-crash replays safely. Key on a
+   deterministic creation id (agent + target + occurrence seq), not a row id. Omission is **sync in drives.py (no
+   pool)** → the durable insert AND the `_damped` stamp consumption must happen in ONE bridge-tick transaction
+   (today's audit dedup is Python object-identity, which does not survive restart → a replay hazard otherwise).
+2. **Projection.** Guilt pressure reconstructs from the ledger carrying its **fermented value + last-ferment
+   timestamp** (not recomputed from a fresh blatancy debit — that would lose accrued guilt and let restarts delay
+   firing). Guilt leaves `symbol_concerns`; the ledger is the single source of truth, the concern a rebuildable
+   subordinate projection.
+3. **Grouped settlement.** Keep **one guilt concern per TARGET** (preserve shipped homeostatics). Reckon snapshots
+   the target's outstanding entries (a generation boundary), restores the **MAX residual across them** (preserve
+   the shipped single-max restoration — NOT per-entry double-restore), settles the snapshot, and leaves any entry
+   created mid-reckon. Debt identity = (agent, drive, target_kind, target_ref); obligation id = per entry.
+4. **Cutover + recovery.** michelle testbed → clean cutover (stop new old-path debt, drain the few in-flight
+   `activation_hint` residuals under the old path, then flip) rather than a risky import; if importing, a durable
+   idempotent marker. Fix `_maybe_load_concerns` marking "loaded" *before* the DB read (a transient failure leaves
+   durable debts unfelt for the whole process life). Migration coordination must cover **consumers** (metacog reads
+   `symbol_concerns` for coherence/uncertainty), not just reserve a number past 018.
+
+**Also (#8):** the entry needs a payload `version`, a creation idempotency key, and an explicit settlement
+`outcome` (resolved | accepted | moot); residual-0 must stay a valid felt obligation (belief-fall mints it) and a
+vanished target must route to the existing moot-reckon path, never silently zero the debt. Preserve the shipped
+D1 credit scope (accepted → throttled pride; resolved → capability; moot → neither).
+
+**Status:** §16 stays DESIGN-ONLY. This agenda is the input to a **§16-v2** to be written and codex-reviewed again
+*before* implementation — the ledger is approved as direction, the protocol is not yet approved for build.
