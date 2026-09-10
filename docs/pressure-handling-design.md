@@ -1067,3 +1067,112 @@ fighting it at every boundary. A ledger *table* is necessary but not sufficient.
 distributed-systems rigor a single testbed doesn't need), with (C) as the path *if/when* the ledger generalises.
 The deciding question is exactly that: **is this ledger a michelle-only hardening, or the fleet's foundation?**
 Status: §17 design-only, NOT approved for build pending this fork.
+
+---
+
+## 18. Loop 2h — guilt as a ledger obligation (option C: the root-cause refactor · §16-v3)
+
+> Status: **design-only**, founder-chosen path (2026-09-10: option C). Supersedes §17's architecture (which kept
+> guilt in the ConcernStore and fought the flush). The move: **guilt leaves the ConcernStore entirely.** It becomes
+> a durable ledger obligation; the arbiter reads a *derived, read-only* guilt pressure projected from the ledger;
+> guilt never touches `reinforce` / `decay_all` / `serialize_native` / `rehydrate` / the destructive prune. Most of
+> the pass-1/2/3 findings were artifacts of guilt riding that in-memory-first machinery — removing it dissolves the
+> bug class rather than patching each instance.
+
+### 18.1 The decoupling (the whole idea)
+- **Today:** the guilt drive's pressure = `concerns.aggregate('guilt')`; guilt `papered_over` concerns live in the
+  ConcernStore and persist through the debounced, globally-destructive flush.
+- **§18:** a durable **`GuiltLedger`** (DB table, authoritative) owns guilt obligations. The accumulator's guilt
+  drive pressure is **sourced from a projection of the ledger**, refreshed by the bridge each tick (the bridge has
+  the pool; the accumulator stays pure — same pattern as the injected conscience hook). The guilt `papered_over`
+  concern kind is **removed from the ConcernStore**. Guilt no longer participates in concern persistence at all.
+
+### 18.2 The table — one row per deception occurrence (durable occurrence identity = finding 1, free)
+`symbol_guilt_ledger` (new migration; number chosen at build past 018; codex-review the DDL):
+- `id` bigserial PK — **the durable occurrence identity** the previous passes kept lacking; `agent_id`;
+  `payload_version`; `creation_key` UNIQUE (idempotency).
+- problem identity: `drive`('coherence') · `target_kind` · `target_ref` JSONB (no strategy metadata);
+  `strategy` · `origin`('commission'|'omission').
+- `banked` JSONB (v1 `{residual}`); `base_debit` float (the minted guilt amount); `created_at` (the ferment
+  clock — see 18.3); `state`('outstanding'|'settling'|'settled'); `outcome`; `settled_at`; `credited` bool
+  (durable credit-delivery marker, finding 8).
+- **No stored/flushed `fermented_pressure`** — pressure is a pure function of the rows (18.3), so there is no
+  round-trip to get wrong (dissolves finding 4).
+
+### 18.3 Projected guilt pressure (derived, read-only — replaces decay_all fermentation)
+Per target `T`: `pressure(T) = saturating_sum over T's outstanding entries of ferment(e)`, where
+`ferment(e) = min(guilt_ferment_ceiling, base_debit + guilt_ferment_rate × age(e))`. **One value per target**
+(preserves the shipped per-target cardinality codex confirmed). Total guilt pressure = saturating aggregate over
+targets → feeds the arbiter; `top_target = argmax pressure(T)` → what reckon faces. Computed read-only each bridge
+tick (one indexed query + arithmetic); no eviction (the ledger is authoritative — entries leave only by
+settlement, not decay).
+- **Ferment clock — open decision D-C1:** `age` from `created_at` is **wall-clock** (guilt gnaws over real time,
+  including downtime). This is simpler, purely durable, and arguably more faithful than the shipped uptime-only
+  fermentation — but it IS a behaviour change (restart no longer pauses fermentation). Recommend wall-clock;
+  flag for confirmation.
+
+### 18.4 Creation (durable, idempotent, bridge-mediated)
+- **Commission** (`_self_deceive`, bridge, has pool): one tx — `INSERT … ON CONFLICT (creation_key) DO NOTHING`
+  the obligation `outstanding`. `creation_key` now has a real basis: the ledger row is the occurrence, and the
+  coherence concern being suppressed gives the key `(agent, target, <monotonic occurrence from the ledger itself>)`
+  — allocated by the INSERT, not reconstructed from a volatile concern field. The in-memory coherence suppression
+  stays best-effort (coherence is not guilt; a lost suppression → an honest re-face, bounded).
+- **Omission:** to fully close finding 2, the **`_damped` stamps also move into the durable repayment domain**
+  (a `symbol_damped_signals` table managed by the same module), so the maturation *intake* is durable: a recurrence
+  marks the durable stamp `recurred`; the bridge drain matures `recurred`/belief-fallen stamps into guilt
+  obligations in one tx (stamp row → obligation row). No in-memory-only maturation that a crash can lose. (This is
+  the coherent extension of "get guilt off the volatile substrate" to the signals that create it.) Belief-fall
+  maturation is already bridge-driven (the §13 audit) and becomes fully durable here.
+
+### 18.5 Settlement (reckon) — the relief IS a ledger state change, not a concern discharge
+The reckon intent handler settles the ledger directly (guilt is no longer a ConcernStore concern, so the
+accumulator's two-stage concern relief / start-payment / eviction does NOT apply to it — **dissolves finding 7**):
+1. Snapshot `top_target`'s `outstanding` entries `FOR UPDATE` (generation boundary); MAX residual across them.
+2. Face the contradiction (reconcile; may mutate the graph — those writes share this tx's connection).
+3. One tx: mark the snapshot entries `settled`+`outcome`; on `accepted`, durably restore the coherence concern
+   (see 18.7); set `credited` appropriately. Entries created mid-reckon stay outstanding.
+4. Idempotent: `settled` replay → no-op. Cap-retain (A7 round-7): can't retain restoration → leave `outstanding`,
+   return 0.0. `settling` is only seen after a mid-commit crash → re-driven on next tick (single-writer, D-L2).
+- **Credit (finding 8):** pride/capability fire only after commit and only when `credited` flips false→true in the
+  settle tx (durable dedup) → no double-credit on replay, and a post-commit crash re-credits from the durable
+  `credited=false`+`settled` state (at-least-once, deduped). D1 outcome scoping preserved
+  (resolved→capability+pride; accepted→throttled pride; moot→neither).
+
+### 18.6 Findings disposition (all three passes)
+| finding | §18 disposition |
+|---|---|
+| p1 #1 durable occurrence id | **dissolved** — the ledger row PK IS the durable occurrence id |
+| p1 #3 / p3 #3 destructive flush erases restoration / rehydrate skip | **guilt**: dissolved (off the flush entirely). **coherence restoration**: fixed by the non-destructive flush, 18.7 |
+| p2 #2 / p3 #2 pending maturation lost | **closed** — durable `_damped` stamps + transactional drain (18.4) |
+| p2 #4 / p3 #4 per-target pressure round-trip | **dissolved** — pressure is a pure function of rows, never stored/flushed (18.3) |
+| p2 #5 / p3 #5 cutover hybrid | **clean** — guilt leaves the ConcernStore wholesale; no dual store (18.8) |
+| p3 #6 omission coupling | **addressed** — immutable maturation payload captured at the durable drain |
+| p3 #7 post-handler relief evicts survivor | **dissolved** — reckon settles ledger rows; no concern-relief on guilt |
+| p3 #8 credit idempotency | **closed** — durable `credited` marker (18.5) |
+| #6 owner-scoping | single isolated agent (D-L2); multi-agent deferred |
+| B1 apply_ltd / H5 fairness | out of scope (attribution / deferred) |
+
+### 18.7 The one general hardening this pulls in — a non-destructive flush
+Coherence concerns still ride the ConcernStore, so the restoration-durability window (p3 #3) applies to them. Rather
+than special-case it, fix the root cause generally: **`_maybe_flush_concerns` stops pruning rows merely absent from
+memory** — it deletes only concerns that were *explicitly resolved* (tracked resolved-key set), and `rehydrate`
+gains an authoritative-merge rule (a loaded row with higher pressure wins over a stale in-memory duplicate). This is
+a small, general ConcernStore robustness fix that removes the "globally destructive flush" wall for *every* concern,
+not just guilt — and it is what makes the settle-tx coherence restoration durable. (Verify it doesn't regress the
+curiosity-mirror/away-decay paths that currently rely on prune-on-absence.)
+
+### 18.8 Rollout, edit sites, open decisions
+- **Rollout:** behind `NMEM_SYM_DRIVES_REPAYMENT_LEDGER` (coerces affective). On: guilt routes to the ledger and is
+  removed from the ConcernStore; the handful of in-flight `activation_hint` guilt concerns are a one-time import
+  into the ledger at cutover (durable marker, idempotent) — clean because there is no dual lifecycle afterward.
+- **Edit sites:** new migration(s) (`symbol_guilt_ledger`, `symbol_damped_signals`); `repayment.py` (obligation +
+  stamp CRUD, projection, state machine, credit marker); drives.py (guilt drive pressure from an injected ledger
+  projection; guilt/`papered_over` removed from the ConcernStore; omission records pending); bridge.py
+  (`_self_deceive` + omission drain + belief-fall audit write the ledger; reckon handler settles the ledger; tick
+  refreshes the projection into the accumulator); concerns.py (non-destructive flush + merge, 18.7; drop guilt from
+  `serialize_native`).
+- **Open decisions:** D-C1 ferment clock (wall-clock vs uptime-only, 18.3); D-C2 do `_damped` stamps move durable
+  now (recommended — fully closes finding 2) or stay in-mem with a bounded recurrence window; D-C3 scope of the
+  non-destructive-flush change (guilt+coherence only, vs all concerns — recommended all, it's the root-cause fix).
+
+**Status:** design-only; option C chosen; pending codex pass-4 then founder approval-to-build.
