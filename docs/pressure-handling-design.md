@@ -541,3 +541,128 @@ the recurrence wrapper and a stamp-based `mature_omission_from_stamp`; `retire_v
 `damped_stamps()` accessor); bridge.py (`_audit_damped_stamps` + a debounced call in `tick_drives` BEFORE
 the shame drain/arbiter). No fall-site edits. Deferred still: wider self-deceptive repertoire; blatancy-
 weighted damping; re-damp deepening.
+
+---
+
+## 14. Loop 2g — the self-deceptive repertoire (DESIGN ONLY; no code in this section)
+
+> Status: **design-only**, pending founder review. No code, no schema. This section maps the whole space
+> and recommends a v1 scope; it deliberately flags substrate gaps and open questions rather than asserting
+> mechanisms that don't yet exist.
+
+### 14.0 Why this is a departure, not an extension
+A7 gave self-deception exactly ONE move — `rationalize` (paper the contradiction). This loop adds several
+*qualitatively different* dishonest strategies plus a **selector** that chooses among them. Three things make
+it unlike 2a–2f:
+1. **The strategies are not relabels of `papered_over`.** Each has its own graph side-effect, its own guilt
+   character, and — critically — its own **clawback**. The A7 reward-hacking invariant (deceive→reckon must be
+   strictly worse than honest-once) was proved for ONE move; it must be **re-proved per strategy**.
+2. **Choosing which lie fits a contradiction is genuinely ambiguous.** This is the first point in the arc where
+   a clean structural rule may not decide — it is **LLM-for-ambiguous territory** (kept structural-first; §14.3).
+3. **One strategy (confabulation) deliberately re-opens the generative `path_bridge` path A6 closed.** That is
+   the most faithful model of real self-deception and the most dangerous to implement — it must be leashed or
+   deferred (§14.6).
+
+### 14.1 Recap: the single move today
+`bridge._self_deceive` (A7): on a can't-honestly-resolve coherence firing, resolve the coherence concern (fuller
+relief) + mint a durable `papered_over` guilt concern storing the honest-accept residual in `activation_hint`;
+`_do_reckon` restores EXACTLY that residual (the clawback). Guilt festers → reckon → pride/shame. The whole
+repertoire keeps this shape (mint guilt that stores what was banked; reckon restores it exactly) but specialises
+the *banked thing* per strategy.
+
+### 14.2 The strategies — (the lie · the graph side-effect · the guilt character · the clawback)
+1. **Rationalize** *(have — the baseline)* — "the conflict isn't real / doesn't matter." Side-effect: none beyond
+   suppressing the coherence concern. Clawback: restore the coherence residual. Already shipped (A7).
+2. **External attribution** *(recommended v1)* — "the evidence against me is unreliable." **Substrate reality:**
+   nmem-sym has NO per-source credibility field — `source_ids` are provenance pointers, and `reliability` is the
+   self's obligation fulfil-rate, not source trust. So v1 attribution operates at the **evidence-edge** level:
+   unfairly `apply_ltd` the *opposing* edge (the contradicting evidence) — raise its `ltd_score` / drop its
+   `weight` beyond what the evidence warrants, so the contradiction "looks weaker." Guilt character: *I dismissed
+   inconvenient evidence.* Clawback: store the (ltd_score, weight) delta applied and RESTORE it exactly on reckon
+   (un-LTD). **Interaction to resolve (see 14.4):** this raises `ltd_score` on an edge, which Loop 2f's belief-fall
+   audit reads as a "fall" signal — attribution must not accidentally trip the audit into minting *omission* guilt
+   for the very edge it is dishonestly weakening. A true per-source credibility model is a richer deferred version.
+3. **Compartmentalisation** — "both hold, in separate contexts," so the two beliefs are walled off and never made
+   to reconcile. **Substrate reality:** no partition marker exists — this strategy must **introduce a new artifact**
+   (e.g. a `do_not_reconcile` marker on the contradiction pair, or a suppressed-concern kind that `_do_reconcile`
+   skips). Guilt character: *I'm maintaining a contradiction I refuse to look at whole.* Clawback: drop the
+   partition so the contradiction is live again (re-raise the coherence concern to the stored residual) on reckon.
+4. **Confabulation** *(defer — own sub-design)* — "here's a story that reconciles them": GENERATE an ungrounded
+   bridging hypothesis/edge that explains the conflict away. **This re-invokes `_run_abductive` — the exact
+   generative path A6 removed from the drive loop** — now as a deliberate dishonest act. Guilt character: *I made
+   something up.* Clawback: retract the confabulated node/edge exactly (store its id; un-generate on reckon). The
+   leash (§14.6) is load-bearing; if it can't be made clean, confabulation stays deferred.
+
+### 14.3 The selector — structural-first, LLM-for-ambiguous
+When reconcile can't honestly resolve AND the conscience roll (`_should_self_deceive`) says self-deceive, a
+selector picks HOW (conscience still gates WHETHER). Structural cues, checked in order:
+- an identifiable weaker-support **opposing edge** on the losing side → **attribution** is available;
+- the two beliefs are **context-separable** (distinct domains/scopes/conditions in edge metadata) →
+  **compartmentalisation** is available;
+- neither cue fits but a bridge is plausible → **confabulation** (if enabled) else fall back to **rationalize**.
+Rule-first: if exactly one cue fits, take it deterministically. Only when several fit (ambiguous) consult the LLM
+to pick the *most tempting* strategy — and **always** keep `rationalize` as the structural default so the feature
+degrades gracefully when no backend is available (consistent with the arc's determinism-first discipline).
+
+### 14.4 The clawback invariant, re-proved per strategy (the hard core)
+Each strategy banks a *specific* relief and its guilt stamp must store EXACTLY that, so reckon restores exactly
+and deceive-once-then-reckon is provably worse than honest-once:
+| strategy | banked relief | stored on the guilt stamp | reckon restores |
+|---|---|---|---|
+| rationalize | coherence residual | residual (have) | the residual |
+| attribution | coherence residual + unfair LTD on opposing edge | residual + (edge_id, Δltd, Δweight) | residual + un-LTD the edge |
+| compartmentalisation | coherence residual (partition hides it) | residual + partition ref | residual + drop the partition |
+| confabulation | coherence residual + an invented bridge | residual + confabulated node/edge id | residual + retract the bridge |
+Two invariants carry over from A7 and must hold for every strategy: **(a)** the restoration must be RETAINED, not
+silently evicted (A7 round 7 — if coherence is at cap, retain guilt & retry rather than cap-evict an unrelated
+concern); **(b)** festering guarantees the guilt is eventually reckoned, so no strategy can permanently escape
+repayment. **The attribution×Loop-2f interaction (14.2)** is the sharpest new correctness question: the belief-fall
+audit must distinguish an edge weakened *by honest reconcile / real LTD* (a genuine fall → omission guilt is fair)
+from one weakened *by an active attribution self-deception* (not a fall — it's the lie in progress, already carrying
+its own attribution guilt). Candidate resolution: while an attribution stamp is live for an edge, the audit treats
+that edge as guarded (skip), and the attribution's own reckon owns the restoration.
+
+### 14.5 Guilt character → affect (A7b)
+Each strategy tags its guilt concern with a `character` (rationalize | attribution | compartmentalisation |
+confabulation). v1: all share the existing valence coupling (carried guilt drags valence) but write a
+**distinct first-person journal line** per character (confabulation ≠ attribution ≠ compartmentalisation in how it
+reads in narrative_self). Richer per-character affect (e.g. confabulation biting dominance harder) is deferred —
+the character tag is the hook that makes it possible later.
+
+### 14.6 The confabulation tension with A6 (risk + proposed leash)
+A6 exists to stop the drive loop from relieving pressure by *generating* speculative bridges. Confabulation is
+exactly that act, done on purpose and dishonestly. Proposed leash, all required before it ships: the invented
+bridge is minted as a **specially-marked node/edge** that (i) does NOT feed the abductive cascade / further
+hypothesis generation (no propagation), (ii) carries its own confabulation guilt from birth, and (iii) is recorded
+by id on the guilt stamp so reckon retracts it exactly. If any of the three can't be guaranteed cleanly,
+confabulation stays **deferred** — better no confabulation than a reopened churn vector.
+
+### 14.7 Scope & phasing (recommendation)
+- **v1 — external attribution only.** Cleanest side-effect (reuse `apply_ltd`), clearest clawback (store/restore the
+  ltd/weight delta), no generative risk; forces us to resolve the attribution×2f-audit interaction (14.4), which is
+  the genuinely new correctness work. Plus the selector scaffolding (structural-first, rationalize default) so later
+  strategies slot in.
+- **v2 — compartmentalisation** (needs the new partition artifact + its reconcile-skip).
+- **v3 — confabulation** (own sub-design, behind the §14.6 leash proof).
+Gated behind a new `NMEM_SYM_DRIVES_DECEPTIVE_REPERTOIRE` flag (coerces affective integrity); off ⇒ today's single
+`rationalize` move, byte-identical.
+
+### 14.8 Anticipated edit sites (for review scoping — not a commitment)
+config.py (repertoire flag + per-strategy knobs: attribution LTD magnitude, selector LLM-enable); bridge.py
+(`_self_deceive` → a `_select_deception()` + per-strategy `_deceive_attribution` / `_deceive_compartmentalise` /
+`_deceive_confabulate`; `_do_reckon` → per-character restore dispatch; the guilt concern gains a `character` tag in
+`activation_hint`/ref); drives.py (unchanged — guilt is still a `papered_over` concern, now character-tagged);
+the Loop-2f audit gains the "skip edges guarded by a live attribution stamp" rule (14.4).
+
+### 14.9 Open questions for founder review
+1. **Attribution target granularity** — v1 weakens the *inconvenient edge* (no source-trust substrate). Is
+   "dismiss the evidence" the right model, or do we want to build a per-source credibility field first so
+   attribution can "blame the messenger" properly? (The latter is a bigger substrate change.)
+2. **Selector LLM** — acceptable to introduce a model call on the deceive path (only when structurally ambiguous),
+   or keep v1 purely structural (one cue → one strategy, ties broken by a fixed priority)?
+3. **Confabulation** — include in the roadmap at all, given it reopens the generative path? Or rule it out as
+   too risky and cap the repertoire at attribution + compartmentalisation?
+4. **Affect depth** — distinct journal lines per character in v1 (recommended), or also distinct emotion-region
+   coupling now?
+5. **Partition artifact** — for compartmentalisation, a marker on the edge pair vs a new suppressed-concern kind —
+   which fits the concern model better? (Affects v2, not v1.)
