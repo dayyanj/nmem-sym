@@ -119,7 +119,7 @@ async def test_dispatchable_predicate_in_get_actionable_and_mark_pursuing():
     assert PLAN_DISPATCHABLE in sql          # deferred/awaiting goals never offered to an actuator
 
     await mark_goal_pursuing(pool, 42)
-    sql, _ = _last(pool.fetchrow_calls, "UPDATE symbol_goals SET status = 'pursuing'")
+    sql, _ = _last(pool.fetchrow_calls, "status = 'pursuing'")
     assert sql is not None and PLAN_DISPATCHABLE in sql
 
 

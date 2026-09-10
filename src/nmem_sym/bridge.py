@@ -655,6 +655,7 @@ class SymbolBridge:
                 Interoceptor(), Appraiser(), Regulator(),
                 self._graph.pool,
                 self._activation_params,  # shared — regulation modifies this
+                agent_id=self._agent_id,  # scope interoception reads to this agent
             )
             log.info("Emotion system enabled")
         elif config.settings.emotion_enabled and not config.settings.drives_enabled:
@@ -4405,13 +4406,14 @@ class _EmotionFacade:
     independent and testable.
     """
 
-    def __init__(self, interoceptor, appraiser, regulator, pool, activation_params):
+    def __init__(self, interoceptor, appraiser, regulator, pool, activation_params, agent_id=""):
         self._interoceptor = interoceptor
         self._appraiser = appraiser
         self._regulator = regulator
         self._pool = pool
         self.current_emotion = None  # latest AppraisalResult
         self._activation_params = activation_params  # shared with bridge — regulation modifies this
+        self._agent_id = agent_id  # owner scope for interoception reads (isolated/hive agents)
         self._setup_done = False
 
     async def setup(self):

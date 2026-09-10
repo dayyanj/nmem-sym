@@ -39,11 +39,16 @@ CREATE TABLE IF NOT EXISTS capability_registry (
     approval_required  BOOLEAN NOT NULL DEFAULT FALSE,
     availability      TEXT NOT NULL DEFAULT 'available',
     outcome_verifier  TEXT NOT NULL DEFAULT '',
+    catch_all         BOOLEAN NOT NULL DEFAULT FALSE,
     descriptor_hash   TEXT NOT NULL,
     registry_version  INTEGER NOT NULL DEFAULT 1,
     superseded_at     TIMESTAMP WITH TIME ZONE,
     created_at        TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
 );
+-- G2-integration (§30.2): catch_all marks a host-declared GENERIC actuator (e.g. michelle's
+-- knowledge sandbox) that a goal may be bound to as a single-step plan when the goal's source_type
+-- is in parameters.accepts_source_types. Backfill for a pre-§30 table.
+ALTER TABLE capability_registry ADD COLUMN IF NOT EXISTS catch_all BOOLEAN NOT NULL DEFAULT FALSE;
 -- Exactly one LIVE descriptor per (agent, actuator name) → supports resolve-current-by-name (§23.7).
 -- COALESCE so an unscoped (NULL agent) registry still enforces uniqueness.
 CREATE UNIQUE INDEX IF NOT EXISTS uq_capreg_live_name
@@ -89,7 +94,7 @@ CREATE INDEX IF NOT EXISTS idx_plan_steps_plan ON goal_plan_steps (plan_id);
 # Semantic fields that define a descriptor's identity (canonical hash — codex §26 P3). A change to any
 # of these supersedes the live row; cosmetic/timestamp fields are excluded.
 _HASH_FIELDS = ("name", "action_schema", "authority", "parameters", "quota",
-                "approval_required", "availability", "outcome_verifier")
+                "approval_required", "availability", "outcome_verifier", "catch_all")
 
 
 async def ensure_tables(pool) -> None:
@@ -139,9 +144,9 @@ async def register_actuators(pool, agent_id: str | None, descriptors: list[dict]
                 await conn.execute("""
                     INSERT INTO capability_registry
                         (agent_id, name, action_schema, authority, parameters, quota,
-                         approval_required, availability, outcome_verifier, descriptor_hash,
-                         registry_version)
-                    VALUES ($1,$2,$3::jsonb,$4,$5::jsonb,$6::jsonb,$7,$8,$9,$10,$11)
+                         approval_required, availability, outcome_verifier, catch_all,
+                         descriptor_hash, registry_version)
+                    VALUES ($1,$2,$3::jsonb,$4,$5::jsonb,$6::jsonb,$7,$8,$9,$10,$11,$12)
                 """, agent_id, name,
                     json.dumps(desc.get("action_schema") or {}),
                     desc.get("authority") or "",
@@ -150,6 +155,7 @@ async def register_actuators(pool, agent_id: str | None, descriptors: list[dict]
                     bool(desc.get("approval_required", False)),
                     desc.get("availability") or "available",
                     desc.get("outcome_verifier") or "",
+                    bool(desc.get("catch_all", False)),
                     h, next_ver)
                 stats["updated" if live else "registered"] += 1
     return stats
@@ -176,7 +182,7 @@ async def live_descriptors(pool, agent_id: str | None) -> list[dict]:
     try:
         rows = await pool.fetch("""
             SELECT id, name, action_schema, authority, parameters, quota,
-                   approval_required, availability, outcome_verifier, descriptor_hash
+                   approval_required, availability, outcome_verifier, catch_all, descriptor_hash
             FROM capability_registry
             WHERE COALESCE(agent_id,'') = COALESCE($1,'') AND superseded_at IS NULL
               AND availability = 'available'
@@ -391,14 +397,38 @@ async def plan_goal_llm(backends: list[str], model: str, objective: str,
         return None
 
 
+def _catch_all_plan(objective: str, source_type: str | None,
+                    descriptors: list[dict]) -> list[dict] | None:
+    """G2-integration (§30.3): deterministic single-step plan for a host-declared CATCH-ALL actuator
+    (e.g. michelle's knowledge sandbox). Binds the goal as one step ONLY when the goal's `source_type`
+    is in the descriptor's `parameters.accepts_source_types` — a host-declared ELIGIBILITY contract, so
+    a knowledge sandbox is never bound to a dispositional goal it can't honestly achieve (codex P1-4).
+    No LLM. Returns raw steps or None (→ fall through to the LLM planner / defer)."""
+    if not source_type:
+        return None
+    for d in descriptors:
+        if not d.get("catch_all"):
+            continue
+        accepts = ((d.get("parameters") or {}).get("accepts_source_types")) or []
+        if source_type in accepts:
+            return [{"step_index": 0, "actuator": d["name"],
+                     "args": {"objective": objective},
+                     "requirement": objective[:200],
+                     "expected_effect": "knowledge found / honestly reported unverifiable",
+                     "depends_on": []}]
+    return None
+
+
 async def try_plan_goal(pool, graph, goal_id: int, objective: str, owner_agent: str | None,
-                        *, planner: Callable[[str, list], Awaitable[list | None]] | None = None
+                        *, source_type: str | None = None,
+                        planner: Callable[[str, list], Awaitable[list | None]] | None = None
                         ) -> tuple[bool, list[dict]]:
-    """Attempt to PLAN one goal against the live registry (G2a). Returns (planned, requirements).
+    """Attempt to PLAN one goal against the live registry. Returns (planned, requirements).
     `planned=True` means a validated plan was written (goal_plans + goal_plan_steps) and the goal moved
-    to plan_state='planned', atomically. `planned=False` → caller defers (G1). `planner` is injectable
-    for tests (bypasses the LLM); otherwise the LLM planner runs iff goal_planner_llm_enabled + a
-    backend. Never raises into the lifecycle (returns (False, []) on any trouble)."""
+    to plan_state='planned', atomically — ONLY from an UNCLAIMED status (never a goal the drive loop is
+    pursuing, §30.1). `planned=False` → caller defers (G1). Planner precedence: a deterministic catch-all
+    bind (§30.3, eligibility-gated by source_type) → an injected `planner` (tests) → the LLM planner
+    (iff goal_planner_llm_enabled + backend). Never raises into the lifecycle."""
     if not config.settings.goal_registry_enabled:
         return False, []
     try:
@@ -406,16 +436,18 @@ async def try_plan_goal(pool, graph, goal_id: int, objective: str, owner_agent: 
         if not descriptors:
             return False, []  # no actuators → can't plan → defer (honest)
 
-        raw_steps = None
-        if planner is not None:
-            raw_steps = await planner(objective, descriptors)
-        elif config.settings.goal_planner_llm_enabled:
-            backends = (getattr(graph, "vllm_backends", None) or config.settings.vllm_backends)
-            model = (getattr(graph, "vllm_model", None) or config.settings.vllm_model)
-            if backends:
-                raw_steps = await plan_goal_llm(
-                    backends, model, objective, descriptors,
-                    max_steps=config.settings.goal_plan_max_steps)
+        # §30.3: deterministic catch-all first (eligibility-gated); then injected/LLM planner.
+        raw_steps = _catch_all_plan(objective, source_type, descriptors)
+        if not raw_steps:
+            if planner is not None:
+                raw_steps = await planner(objective, descriptors)
+            elif config.settings.goal_planner_llm_enabled:
+                backends = (getattr(graph, "vllm_backends", None) or config.settings.vllm_backends)
+                model = (getattr(graph, "vllm_model", None) or config.settings.vllm_model)
+                if backends:
+                    raw_steps = await plan_goal_llm(
+                        backends, model, objective, descriptors,
+                        max_steps=config.settings.goal_plan_max_steps)
         if not raw_steps:
             return False, []
 
@@ -437,14 +469,17 @@ async def try_plan_goal(pool, graph, goal_id: int, objective: str, owner_agent: 
         async with pool.acquire() as conn:
             async with conn.transaction():
                 gen = await registry_generation(conn, owner_agent)
-                # Only transition a goal that is still un-planned (not raced into planned/terminal).
+                # Only transition a goal that is still un-planned AND NOT currently claimed by a
+                # pursuit loop (§30.1 P1-2): planning a status='pursuing' drive goal would strand an
+                # accepted plan the drive loop never dispatches. Single transition owner.
                 moved = await conn.fetchval("""
                     UPDATE symbol_goals SET plan_state = 'planned', updated_at = NOW()
-                    WHERE id = $1 AND plan_state IN ('none','assessing','feasible','deferred')
+                    WHERE id = $1 AND status <> 'pursuing'
+                      AND plan_state IN ('none','assessing','feasible','deferred')
                     RETURNING id
                 """, goal_id)
                 if moved is None:
-                    return False, []  # raced — leave it; txn rolls back with nothing written
+                    return False, []  # raced/claimed — leave it; txn rolls back with nothing written
                 plan_id = await conn.fetchval("""
                     INSERT INTO goal_plans (goal_id, agent_id, state, registry_generation, accepted_at)
                     VALUES ($1, $2, 'accepted', $3, NOW()) RETURNING id

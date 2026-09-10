@@ -197,6 +197,10 @@ class _Pool:
     async def fetchval(self, sql, *args):
         return self._route_fetchval(sql, args)
 
+    async def fetchrow(self, sql, *args):
+        self.fetchrow_calls.append((sql, args))
+        return self.live_row
+
     def acquire(self):
         c = _Conn(self)
 
@@ -268,7 +272,7 @@ async def test_assess_plans_when_registry_serves_goal(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "goal_planning_enabled", True)
     monkeypatch.setattr(sym_config.settings, "goal_registry_enabled", True)
     pool = _Pool(descriptors=[_reg_descriptor("web", id=7)],
-                 new_rows=[{"id": 5, "objective": "research X", "owner_agent": None}])
+                 new_rows=[{"id": 5, "objective": "research X", "owner_agent": None, "source_type": "decomposition"}])
     res = await assess_and_defer_goals(pool, owner_agent=None, graph=None, planner=_ok_planner)
     assert res["planned"] == 1 and res["deferred"] == 0
     # A 'supported' assessment row was written (not a deferral).
@@ -284,7 +288,7 @@ async def test_assess_defers_when_no_plan(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "goal_planning_enabled", True)
     monkeypatch.setattr(sym_config.settings, "goal_registry_enabled", True)
     pool = _Pool(descriptors=[_reg_descriptor("web")],
-                 new_rows=[{"id": 5, "objective": "research X", "owner_agent": None}])
+                 new_rows=[{"id": 5, "objective": "research X", "owner_agent": None, "source_type": "decomposition"}])
     res = await assess_and_defer_goals(pool, owner_agent=None, graph=None, planner=_no_plan)
     assert res["planned"] == 0 and res["deferred"] == 1
 
@@ -311,6 +315,58 @@ async def test_register_actuators_supersedes_on_change():
     sqls = [s for s, _ in pool.execute_calls]
     assert any("superseded_at = NOW()" in s for s in sqls)           # old row retired
     assert any("INSERT INTO capability_registry" in s for s in sqls)  # new version inserted
+
+
+# ── G2-integration (§30): catch-all eligibility + conditional claim/resolve transitions ──
+
+def _catch_all_desc(accepts, id=9):
+    return {"id": id, "name": "pursue_knowledge", "descriptor_hash": "h_ck", "catch_all": True,
+            "parameters": {"accepts_source_types": accepts},
+            "action_schema": {"properties": {"objective": {"type": "string"}},
+                              "required": ["objective"]}}
+
+
+@pytest.mark.asyncio
+async def test_catch_all_plans_only_eligible_source_type(monkeypatch):
+    monkeypatch.setattr(sym_config.settings, "goal_registry_enabled", True)
+    # Eligible: source_type in accepts → deterministic single-step plan (no injected/LLM planner).
+    pool = _Pool(descriptors=[_catch_all_desc(["decomposition"])])
+    ok, reqs = await try_plan_goal(pool, None, 5, "Establish: X", None, source_type="decomposition")
+    assert ok is True and reqs and reqs[0]["capability_ref"] == "pursue_knowledge"
+    assert any("INSERT INTO goal_plan_steps" in s for s, _ in pool.execute_calls)
+
+    # Ineligible: a DISPOSITIONAL external goal is NOT bound to the knowledge sandbox (codex P1-4).
+    pool2 = _Pool(descriptors=[_catch_all_desc(["decomposition"])])
+    ok2, _ = await try_plan_goal(pool2, None, 6, "Challenge DJ-AI's reasoning", None,
+                                 source_type="external")
+    assert ok2 is False
+    assert not any("INSERT INTO goal_plan" in s for s, _ in pool2.execute_calls)
+
+
+@pytest.mark.asyncio
+async def test_mark_pursuing_planned_dispatch_predicate_and_transition():
+    from nmem_sym.goals import mark_goal_pursuing
+    pool = _Pool()
+    # Default dispatch = legacy (none/executing), conditional plan_state CASE present.
+    await mark_goal_pursuing(pool, 1)
+    sql, _ = pool.fetchrow_calls[-1]
+    assert "plan_state IN ('none', 'executing')" in sql
+    assert "CASE WHEN plan_state = 'planned' THEN 'executing'" in sql
+    # Planned dispatch admits planned goals.
+    await mark_goal_pursuing(pool, 2, dispatch="planned")
+    sql, _ = pool.fetchrow_calls[-1]
+    assert "plan_state IN ('planned', 'executing')" in sql
+
+
+@pytest.mark.asyncio
+async def test_resolve_goal_terminalizes_plan_state_conditionally():
+    from nmem_sym.goals import resolve_goal
+    pool = _Pool()
+    await resolve_goal(pool, 1, "achieved")
+    # Only an EXECUTING plan terminalizes → legacy 'none' goals untouched (byte-identical).
+    upd = [s for s, _ in pool.fetchrow_calls if "SET status = $2" in s]
+    assert upd and "plan_state = CASE WHEN plan_state = 'executing'" in upd[0]
+
 
 
 @pytest.mark.asyncio

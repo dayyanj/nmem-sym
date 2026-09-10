@@ -481,9 +481,15 @@ async def resolve_goal(
     # agent may resolve its goal; if the row isn't ours the UPDATE matches nothing and we
     # emit/reward/propagate NOTHING. `owner_agent=None` = legacy unscoped (byte-identical:
     # the UPDATE runs the same and we always proceed).
+    # §30.1: a goal whose plan was EXECUTING gets its plan_state terminalized alongside status
+    # (done on achieved, failed otherwise). CONDITIONAL on plan_state='executing' so legacy goals
+    # (plan_state='none') are byte-identical. `planned`/`deferred` goals resolved by other paths
+    # keep their plan_state (only an executing plan terminalizes here).
+    plan_terminal = "done" if status == "achieved" else "failed"
     resolved = await pool.fetchrow("""
         UPDATE symbol_goals
         SET status = $2,
+            plan_state = CASE WHEN plan_state = 'executing' THEN $5 ELSE plan_state END,
             procedure_ids = CASE WHEN $3::jsonb IS NOT NULL
                             THEN $3::jsonb ELSE procedure_ids END,
             resolved_at = NOW(),
@@ -493,7 +499,7 @@ async def resolve_goal(
         RETURNING id
     """, goal_id, status,
         json.dumps(procedure_ids) if procedure_ids else None,
-        owner_agent,
+        owner_agent, plan_terminal,
     )
     if owner_agent is not None and resolved is None:
         return   # not our goal on the shared graph — resolve/emit/reward nothing
@@ -687,7 +693,7 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None, graph=
     # (1) NEW — assess every eligible row (paged, not LIMIT 20). owner_agent selected so the unscoped
     # lifecycle (owner_agent=None) plans each goal against ITS OWN owner's registry (codex P1).
     new_rows = await pool.fetch(f"""
-        SELECT id, objective, owner_agent FROM symbol_goals
+        SELECT id, objective, owner_agent, source_type FROM symbol_goals
         WHERE status IN ('active', 'decomposed', 'pursuing')
           AND impasse_cycles >= $1
           AND {PLAN_IMPASSE_VISIBLE}
@@ -702,7 +708,8 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None, graph=
         # `supported` assessment and move on; else fall through to the honest UNKNOWN→deferred path.
         if registry_on:
             ok, reqs = await planning.try_plan_goal(
-                pool, graph, row["id"], row["objective"], row_owner, planner=planner)
+                pool, graph, row["id"], row["objective"], row_owner,
+                source_type=row["source_type"], planner=planner)
             if ok:
                 gen = await planning.registry_generation(pool, row_owner)
                 fp = await _feasibility_fingerprint(pool, row_owner)
@@ -747,7 +754,8 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None, graph=
     # → fetch ALL deferred rows and decide PER OWNER in Python (clock-due OR owner-fingerprint changed).
     if owner_agent is not None:
         stale = await pool.fetch("""
-            SELECT g.id, g.objective, g.owner_agent, a.id AS assess_id, a.input_fingerprint AS fp,
+            SELECT g.id, g.objective, g.owner_agent, g.source_type,
+                   a.id AS assess_id, a.input_fingerprint AS fp,
                    (a.next_assessment_at <= NOW()) AS clock_due
             FROM symbol_goals g
             JOIN LATERAL (
@@ -759,7 +767,8 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None, graph=
         """, owner_agent, current_fp)
     else:
         stale = await pool.fetch("""
-            SELECT g.id, g.objective, g.owner_agent, a.id AS assess_id, a.input_fingerprint AS fp,
+            SELECT g.id, g.objective, g.owner_agent, g.source_type,
+                   a.id AS assess_id, a.input_fingerprint AS fp,
                    (a.next_assessment_at <= NOW()) AS clock_due
             FROM symbol_goals g
             JOIN LATERAL (
@@ -781,7 +790,8 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None, graph=
         # G2a: a registry change (fingerprint bump) may mean this deferred goal can now be PLANNED.
         if registry_on:
             ok, reqs = await planning.try_plan_goal(
-                pool, graph, row["id"], row["objective"], row_owner, planner=planner)
+                pool, graph, row["id"], row["objective"], row_owner,
+                source_type=row["source_type"], planner=planner)
             if ok:
                 gen = await planning.registry_generation(pool, row_owner)
                 await _write_assessment(
@@ -1021,21 +1031,38 @@ async def get_actionable_goals(
     ]
 
 
-async def mark_goal_pursuing(pool, goal_id: int, owner_agent: str | None = None) -> bool:
+_DISPATCH_PLAN_STATES = {
+    "dispatchable": ("none", "executing"),   # legacy drive pursuit (default — byte-identical)
+    "planned": ("planned", "executing"),     # G2-integration planned pursuit (§30.1)
+}
+
+
+async def mark_goal_pursuing(pool, goal_id: int, owner_agent: str | None = None,
+                             *, dispatch: str = "dispatchable") -> bool:
     """Atomically claim a goal for pursuit (pending/active/decomposed -> pursuing).
 
     Returns True iff this caller won the claim (the row transitioned); False if the goal
     was already pursuing or resolved — so concurrent/overlapping actuator cycles never
     double-pursue the same goal. The actuator then does the work and calls resolve_goal().
 
+    `dispatch` selects which plan_states are claimable (§30.1): `'dispatchable'` (default =
+    none/executing, byte-identical legacy drive pursuit) or `'planned'` (planned/executing, the
+    G2-integration planned pursuit). The claim CONDITIONALLY advances plan_state `planned→executing`
+    (a claimed legacy `none` goal stays `none`, so legacy behavior is unchanged).
+
     Hive agency scoping (Path B / B-i): when `owner_agent` is given, the claim also requires
     the goal to be owned by that agent — one agent can never claim another's goal. `None` =
     unscoped = today's behavior (additive).
     """
+    states = _DISPATCH_PLAN_STATES.get(dispatch, _DISPATCH_PLAN_STATES["dispatchable"])
+    pred = "plan_state IN (" + ", ".join(f"'{s}'" for s in states) + ")"
     row = await pool.fetchrow(f"""
-        UPDATE symbol_goals SET status = 'pursuing', updated_at = NOW()
+        UPDATE symbol_goals
+        SET status = 'pursuing',
+            plan_state = CASE WHEN plan_state = 'planned' THEN 'executing' ELSE plan_state END,
+            updated_at = NOW()
         WHERE id = $1 AND status IN ('pending', 'active', 'decomposed')
-          AND {PLAN_DISPATCHABLE}
+          AND {pred}
           AND ($2::text IS NULL OR owner_agent = $2)
         RETURNING id
     """, goal_id, owner_agent)
