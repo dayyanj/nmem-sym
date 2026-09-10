@@ -920,6 +920,65 @@ venv** (editable installs of the NAS repos). Codex diff review (3 P1 + 4 P2):
 `cognition.actuation.planned.enabled: true` (+ a longer `interval_seconds` than the drive loop). Then an
 "Establish: X" decomposition goal should go `deferred`→`planned`→`executing`→`achieved` via the sandbox.
 
+# 33. SANDBOX → agent_core COMPUTER-USE ACTUATOR (thin-host migration; build spec)
+
+Biggest remaining `michelle-ai`→(env+config) reduction (memory `michelle-ai-thin-host-architecture`). The
+computer-use sandbox is generic (DJ-AI has a verbatim copy; `sandbox_client.py`: *"slated for nmem-agent-core"*).
+
+## 33.1 Home: agent_core (refines §31's "nmem-act")
+§31 said nmem-act, but nmem-act is **dependency-free** (no DB/brain/LLM/HTTP-to-a-service); the concrete sandbox
+carries httpx + a sandbox protocol. So: the general-actuator PRIMITIVES stay in nmem-act (`Action`, `Verifier`,
+`ReferenceRunner`, `GoalPursuit` — done), and the **CONCRETE computer-use actuator lands in `agent_core`** (which
+already has httpx via `backend` + the experiential sink), built ON those primitives. That matches the client's own
+"slated for nmem-agent-core" note.
+
+## 33.2 What moves to `agent_core` (new `agent_core/computer_use.py`)
+1. **the sandbox client** — graduate `sandbox_client.py` ~verbatim (configure/is_enabled/start_session/
+   get_session/abort_session). httpx to the computer-use sandbox.
+2. **`drive_sandbox(task, *, config) -> (status, note, steps)`** — the poll loop (`_pursue_via_computer_use`):
+   start → poll to completion → `achieved|failed|infra` + the 500-char result + steps; abort on timeout/cancel.
+3. **`build_sandbox_action(config) -> Action`** — the `_sandbox_handler` ActionExecutor wrapping `drive_sandbox`,
+   returning a RAW `ActionResult` (finding + `status` in observations); with the §32 `Verifier` attached (handler
+   no longer self-certifies).
+4. **`build_computer_use_runner(bridge, mem, agent_id, config, *, build_proposal, judge=None, reflect=None,
+   record_skill=None) -> ReferenceRunner`** — the `build_runner` wiring (register the Action+Verifier, wrap the
+   experiential sink with the reflective sink). Host passes only its context seams.
+5. **`register_computer_use_capability(bridge, *, agent_id, config)`** — the catch_all descriptor registration
+   (`_register_sandbox_capability`), scoped to the runtime owner (the §30.10 scope fix generalized).
+
+## 33.3 Verification becomes INTRINSIC (retire the off-gate + `_is_nonfinding`)
+Phase A is proven live (§32.8: 21/31 false→honest). So the general actuator does **structural verification
+ALWAYS** (the honest floor — no reason to ship an actuator that can self-certify empty/blocked results); the
+single **judge stays gated** (`verify_judge` config, Phase B, calibration-pending). **DELETE** michelle's
+`_is_nonfinding` + the `ACTUATOR_VERIFY_ENABLED` off-gate (there is no "verification off" for a general actuator);
+keep `ACTUATOR_VERIFY_JUDGE_ENABLED`→`config.verify_judge`. (Supersedes §32.5's byte-identical-off: structural is
+now intrinsic, which is the intended end-state once proven.)
+
+## 33.4 What `michelle-ai` KEEPS (config + thin seams)
+- `agent.yaml` `computer_use:` config (url/budgets) — already there; + a `verify_judge` flag.
+- **`_build_pursuit_proposal`** — the app-specific CONTEXT injection (recalled lessons + prior findings +
+  recall-surfacing + continuity). The runtime's explicit host seam; STAYS. (NB: the drives session is actively
+  evolving proposal_source/source_ref near here — do NOT touch it; the migration only moves the sandbox I/O.)
+- `actuation.build_runner` → a thin wrapper calling `agent_core.computer_use.build_computer_use_runner(...)`.
+- `cognition._register_sandbox_capability` → a thin call to `register_computer_use_capability(...)`.
+- `sandbox_client.py`, `_pursue_via_computer_use`, `_sandbox_handler`, `_is_nonfinding`, `_build_verifier`/
+  `_build_judge` parsing → DELETED from michelle (graduated). Net: ~200 host LOC removed.
+
+## 33.5 Guardrails / coordination
+- **DJ-AI dedup (noted, not done here):** DJ-AI has the verbatim client; it can adopt `agent_core.computer_use`
+  as its own migration. Do NOT touch the DJ-AI repo.
+- **Concurrency:** the drives session edits `cognition._build_pursuit_proposal`/`proposal_source`; this migration
+  touches the sandbox-I/O functions + `actuation.py` + `agent_core` — disjoint, but same files → rebase-careful.
+- **Behavior-preserving on michelle:** she already drives the sandbox + runs structural verify; the migration is a
+  relocation. Verify: a pursuit still runs end-to-end (planned "Establish: X" → sandbox → honest verified/failed)
+  + the re-audit metric holds.
+
+## 33.6 Build order
+agent_core `computer_use.py` (graduate client + drive_sandbox + build_sandbox_action w/ intrinsic structural
+Verifier + build_computer_use_runner + register_capability) → michelle-ai (thin wrappers; delete the graduated
+code + `_is_nonfinding` + the off-gate; keep `_build_pursuit_proposal` + config) → codex diff → restart michelle →
+verify a live pursuit + re-audit. Tests: agent_core computer_use unit tests (mock sandbox client + a stub runner).
+
 ## 30.10 LIVE on michelle (2026-09-10) + a scope bug fixed live
 Enabled on michelle (registry + planned pursuit @600s). **Planning half VERIFIED live:** after the sandbox
 registered, the assess pass moved **120 `decomposition` goals `deferred`→`planned`** (each bound to
