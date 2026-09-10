@@ -21,7 +21,6 @@ from dataclasses import dataclass
 
 import asyncpg
 import httpx
-from sentence_transformers import SentenceTransformer
 
 from nmem_sym import config
 from nmem_sym.graph import normalize_label, upsert_edge, upsert_node, update_firing_thresholds, graph_stats
@@ -891,8 +890,13 @@ async def run_extraction(
     backends: list[str] | None = None,
     model: str | None = None,
     source_table: str = "nmem_long_term_memory",
+    embedder=None,
 ):
-    """Extract triples from memory entries with round-robin backends."""
+    """Extract triples from memory entries with round-robin backends.
+
+    `embedder` is an EmbeddingProvider (embed/embed_batch). When called via
+    SymbolGraph.extract() the graph passes its own provider so no second model
+    is loaded; a standalone/CLI caller leaves it None and one is built here."""
     dsn = db_dsn or config.settings.db_dsn
     if not dsn:
         raise ValueError("db_dsn required — set NMEM_SYM_DB_DSN or pass explicitly")
@@ -903,7 +907,9 @@ async def run_extraction(
     # max_connections. Extraction only needs a handful of concurrent connections
     # (see EXTRACT_MAX_PARALLEL); cap it so bursts stay bounded.
     pool = await asyncpg.create_pool(dsn, min_size=1, max_size=4)
-    embedder = SentenceTransformer(config.settings.embed_model, device="cpu")
+    if embedder is None:
+        from nmem_sym.embedding import default_embedder
+        embedder = default_embedder(config.settings.embed_model)
     backend_list = backends or config.settings.vllm_backends
     types = (edge_types or set()) | config.DEFAULT_EDGE_TYPES
 
@@ -983,13 +989,13 @@ async def run_extraction(
                     cache_key_o = f"{normalize_label(t.object_label)}:{t.object_type}"
 
                     if cache_key_s not in node_cache:
-                        emb = embedder.encode(t.subject_label).tolist()
+                        emb = embedder.embed(t.subject_label)
                         nid = await upsert_node(pool, t.subject_label, t.subject_type, emb, entry["id"], agent)
                         node_cache[cache_key_s] = nid
                         total_nodes += 1
 
                     if cache_key_o not in node_cache:
-                        emb = embedder.encode(t.object_label).tolist()
+                        emb = embedder.embed(t.object_label)
                         nid = await upsert_node(pool, t.object_label, t.object_type, emb, entry["id"], agent)
                         node_cache[cache_key_o] = nid
                         total_nodes += 1

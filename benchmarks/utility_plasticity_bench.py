@@ -86,8 +86,8 @@ _EMBEDDER = None
 def _embedder():
     global _EMBEDDER
     if _EMBEDDER is None:
-        from sentence_transformers import SentenceTransformer
-        _EMBEDDER = SentenceTransformer(C.settings.embed_model, device="cpu")
+        from nmem_sym.embedding import default_embedder
+        _EMBEDDER = default_embedder(C.settings.embed_model)
     return _EMBEDDER
 
 
@@ -152,8 +152,8 @@ def _build_real_situations(rng: random.Random):
         query = f"how do I handle {topic}?"
         approaches = rng.sample(_APPROACHES, ARGS.candidates)
         cand_texts = [f"{a} to resolve {topic}" for a in approaches]
-        query_vec = embedder.encode(query).tolist()
-        cand_vecs = [embedder.encode(t).tolist() for t in cand_texts]
+        query_vec = embedder.embed(query)
+        cand_vecs = [embedder.embed(t) for t in cand_texts]
         data.append((query_vec, cand_vecs, rng.randrange(ARGS.candidates)))
     return data
 

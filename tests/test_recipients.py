@@ -101,7 +101,7 @@ class StubEmbedder:
     def __init__(self):
         self.calls = []
 
-    def encode(self, text):
+    def embed(self, text):
         self.calls.append(text)
         t = (text or "").lower()
         return [1.0 if w in t else 0.0 for w in self.VOCAB]

@@ -805,7 +805,7 @@ class TestObligationGoalsUnification:
     def _goal_graph(goal_id=7):
         graph = make_mock_graph()
         graph._embedder = MagicMock()
-        graph._embedder.encode.return_value.tolist.return_value = [0.0] * 384
+        graph._embedder.embed.return_value = [0.0] * 384
         graph.pool.fetchrow = AsyncMock(return_value={"id": goal_id})   # create_goal INSERT
         return graph
 
@@ -815,7 +815,7 @@ class TestObligationGoalsUnification:
         pool = AsyncMock()
         pool.fetchrow = AsyncMock(return_value={"id": 3})
         embedder = MagicMock()
-        embedder.encode.return_value.tolist.return_value = [0.0]
+        embedder.embed.return_value = [0.0]
         dl = datetime(2026, 6, 1, tzinfo=timezone.utc)
         gid = await create_goal(pool, embedder, "obj", deadline=dl, source_type="obligation")
         assert gid == 3

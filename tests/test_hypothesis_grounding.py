@@ -184,10 +184,10 @@ class TestObserveHypothesisEvidence:
     async def test_observe_writes_ltm_with_hypothesis_id(self, monkeypatch):
         pool = FakePool()
         embedder = MagicMock()
-        # The encoder must return something .tolist()-able
+        # The embedder returns a plain list[float]
         encoded = MagicMock()
         encoded.tolist = MagicMock(return_value=[0.1, 0.2, 0.3])
-        embedder.encode = MagicMock(return_value=encoded)
+        embedder.embed = MagicMock(return_value=encoded.tolist())
         graph = _GraphSubset(pool, embedder)
 
         ltm_id = await graph.observe_hypothesis_evidence(
@@ -271,7 +271,7 @@ class TestAutoGround:
         embedder = MagicMock()
         encoded = MagicMock()
         encoded.tolist = MagicMock(return_value=[0.1] * 384)
-        embedder.encode = MagicMock(return_value=encoded)
+        embedder.embed = MagicMock(return_value=encoded.tolist())
 
         ltp_calls = []
         async def fake_ltp(pool_arg, edge_ids, strength=None):
@@ -319,7 +319,7 @@ class TestAutoGround:
         embedder = MagicMock()
         encoded = MagicMock()
         encoded.tolist = MagicMock(return_value=[0.1] * 384)
-        embedder.encode = MagicMock(return_value=encoded)
+        embedder.embed = MagicMock(return_value=encoded.tolist())
 
         stats = await hypothesis.auto_ground_hypotheses(pool, embedder)
         assert stats.checked == 1
@@ -363,7 +363,7 @@ class TestAutoGround:
         embedder = MagicMock()
         encoded = MagicMock()
         encoded.tolist = MagicMock(return_value=[0.1] * 384)
-        embedder.encode = MagicMock(return_value=encoded)
+        embedder.embed = MagicMock(return_value=encoded.tolist())
 
         stats = await hypothesis.auto_ground_hypotheses(pool, embedder)
         assert stats.checked == 1
@@ -386,7 +386,7 @@ class TestAutoGround:
              "created_at": "2026-06-01"},
         ]
         embedder = MagicMock()
-        embedder.encode = MagicMock(side_effect=AssertionError(
+        embedder.embed = MagicMock(side_effect=AssertionError(
             "must not be called for empty description"
         ))
 
@@ -431,7 +431,7 @@ class TestAutoGround:
         encoded = MagicMock()
         encoded.tolist = MagicMock(return_value=[0.1] * 384)
         embedder = MagicMock()
-        embedder.encode = MagicMock(return_value=encoded)
+        embedder.embed = MagicMock(return_value=encoded.tolist())
 
         stats = await hypothesis.auto_ground_hypotheses(pool, embedder)
         assert stats.confirmed == 0
@@ -458,7 +458,7 @@ class TestAutoGround:
         embedder = MagicMock()
         encoded = MagicMock()
         encoded.tolist = MagicMock(return_value=[0.1] * 384)
-        embedder.encode = MagicMock(return_value=encoded)
+        embedder.embed = MagicMock(return_value=encoded.tolist())
         graph = _GraphSubset(pool, embedder)
 
         # Refuting evidence — 0.5.5.1 column layout: metadata is $6 (args[5])
@@ -506,7 +506,7 @@ class TestAutoGround:
         encoded = MagicMock()
         encoded.tolist = MagicMock(return_value=[0.1] * 384)
         embedder = MagicMock()
-        embedder.encode = MagicMock(return_value=encoded)
+        embedder.embed = MagicMock(return_value=encoded.tolist())
 
         ltp_calls = []
         async def fake_ltp(pool_arg, edge_ids, strength=None):

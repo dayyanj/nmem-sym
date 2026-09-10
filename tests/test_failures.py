@@ -15,7 +15,7 @@ from nmem_sym.failures import (
 
 class _Emb:
     """Fake embedder: deterministic tiny vector; no numpy needed."""
-    def encode(self, text):
+    def embed(self, text):
         return [0.1, 0.2, 0.3]
 
 

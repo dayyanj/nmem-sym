@@ -9,9 +9,12 @@ import logging
 import random
 from dataclasses import asdict
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 import asyncpg
-from sentence_transformers import SentenceTransformer
+
+if TYPE_CHECKING:  # pragma: no cover — typing only; nmem may be absent at runtime
+    from nmem.providers.embedding.base import EmbeddingProvider
 
 from nmem_sym import config
 from nmem_sym.activation import (
@@ -62,6 +65,7 @@ class SymbolGraph:
         vllm_backends: list[str] | None = None,
         vllm_model: str | None = None,
         embed_model: str | None = None,
+        embedder: "EmbeddingProvider | None" = None,
     ):
         self.db_dsn = db_dsn or config.settings.db_dsn
         if not self.db_dsn:
@@ -74,11 +78,29 @@ class SymbolGraph:
         self.embed_model_name = embed_model or config.settings.embed_model
 
         self._pool: asyncpg.Pool | None = None
-        self._embedder: SentenceTransformer | None = None
+        # Embedding seam: an injected nmem-core EmbeddingProvider (shared model
+        # instance) when available, else built lazily in connect(). See
+        # docs/proposals/nmem-sym-embedding-seam-unification.md.
+        self._embedder: "EmbeddingProvider | None" = embedder
         self._dreamstate: DreamstateScheduler | None = None
 
     async def connect(self):
         """Initialize connection pool, run migrations, and load embedding model."""
+        # Resolve + validate the embedding provider BEFORE opening the DB pool.
+        # A mis-configured embedder then fails fast without leaking a pool —
+        # __aexit__ is not called if __aenter__/connect() raises. We probe a REAL
+        # embedding rather than trusting `.dimensions`: nmem's provider loads
+        # lazily and reports a 384 placeholder until first use, so a 768-d model
+        # would otherwise slip past the guard. The probe also warms the model.
+        if self._embedder is None:
+            self._embedder = self._build_default_provider()
+        probe = await asyncio.to_thread(self._embedder.embed, "dimension probe")
+        if len(probe) != config.EMBED_DIMENSIONS:
+            raise ValueError(
+                f"Embedder produces {len(probe)}-d vectors, expected "
+                f"{config.EMBED_DIMENSIONS} (symbol_* vector({config.EMBED_DIMENSIONS}) columns)"
+            )
+
         # Bounded pool: asyncpg defaults to min=max=10, which (across nmem-sym's
         # main pool + the per-run extraction pool + nmem/immune pools, on two
         # services sharing one Postgres) oversubscribed max_connections. This
@@ -96,7 +118,11 @@ class SymbolGraph:
         # and migration 006_edge_type_proposals.sql.
         await self._load_canonical_edge_types()
 
-        self._embedder = SentenceTransformer(self.embed_model_name, device="cpu")
+    def _build_default_provider(self) -> "EmbeddingProvider":
+        """Build an embedding provider when none was injected — delegates to the
+        shared seam (nmem core's provider, else a local adapter)."""
+        from nmem_sym.embedding import default_embedder
+        return default_embedder(self.embed_model_name)
 
     async def _load_canonical_edge_types(self):
         """Merge promoted edge labels for self.domain into self.edge_types.
@@ -167,10 +193,20 @@ class SymbolGraph:
         return self._pool
 
     @property
-    def embedder(self) -> SentenceTransformer:
+    def embedder(self) -> "EmbeddingProvider":
         if not self._embedder:
             raise RuntimeError("Not connected — call connect() or use as async context manager")
         return self._embedder
+
+    async def aembed(self, text: str) -> list[float]:
+        """Async single embed. Offloads the sync provider to a worker thread so
+        CPU-bound encoding never blocks the event loop (nmem's provider is
+        sync-by-protocol and wrapped in to_thread at the call boundary)."""
+        return await asyncio.to_thread(self.embedder.embed, text)
+
+    async def aembed_batch(self, texts: list[str]) -> list[list[float]]:
+        """Async batch embed — offloaded to a worker thread (see aembed)."""
+        return await asyncio.to_thread(self.embedder.embed_batch, texts)
 
     # ── Core operations ─────────────────────────────────────
 
@@ -190,6 +226,7 @@ class SymbolGraph:
             backends=self.vllm_backends,
             model=self.vllm_model,
             source_table=source_table,
+            embedder=self.embedder,  # reuse the graph's provider (one model/process)
         )
 
     async def activate(self, query: str, *, directive=None, params=None) -> ActivationResult:
@@ -211,7 +248,7 @@ class SymbolGraph:
         constructed fresh per call — no shared mutable state (see metacog.py). The
         whole gate is fail-open: any error falls back to the un-gated call.
         """
-        emb = self.embedder.encode(query).tolist()
+        emb = self.embedder.embed(query)
         params = self._metacog_activation_params(directive, params)
         collector: TraceCollector | None = None
         if config.settings.trace_persist_enabled and random.random() < config.settings.trace_sample_rate:
@@ -643,7 +680,7 @@ class SymbolGraph:
         when nmem ships Postgres-side DEFAULT clauses, these become
         redundant overrides that produce the same result.
         """
-        embedding = self.embedder.encode(content).tolist()
+        embedding = self.embedder.embed(content)
         row = await self.pool.fetchrow(
             """
             INSERT INTO nmem_long_term_memory

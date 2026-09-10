@@ -22,9 +22,9 @@ import logging
 import sys
 
 import asyncpg
-from sentence_transformers import SentenceTransformer
 
 from nmem_sym import config
+from nmem_sym.embedding import default_embedder
 from nmem_sym.graph import upsert_edge, upsert_node
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -120,7 +120,7 @@ async def cmd_promote(
 
     pool = await asyncpg.create_pool(dsn)
     try:
-        embedder: SentenceTransformer | None = None  # lazy — only loaded for replay path
+        embedder = None  # EmbeddingProvider; lazy — only built for the replay path
 
         for label in labels:
             canonical = promote_as or label
@@ -181,7 +181,7 @@ async def cmd_promote(
 
             # Replay path (default): deterministic, no LLM round-trip.
             if embedder is None:
-                embedder = SentenceTransformer(config.settings.embed_model, device="cpu")
+                embedder = default_embedder(config.settings.embed_model)
 
             replayed = 0
             for p in proposals:
@@ -197,8 +197,8 @@ async def cmd_promote(
                     log.warning(f"  proposal {p['id']}: malformed triple_data — skipping ({e})")
                     continue
 
-                src_emb = embedder.encode(subj["label"]).tolist()
-                tgt_emb = embedder.encode(obj["label"]).tolist()
+                src_emb = embedder.embed(subj["label"])
+                tgt_emb = embedder.embed(obj["label"])
                 src_node = await upsert_node(pool, subj["label"], subj.get("type", "entity"), src_emb, ltm_id)
                 tgt_node = await upsert_node(pool, obj["label"], obj.get("type", "concept"), tgt_emb, ltm_id)
 
@@ -257,9 +257,9 @@ async def promote_replay(pool, embedder, domain: str, label: str, canonical: str
             continue
         try:
             src = await upsert_node(pool, subj["label"], subj.get("type", "entity"),
-                                    embedder.encode(subj["label"]).tolist(), ltm_id)
+                                    embedder.embed(subj["label"]), ltm_id)
             tgt = await upsert_node(pool, obj["label"], obj.get("type", "concept"),
-                                    embedder.encode(obj["label"]).tolist(), ltm_id)
+                                    embedder.embed(obj["label"]), ltm_id)
             meta = {k: td[k] for k in ("conditions", "mechanism", "causal_strength") if td.get(k)} or None
             await upsert_edge(pool, src, tgt, canonical, conf, ltm_id, metadata=meta)
             await pool.execute(

@@ -113,7 +113,7 @@ def _embed(embedder, text: str) -> list[float] | None:
     """Encode text → vector via the injected SentenceTransformer-style embedder. Tolerant of
     numpy-array or plain-list returns; None on any failure (caller falls back to tokens)."""
     try:
-        v = embedder.encode(text)
+        v = embedder.embed(text)
         return v.tolist() if hasattr(v, "tolist") else list(v)
     except Exception:
         return None

@@ -1158,7 +1158,7 @@ async def _check_ltm_observation(
     query_text = predicate.get("ltm_query_hint") or predicate.get("watch_for") or ""
     if not query_text:
         return 0, 0, []
-    emb = embedder.encode(query_text).tolist()
+    emb = embedder.embed(query_text)
 
     # Confirming/refuting partition runs in one query — fetch matches,
     # then partition by metadata.supports flag.
@@ -1280,7 +1280,7 @@ async def _check_via_fuzzy_fallback(
     description = row["description"] or ""
     if not description:
         return 0, 0, []
-    emb = embedder.encode(description).tolist()
+    emb = embedder.embed(description)
 
     matches = await pool.fetch(
         f"""

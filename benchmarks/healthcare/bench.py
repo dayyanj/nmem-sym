@@ -138,7 +138,7 @@ async def run_bench():
                 log.info(f"\n{'='*60}")
                 log.info(f"[{q['id']}] ({q['category']}) {q['question']}")
 
-                emb = graph.embedder.encode(q["question"]).tolist()
+                emb = graph.embedder.embed(q["question"])
                 nmem_results = await nmem_search(graph.pool, emb, top_k=5)
                 nmem_context = format_nmem_context(nmem_results)
 

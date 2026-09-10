@@ -198,7 +198,7 @@ async def create_goal(
 
     Returns the goal ID.
     """
-    embedding = embedder.encode(objective).tolist()
+    embedding = embedder.embed(objective)
 
     # Determine depth from parent
     depth = 0
@@ -298,7 +298,7 @@ async def create_goal_from_intent(
     if desc and (target or {}).get("kind") in REINFORCE_TOPIC_KINDS:
         source_ref["target_desc"] = desc[:300]
         try:
-            source_ref["target_emb"] = embedder.encode(desc).tolist()
+            source_ref["target_emb"] = embedder.embed(desc)
         except Exception:  # noqa: BLE001 — embedding is best-effort; goal still created
             pass
     return await create_goal(
@@ -387,7 +387,7 @@ async def decompose_goal(pool, graph: "SymbolGraph", goal_id: int) -> GoalDecomp
 
             # Try to match a procedure for this sub-goal
             from .procedural import find_matching_procedures
-            sub_emb = graph._embedder.encode(sub_objective).tolist()
+            sub_emb = graph._embedder.embed(sub_objective)
             procs = await find_matching_procedures(pool, sub_emb, limit=1)
             if procs:
                 result.procedures_matched += 1

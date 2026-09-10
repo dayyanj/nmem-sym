@@ -108,7 +108,7 @@ def _embed(embedder, text: str) -> str:
     """Encode to a pgvector-text string for binding to ``$n::vector``. The codebase binds
     vector params as ``json.dumps(list)`` (NOT a raw list — asyncpg would otherwise send an
     array, which pgvector rejects). Handles numpy arrays and plain sequences."""
-    vec = embedder.encode(text)
+    vec = embedder.embed(text)
     return json.dumps(vec.tolist() if hasattr(vec, "tolist") else list(vec))
 
 

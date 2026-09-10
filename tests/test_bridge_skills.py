@@ -19,9 +19,9 @@ from tests.test_bridge import make_mock_graph
 
 def _graph_with_embedder():
     graph = make_mock_graph()
-    # Synchronous embedder (SentenceTransformer-style): encode(text).tolist()
+    # Provider-style embedder: embed(text) -> list[float]
     emb = MagicMock()
-    emb.encode = MagicMock(return_value=MagicMock(tolist=lambda: [0.1] * 384))
+    emb.embed = MagicMock(return_value=[0.1] * 384)
     graph._embedder = emb
     graph.pool.fetchrow = AsyncMock(return_value={"id": 42})
     graph.pool.execute = AsyncMock()

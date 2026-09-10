@@ -25,7 +25,11 @@ from datetime import datetime, date
 
 import asyncpg
 import httpx
-from sentence_transformers import SentenceTransformer
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:  # pragma: no cover — typing only; nmem may be absent at runtime
+    from nmem.providers.embedding.base import EmbeddingProvider
 
 from nmem_sym import config
 from nmem_sym.activation import spread_activation, EXPLORATION_PARAMS
@@ -388,7 +392,7 @@ class DreamstateScheduler:
     def __init__(
         self,
         pool: asyncpg.Pool,
-        embedder: SentenceTransformer,
+        embedder: "EmbeddingProvider",
         *,
         vllm_backends: list[str] | None = None,
         vllm_model: str | None = None,

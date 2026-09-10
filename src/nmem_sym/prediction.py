@@ -387,7 +387,7 @@ class PredictionPlugin:
             deliberation_id: Link this prediction to a cross-turn deliberation.
         """
         t0 = time.monotonic()
-        embedding = self._graph.embedder.encode(action).tolist()
+        embedding = self._graph.embedder.embed(action)
 
         # Adaptive depth: coarse scan first, deep only if needed
         if params is None and self._config.adaptive_depth:
@@ -1478,7 +1478,7 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
         for pred in predictions:
             stats.checked += 1
             try:
-                outcome_emb = embedder.encode(pred["outcome_label"]).tolist()
+                outcome_emb = embedder.embed(pred["outcome_label"])
 
                 # `confirming` = LTM entries that confirm the predicted outcome.
                 # Left None until resolved so we can fall back to embedding-only
@@ -1591,9 +1591,7 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                         # Check for contradicting evidence before expiring
                         # If LTM entries exist about the action but NOT the
                         # predicted outcome, that's a refutation signal
-                        action_emb = embedder.encode(
-                            pred["action_description"]
-                        ).tolist()
+                        action_emb = embedder.embed(pred["action_description"])
                         action_mentioned = await self.pool.fetchval(
                             """
                             SELECT COUNT(*) FROM nmem_long_term_memory

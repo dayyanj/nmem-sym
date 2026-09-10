@@ -547,7 +547,7 @@ async def record_observations(
 
     # Store each observation as a self_observation node
     for obs in observations:
-        embedding = embedder.encode(obs.label).tolist()
+        embedding = embedder.embed(obs.label)
         source_ref = json.dumps([{"tier": "self_model", "trigger": obs.trigger}])
 
         await pool.execute("""
@@ -801,7 +801,7 @@ async def derive_assessments(
 
     # Upsert assessment nodes
     for assessment in capabilities + limitations:
-        embedding = embedder.encode(assessment.label).tolist()
+        embedding = embedder.embed(assessment.label)
         source_ref = json.dumps([{
             "tier": "self_model",
             "domain": assessment.domain,
@@ -935,7 +935,7 @@ async def detect_trends(pool: asyncpg.Pool, embedder: Any) -> list[dict]:
             continue
 
         # Create/update trend node
-        embedding = embedder.encode(label).tolist()
+        embedding = embedder.embed(label)
         source_ref = json.dumps([{"tier": "self_model", "trend": trends[-1]['direction'], "domain": domain}])
 
         row = await pool.fetchrow("""
@@ -1379,7 +1379,7 @@ async def run_counterfactual_analysis(
             continue
 
         try:
-            action_emb = graph.embedder.encode(action).tolist()
+            action_emb = graph.embedder.embed(action)
         except Exception:
             continue
 
@@ -1571,7 +1571,7 @@ async def synthesize_causal_self_understanding(
             "domain": domain,
         }])
 
-        embedding = embedder.encode(enriched_label).tolist()
+        embedding = embedder.embed(enriched_label)
 
         # The enriched label rewrites this node's normalized_label. If it
         # collides with another active node's (normalized_label, node_type) —

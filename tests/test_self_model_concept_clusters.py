@@ -228,7 +228,7 @@ class TestDeriveAssessmentsConceptPath:
         pool.fetchrow = AsyncMock(return_value={"id": 999})
         pool.execute = AsyncMock(return_value=None)
         embedder = MagicMock()
-        embedder.encode = MagicMock(return_value=np.zeros(16, dtype=np.float32))
+        embedder.embed = MagicMock(return_value=np.zeros(16, dtype=np.float32).tolist())
 
         caps, lims = await self_model.derive_assessments(pool, stats, embedder)
 
@@ -264,7 +264,7 @@ class TestDeriveAssessmentsConceptPath:
         pool.fetchrow = AsyncMock(return_value={"id": 999})
         pool.execute = AsyncMock(return_value=None)
         embedder = MagicMock()
-        embedder.encode = MagicMock(return_value=np.zeros(16, dtype=np.float32))
+        embedder.embed = MagicMock(return_value=np.zeros(16, dtype=np.float32).tolist())
 
         caps, lims = await self_model.derive_assessments(pool, stats, embedder)
         assert not any("tiny cluster" in c.label for c in caps + lims), (
@@ -293,7 +293,7 @@ class TestDeriveAssessmentsConceptPath:
         pool.fetchrow = AsyncMock(return_value={"id": 999})
         pool.execute = AsyncMock(return_value=None)
         embedder = MagicMock()
-        embedder.encode = MagicMock(return_value=np.zeros(16, dtype=np.float32))
+        embedder.embed = MagicMock(return_value=np.zeros(16, dtype=np.float32).tolist())
 
         caps, lims = await self_model.derive_assessments(pool, stats, embedder)
         assert not any("self_" in c.label for c in caps + lims)
@@ -362,7 +362,7 @@ class TestCentralNodeEdgeWiring:
         pool.fetchrow = fetchrow
         pool.execute = execute
         embedder = MagicMock()
-        embedder.encode = MagicMock(return_value=np.zeros(16, dtype=np.float32))
+        embedder.embed = MagicMock(return_value=np.zeros(16, dtype=np.float32).tolist())
 
         caps, lims = await self_model.derive_assessments(pool, stats, embedder)
         assert len(caps) == 1, "concept-cluster capability should have been emitted"
@@ -429,7 +429,7 @@ class TestCentralNodeEdgeWiring:
         pool.fetchrow = fetchrow
         pool.execute = AsyncMock(return_value=None)
         embedder = MagicMock()
-        embedder.encode = MagicMock(return_value=np.zeros(16, dtype=np.float32))
+        embedder.embed = MagicMock(return_value=np.zeros(16, dtype=np.float32).tolist())
 
         await self_model.derive_assessments(pool, stats, embedder)
 

@@ -20,7 +20,6 @@ import time
 from dataclasses import dataclass, field
 
 import asyncpg
-from sentence_transformers import SentenceTransformer
 
 from nmem_sym import config
 from nmem_sym.plasticity import record_traversal, record_coactivations
@@ -498,10 +497,11 @@ def main():
 
     async def _run():
         pool = await asyncpg.create_pool(dsn)
-        embedder = SentenceTransformer(config.settings.embed_model, device="cpu")
+        from nmem_sym.embedding import default_embedder
+        embedder = default_embedder(config.settings.embed_model)
         for query in args.queries:
             log.info(f'\nActivating: "{query}" ({"exploration" if args.explore else "query"} mode)')
-            emb = embedder.encode(query).tolist()
+            emb = embedder.embed(query)
             result = await spread_activation(pool, emb, query, params=p)
             print(format_result(result))
         await pool.close()

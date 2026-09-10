@@ -143,7 +143,7 @@ class TestLTMFallbackInsert:
         embedder = MagicMock()
         encoded = MagicMock()
         encoded.tolist = MagicMock(return_value=[0.1] * 384)
-        embedder.encode = MagicMock(return_value=encoded)
+        embedder.embed = MagicMock(return_value=encoded.tolist())
         graph._embedder = embedder
 
         result = await graph._ltm_fallback_insert(

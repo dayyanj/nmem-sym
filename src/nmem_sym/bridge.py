@@ -1021,7 +1021,7 @@ class SymbolBridge:
             return
 
         try:
-            emb = self._graph._embedder.encode(text).tolist()
+            emb = self._graph._embedder.embed(text)
         except Exception:
             return
 
@@ -1809,7 +1809,7 @@ class SymbolBridge:
             trigger_desc = what or ""
             trigger_embedding = None
             if trigger_desc:
-                trigger_embedding = self._graph._embedder.encode(trigger_desc).tolist()
+                trigger_embedding = self._graph._embedder.embed(trigger_desc)
             avg_conf = (success_count / trial_count) if trial_count > 0 else 0.0
             ltp = 0.1 if worked else 0.0
             ltd = 0.0 if worked else 0.1
@@ -2690,7 +2690,7 @@ class SymbolBridge:
             try:
                 import json as _json
                 import math
-                q = self._graph._embedder.encode(desc).tolist()
+                q = self._graph._embedder.embed(desc)
                 qn = math.sqrt(sum(x * x for x in q)) or 1.0
                 # EXACT cosine over the eligible subset only (open, owner-scoped drive_intent goals
                 # carrying a target_emb). No approximate HNSW ordering — its top-k could be entirely
@@ -4372,7 +4372,7 @@ class SymbolBridge:
         """Return procedures matching the query for context injection."""
         try:
             from nmem_sym.procedural import find_matching_procedures, format_procedure_context
-            query_emb = await self._graph._embedder.encode(query)
+            query_emb = await self._graph.aembed(query)
             procedures = await find_matching_procedures(
                 self._graph.pool, query_emb, limit=3,
             )
@@ -4385,7 +4385,7 @@ class SymbolBridge:
         """Return active goals relevant to the query."""
         try:
             from nmem_sym.goals import find_active_goals, format_goal_context
-            query_emb = await self._graph._embedder.encode(query)
+            query_emb = await self._graph.aembed(query)
             goals = await find_active_goals(
                 self._graph.pool, query_emb, limit=3, owner_agent=self._agent_id,
             )

@@ -52,7 +52,7 @@ def _row(rid=1, magnitude=0.9, relevance=1.0, addressee="dj", status="pending",
 class _E:
     """Trivial embedder so dispatch computes a non-null context vector (the fake pool then
     supplies ctx_sim on rows directly — the SQL cosine is exercised live, not here)."""
-    def encode(self, text):
+    def embed(self, text):
         return [1.0, 0.0]
 
 

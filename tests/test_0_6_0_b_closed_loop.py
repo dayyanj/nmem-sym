@@ -161,7 +161,7 @@ def _mock_embedder():
     embedder = MagicMock()
     encoded = MagicMock()
     encoded.tolist = MagicMock(return_value=[0.1] * 384)
-    embedder.encode = MagicMock(return_value=encoded)
+    embedder.embed = MagicMock(return_value=encoded.tolist())
     return embedder
 
 

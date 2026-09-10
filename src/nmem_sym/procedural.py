@@ -17,6 +17,7 @@ Opt-in via NMEM_SYM_PROCEDURES_ENABLED=1.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -303,13 +304,13 @@ async def _match_confirmed_predictions(
 
     # Embed prediction actions for comparison
     pred_texts = [r["action_description"] for r in confirmed]
-    pred_embeddings = await embedder.encode_batch(pred_texts)
+    pred_embeddings = await asyncio.to_thread(embedder.embed_batch, pred_texts)
 
     for group in groups:
         # Embed one representative query from the group
         if not group.query_texts or not group.query_texts[0]:
             continue
-        query_emb = await embedder.encode(group.query_texts[0])
+        query_emb = await asyncio.to_thread(embedder.embed, group.query_texts[0])
 
         # Check similarity to each confirmed prediction
         for i, pred_emb in enumerate(pred_embeddings):
@@ -649,9 +650,9 @@ async def _promote_to_procedure(
     # Voyager insight: embedding a clean semantic summary produces
     # far better retrieval than embedding raw query centroids.
     if trigger_desc and enrichment.get("trigger_summary"):
-        trigger_embedding = (await embedder.encode(trigger_desc)).tolist()
+        trigger_embedding = await asyncio.to_thread(embedder.embed, trigger_desc)
     elif non_empty:
-        embeddings = await embedder.encode_batch(non_empty[:10])
+        embeddings = await asyncio.to_thread(embedder.embed_batch, non_empty[:10])
         dim = len(embeddings[0])
         trigger_embedding = [
             sum(e[d] for e in embeddings) / len(embeddings)

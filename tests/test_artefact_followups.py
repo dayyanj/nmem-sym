@@ -136,7 +136,7 @@ class TestConceptClusterFallback:
         pool.execute = AsyncMock(return_value=None)
         embedder = MagicMock()
         import numpy as np
-        embedder.encode = MagicMock(return_value=np.zeros(16, dtype=np.float32))
+        embedder.embed = MagicMock(return_value=np.zeros(16, dtype=np.float32).tolist())
 
         caps, lims = await self_model.derive_assessments(pool, stats, embedder)
         cap_labels = [c.label for c in caps]
