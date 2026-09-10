@@ -570,6 +570,106 @@ stale) produced:
   semantic. Distinguishing genuine achievement from reap-on-expiry is a G2 measurement refinement, not a G1 blocker.
 - Flag left ON (founder-approved). Env backed up to `~/michelle/michelle.env.bak-g1-*`.
 
+---
+
+# 25. G2 BUILD-SPEC — capability registry + actuator-bound planning + dispatch (codex-review target)
+
+G1 made no-route goals defer honestly and de-gamed dominance. **G2 turns `deferred`→`feasible`→`planned`→
+`executing` for goals a host actuator can actually serve** — the feasibility-*planning* payoff. It consolidates
+§16/§17/§23.7/§23.8. Design discipline: spec → codex → build the buildable core gated off (stub actuator) → codex
+the diff. New flag `goal_registry_enabled` (requires `goal_planning_enabled`); off = G1 behavior exactly.
+
+## 25.1 What's buildable+testable NOW vs needs the rebuild
+**Now (stub actuator, gated):** the registry + `register_actuators`; `goal_plans`/`goal_plan_steps`; plan
+validation (bind only to live registry entries, DAG check, descriptor-hash snapshot); ready-step selection +
+lease/idempotency + the dispatch/outcome API; feasibility-with-registry (`deferred`→`feasible`); the LLM planner
+(stubbable). **Rebuild-only:** a REAL host actuator (`computer_use`, web, etc.) actually executing dispatched
+steps. Everything else is unit-testable now with a stub actuator that returns canned outcomes.
+
+## 25.2 Schema (idempotent `CREATE TABLE IF NOT EXISTS`, the library pattern)
+- **`capability_registry`** — immutable, versioned host-actuator descriptors (§16/§23.7):
+  `(id, agent_id, name, action_schema jsonb, authority, parameters jsonb, quota jsonb,
+  approval_required bool, availability text DEFAULT 'available', outcome_verifier text,
+  descriptor_hash text, registry_version int, superseded_at timestamptz, created_at)`.
+  Partial-unique `(agent_id, name) WHERE superseded_at IS NULL` → exactly one LIVE row per (agent, actuator).
+- **`goal_plans`** — `(id, goal_id→symbol_goals, agent_id, state {draft|accepted|executing|done|failed|superseded},
+  created_at, accepted_at, superseded_at)`.
+- **`goal_plan_steps`** — `(id, plan_id→goal_plans, step_index int, requirement text, capability_id→capability_registry,
+  expected_hash text, depends_on int[], state {pending|ready|running|done|failed|blocked}, attempts int,
+  last_outcome jsonb, lease_token text, lease_expires_at timestamptz, updated_at)`. Ordering + readiness live HERE
+  (not child-goal priority, §23.7).
+
+## 25.3 `register_actuators(agent_id, descriptors)` (host → nmem-sym; §16)
+New bridge method. For each descriptor: compute `descriptor_hash` over its content; if a live row for
+`(agent_id, name)` has the SAME hash → no-op (idempotent); else `superseded_at=NOW()` the old row and INSERT a new
+one with `registry_version+1`. nmem-sym STORES + binds; it never invents actuators. The host calls this at boot and
+whenever its toolset changes (a G3 acquisition also calls it on `verified_obtained`). A bumped hash/version is the
+re-assessment trigger that flips a `deferred` goal's `input_fingerprint` (§23.4) → re-plan.
+
+## 25.4 Feasibility-with-registry (upgrades §15a / `_assess_feasibility_g1`)
+When `goal_registry_enabled`, the structural pre-check consults the registry: if the goal's requirement(s) bind to
+live registry entries (via the planner, 25.5) → `verdict='supported'` → **`plan_state='feasible'`** (not deferred).
+No registry binding → `unknown`→`deferred` (G1, unchanged — UNKNOWN is never "impossible"). `input_fingerprint`
+now folds `registry_version` so a newly-registered actuator re-opens deferred goals promptly (§23.4, wired in G1).
+
+## 25.5 The planner (LLM, stubbable; §17) — HOW, validated
+For a `feasible`/to-be-assessed goal, the planner (reuses the `_enrich_goal_objective` httpx+`response_format`
+pattern — `response_format` is the only enforcing path, guided_json is a no-op) is handed the goal + the LIVE
+registry descriptors and must return an ordered step list, each step bound to a **registry capability by id/name**
++ `depends_on`. Then **deterministic validation** (no LLM trust):
+- every step's `capability_id` must resolve to a LIVE registry row → else reject the step (invented tool);
+- `depends_on` must form a DAG over the plan's own step indices (no cycle, no forward-dangle);
+- snapshot each step's `expected_hash` = its bound descriptor's current hash;
+- bounded (step/ depth/ cost caps).
+Accepted → `goal_plans.state='accepted'`, steps `pending`, goal `plan_state='planned'`. A requirement with no
+registry binding stays `unknown` (→ G3 acquisition later), never a hallucinated tool.
+
+## 25.6 Dispatch protocol (§23.7) — replaces the priority selector for planned goals
+- **`next_ready_steps(agent_id, limit)`** (new bridge method): returns steps whose `depends_on` are all `done`,
+  each with `plan_step_id` + the resolved descriptor + `expected_hash` + a **lease** (`lease_token` +
+  `lease_expires_at`), atomically flipping them `ready→running` (a claimed step isn't re-handed until the lease
+  expires). This is what a host actuator pulls — NOT `get_actionable_goals` (reserved for legacy/unplanned, gated
+  `dispatchable`).
+- **re-validate at dispatch:** resolve the capability by NAME to the CURRENT live row; if its hash ≠ the step's
+  `expected_hash` → the descriptor changed under the plan → bounce the step to `blocked` + re-plan (don't dispatch
+  a stale binding). Per-entry hash, never a global version (§23.7).
+- **`report_step_outcome(plan_step_id, lease_token, status, outcome)`** (new): idempotent on `lease_token`
+  (a stale/duplicate callback is ignored); `done`→advance (increment goal `attempts`, recompute progress, unblock
+  dependents, a verified `done` is a §23.3 advancement event); `failed`→`attempts++`, step `failed`, plan may
+  `failed` when a required step exhausts retries. A plan reaching all-steps-`done` → `goal_plans.state='done'` →
+  goal resolved `achieved`.
+
+## 25.7 Dominance/advancement tie-in (§23.3)
+The G1 advancement query already counts `goal_plan_steps WHERE state='done'` (guarded; 0 in G1). In G2 that term
+goes live → dominance rises from VERIFIED step completions, not plan creation. Fixes the G1 caveat (reap-on-expiry
+over-credit) by grounding advancement in real dispatch outcomes as they start flowing.
+
+## 25.8 Guardrails / honesty (unchanged discipline)
+Plans bind only to live registry entries (no invented tools); UNKNOWN requirements defer (never asserted
+impossible); `approval_required` actuators route through the host approval path before dispatch (G3 territory but
+the flag is respected at dispatch); all records immutable/append where they're the measurement substrate (§20).
+
+## 25.9 Flags + test plan
+- Flags: `goal_registry_enabled` (master, needs `goal_planning_enabled`); `goal_planner_llm_enabled` (the LLM
+  planner; off → structural-only binding by exact actuator-name match, still testable).
+- Tests (mock-pool + stub actuator, no DB): register_actuators idempotency/supersession/hash-bump; plan validation
+  rejects invented tools + cycles + snapshots hash; `next_ready_steps` respects `depends_on` + leases; descriptor-
+  hash mismatch bounces to `blocked`; `report_step_outcome` idempotent on lease_token + advances/blocks correctly;
+  feasibility flips `deferred`→`feasible` on a matching registry entry; flag-off = G1 byte-identical.
+
+## 25.10 Open questions for the G2 codex pass
+1. **requirement→capability granularity** — one requirement per goal (G1) vs the planner decomposing a goal into
+   multiple requirements each binding a different actuator; does the DAG live in `goal_plan_steps` alone or also
+   spawn child goals (and if child goals, how does that interact with G1's deferral/abandon predicates)?
+2. **lease semantics** — lease TTL + what reclaims an expired-lease `running` step (a sweep? next `next_ready_steps`
+   call?); idempotency key = `lease_token` vs a separate dispatch id.
+3. **plan supersession** — when a registry change bounces a step, re-plan the whole goal vs re-bind the one step;
+   how `goal_plans` supersession avoids orphaning in-flight steps.
+4. **achieved-goal semantics** — a plan completing resolves the goal `achieved` with `credit_procedures=?`;
+   reconcile with the existing A2 credit path + the reap-on-expiry over-credit caveat.
+5. **approval gating** — is `approval_required` enforced at `next_ready_steps` (don't hand out) or at the host; how
+   does a pending approval map onto `plan_state` (`awaiting_approval`, excluded from abandon per §23.1)?
+
 ## 12. Build order (founder, 2026-09-10)
 **Goal planning is the FIRST of the three parked designs to build**, then Loop 2h (ledger), then Loop 2g
 (repertoire). Immediate next step is NOT code: both codex passes said "don't build as written," so the next step
