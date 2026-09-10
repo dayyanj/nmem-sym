@@ -189,16 +189,30 @@ def _concerns_producer_on(monkeypatch):
         monkeypatch.setattr(ccfg.settings, flag, True, raising=False)
 
 
+def _scoped_row(venture="spwig", domain="architecture", capability="",
+                succ=8, fail=2, samples=10, mts=0.8):
+    return {"venture": venture, "domain": domain, "capability": capability,
+            "success_count": succ, "failure_count": fail, "sample_size": samples,
+            "mean_task_success": mts}
+
+
 @pytest.mark.asyncio
-async def test_gather_signals_reads_competence(monkeypatch):
-    monkeypatch.setattr(ccfg.settings, "self_capability_enabled", True, raising=False)
-    row = {"agent_id": "", "capability": "outreach", "success_count": 8,
-           "failure_count": 2, "sample_size": 10, "mean_task_success": 0.8,
-           "best_strategy": "", "failure_modes": ""}
-    sig = await gather_signals(_Pool(row=row), ControlContext(domain="outreach"))
+async def test_gather_signals_reads_scoped_competence(monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "metacog_scoped_competence_enabled", True, raising=False)
+    sig = await gather_signals(
+        _Pool(row=_scoped_row()),
+        ControlContext(venture="spwig", domain="architecture"))
     assert sig.stance == "strong"
     assert sig.known is True
     assert sig.evidence == pytest.approx(0.5)     # 10 / CONFIDENT_N(20)
+
+
+@pytest.mark.asyncio
+async def test_gather_signals_skips_competence_without_venture_and_domain(monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "metacog_scoped_competence_enabled", True, raising=False)
+    # domain but no venture → scope incomplete → competence stays None
+    sig = await gather_signals(_Pool(row=_scoped_row()), ControlContext(domain="architecture"))
+    assert sig.stance is None
 
 
 @pytest.mark.asyncio
@@ -242,8 +256,9 @@ async def test_gather_signals_no_domain_no_concerns_is_neutral(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_gather_signals_failopen_on_competence_error(monkeypatch):
-    monkeypatch.setattr(ccfg.settings, "self_capability_enabled", True, raising=False)
-    sig = await gather_signals(_Pool(raise_on="fetchrow"), ControlContext(domain="x"))
+    monkeypatch.setattr(ccfg.settings, "metacog_scoped_competence_enabled", True, raising=False)
+    sig = await gather_signals(
+        _Pool(raise_on="fetchrow"), ControlContext(venture="v", domain="d"))
     assert sig.is_empty()                          # error → neutral, never raises
 
 

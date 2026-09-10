@@ -45,6 +45,7 @@ def _row(capability="code_fix", succ=9, fail=1, samples=10, mts=0.8):
 @pytest.fixture(autouse=True)
 def _reset_table(monkeypatch):
     monkeypatch.setattr(capability, "_table_ready", False)
+    monkeypatch.setattr(capability, "_scoped_table_ready", False)
 
 
 # ── CapabilityStat derived assessment (pure) ─────────────────────
@@ -143,6 +144,83 @@ async def test_format_context_groups_by_stance(monkeypatch):
     assert "strong at code_investigate" in out
     assert "weak at code_fix" in out and "change approach" in out
     assert "unfamiliar with computer_use" in out and "test rather than assume" in out
+
+
+# ── scoped competence (metacog step 1.5) ─────────────────────────
+
+from nmem_sym.capability import (              # noqa: E402
+    record_scoped_capability_outcome,
+    assess_scoped_capability,
+)
+
+
+def _scoped_row(venture="spwig", domain="architecture", capability="",
+                succ=8, fail=2, samples=10, mts=0.8):
+    return {"venture": venture, "domain": domain, "capability": capability,
+            "success_count": succ, "failure_count": fail, "sample_size": samples,
+            "mean_task_success": mts}
+
+
+@pytest.mark.asyncio
+async def test_scoped_record_disabled_is_noop(monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "metacog_scoped_competence_enabled", False, raising=False)
+    pool = _Pool()
+    assert await record_scoped_capability_outcome(
+        pool, venture="spwig", domain="arch", success=True) is False
+    assert pool.execs == []
+
+
+@pytest.mark.asyncio
+async def test_scoped_record_requires_venture_and_domain(monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "metacog_scoped_competence_enabled", True, raising=False)
+    assert await record_scoped_capability_outcome(
+        _Pool(), venture="", domain="arch", success=True) is False
+    assert await record_scoped_capability_outcome(
+        _Pool(), venture="spwig", domain="", success=True) is False
+
+
+@pytest.mark.asyncio
+async def test_scoped_record_args(monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "metacog_scoped_competence_enabled", True, raising=False)
+    pool = _Pool()
+    await record_scoped_capability_outcome(
+        pool, venture="spwig", domain="architecture", capability="code_fix",
+        success=True, agent_id="a1")
+    up = next(c for c in pool.execs if "INSERT INTO self_capability_scoped" in c[0])
+    # agent, venture, domain, capability, succ, fail, task_success
+    assert up[1] == ("a1", "spwig", "architecture", "code_fix", 1, 0, 1.0)
+
+
+@pytest.mark.asyncio
+async def test_scoped_record_failure_forces_zero_task_success(monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "metacog_scoped_competence_enabled", True, raising=False)
+    pool = _Pool()
+    await record_scoped_capability_outcome(
+        pool, venture="spwig", domain="arch", success=False, task_success=0.9)
+    up = next(c for c in pool.execs if "INSERT INTO self_capability_scoped" in c[0])
+    assert up[1][4:] == (0, 1, 0.0)                # succ, fail, task_success clamped
+
+
+@pytest.mark.asyncio
+async def test_assess_scoped_hit_miss_disabled(monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "metacog_scoped_competence_enabled", True, raising=False)
+    s = await assess_scoped_capability(
+        _Pool(row=_scoped_row()), venture="spwig", domain="architecture")
+    assert s is not None and s.stance == "strong"
+    assert s.venture == "spwig" and s.domain == "architecture"
+    # missing scope → None
+    assert await assess_scoped_capability(_Pool(row=_scoped_row()), venture="", domain="d") is None
+    # disabled → None
+    monkeypatch.setattr(ccfg.settings, "metacog_scoped_competence_enabled", False, raising=False)
+    assert await assess_scoped_capability(
+        _Pool(row=_scoped_row()), venture="spwig", domain="architecture") is None
+
+
+@pytest.mark.asyncio
+async def test_scoped_record_fail_open(monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "metacog_scoped_competence_enabled", True, raising=False)
+    assert await record_scoped_capability_outcome(
+        _Pool(raise_on="execute"), venture="v", domain="d", success=True) is False
 
 
 @pytest.mark.asyncio

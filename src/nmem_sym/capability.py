@@ -75,7 +75,10 @@ _FETCH_COLS = ("agent_id, capability, success_count, failure_count, sample_size,
 
 @dataclass
 class CapabilityStat:
-    """A capability's accrued stats plus derived metacognitive assessment."""
+    """A capability's accrued stats plus derived metacognitive assessment.
+
+    ``venture``/``domain`` are populated only for scoped stats
+    (self_capability_scoped); they stay '' for the coarse per-action stats."""
     capability: str
     success_count: int
     failure_count: int
@@ -83,6 +86,8 @@ class CapabilityStat:
     mean_task_success: float
     best_strategy: str = ""
     failure_modes: str = ""
+    venture: str = ""
+    domain: str = ""
 
     @property
     def success_rate(self) -> float:
@@ -210,3 +215,129 @@ async def format_capability_context(pool, *, agent_id: str = "", max_items: int 
         lines.append(f"- ❓ unfamiliar with {s.capability}: only {s.sample_size} tries "
                      "— test rather than assume")
     return "\n".join(lines)
+
+
+# ── Scoped competence (metacog step 1.5) ─────────────────────
+# A venture+domain-scoped self-model: "strong on Spwig architecture, barely touched
+# client-X's codebase". Keyed (agent_id, venture, domain, capability) so a multi-venture
+# agent tells its domains apart instead of averaging them into one useless global rate.
+# A NEW table (a coarse (agent, capability) UNIQUE can't be widened in place — codex B2),
+# and started fresh: the metacog path reads THIS, never backfilled from the coarse table.
+# `capability` may be '' = a domain-level aggregate (the granularity the activation/host
+# gate uses when it has no finer action_type). Lazy-created (no migration references it, so
+# the 017-race footgun does not apply); opt-in via NMEM_SYM_METACOG_SCOPED_COMPETENCE.
+
+_scoped_table_ready = False
+
+SELF_CAPABILITY_SCOPED_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS self_capability_scoped (
+    id                BIGSERIAL PRIMARY KEY,
+    agent_id          TEXT NOT NULL DEFAULT '',
+    venture           TEXT NOT NULL DEFAULT '',    -- tenant partition: Cocos | Spwig | client-X
+    domain            TEXT NOT NULL DEFAULT '',    -- area within the venture: architecture | outreach | ...
+    capability        TEXT NOT NULL DEFAULT '',    -- action_type; '' = domain-level aggregate
+    success_count     INT NOT NULL DEFAULT 0,
+    failure_count     INT NOT NULL DEFAULT 0,
+    sample_size       INT NOT NULL DEFAULT 0,
+    mean_task_success FLOAT NOT NULL DEFAULT 0.0,
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (agent_id, venture, domain, capability)
+);
+"""
+
+_SCOPED_UPSERT_SQL = """
+INSERT INTO self_capability_scoped
+    (agent_id, venture, domain, capability, success_count, failure_count, sample_size,
+     mean_task_success, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, 1, $7, NOW())
+ON CONFLICT (agent_id, venture, domain, capability) DO UPDATE SET
+    success_count = self_capability_scoped.success_count + EXCLUDED.success_count,
+    failure_count = self_capability_scoped.failure_count + EXCLUDED.failure_count,
+    mean_task_success = (
+        (self_capability_scoped.mean_task_success * self_capability_scoped.sample_size
+         + EXCLUDED.mean_task_success)
+        / (self_capability_scoped.sample_size + 1)
+    ),
+    sample_size = self_capability_scoped.sample_size + 1,
+    updated_at = NOW()
+"""
+
+_SCOPED_FETCH_COLS = ("venture, domain, capability, success_count, failure_count, "
+                      "sample_size, mean_task_success")
+
+
+def _scoped_row_to_stat(row) -> CapabilityStat:
+    return CapabilityStat(
+        capability=row["capability"],
+        success_count=row["success_count"],
+        failure_count=row["failure_count"],
+        sample_size=row["sample_size"],
+        mean_task_success=float(row["mean_task_success"]),
+        venture=row["venture"],
+        domain=row["domain"],
+    )
+
+
+async def _ensure_scoped_table(pool) -> bool:
+    global _scoped_table_ready
+    if _scoped_table_ready:
+        return True
+    try:
+        await pool.execute(SELF_CAPABILITY_SCOPED_TABLE_SQL)
+        _scoped_table_ready = True
+    except Exception as e:  # noqa: BLE001
+        log.warning("self_capability_scoped table ensure failed: %s", e)
+        return False
+    return True
+
+
+async def record_scoped_capability_outcome(
+    pool,
+    *,
+    venture: str,
+    domain: str,
+    capability: str = "",
+    success: bool,
+    task_success: float | None = None,
+    agent_id: str = "",
+) -> bool:
+    """Fold one outcome into the (agent, venture, domain, capability) scoped stats.
+    No-op unless ``METACOG_SCOPED_COMPETENCE_ENABLED``; best-effort, never raises.
+
+    Requires a venture AND a domain (the scope is meaningless without both); a bare
+    ``capability`` records the domain-level aggregate (capability='')."""
+    if not getattr(config.settings, "metacog_scoped_competence_enabled", False):
+        return False
+    if not (venture and domain):
+        return False
+    if not await _ensure_scoped_table(pool):
+        return False
+    ts = (task_success if task_success is not None else 1.0) if success else 0.0
+    try:
+        await pool.execute(_SCOPED_UPSERT_SQL, agent_id, venture, domain, capability,
+                           1 if success else 0, 0 if success else 1, float(ts))
+        return True
+    except Exception as e:  # noqa: BLE001
+        log.debug("record_scoped_capability_outcome failed (non-fatal): %s", e)
+        return False
+
+
+async def assess_scoped_capability(
+    pool, *, venture: str, domain: str, capability: str = "", agent_id: str = "",
+) -> CapabilityStat | None:
+    """Read one scoped competence cell (+ derived stance/confidence/known). Returns None
+    if disabled, unknown, or on error. Best-effort. `capability=''` reads the domain-level
+    aggregate."""
+    if not getattr(config.settings, "metacog_scoped_competence_enabled", False):
+        return None
+    if not (venture and domain):
+        return None
+    try:
+        row = await pool.fetchrow(
+            f"SELECT {_SCOPED_FETCH_COLS} FROM self_capability_scoped "
+            "WHERE agent_id = $1 AND venture = $2 AND domain = $3 AND capability = $4",
+            agent_id, venture, domain, capability)
+        return _scoped_row_to_stat(row) if row else None
+    except Exception as e:  # noqa: BLE001
+        log.debug("assess_scoped_capability failed (fail-open to None): %s", e)
+        return None

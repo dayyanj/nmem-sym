@@ -294,26 +294,28 @@ async def _read_concern_signals(pool, agent_id: str):
 async def gather_signals(pool, ctx: ControlContext) -> SelfSignals:
     """Populate SelfSignals from existing tables, fail-open. Never raises.
 
-    Reads competence (capability.assess_capability) and live drive pressure
-    (uncertainty/coherence + named-contradiction, from symbol_concerns). Prediction
-    signals (ambiguity_ratio, predicted_success, recent_surprise) are wired in a later
-    step and stay ``None`` (neutral) until then."""
+    Reads venture+domain-scoped competence (capability.assess_scoped_capability) and
+    live drive pressure (uncertainty/coherence + named-contradiction, from
+    symbol_concerns). Prediction signals (ambiguity_ratio, predicted_success,
+    recent_surprise) are wired in a later step and stay ``None`` (neutral) until then.
+
+    Competence is scoped-only (step 1.5, started fresh): it needs BOTH ctx.venture and
+    ctx.domain. The activation gate, which has neither, gets None here and runs on drive
+    pressure alone; the host-task path (step 2) supplies venture/domain."""
     stance = success_rate = evidence = None
     known = None
-    # capability is keyed on a coarse action_type today; use ctx.domain as the key when
-    # given (the scoped (venture, domain) key is step 1.5). No key → skip competence.
-    cap_key = ctx.domain or ""
-    if cap_key:
+    if ctx.venture and ctx.domain:
         try:
-            from nmem_sym.capability import assess_capability
-            stat = await assess_capability(pool, cap_key, agent_id=ctx.agent_id)
+            from nmem_sym.capability import assess_scoped_capability
+            stat = await assess_scoped_capability(
+                pool, venture=ctx.venture, domain=ctx.domain, agent_id=ctx.agent_id)
             if stat is not None:
                 stance = stat.stance
                 success_rate = stat.success_rate
                 evidence = stat.confidence
                 known = stat.known
         except Exception as e:  # noqa: BLE001
-            log.debug("gather_signals: competence read failed (fail-open): %s", e)
+            log.debug("gather_signals: scoped competence read failed (fail-open): %s", e)
 
     unc, coh, named = await _read_concern_signals(pool, ctx.agent_id)
 
