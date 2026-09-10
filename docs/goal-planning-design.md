@@ -391,6 +391,145 @@ pattern) — the library's normal path, NOT the refinery's alembic (refinery con
 5. **feasibility LLM cost (§15b)** — per-goal adversarial review on every unknown could be expensive at michelle's
    goal volume; confirm the 15a structural gate + cooldown bounds it.
 
+---
+
+# 23. V2.1 — resolutions to codex pass-3 (gpt-5.6-terra)
+
+Pass-3 verdict: **"do not build V2 as written"** — direction/framing confirmed (procedures aren't executors; a
+durable host capability contract is right), but **7 P1 seams** + 3 P2 remain. The resolutions below **supersede**
+the cited v2 claims. Two are genuine redesigns (23.3 dominance, 23.4 honest-G1); the rest are specification
+tightening. A third pass should re-verify 23.1 + 23.3 before G1 lands.
+
+## 23.1 One eligibility predicate PER PURPOSE, retrofitted to every consumer (P1-①, P2-②)
+The gap: adding `plan_state` + ad-hoc `NOT IN` guards to abandon/detect/tick leaves **status×plan_state escape
+hatches** — `get_actionable_goals` ([goals.py:719](../src/nmem_sym/goals.py#L719)) and `mark_goal_pursuing`
+([goals.py:761](../src/nmem_sym/goals.py#L761)) have no plan_state predicate, so a `deferred`/`awaiting_host` goal
+that's still `active` is offered to the legacy host selector and dispatched. Fix: define a **single source-of-truth
+set of named predicates**, one per PURPOSE, applied at EVERY consumer (not scattered clauses):
+- **dispatchable** (host selector / `get_actionable_goals` / `mark_goal_pursuing`): `status∈active-set AND
+  plan_state='executing' AND has a ready step`. Everything else (none/assessing/feasible/planned/deferred/blocked/
+  awaiting_*) is NOT dispatchable.
+- **impasse-aging** (the `impasse_cycles++` tick — BOTH sites, §23.10): `plan_state∈(none,assessing,feasible)`.
+- **impasse-visible** (`detect_impasses`/`resolve_impasse` entry): `plan_state∈(none,assessing,feasible)`.
+- **abandon-eligible** (`abandon_stale_goals`): impasse-aging AND `attempts`-exhausted AND priority-gated; NEVER
+  deferred/blocked/awaiting.
+- **dominance-denominator** (interoception): superseded by §23.3 (no denominator).
+- **context-visible** (`find_active_goals` [goals.py:681](../src/nmem_sym/goals.py#L681), `format_goal_context`,
+  obligation sync [bridge.py:1894](../src/nmem_sym/bridge.py#L1894)): surface deferred/waiting WITH their state
+  label; obligation sync must stop treating `impasse_cycles>0` as impassed → use impasse-visible.
+Consumers to retrofit (enumerated, so none is missed): `get_actionable_goals`, `mark_goal_pursuing`,
+`detect_impasses`, `abandon_stale_goals`, `find_active_goals`, `goal_stats`, the external tick
+([goals.py:864](../src/nmem_sym/goals.py#L864)) AND legacy dreamstate tick ([goals.py:1002](../src/nmem_sym/goals.py#L1002)),
+obligation sync, interoception.
+
+## 23.2 Assess-before-abandon, over ALL eligible rows, atomically (P1-① critical)
+The gap: `detect_impasses` is `LIMIT 20`-by-priority ([goals.py:552](../src/nmem_sym/goals.py#L552)) but
+`abandon_stale_goals` scans ALL stale rows ([goals.py:522](../src/nmem_sym/goals.py#L522)) — so in one lifecycle run
+only the top 20 of michelle's 112 get assessed/deferred, and the rest are abandoned before assessment. V2's "112
+goals move to deferred" was therefore false. Fix: the lifecycle runs a **feasibility-assessment/defer pass over ALL
+impasse-visible rows (unbounded-but-paged) BEFORE the abandon pass**, and a goal that assesses to `deferred` leaves
+abandon-eligibility **in the same transaction**. The `LIMIT 20` stays only on the legacy `resolve_impasse` path.
+
+## 23.3 Dominance — anchor on ABSOLUTE verified throughput, NOT an active-goal ratio (P1-③, REDESIGN)
+The gap (my v2 claim was **wrong**): *any* ratio over active goals lets both abandon (drops num+denom) AND defer
+(drops stuck-num, keeps denom) lower `stuck_rate` → dominance rises with **zero execution**. Defer becomes a new
+abandon-to-feel-agentic hiding place. Root cause = the active-goal denominator itself
+([interoception.py:240](../src/nmem_sym/interoception.py#L240)). Fix: the agency term becomes a **positive,
+saturating function of VERIFIED advancement EVENTS in a trailing window** — count of (a) goals achieved + (b)
+plan-steps verified-`done` by the outcome verifier (§23.7/§23.8) in the last N hours, via `1 − e^(−k·events)`.
+- **Absolute, not ratio:** abandoning or deferring a goal produces NO advancement event → cannot move dominance.
+  Helplessness = the ABSENCE of advancement while goals exist, not a ratio. Parking everything leaves dominance low
+  (honest: you parked, you didn't gain control).
+- **Only VERIFIED-done counts** — a hung/running step or a live acquisition never verifies → no false agency.
+  "Rising progress" is dropped (today `progress` is just achieved-child-count, [goals.py:369](../src/nmem_sym/goals.py#L369)).
+- **Drop** `stuck_rate`/`advancement_rate` ratios and the `−0.35·impasse_rate` term. **Keep** `myelination_ratio`.
+  Re-derive the shift/scale explicitly for the new extrema (agency term ∈[0, A_max]); the old `[-0.35,+0.65]`
+  normalization no longer applies and must be restated with concrete weights.
+- On current michelle (no actuators → no verified steps) dominance is honestly **low and stays low** until real
+  advancement happens — the faithful signal, ungameable by abandon/defer.
+
+## 23.4 Honest G1 reframe — NOT feasibility planning (P1-②)
+The gap: on a fresh zero-actuator michelle, `assess_capability` is an exact `(agent_id,capability)` lookup
+([capability.py:171](../src/nmem_sym/capability.py#L171)) with no requirement→capability extractor and no registry
+→ **every requirement is UNKNOWN**, and nothing can ever change it (no registry/acquisition event, "cooldown" was
+prose not schema). And a coarse historical `action_type=strong` is NOT proof the current host exposes/authorizes it
+— reading it as `supported` contradicts v2's own registry premise. Resolution — **G1's value is narrower than v2
+claimed**:
+- G1 delivers the **plan_state machine + 23.1 predicates + 23.2 assess-before-abandon + 23.3 dominance anchor +
+  wiring fixes** — NOT feasibility *planning*. Net effect on michelle: her 112 `no_procedure` goals stop the
+  loop-age-abandon churn and sit honestly `deferred`; dominance stops being floored/gamed by impasse-count.
+- On G1 `supported` is reachable ONLY via a registry entry (which doesn't exist until G2). So G1 **legitimately**
+  yields UNKNOWN→defer by design, not by gap. Coarse action-type stats do NOT grant `supported`.
+- `deferred` is not permanent-by-accident: the assessment row (§23.5) carries `next_assessment_at` + an
+  `input_fingerprint` (self-model version, `registry_version`, capability-evidence hash). `register_actuators`
+  (G2) + new evidence bump the fingerprint → deferred goals re-assess. On G1, with no such events, `deferred` is
+  **stable by design** (nothing changed → nothing to re-assess) — honest, not a bug.
+
+## 23.5 `goal_feasibility_assessments` — fully specified (P2-③)
+Immutable; re-assessment writes a new row via `supersedes_id`. Columns:
+`(id, goal_id, agent_id, verdict{supported|unsupported|unknown}, requirements jsonb
+[{requirement_id, text, bucket, basis, capability_ref, method}], confidence, assessor_version,
+registry_version_snapshot, input_fingerprint, supersedes_id, next_assessment_at, created_at)`. `input_fingerprint`
+is the cache key; `next_assessment_at` the re-assessment clock; the whole row the §20 measurement substrate.
+
+## 23.6 self_limitation honesty invariant — its OWN evidence standard (P1-⑦)
+Correction: the existing self_model mints `self_limitation` from domain PREDICTION accuracy (`confirmed/total`,
+**including expired** predictions, [self_model.py:389](../src/nmem_sym/self_model.py#L389),
+[:654](../src/nmem_sym/self_model.py#L654)) — expiry is NOT a verified dispatch failure, so my "only from verified
+repeated failure" claim was false about current code. Resolution:
+- The feasibility path **must not consume existing `self_limitation` nodes as proof of `unsupported`** (they may be
+  expiry-born). An `unsupported` verdict requires **cited evidence = verified capability-dispatch failures** (linked
+  acquisition/dispatch records, §23.8), a distinct evidence class, and it writes its OWN typed record INSIDE
+  `goal_feasibility_assessments` (basis + linked failure ids), NOT a self_model node. The self_model path is left
+  untouched (it's an epistemic observation about predictions, not a capability claim).
+- §20's false-incapacity guard gets the explicit links it needs: an `unsupported` assessment FKs its dispatch-
+  failure records; a later verified dispatch-success for the same `requirement_id` flags the contradiction.
+
+## 23.7 Dispatch protocol + descriptor-hash (P1-④)
+- `goal_plan_steps` stores the **expected `descriptor_hash`** (snapshot at plan-accept), not just `capability_id`.
+  At dispatch: resolve the capability **by NAME to the CURRENT non-superseded registry row** and compare its hash
+  to the step's expected hash — mismatch ⇒ bounce to planning. (Reading the stored immutable old row would falsely
+  match after supersession, so resolve-current-by-name is mandatory.) **Per-entry hash, NOT global
+  `registry_version`** (which over-invalidates unrelated plans).
+- A real **ready-step dispatch protocol replaces the priority selector** for planned goals: the host pulls READY
+  steps (`depends_on` all `done`) via a NEW bridge method (not `get_actionable_goals`), each carrying
+  `plan_step_id` + descriptor + `expected_hash` + a **lease/idempotency token**; the outcome callback carries
+  `plan_step_id` + token + verifier result. Outcomes ([episodes.py:48](../src/nmem_sym/episodes.py#L48),
+  [:86](../src/nmem_sym/episodes.py#L86)) gain `plan_step_id`/`descriptor_hash`/idempotency fields.
+  `get_actionable_goals`/`mark_goal_pursuing` are reserved for legacy/unplanned goals, gated by **dispatchable**.
+
+## 23.8 Acquisition records — correlation + honest "obtained" (P1-⑥)
+`acquisition_requests` FK the RESULT: `resulting_capability_id→capability_registry.id`, `resulting_descriptor_hash`,
+`verifier_result`, `approval_decision`(identity+ts), `callback_token`(idempotency) + an immutable
+`acquisition_events` transition log. **`verified_obtained` requires** the verifier to confirm a CURRENTLY-available,
+authorized descriptor whose lineage traces to THIS request's `callback_token` (kills same-named-unrelated registers
+and stale-post-denial callbacks). Metric terms pinned: **attempted** = any request past `unattempted` (reached
+`pending_approval`+); denied/timed-out/failed = attempted-not-obtained; executing-never-reported past a TTL ⇒
+`failed`. No excluding-to-inflate.
+
+## 23.9 compose/learn demoted — not dispatchable acquisitions (P1-⑤)
+A composed/learned procedure is a remembered APPROACH ([procedural.py:768](../src/nmem_sym/procedural.py#L768)),
+not a registry actuator, so it cannot bind to a §17 step and cannot be `verified_obtained` as a capability. The
+§18 method enum narrows to **{request_owner, self_install}** (the only routes that register a real host actuator).
+compose/learn, if kept, are **planning HINTS** (§17) that seed a plan of host-actuator steps — success proven only
+by verified host dispatch, never "obtained capability."
+
+## 23.10 Lifecycle-parity (P2-①)
+Factual correction: `test_lifecycle_parity_unscoped_equals_old_dreamstate_set` does NOT exist in-repo (the name is
+only in comments/docs), and there are TWO tick sites — external lifecycle ([goals.py:864](../src/nmem_sym/goals.py#L864))
+and legacy dreamstate ([goals.py:1002](../src/nmem_sym/goals.py#L1002)). Resolution: G1 changes the increment rule
+at BOTH sites (impasse-aging predicate, §23.1) and **explicitly retires tick-parity as a requirement** (changing the
+increment IS the point); a new test asserts the attempt/plan_state-based increment at both sites. No silent break.
+
+## 23.11 Net build gate
+After 23.1–23.10: **G1** = {`plan_state` + 6 named eligibility predicates + assess-before-abandon + absolute-
+throughput dominance + `goal_feasibility_assessments` w/ re-assessment clock + the two wiring fixes} — buildable on
+current michelle; honest value = **stops the churn + de-games dominance** (NOT feasibility planning). **G2** =
+capability registry + dispatch protocol + descriptor-hash + actuator-bound planning. **G3** = acquisition
+(request_owner/self_install only) + correlated records. **Founder decision:** build honestly-scoped G1 now (the
+substrate the rebuild stands on) vs fold G1 wholesale into the michelle rebuild. A focused codex verification on
+**23.3 (dominance anchor)** + **23.1 (predicates)** is the recommended gate before G1 code lands.
+
 ## 12. Build order (founder, 2026-09-10)
 **Goal planning is the FIRST of the three parked designs to build**, then Loop 2h (ledger), then Loop 2g
 (repertoire). Immediate next step is NOT code: both codex passes said "don't build as written," so the next step
