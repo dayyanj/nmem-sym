@@ -641,17 +641,21 @@ async def _assess_feasibility_g1(pool, goal_row, owner_agent: str | None) -> tup
 
 
 async def _write_assessment(pool, *, goal_id, agent_id, verdict, requirements,
-                            confidence, fingerprint, supersedes_id, reassess_interval_s) -> None:
+                            confidence, fingerprint, supersedes_id, reassess_interval_s,
+                            assessor_version="g1", registry_version_snapshot=0) -> None:
     """Append one immutable assessment row (§23.5). next_assessment_at = NOW()+interval is the
-    backstop clock; a fingerprint change re-assesses sooner."""
+    backstop clock; a fingerprint change re-assesses sooner. `assessor_version`/
+    `registry_version_snapshot` default to the G1 no-registry values; a G2a `supported` plan passes
+    'g2a' + the registry generation so the ledger's versioned audit trail is honest (codex §26 P2)."""
     await pool.execute("""
         INSERT INTO goal_feasibility_assessments
             (goal_id, agent_id, verdict, requirements, confidence, assessor_version,
              registry_version_snapshot, input_fingerprint, supersedes_id, next_assessment_at)
-        VALUES ($1, $2, $3, $4::jsonb, $5, 'g1', 0, $6, $7,
-                NOW() + ($8 || ' seconds')::interval)
+        VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9,
+                NOW() + ($10 || ' seconds')::interval)
     """, goal_id, agent_id, verdict, json.dumps(requirements), confidence,
-        fingerprint, supersedes_id, str(reassess_interval_s))
+        assessor_version, registry_version_snapshot, fingerprint, supersedes_id,
+        str(reassess_interval_s))
 
 
 async def assess_and_defer_goals(pool, *, owner_agent: str | None = None, graph=None,
@@ -680,9 +684,10 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None, graph=
     if registry_on:
         from . import planning
 
-    # (1) NEW — assess every eligible row (paged, not LIMIT 20).
+    # (1) NEW — assess every eligible row (paged, not LIMIT 20). owner_agent selected so the unscoped
+    # lifecycle (owner_agent=None) plans each goal against ITS OWN owner's registry (codex P1).
     new_rows = await pool.fetch(f"""
-        SELECT id, objective FROM symbol_goals
+        SELECT id, objective, owner_agent FROM symbol_goals
         WHERE status IN ('active', 'decomposed', 'pursuing')
           AND impasse_cycles >= $1
           AND {PLAN_IMPASSE_VISIBLE}
@@ -690,21 +695,26 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None, graph=
         ORDER BY priority DESC
     """, threshold, owner_agent)
     for row in new_rows:
+        # Per-row owner: a scoped lifecycle passes its owner; an unscoped one uses the goal's own
+        # owner so live_descriptors/fingerprint resolve the RIGHT agent's registry (codex P1).
+        row_owner = owner_agent if owner_agent is not None else row["owner_agent"]
         # G2a: try to PLAN first (atomically moves goal→planned + writes plan). If it plans, record a
         # `supported` assessment and move on; else fall through to the honest UNKNOWN→deferred path.
         if registry_on:
             ok, reqs = await planning.try_plan_goal(
-                pool, graph, row["id"], row["objective"], owner_agent, planner=planner)
+                pool, graph, row["id"], row["objective"], row_owner, planner=planner)
             if ok:
-                fp = await _feasibility_fingerprint(pool, owner_agent)
+                gen = await planning.registry_generation(pool, row_owner)
+                fp = await _feasibility_fingerprint(pool, row_owner)
                 await _write_assessment(
-                    pool, goal_id=row["id"], agent_id=owner_agent, verdict="supported",
+                    pool, goal_id=row["id"], agent_id=row_owner, verdict="supported",
                     requirements=reqs, confidence=0.6, fingerprint=fp,
-                    supersedes_id=None, reassess_interval_s=interval)
+                    supersedes_id=None, reassess_interval_s=interval,
+                    assessor_version="g2a", registry_version_snapshot=gen)
                 planned += 1
                 continue
         verdict, requirements, confidence, fp = await _assess_feasibility_g1(
-            pool, row, owner_agent)
+            pool, row, row_owner)
         # Atomic: park the goal AND record the assessment in one txn so the abandon pass in the
         # SAME lifecycle run can never see it still un-deferred (§23.2).
         async with pool.acquire() as conn:
@@ -719,7 +729,7 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None, graph=
                 if moved is None:
                     continue  # raced (reaped/resolved/planned) — skip
                 await _write_assessment(
-                    conn, goal_id=row["id"], agent_id=owner_agent, verdict=verdict,
+                    conn, goal_id=row["id"], agent_id=row_owner, verdict=verdict,
                     requirements=requirements, confidence=confidence, fingerprint=fp,
                     supersedes_id=None, reassess_interval_s=interval)
         deferred += 1
@@ -744,23 +754,27 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None, graph=
           AND ($1::text IS NULL OR g.owner_agent = $1)
     """, owner_agent, current_fp)
     for row in stale:
+        row_owner = owner_agent if owner_agent is not None else row["owner_agent"]
         # G2a: a registry change (fingerprint bump) may mean this deferred goal can now be PLANNED.
         if registry_on:
             ok, reqs = await planning.try_plan_goal(
-                pool, graph, row["id"], row["objective"], owner_agent, planner=planner)
+                pool, graph, row["id"], row["objective"], row_owner, planner=planner)
             if ok:
+                gen = await planning.registry_generation(pool, row_owner)
                 await _write_assessment(
-                    pool, goal_id=row["id"], agent_id=owner_agent, verdict="supported",
-                    requirements=reqs, confidence=0.6, fingerprint=current_fp,
-                    supersedes_id=row["assess_id"], reassess_interval_s=interval)
+                    pool, goal_id=row["id"], agent_id=row_owner, verdict="supported",
+                    requirements=reqs, confidence=0.6,
+                    fingerprint=await _feasibility_fingerprint(pool, row_owner),
+                    supersedes_id=row["assess_id"], reassess_interval_s=interval,
+                    assessor_version="g2a", registry_version_snapshot=gen)
                 planned += 1
                 continue
         verdict, requirements, confidence, fp = await _assess_feasibility_g1(
-            pool, row, owner_agent)
+            pool, row, row_owner)
         # Still unknown → stays deferred; write a re-confirmation row (bounded to once/interval) that
         # pushes the clock and records any fingerprint change for §20 audit.
         await _write_assessment(
-            pool, goal_id=row["id"], agent_id=owner_agent, verdict=verdict,
+            pool, goal_id=row["id"], agent_id=row_owner, verdict=verdict,
             requirements=requirements, confidence=confidence, fingerprint=fp,
             supersedes_id=row["assess_id"], reassess_interval_s=interval)
         reassessed += 1

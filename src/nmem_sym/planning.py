@@ -156,13 +156,16 @@ async def register_actuators(pool, agent_id: str | None, descriptors: list[dict]
 
 
 async def registry_generation(pool, agent_id: str | None) -> int:
-    """A per-agent registry 'generation' = the max live registry_version (monotonic; bumps whenever any
-    actuator is (re)registered). Folded into the feasibility fingerprint (§23.4) so a registry change
-    re-opens deferred goals; and snapshotted on a plan for G2b supersession checks."""
+    """A per-agent registry 'generation' that changes on EVERY descriptor mutation. Using MAX(id)
+    over ALL rows (incl superseded) for the agent — every register AND every supersede INSERTs a new
+    (higher-id) row, so the value bumps on each change (codex: MAX(registry_version) would NOT move
+    when a second actuator is newly added at v1 while another sits at v2 → deferred goals wouldn't
+    re-assess). Folded into the feasibility fingerprint (§23.4) so a registry change re-opens deferred
+    goals; snapshotted on a plan for G2b supersession checks."""
     try:
         return await pool.fetchval("""
-            SELECT COALESCE(MAX(registry_version), 0) FROM capability_registry
-            WHERE COALESCE(agent_id,'') = COALESCE($1,'') AND superseded_at IS NULL
+            SELECT COALESCE(MAX(id), 0) FROM capability_registry
+            WHERE COALESCE(agent_id,'') = COALESCE($1,'')
         """, agent_id) or 0
     except Exception:
         return 0
@@ -194,6 +197,55 @@ async def live_descriptors(pool, agent_id: str | None) -> list[dict]:
     return out
 
 
+_JSON_TYPES = {
+    "string": str, "integer": int, "number": (int, float), "boolean": bool,
+    "array": list, "object": dict, "null": type(None),
+}
+
+
+def _validate_args(args: dict, schema: dict) -> str | None:
+    """Dependency-free structural check of an invocation against a descriptor's action_schema
+    (codex §26 P1: `required`-only is insufficient — a host can't invoke a schema-violating call).
+    Covers the constraints an actuator invocation realistically declares: per-property `type`, `enum`,
+    numeric `minimum`/`maximum`, string `minLength`/`maxLength`, and top-level `additionalProperties:
+    false`. Not a full JSON-Schema engine (no new dep) — returns the first violation message, or None
+    if valid. Unknown/absent constraints are permissive (never a false reject)."""
+    if not isinstance(schema, dict):
+        return None
+    props = schema.get("properties") or {}
+    for key in schema.get("required") or []:
+        if key not in args:
+            return f"missing required arg {key!r}"
+    if schema.get("additionalProperties") is False:
+        extra = [k for k in args if k not in props]
+        if extra:
+            return f"unexpected arg(s) {extra}"
+    for key, spec in props.items():
+        if key not in args or not isinstance(spec, dict):
+            continue
+        val = args[key]
+        t = spec.get("type")
+        if isinstance(t, str) and t in _JSON_TYPES:
+            # bool is a subclass of int — don't let True satisfy integer/number.
+            if t in ("integer", "number") and isinstance(val, bool):
+                return f"arg {key!r} must be {t}"
+            if not isinstance(val, _JSON_TYPES[t]):
+                return f"arg {key!r} must be {t}"
+        if "enum" in spec and val not in spec["enum"]:
+            return f"arg {key!r} not in enum {spec['enum']}"
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            if "minimum" in spec and val < spec["minimum"]:
+                return f"arg {key!r} below minimum {spec['minimum']}"
+            if "maximum" in spec and val > spec["maximum"]:
+                return f"arg {key!r} above maximum {spec['maximum']}"
+        if isinstance(val, str):
+            if "minLength" in spec and len(val) < spec["minLength"]:
+                return f"arg {key!r} shorter than minLength {spec['minLength']}"
+            if "maxLength" in spec and len(val) > spec["maxLength"]:
+                return f"arg {key!r} longer than maxLength {spec['maxLength']}"
+    return None
+
+
 def validate_plan(steps: list[dict], by_name: dict[str, dict]) -> tuple[list[dict] | None, str]:
     """Deterministic post-LLM validation (codex §26: never trust the planner). Each step:
     {step_index, requirement, actuator, args, expected_effect, depends_on}. Rules:
@@ -220,14 +272,12 @@ def validate_plan(steps: list[dict], by_name: dict[str, dict]) -> tuple[list[dic
         args = s.get("args") or {}
         if not isinstance(args, dict):
             return None, f"step {s.get('step_index')}: args must be an object"
-        # Schema-check the invocation against the descriptor's action_schema 'required' params.
-        required = []
-        sch = desc.get("action_schema") or {}
-        if isinstance(sch, dict):
-            required = sch.get("required") or []
-        missing = [p for p in required if p not in args]
-        if missing:
-            return None, f"step {s.get('step_index')}: missing required args {missing} for {actuator}"
+        # Schema-check the invocation against the descriptor's FULL action_schema (types/enum/bounds/
+        # additionalProperties), not just required keys (§26 P1) — a schema-violating call the host
+        # can't invoke must NOT be accepted as a plan.
+        violation = _validate_args(args, desc.get("action_schema") or {})
+        if violation:
+            return None, f"step {s.get('step_index')} ({actuator}): {violation}"
         deps = s.get("depends_on") or []
         if not isinstance(deps, list) or any(d not in index_set for d in deps):
             return None, f"step {s.get('step_index')}: depends_on references unknown step(s)"

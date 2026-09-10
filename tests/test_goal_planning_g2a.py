@@ -48,7 +48,7 @@ def test_validate_rejects_missing_required_args():
     by_name = _by_name(_desc("web_search", required=["query"]))
     steps = [{"step_index": 0, "actuator": "web_search", "args": {}, "depends_on": []}]
     valid, reason = validate_plan(steps, by_name)
-    assert valid is None and "missing required args" in reason
+    assert valid is None and "missing required arg" in reason
 
 
 def test_validate_rejects_cycle():
@@ -66,6 +66,29 @@ def test_validate_rejects_unknown_dependency():
     steps = [{"step_index": 0, "actuator": "a", "args": {}, "depends_on": [9]}]
     valid, reason = validate_plan(steps, by_name)
     assert valid is None and "depends_on" in reason
+
+
+def test_validate_rejects_wrong_type_enum_and_extra_args():
+    # Full action-schema check, not just required keys (codex §26 P1).
+    sch = {"properties": {"mode": {"type": "string", "enum": ["r", "w"]},
+                          "n": {"type": "integer", "minimum": 0}},
+           "additionalProperties": False}
+    by_name = {"act": {"id": 1, "name": "act", "descriptor_hash": "h", "action_schema": sch}}
+    # wrong type
+    v, r = validate_plan([{"step_index": 0, "actuator": "act", "args": {"n": "oops"}, "depends_on": []}], by_name)
+    assert v is None and "must be integer" in r
+    # enum violation
+    v, r = validate_plan([{"step_index": 0, "actuator": "act", "args": {"mode": "x"}, "depends_on": []}], by_name)
+    assert v is None and "enum" in r
+    # additionalProperties: false
+    v, r = validate_plan([{"step_index": 0, "actuator": "act", "args": {"bogus": 1}, "depends_on": []}], by_name)
+    assert v is None and "unexpected" in r
+    # below minimum
+    v, r = validate_plan([{"step_index": 0, "actuator": "act", "args": {"n": -1}, "depends_on": []}], by_name)
+    assert v is None and "minimum" in r
+    # valid
+    v, r = validate_plan([{"step_index": 0, "actuator": "act", "args": {"mode": "r", "n": 3}, "depends_on": []}], by_name)
+    assert r == "" and v is not None
 
 
 def test_validate_accepts_and_binds():
@@ -120,7 +143,7 @@ class _Pool:
         self.fetch_calls = []
 
     def _route_fetchval(self, sql, args):
-        if "MAX(registry_version)" in sql:
+        if "MAX(id)" in sql:
             return self._gen
         if "FROM self_capability_stats" in sql:
             return self._caps
@@ -219,7 +242,7 @@ async def test_assess_plans_when_registry_serves_goal(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "goal_planning_enabled", True)
     monkeypatch.setattr(sym_config.settings, "goal_registry_enabled", True)
     pool = _Pool(descriptors=[_reg_descriptor("web", id=7)],
-                 new_rows=[{"id": 5, "objective": "research X"}])
+                 new_rows=[{"id": 5, "objective": "research X", "owner_agent": None}])
     res = await assess_and_defer_goals(pool, owner_agent=None, graph=None, planner=_ok_planner)
     assert res["planned"] == 1 and res["deferred"] == 0
     # A 'supported' assessment row was written (not a deferral).
@@ -235,7 +258,7 @@ async def test_assess_defers_when_no_plan(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "goal_planning_enabled", True)
     monkeypatch.setattr(sym_config.settings, "goal_registry_enabled", True)
     pool = _Pool(descriptors=[_reg_descriptor("web")],
-                 new_rows=[{"id": 5, "objective": "research X"}])
+                 new_rows=[{"id": 5, "objective": "research X", "owner_agent": None}])
     res = await assess_and_defer_goals(pool, owner_agent=None, graph=None, planner=_no_plan)
     assert res["planned"] == 0 and res["deferred"] == 1
 
