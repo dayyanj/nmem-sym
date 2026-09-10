@@ -670,6 +670,45 @@ the flag is respected at dispatch); all records immutable/append where they're t
 5. **approval gating** — is `approval_required` enforced at `next_ready_steps` (don't hand out) or at the host; how
    does a pending approval map onto `plan_state` (`awaiting_approval`, excluded from abandon per §23.1)?
 
+## 26. G2 codex pass-1 (terra) — "do not build as written" (8 P1); scope realization
+The pass confirmed §25's direction (procedures-not-executors; UNKNOWN-not-impossible; resolve-current-by-name hash;
+planned/executing protected from abandon) but found **8 P1 build-blockers** that split into two groups with
+different readiness:
+
+**Group A — the PLANNING half ("CAN I?/HOW?"), buildable now but under-specified:**
+- **Requirement binding is circular (P1).** G1's only requirement is the whole objective text (`r0`); deferred→
+  feasible needs real requirement extraction → the **LLM planner is a hard dependency**, the "LLM-off exact-name-
+  match" fallback is meaningless (objective "research competitors and write a report" never `==` `web_search`). So
+  the feasibility-flip is LLM-gated, not structural.
+- **Name/hash ≠ suitability/authority (P1).** A step must carry schema-validated invocation args + expected effect,
+  validated against the descriptor's `action_schema` — not merely "a row named X exists."
+
+**Group B — the EXECUTION/DISPATCH half, genuinely REBUILD-COUPLED (needs a real host contract):**
+- No durable evidence model for "verified done" — needs an append-only dispatch/outcome ledger keyed by a stable
+  dispatch/attempt id + verifier verdict/evidence (mutable `last_outcome` is insufficient). (P1)
+- `pending→ready` transition undefined; retry-limit / required-step flags missing. (P1)
+- Lease + idempotency unresolved: the duplicate-side-effect hazard (lease expires AFTER the real action, before
+  callback → worker B repeats it) needs a per-attempt lease AND a stable operation idempotency key + reclaim/
+  cancellation. (P1)
+- Replanning unsafe: sibling-lease quarantine + non-authoritative old callbacks on plan supersession. (P1)
+- Not wired into the lifecycle + predicate conflicts: `assess_and_defer` selects `feasible` and always writes
+  `deferred` (would re-defer a planned goal); `PLAN_DISPATCHABLE` admits `executing` so a legacy executor could
+  claim a goal the step-dispatcher owns — needs a single state-transition owner + separate legacy-goal vs plan-step
+  dispatch predicates. (P1)
+- Advancement-from-steps is cross-owner (no `goal_plans→symbol_goals` owner join) and double-counts at plan
+  completion (terminal step done + goal achieved both counted). (P1 + P2)
+- `approval_required` / authorization / OAuth-scope are host-side decisions with no schema/contract yet. (P2)
+
+**Realization:** Group B can only be SUBSTANTIATED against the rebuilt michelle's real host — authorization
+decisions, verifier evidence, and idempotency against real side-effects can't be validated on a stub without
+guessing the host contract (this is exactly §21's "G2 needs host-declared actuators → lands with the rebuild").
+Group A (registry + `register_actuators` + LLM planner + deferred→feasible→`planned`, validated against the
+registry) IS buildable now and is the high-value "can I plan a route?" half. **Decision point (founder):** build
+**G2a (planning-only)** now — stops at `planned`, no dispatch/execution — and defer **G2b (execution protocol:
+dispatch ledger, lease+idempotency, verifier, approval, advancement-from-steps)** to the rebuild; OR defer all of
+G2 to the rebuild and keep building elsewhere. The original build-order (§12) assumed G2 as one piece; codex shows
+the execution half is rebuild-coupled, so splitting G2a/G2b is the honest move.
+
 ## 12. Build order (founder, 2026-09-10)
 **Goal planning is the FIRST of the three parked designs to build**, then Loop 2h (ledger), then Loop 2g
 (repertoire). Immediate next step is NOT code: both codex passes said "don't build as written," so the next step
