@@ -2080,11 +2080,13 @@ class SymbolBridge:
         # match the current write path: record_capability_outcome stores stats
         # under "" (the recording path is not yet owner-scoped), and the existing
         # augment_search C8 surface reads unscoped too. A scoped read would find
-        # nothing. Per-agent capability scoping is a Path B follow-up — switch the
-        # agent_id here once the capability WRITE path is owner-scoped.
+        # G1 (§23.6): now that the WRITE path is owner-scoped, read scoped too — else a scoped
+        # agent's own capability evidence (written under self._agent_id) is invisible to this
+        # default-'' read.
         try:
             from nmem_sym.capability import format_capability_context
-            summary = await format_capability_context(self._graph.pool)
+            summary = await format_capability_context(
+                self._graph.pool, agent_id=self._agent_id or "")
             out["self_model_summary"] = (summary or "").strip() or None
         except Exception as e:
             log.debug("continuity_inputs: self-model read failed: %s", e)
@@ -4146,7 +4148,9 @@ class SymbolBridge:
         unfamiliar capabilities ('test rather than assume'). Best-effort; '' on error."""
         try:
             from nmem_sym.capability import format_capability_context
-            return await format_capability_context(self._graph.pool)
+            # G1 (§23.6): read scoped to match the now owner-scoped write path.
+            return await format_capability_context(
+                self._graph.pool, agent_id=self._agent_id or "")
         except Exception:  # noqa: BLE001 — additive context, never a blocker
             return ""
 
@@ -4414,7 +4418,8 @@ class _EmotionFacade:
         # 1. Sense (obligation load → arousal; reliability deficit → guilt, 0.9.0)
         obl_summary = obligations.emotional_summary() if obligations is not None else None
         state = await self._interoceptor.sense(
-            drives, self._pool, bridge_stats, obl_summary)
+            drives, self._pool, bridge_stats, obl_summary,
+            owner_agent=self._agent_id or None)
 
         # 2. Appraise
         emotion = self._appraiser.appraise(state, intents)

@@ -106,6 +106,7 @@ class Interoceptor:
         pool,
         bridge_stats: Any = None,
         obligation_summary: dict | None = None,
+        owner_agent: str | None = None,
     ) -> InteroceptiveState:
         """Compute interoceptive state from all internal signals.
 
@@ -120,7 +121,7 @@ class Interoceptor:
         Returns:
             InteroceptiveState with smoothed dimensional values.
         """
-        signals = await self._collect_signals(drives, pool, bridge_stats)
+        signals = await self._collect_signals(drives, pool, bridge_stats, owner_agent)
         if obligation_summary:
             signals['obligation_pressure'] = obligation_summary.get('obligation_pressure', 0.0)
             signals['obligation_reliability'] = obligation_summary.get('reliability', 1.0)
@@ -156,6 +157,7 @@ class Interoceptor:
 
     async def _collect_signals(
         self, drives: "DriveAccumulator", pool, bridge_stats: Any,
+        owner_agent: str | None = None,
     ) -> dict:
         """Gather all raw signals from existing infrastructure."""
         signals: dict[str, float] = {}
@@ -267,11 +269,15 @@ class Interoceptor:
         if config.settings.goal_planning_enabled:
             try:
                 win_h = config.settings.dominance_advancement_window_h
+                # Owner-scoped (§23.3 / codex P2): on a SHARED graph one agent's achievements must
+                # not raise another agent's dominance. owner_agent=None (isolated/legacy) counts all,
+                # unchanged. plan-step scoping lands with the G2 goal_plan_steps table.
                 achieved = await pool.fetchval("""
                     SELECT COUNT(*) FROM symbol_goals
                     WHERE status = 'achieved'
                       AND resolved_at > NOW() - (INTERVAL '1 hour' * $1)
-                """, win_h)
+                      AND ($2::text IS NULL OR owner_agent = $2)
+                """, win_h, owner_agent)
                 steps = 0
                 try:
                     steps = await pool.fetchval("""

@@ -103,9 +103,9 @@ async def test_continuity_inputs_composes_owner_scoped(monkeypatch):
 
     # Goals are owner-scoped (their write path is owner-scoped too).
     assert seen["goals_owner"] == "djai"
-    # Capability is read UNSCOPED to match its unscoped write path (read/write
-    # scope must agree, else a scoped read finds nothing).
-    assert seen["cap_agent"] == ""
+    # Capability is read SCOPED to this agent (§23.6): the coarse WRITE path is now owner-scoped,
+    # so the read must be too — read/write scope must agree, else a scoped read finds nothing.
+    assert seen["cap_agent"] == "djai"
     assert out["active_goals"] == ["ship the continuity seam", "close the drift loop"]
     assert "strong at synthesis" in out["self_model_summary"]
     # drive prose: name + bound concern + emotion, NEVER the raw scalar

@@ -703,7 +703,11 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None) -> dic
                     supersedes_id=None, reassess_interval_s=interval)
         deferred += 1
 
-    # (2) RE-ASSESS deferred goals whose backstop clock elapsed (or whose inputs changed).
+    # (2) RE-ASSESS deferred goals whose backstop clock elapsed OR whose feasibility INPUTS
+    #     changed (§23.4 / codex P2): a fingerprint mismatch (e.g. a G2-registered actuator, new
+    #     capability evidence) re-opens the goal PROMPTLY instead of waiting out the 24h backstop.
+    #     The current fingerprint is per-owner (self_capability evidence), so compute it once.
+    current_fp = await _feasibility_fingerprint(pool, owner_agent)
     stale = await pool.fetch("""
         SELECT g.id, g.objective, g.owner_agent, a.id AS assess_id, a.input_fingerprint AS fp
         FROM symbol_goals g
@@ -715,9 +719,9 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None) -> dic
             LIMIT 1
         ) a ON TRUE
         WHERE g.plan_state = 'deferred'
-          AND a.next_assessment_at <= NOW()
+          AND (a.next_assessment_at <= NOW() OR a.input_fingerprint <> $2)
           AND ($1::text IS NULL OR g.owner_agent = $1)
-    """, owner_agent)
+    """, owner_agent, current_fp)
     for row in stale:
         verdict, requirements, confidence, fp = await _assess_feasibility_g1(
             pool, row, owner_agent)
@@ -1178,6 +1182,7 @@ class GoalPlugin:
 
     def __init__(self, graph: "SymbolGraph"):
         self._graph = graph
+        self._bridge = None  # set in register_dreamstate; source of the drives accumulator (G1)
 
     async def setup(self):
         """Create tables if needed (idempotent)."""
@@ -1192,6 +1197,7 @@ class GoalPlugin:
         Depends on procedure_compile so we have fresh procedures
         for matching during goal decomposition.
         """
+        self._bridge = bridge  # G1: so _dreamstate_goals can thread drives into resolve_impasse
         bridge.register_post_dreamstate(
             "goal_evaluate",
             self._dreamstate_goals,
@@ -1251,10 +1257,13 @@ class GoalPlugin:
                 log.warning("dreamstate goals: assess-and-defer failed, continuing: %s",
                             e, exc_info=True)
 
-        # 3. Detect and resolve impasses
+        # 3. Detect and resolve impasses (G1: thread drives so the no_procedure competence/novelty
+        #    nudge can fire on THIS path too — parity with run_goal_lifecycle's wiring fix, §23.3).
+        dr = getattr(self._bridge, "_drives", None) if (
+            self._bridge is not None and config.settings.goal_planning_enabled) else None
         impasses = await detect_impasses(pool)
         for goal in impasses:
-            await resolve_impasse(pool, self._graph, goal)
+            await resolve_impasse(pool, self._graph, goal, drives=dr)
 
         # 4. Abandon stale, low-priority goals
         abandoned = await abandon_stale_goals(pool)
