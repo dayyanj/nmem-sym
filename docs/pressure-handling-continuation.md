@@ -18,9 +18,14 @@ Design lives in `pressure-handling-design.md` (§1–11). This file is the opera
   design §12): a dissonance signal is conscience-gated DAMPED at perception (`DriveAccumulator.on_event`) →
   attenuated concern + a durable-but-evictable `_damped` stamp (inert drive, slow-decay TTL = the naivety
   window). Same signal recurring while stamped → matures into a plain A7 `papered_over` guilt concern (reckoned
-  identically). v1 damps ONLY `extraction.contradiction` (hypothesis.disputed can't recur → deferred to v2
-  belief-fall). Flag `NMEM_SYM_DRIVES_OMISSION_GUILT=1`. Validated via an integration proof against michelle's
-  real config (damp→recurrence→omission guilt→stamp retired→shame-flag); michelle healthy post-deploy.
+  identically). Flag `NMEM_SYM_DRIVES_OMISSION_GUILT=1`.
+- **Loop 2f** `c1b288b`→`e2ba672` (**2 codex rounds, 2 P2**) — BELIEF-FALL maturation (design §13), completes
+  omission guilt + unlocks damping `hypothesis.disputed` (both signals now dampable). A read-only periodic
+  AUDIT (`bridge._audit_damped_stamps`, debounced in tick_drives BEFORE the shame drain) matures a damped stamp
+  when its target belief FALLS (hypothesis superseded/archived/gone → guilt; grounded → vindicated/retired;
+  edge ltd_score≥0.7/weight-floored/gone → guilt), `face_now=False` (residual 0 — belief already gone). Window
+  widened 28min→~24h (one TTL for recurrence + belief-fall). codex fixes: stamp-identity revalidation after the
+  async fetch; settle lazy decay before auditing (event mode). Integration-proven against michelle's real graph.
 
 **michelle env flags (`~/michelle/michelle.env`, live):** `NMEM_SYM_DRIVES_ENABLED`, `RELIEF_ENGINE=1`,
 `HONEST_DISCHARGE=1`, `CONCERNS_ENABLED`, `CONCERN_PERSISTENCE_ENABLED=1`, `AFFECTIVE_INTEGRITY=1`,
@@ -75,13 +80,9 @@ Coherence fires only on cognitive-dissonance events; idle michelle won't trigger
 - **Always clean up**: `DELETE FROM symbol_concerns` (michelle stopped) + restore `CONSCIENCE=0.5`.
 
 ## Next loops (deferred)
-- ~~**Omission-guilt (willful blindness vs naivety)**~~ — SHIPPED as Loop 2e (design §12). v1 damps only
-  `extraction.contradiction`; maturation is recurrence-within-window.
-- **Belief-fall maturation (design §12.6)** — the natural next step: besides recurrence, mature a damped stamp when
-  the damped-against belief actually *falls* (disputed hypothesis superseded/archived; existing edge LTD-weakened
-  below grounding). Needs status-change hooks that reconcile/dreamstate don't currently emit as events. This is the
-  prerequisite that UNLOCKS damping `hypothesis.disputed` (a once-emitted signal with no recurrence path, excluded
-  from Loop 2e v1).
+- ~~**Omission-guilt (willful blindness vs naivety)**~~ — SHIPPED: Loop 2e (recurrence, design §12) + Loop 2f
+  (belief-fall via read-only audit, design §13). Both `extraction.contradiction` and `hypothesis.disputed` are
+  dampable; maturation = recurrence OR belief-fall within the ~24h window.
 - **Wider self-deceptive repertoire** — external attribution / compartmentalisation / confabulated narrative beyond
   the one `rationalize` action; each stamped with its own guilt character; selector chooses among dishonest
   strategies (LLM-for-ambiguous territory).
