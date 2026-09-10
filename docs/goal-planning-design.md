@@ -935,6 +935,48 @@ gate (accepts=`['decomposition']`) working exactly as the founder scoped it. Exe
   EXPLICIT `None` (sentinel default) instead of coercing it to the bridge id. Registry/goals/pursuit/fingerprint
   must share ONE scope.
 
+# 31. ARCHITECTURAL TARGET — the sandbox is a GENERAL ACTUATOR, not a tool (founder, 2026-09-10)
+
+A founder steer that reframes where this work lands (michelle-ai is being dwindled to ENV + agent CONFIG only;
+anything any agent benefits from lives in `nmem-act` / `agent_core` / `nmem-sym` — see memory
+`michelle-ai-thin-host-architecture`).
+
+## 31.1 Tool vs general actuator
+- A **tool** is narrow, typed, and STRUCTURALLY verifiable: `web_search(query)`, `calendar_create(event)` — known
+  shape, success checkable from the outcome's structure (API returned; event exists). This is what the G2a typed
+  `capability_registry` + multi-step planner was designed for (discrete tools an agent *acquires*).
+- The **computer-use sandbox is NOT a tool** — it's a GENERAL-PURPOSE ACTUATOR (a sub-agent *embodiment*): you hand
+  it a natural-language OBJECTIVE, it runs its own autonomous VLM desktop loop, and "did it succeed?" is a
+  **judgement about free-text narrative**, not a structural check. It's michelle's *hands*, not an item in a
+  toolbox.
+
+## 31.2 Why this explains the false-achieve (#390)
+For a typed tool, success is structural. For a general actuator there is NO typed outcome — only a narrative to
+judge — so a crude substring check ("no non-finding phrase ⇒ achieved") was never going to hold (#390 "Establish:
+cognitive deficit" → "navigated to Napkin AI… limited step budget" → marked `fact`). **Verification for a general
+actuator is inherently a JUDGEMENT** ("did this narrative establish the objective?"), in a way it isn't for a tool.
+
+## 31.3 Home: `nmem-act`, not michelle-ai
+`sandbox_client.py`'s own header: *"Copied verbatim from DJ-AI (already agent-generic); slated for
+nmem-agent-core."* It's duplicated across DJ-AI + michelle and already flagged for migration → generic by evidence.
+Target: the **general computer-use actuator (client + Action + judgement-based outcome verification) lives in
+`nmem-act`**, wired by `agent_core`; **michelle-ai keeps only config** (sandbox URL, step/wall-clock budgets). The
+`verified = … not _is_nonfinding(note)` determination in michelle-ai moves to core as the actuator's judgement
+verifier (michelle LOSES it, doesn't gain anything).
+
+## 31.4 Implication for G2 (honest recalibration)
+- The G2a `catch_all` descriptor was a **pragmatic bridge** — fitting michelle's ONE general actuator into a
+  registry built for discrete typed tools. It works and is live; it is NOT the clean end-state.
+- Clean end-state: a **first-class "general actuator" concept in `nmem-act`**, distinct from the typed
+  `capability_registry` (which stays for discrete tools an agent acquires). A general actuator takes an NL
+  objective + carries a judgement verifier; a typed tool carries an action_schema + structural verifier.
+- **G2b (typed multi-step / multi-tool per-step dispatch) is LOWER priority than framed** for michelle: her
+  actuation is general-actuator-shaped, not toolbox-shaped. Her near-term honest win = *one general actuator +
+  judgement-based verification*, both in `nmem-act`.
+- **NOT a rebuild of live G2** — G1/G2a/G2-integration stay as-is and working. This is the recorded TARGET for when
+  the verification fix (§30.3 follow-up) is built: it lands as "nmem-act owns the general actuator + its outcome
+  judgement," not a patch in michelle-ai.
+
 ## 12. Build order (founder, 2026-09-10)
 **Goal planning is the FIRST of the three parked designs to build**, then Loop 2h (ledger), then Loop 2g
 (repertoire). Immediate next step is NOT code: both codex passes said "don't build as written," so the next step
