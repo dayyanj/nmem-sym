@@ -914,3 +914,83 @@ scalar? Fully **read-only, no restart, gate code untouched** — synthesize per-
   run_activation_bench.py); clone `spwig_bench/search_tuning.py`'s A/B-over-configs pattern
   (its `ORDER BY embedding <=> query` cosine SQL, hit_rate/mrr scaffold). nmem-bench judge/
   runner are for coding-agent benchmarks — not a fit for scoring an ActivationResult.
+
+---
+
+## 15. Resume & working agreement (post-compaction handoff)
+
+**Read this section first on resume.** It encodes the rigor this project has followed;
+keep following it.
+
+### 15.1 Working agreement (the rigor — do not drop)
+1. **codex before landing any behavioural change.** `cd <repo> && codex exec review
+   --base HEAD~1` (we commit directly to main, so HEAD~1 = the parent of your commit).
+   For DESIGN docs / complex phases, run an adversarial design review BEFORE coding:
+   `codex exec -s read-only --skip-git-repo-check "<scoped prompt + files>"`. Fold every
+   finding; re-review if the fix is itself behavioural.
+2. **Deep design review before implementing complex phases.** 2c, L5, L6, the eval
+   methodology all got a codex/subagent adversarial design pass first (it caught 2
+   blocking defects in 2c that would have wasted a build). Do the same for anything
+   design-heavy: write the design (a doc section), review it, THEN build.
+3. **Test BEFORE commit.** Run the affected suite green FIRST (I once committed red —
+   don't). `PYTHONPATH=src <repo>/.venv/bin/python -m pytest tests/test_X.py -q`.
+4. **Explicit-path commits ONLY** — `git add <specific files>`, NEVER `git add -A`.
+   nmem-sym `main` is a SHARED working tree with a concurrent A7b-emotion writer. Before
+   committing: `git status --short | grep -vE '^\?\?'` should show only your files, and
+   diff any co-touched file (e.g. config.py) to confirm it's only your lines.
+5. **codex review noise from the shared tree:** `codex exec review` diffs the WORKING
+   TREE vs base, so it sweeps in the concurrent writer's changes. Findings citing files
+   you didn't touch (pressure-handling-design.md, drives.py, appraisal.py, emotion) are
+   THEIRS — verify against `git show --stat HEAD`. Only act on findings in your files.
+6. **Everything flag-gated OFF + fail-open.** Disabled must be byte-identical. michelle
+   is the testbed; keep her safe.
+7. **Restart michelle only on a CLEAN nmem-sym tree** — editable install loads the live
+   working tree, so a restart deploys the concurrent writer's uncommitted WIP too.
+
+### 15.2 Environment cheat-sheet
+- **Repos** (work directly in `main`, no worktrees — founder pref): nmem-sym
+  `/mnt/nas_projects/apps/nmem-sym`, nmem `/mnt/nas_projects/apps/nmem`, nmem-bench
+  `/mnt/nas_projects/apps/nmem-bench`, michelle-ai `/mnt/nas_projects/apps/michelle-ai`.
+- **Tests:** nmem-sym → `PYTHONPATH=src /mnt/nas_projects/apps/nmem-sym/.venv/bin/python -m pytest …`;
+  nmem → `PYTHONPATH=src /mnt/nas_projects/apps/nmem/.venv/bin/python -m pytest …`.
+  (nmem-sym's venv lacks `nmem`; nmem's venv has both. metacog.py imports resolve to the
+  worktree only via PYTHONPATH=src.)
+- **michelle:** host dj-ai-03 (`ssh dj-ai-03`, 68.54). `systemctl --user restart
+  michelle-ai`; `/health` + `/chat {message}` + `/peer/challenge {channel,prompt}` on
+  :9350. EnvironmentFiles: `~/michelle/michelle.env` (local, loaded 1st) + NAS
+  `config/capabilities.env` (2nd, authoritative). **Gotcha:** systemd does NOT strip
+  inline `#` — flags must be bare `FLAG=1`, notes on preceding lines.
+- **Qwen brain:** `ssh dj-ai` (68.11) = the vLLM host; endpoint `http://192.168.68.11:8100/v1`,
+  model `Qwen3-30B-A3B-AWQ`, stock vLLM 0.18 → **binary** enable_thinking + token-budget
+  coupling (see §13/§14). michelle repointed via 3 bare lines appended to michelle.env
+  (reversible; backup `michelle.env.bak-metacog-2026-09-10`). Was Gemma diverse-prior peer.
+
+### 15.3 Current state (what's landed / inert)
+- **Landed on main, flag-gated OFF:** activation gate (step 1), signal-wiring, scoped-
+  competence store (1.5), host seam (2a/2b: `directive_for`/`bind_directive`/
+  `control_recommendations`/`register_control_provider`), reasoning_effort actuator
+  (converse wiring + Qwen `_apply_family` binary dialect + empty-truncation retry),
+  `recommend_mode` gate. All codex-clean.
+- **michelle live:** Qwen brain, `METACOG_ENABLED=1` + `ACTIVATION_MODE=canary`
+  (activation-gate canary sampler logging `[metacog canary]`), `recommend_mode` unset =
+  OFF (reasoning actuator INERT). **NOTE: michelle's RUNNING process predates the Track-R
+  changes** — they load on her next restart and stay inert (recommend_mode off) until set.
+- **Baseline observed:** resting uncertainty ~0.15 → deliberation ~0.07 → 'low' band
+  (the downgrade-at-baseline issue → Phase-2 deadband).
+
+### 15.4 Next actions (Phase 1, both tracks; see §13/§14)
+1. **Track R — `/chat` RCT+covariate eval rig.** Fixed task suite via `/chat`, arms
+   {controller-off/on/randomized} + baselines {fixed/uncertainty-only/competence-shuffled},
+   ambient-pressure covariate, dual-judge (reuse nmem-bench), paired bootstrap.
+   **Design point to resolve FIRST:** RCT needs PER-REQUEST arm control, but
+   `recommend_mode` is env-level (global). Either add a per-request arm override to
+   `/chat`→`converse` (a `metacog_arm`/directive-override param — clean, small) or batch
+   per-arm with restarts (crude, confounds ambient pressure across restarts). Recommend
+   the per-request override. This is a design decision worth a codex design pass.
+2. **Track A — implement `nmem-bench/activation_bench/`** per §14 (read-only, no restart;
+   `spread_activation(skip_plasticity=True)`; embedding-cosine relevance; validate proxy
+   vs ~30 hand-labels before trusting the headline).
+3. Then **calibrate** (deadband + bands from rig data) and **flip actuators active** under
+   the rigs (`recommend_mode=canary→active`, `activation_mode=active`), measured.
+4. Phase 3: build **2c** competence writer per revised §12 (deterministic venture tag) →
+   re-run rigs WITH competence = the C14 answer. Phase 4: defer (§5-bis) / L5 / L6 / L7.
