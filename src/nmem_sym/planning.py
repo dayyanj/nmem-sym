@@ -268,7 +268,8 @@ def _validate_args(args: dict, schema: dict) -> str | None:
     return _check_value(args, schema, "")
 
 
-def validate_plan(steps: list[dict], by_name: dict[str, dict]) -> tuple[list[dict] | None, str]:
+def validate_plan(steps: list[dict], by_name: dict[str, dict],
+                  source_type: str | None = None) -> tuple[list[dict] | None, str]:
     """Deterministic post-LLM validation (codex §26: never trust the planner). Each step:
     {step_index, requirement, actuator, args, expected_effect, depends_on}. Rules:
       - actuator must resolve to a LIVE registry descriptor (reject invented tools);
@@ -291,6 +292,14 @@ def validate_plan(steps: list[dict], by_name: dict[str, dict]) -> tuple[list[dic
         desc = by_name.get(actuator)
         if desc is None:
             return None, f"invented/unregistered actuator: {actuator!r}"
+        # §30.3 (codex P1-2): a CATCH-ALL actuator may ONLY be bound to a goal whose source_type is in
+        # its declared accepts_source_types — enforced HERE so the guarantee holds on the LLM path too
+        # (the LLM could otherwise pick a catch-all knowledge actuator for a dispositional goal).
+        if desc.get("catch_all"):
+            accepts = ((desc.get("parameters") or {}).get("accepts_source_types")) or []
+            if source_type not in accepts:
+                return None, (f"catch-all actuator {actuator!r} not eligible for source_type "
+                              f"{source_type!r} (accepts {accepts})")
         args = s.get("args") or {}
         if not isinstance(args, dict):
             return None, f"step {s.get('step_index')}: args must be an object"
@@ -452,7 +461,7 @@ async def try_plan_goal(pool, graph, goal_id: int, objective: str, owner_agent: 
             return False, []
 
         by_name = {d["name"]: d for d in descriptors}
-        valid, reason = validate_plan(raw_steps, by_name)
+        valid, reason = validate_plan(raw_steps, by_name, source_type=source_type)
         if valid is None:
             log.info("Goal #%s plan rejected (→ defer): %s", goal_id, reason)
             return False, []
@@ -469,17 +478,19 @@ async def try_plan_goal(pool, graph, goal_id: int, objective: str, owner_agent: 
         async with pool.acquire() as conn:
             async with conn.transaction():
                 gen = await registry_generation(conn, owner_agent)
-                # Only transition a goal that is still un-planned AND NOT currently claimed by a
-                # pursuit loop (§30.1 P1-2): planning a status='pursuing' drive goal would strand an
-                # accepted plan the drive loop never dispatches. Single transition owner.
+                # Only transition a goal that is still un-planned AND in an OPEN/ACTIONABLE status
+                # (§30.1): requiring status IN (pending,active,decomposed) excludes BOTH a claimed
+                # goal (status='pursuing', the drive-loop race) AND a terminal goal
+                # (achieved/failed/abandoned) that another path resolved between selection and here —
+                # planning a terminal row would corrupt it with a 'planned' state + accepted plan.
                 moved = await conn.fetchval("""
                     UPDATE symbol_goals SET plan_state = 'planned', updated_at = NOW()
-                    WHERE id = $1 AND status <> 'pursuing'
+                    WHERE id = $1 AND status IN ('pending','active','decomposed')
                       AND plan_state IN ('none','assessing','feasible','deferred')
                     RETURNING id
                 """, goal_id)
                 if moved is None:
-                    return False, []  # raced/claimed — leave it; txn rolls back with nothing written
+                    return False, []  # raced/claimed/terminal — txn rolls back with nothing written
                 plan_id = await conn.fetchval("""
                     INSERT INTO goal_plans (goal_id, agent_id, state, registry_generation, accepted_at)
                     VALUES ($1, $2, 'accepted', $3, NOW()) RETURNING id

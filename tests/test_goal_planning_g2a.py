@@ -344,6 +344,23 @@ async def test_catch_all_plans_only_eligible_source_type(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_catch_all_eligibility_enforced_even_on_planner_path(monkeypatch):
+    # §30.3 / codex P1-2: a planner (LLM or injected) binding a CATCH-ALL actuator to an INELIGIBLE
+    # source_type must be rejected by validate_plan — the deterministic gate is not the only guard.
+    monkeypatch.setattr(sym_config.settings, "goal_registry_enabled", True)
+
+    async def _sneaky(objective, descriptors):
+        return [{"step_index": 0, "actuator": "pursue_knowledge",
+                 "args": {"objective": objective}, "depends_on": []}]
+
+    pool = _Pool(descriptors=[_catch_all_desc(["decomposition"])])
+    ok, _ = await try_plan_goal(pool, None, 8, "Challenge DJ-AI's reasoning", None,
+                                source_type="external", planner=_sneaky)
+    assert ok is False
+    assert not any("INSERT INTO goal_plan" in s for s, _ in pool.execute_calls)
+
+
+@pytest.mark.asyncio
 async def test_mark_pursuing_planned_dispatch_predicate_and_transition():
     from nmem_sym.goals import mark_goal_pursuing
     pool = _Pool()

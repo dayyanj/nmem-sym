@@ -990,7 +990,7 @@ async def find_active_goals(
 
 async def get_actionable_goals(
     pool, *, source_type: str | None = None, limit: int = 5, min_priority: float = 0.0,
-    owner_agent: str | None = None,
+    owner_agent: str | None = None, plan_states: tuple = ("none", "executing"),
 ) -> list[Goal]:
     """Actionable goals for a host actuator to pursue, ranked by PRIORITY (not query
     similarity, unlike find_active_goals). Filters to the active status set and, optionally,
@@ -999,15 +999,27 @@ async def get_actionable_goals(
     Excludes 'pursuing' so a goal already in flight isn't picked up again — the actuator
     should transition a goal to 'pursuing' while it works and resolve() it when done.
 
+    `plan_states` (§30.4) selects which plan_states are dispatchable: default `('none','executing')`
+    = the legacy drive-pursuit set (behavior-identical). The G2-integration PLANNED pursuit passes
+    `('planned','executing')` (+ `source_type=None`) to drain validated-but-unexecuted plans.
+
     Hive agency scoping (Path B / B-i): when `owner_agent` is given, returns ONLY that
     agent's goals (strict `= :me`); `None` = unscoped = today's behavior (additive).
     """
+    # Allowlist the plan_states (public-API arg) against the known set before interpolating — these
+    # are expected to be code constants, but validate so this can't become an injection vector.
+    _valid = {"none", "assessing", "feasible", "planned", "executing", "deferred", "blocked",
+              "awaiting_host", "awaiting_approval", "failed", "done"}
+    bad = [s for s in plan_states if s not in _valid]
+    if bad:
+        raise ValueError(f"get_actionable_goals: unknown plan_states {bad}")
+    ps = "plan_state IN (" + ", ".join(f"'{s}'" for s in plan_states) + ")"
     rows = await pool.fetch(f"""
         SELECT id, objective, priority, status, parent_id, depth, progress,
                impasse_cycles, impasse_type, procedure_ids, source_type, source_ref
         FROM symbol_goals
         WHERE status IN ('pending', 'active', 'decomposed')
-          AND {PLAN_DISPATCHABLE}
+          AND {ps}
           AND priority >= $1
           AND ($2::text IS NULL OR source_type = $2)
           AND ($4::text IS NULL OR owner_agent = $4)

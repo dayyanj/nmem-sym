@@ -280,13 +280,19 @@ class Interoceptor:
                 """, win_h, owner_agent)
                 steps = 0
                 try:
+                    # Owner-scoped via goal_plans→symbol_goals (codex P2): on a shared graph one
+                    # agent's done steps must not raise another's dominance. (Dormant until per-step
+                    # completion exists, but scoped now to pre-empt the leak.)
                     steps = await pool.fetchval("""
-                        SELECT COUNT(*) FROM goal_plan_steps
-                        WHERE state = 'done'
-                          AND updated_at > NOW() - (INTERVAL '1 hour' * $1)
-                    """, win_h)
+                        SELECT COUNT(*) FROM goal_plan_steps s
+                        JOIN goal_plans p ON p.id = s.plan_id
+                        JOIN symbol_goals g ON g.id = p.goal_id
+                        WHERE s.state = 'done'
+                          AND s.updated_at > NOW() - (INTERVAL '1 hour' * $1)
+                          AND ($2::text IS NULL OR g.owner_agent = $2)
+                    """, win_h, owner_agent)
                 except Exception:
-                    steps = 0  # G2 table absent in G1
+                    steps = 0  # G2 tables absent in G1
                 signals['verified_advancement_events'] = float((achieved or 0) + (steps or 0))
             except Exception:
                 signals['verified_advancement_events'] = 0.0
