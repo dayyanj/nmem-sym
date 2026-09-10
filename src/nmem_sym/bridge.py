@@ -2290,6 +2290,11 @@ class SymbolBridge:
         procedure_ids, ...)."""
         if self._graph is None:
             return None
+        # Extract scope BEFORE forwarding to episodes.record_action_outcome, whose signature
+        # is explicit — an unknown venture=/domain= kwarg would TypeError and abort the whole
+        # outcome path (§12.1 #1). Popped here; used only for the scoped competence write.
+        venture = kwargs.pop("venture", None)
+        domain = kwargs.pop("domain", None)
         from .episodes import EPISODES_TABLE_SQL, record_action_outcome
         if not getattr(self, "_episodes_ready", False):
             try:
@@ -2317,6 +2322,13 @@ class SymbolBridge:
         # gated 'blocked') into per-capability stats. Flag-gated + best-effort.
         if config.settings.self_capability_enabled and status in ("success", "failure", "error"):
             await self._record_capability_from_outcome(kwargs)
+        # Scoped self-model (Phase 3 / 2c): fold the SAME real attempt into the
+        # (agent, venture, domain, capability='') domain-level aggregate the metacog reader
+        # looks up — only when scope is known. Separate summary from the coarse write above,
+        # not a double count (different key). Flag-gated + best-effort.
+        if (config.settings.metacog_scoped_competence_enabled
+                and status in ("success", "failure", "error") and venture and domain):
+            await self._record_scoped_capability_from_outcome(kwargs, venture, domain)
         # Typed world-model (Slice D+, Gap 4a): accumulate the observed transition
         # S(source) → A(action_type) → S'(status). Flag-gated + best-effort.
         if config.settings.world_model_enabled and status:
@@ -2354,6 +2366,22 @@ class SymbolBridge:
         await record_capability_outcome(
             self._graph.pool, capability=capability,
             success=(kwargs.get("status") == "success"), task_success=ts)
+
+    async def _record_scoped_capability_from_outcome(self, kwargs: dict, venture: str,
+                                                     domain: str) -> None:
+        """Fold a real outcome into the (agent, venture, domain, capability='') scoped stats —
+        the domain-level aggregate ``gather_signals``/``assess_scoped_capability`` do an
+        exact-match lookup on. Writes ``capability=''`` + the EXECUTING ``agent_id``
+        (``self._agent_id``), NOT the coarse writer's ``capability=action_type``/``agent_id=''``
+        (§12.3 #2 — those rows are invisible to the reader). Best-effort;
+        ``record_scoped_capability_outcome`` is flag-gated and never raises."""
+        util = kwargs.get("utility") or {}
+        ts = util.get("task_success") if isinstance(util, dict) else None
+        from .capability import record_scoped_capability_outcome
+        await record_scoped_capability_outcome(
+            self._graph.pool, venture=venture, domain=domain, capability="",
+            success=(kwargs.get("status") == "success"), task_success=ts,
+            agent_id=self._agent_id or "")
 
     async def _record_failure_from_outcome(self, kwargs: dict) -> None:
         """Build a failure signature from a failing outcome and distil it into

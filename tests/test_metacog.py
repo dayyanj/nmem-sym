@@ -656,3 +656,77 @@ async def test_bridge_arm_ignored_when_eval_off(_metacog_master_on, monkeypatch)
     out = await bridge.control_recommendations(
         {"agent_id": "michelle", "task": "x", "actuators": ["reasoning_effort"], "arm": "on"})
     assert out == {}                    # not a sentinel dict — arm silently ignored
+
+
+# ── Phase 3 / 2c: scoped-competence writer core (§18.1) ──────
+import nmem_sym.episodes as _episodes           # noqa: E402
+import nmem_sym.capability as _capability        # noqa: E402
+
+
+@pytest.fixture
+def _scoped_writer_on(monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "metacog_scoped_competence_enabled", True, raising=False)
+    monkeypatch.setattr(ccfg.settings, "self_capability_enabled", True, raising=False)
+
+
+def _patch_outcome_sinks(monkeypatch):
+    """Capture the episode forward + the scoped write; returns (episode_calls, scoped_calls)."""
+    ep, sc = [], []
+
+    async def fake_episode(pool, **kwargs):
+        ep.append(kwargs)
+        return 123
+
+    async def fake_scoped(pool, **kwargs):
+        sc.append(kwargs)
+        return True
+
+    monkeypatch.setattr(_episodes, "record_action_outcome", fake_episode)
+    monkeypatch.setattr(_capability, "record_scoped_capability_outcome", fake_scoped)
+    return ep, sc
+
+
+@pytest.mark.asyncio
+async def test_scoped_writer_pops_scope_and_writes_readers_key(_scoped_writer_on, monkeypatch):
+    ep, sc = _patch_outcome_sinks(monkeypatch)
+    graph = make_mock_graph()
+    bridge = SymbolBridge(graph)
+    bridge._agent_id = "michelle"
+    await bridge.record_action_outcome(
+        venture="spwig", domain="architecture", action_type="answer",
+        status="success", utility={"task_success": 0.9})
+    # §12.1 #1: venture/domain must be POPPED before the episode forward (else TypeError).
+    assert "venture" not in ep[0] and "domain" not in ep[0]
+    assert ep[0]["action_type"] == "answer"
+    # §12.3 #2: scoped write uses the reader's exact key — capability='' + explicit agent_id.
+    assert len(sc) == 1
+    assert sc[0]["venture"] == "spwig" and sc[0]["domain"] == "architecture"
+    assert sc[0]["capability"] == "" and sc[0]["agent_id"] == "michelle"
+    assert sc[0]["success"] is True and sc[0]["task_success"] == 0.9
+
+
+@pytest.mark.asyncio
+async def test_scoped_writer_skipped_without_scope(_scoped_writer_on, monkeypatch):
+    ep, sc = _patch_outcome_sinks(monkeypatch)
+    bridge = SymbolBridge(make_mock_graph())
+    await bridge.record_action_outcome(action_type="answer", status="success")
+    assert ep and not sc            # no venture/domain → coarse-only, no scoped row
+
+
+@pytest.mark.asyncio
+async def test_scoped_writer_skipped_when_flag_off(monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "metacog_scoped_competence_enabled", False, raising=False)
+    ep, sc = _patch_outcome_sinks(monkeypatch)
+    bridge = SymbolBridge(make_mock_graph())
+    await bridge.record_action_outcome(
+        venture="spwig", domain="architecture", action_type="answer", status="success")
+    assert ep and not sc            # flag off → byte-identical to before (no scoped write)
+
+
+@pytest.mark.asyncio
+async def test_scoped_writer_skips_blocked_status(_scoped_writer_on, monkeypatch):
+    ep, sc = _patch_outcome_sinks(monkeypatch)
+    bridge = SymbolBridge(make_mock_graph())
+    await bridge.record_action_outcome(
+        venture="spwig", domain="architecture", action_type="answer", status="blocked")
+    assert not sc                   # 'blocked' is not an attempt — excluded (§12.3 #4)
