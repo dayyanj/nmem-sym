@@ -1216,3 +1216,193 @@ quality at MEASURED equal cost?) with the continuity/interleaving/calibration di
 competence into `_metacog_extra`'s `ControlContext`), which is what makes `on` ≠
 `uncertainty_only` in the first place. This argues for pulling the competence threading
 forward — see the sequencing decision recorded with the founder.
+
+---
+
+## 17. Track R actuator-validation rig — design (review before build)
+
+The founder chose the actuator-validation slice (§16.7 net effect). This section designs it.
+Writing it surfaced a **hard truth that reshapes the slice** and must be settled before code.
+
+### 17.1 The controller can't allocate *across tasks* yet (the ambient-input problem)
+`/chat`'s directive is computed by `gather_signals` from michelle's **ambient** drive pressure
+(`symbol_concerns`), NOT from the task text. Two consequences:
+1. Within one eval window michelle's ambient uncertainty is ~constant (canary baseline
+   ≈0.15 → deliberation ≈0.07 → `low` → think-OFF). So the `on` arm applies the SAME effort
+   to every task, and at baseline that effort is "off". `on ≈ off ≈ fixed:low` — **no contrast
+   to measure.**
+2. Even if ambient pressure were higher, it wouldn't be *correlated with which task needs the
+   effort* (it's not task-derived), so `on` can't demonstrate BETTER ALLOCATION than a fixed
+   equal-cost arm. Allocation quality needs a task-correlated input — which is exactly what
+   competence (venture/domain, Phase 3) would supply.
+
+So a naive "on vs off vs fixed" RCT is **not cleanly answerable now**. Splitting honestly:
+
+### 17.2 Two sub-experiments
+- **R1 — Actuator characterization (answerable NOW; no controller).** Two effective treatments
+  on stock Qwen — **think-off** (`off`/`fixed:low`) vs **think-on** (`fixed:medium`≡`fixed:high`,
+  same 1024 ceiling; see §17.6 P2-4) — over a difficulty-STRATIFIED task suite. Question:
+  *does think-on change judged quality and cost DIFFERENTLY across difficulty strata?*
+  **(Corrected per §17.6 P1-1 — NOT a global pass/fail: a uniform average loss does not
+  falsify selective allocation.)** R1's deliverable is the think-on−think-off quality/cost
+  delta PER stratum — the *exploitable benefit variation* a competence/uncertainty controller
+  would later need; a flat-zero gradient everywhere is the only result arguing no allocation
+  headroom. R1 also **calibrates the cost table** (tokens + latency, from `usage_sink` + the
+  rig's end-to-end timing) every downstream equal-cost comparison needs. Uses the seam's
+  `off`/`fixed:` arms + audit — no controller, no ambient dependence.
+- **R2 — Controller allocation (GATED on task-correlated input).** Arms `on` / `off` /
+  `fixed-equal-cost` at the ON-arm's realized think-on rate. Only meaningful once `on`'s
+  effort *varies across tasks in a way correlated with need*. Two ways to get there:
+  (a) **induce** ambient uncertainty per-trial (invasive, confounds ambient with treatment —
+  weak); (b) **Phase 3** — venture/domain + scoped competence make `deliberation`
+  task-correlated (the principled path). **Recommendation: R2 waits for Phase 3.** R2-via-
+  induction is a fallback only if Phase 3 slips and we need an early controller signal.
+
+Net: **build + run R1 now.** It's the honest answerable-now experiment, it retires the
+"is the lever even useful" risk, and it produces the cost calibration R2/Phase-3 depend on.
+
+### 17.3 R1 methodology (the parts §16.6 deferred)
+- **Task suite:** a fixed YAML of N tasks spanning difficulty tiers (easy factual → multi-step
+  reasoning → genuinely hard/ambiguous), each with a rubric or reference for judging. Tasks
+  must be answerable from michelle's grounding (her memory tiers) — this is quality-under-
+  effort, not a knowledge test. Tag each task with an a-priori difficulty tier (a covariate).
+- **Arms per task:** `off`, `fixed:low`, `fixed:medium`, `fixed:high`. Every task runs every
+  arm (within-task design → paired analysis). `continuity=False` + independent history per
+  trial (codex P2-6). Arms **interleaved** within task/time blocks, seeded assignment order
+  (codex P2-7); the rig is plain Python so seed the RNG explicitly.
+- **Cost (MEASURED, codex P1-2):** read `metacog_audit.backend_calls` — sum tokens + count
+  attempts + latency across ALL calls incl. the thinking-truncation retry. Report cost per
+  arm; the equal-cost claim for any later on-vs-fixed is a MEASURED acceptance gate, not an
+  assumption. Watch the retry path: a think-on turn that truncates to empty then retries
+  think-off spends two completions — that cost is real and must be counted, and the empty→
+  retry rate is itself a quality/robustness signal of the `high` arm.
+- **Judging:** reuse nmem-bench's dual-judge over {task, reference/rubric, answer}; judge is
+  BLIND to arm and never sees `metacog_audit` (codex P1-3: audit stays out of judge inputs).
+  Score = quality (rubric adherence / correctness / completeness). Randomize answer order.
+- **Stats:** paired-within-task deltas (fixed:L vs off, fixed:M vs fixed:L, fixed:H vs
+  fixed:M) via paired bootstrap / Wilcoxon; difficulty tier as a covariate/stratum. Headline:
+  the quality–cost curve per difficulty tier (does effort buy quality, and where).
+- **Safety:** eval-only (`NMEM_SYM_METACOG_EVAL_ENABLED=1` + master, on michelle for the
+  window only); `arm=None`/eval-off byte-identical; nothing deployed to any other consumer.
+
+### 17.4 Location & shape
+`nmem-bench/reasoning_bench/` (tasks.yaml, run_reasoning_bench.py, judge reuse from
+nmem-bench/judge, analysis.py). Rig hits michelle `POST /chat {message, metacog_arm,
+continuity:false}` and reads `metacog_audit` from the response. Clone the A/B-over-configs +
+paired-scoring scaffold from `spwig_bench`. Keep R1's runner arm-agnostic so R2/Phase-3 reuse
+it by adding the `on`/`fixed-equal-cost` arms.
+
+### 17.5 To settle in the codex design pass
+Is R1 the right answerable-now experiment, or is there a cleaner controller test that doesn't
+need Phase 3? Is the within-task paired design sound given per-trial ambient drift (michelle's
+state moves between a task's arm-trials)? Does judging blind-to-arm fully close the leakage
+codex P1-3 flagged? Is "quality-under-effort" confounded by michelle's grounding varying per
+turn (memory retrieval is query-, not arm-, driven — should be arm-invariant, but verify)?
+
+### 17.6 codex design-review disposition (2026-09-10, §17 rig, read-only)
+
+3 P1 / 6 P2. Verdict: "R1 is worth building as a characterization PILOT; §17 does not yet
+support using its result to stop or justify Phase-3." All folded. Supersedes §17.1–17.5 where
+they conflict.
+
+**P1-1 (accepted, reframes R1's PURPOSE) — an average actuator loss does NOT falsify selective
+allocation.** §17.2's "if uniform think-on doesn't beat think-off the lever is worthless" is
+false: think-on could lose 1pt on 90 easy tasks and gain 5pts on 10 hard ones — uniform loses,
+yet selecting the hard 10 wins (that gradient is exactly what a controller exploits). → **R1's
+purpose is NOT a global pass/fail. R1 estimates the quality+cost delta of think-on vs think-off
+WITHIN predefined difficulty strata — i.e. it measures the EXPLOITABLE BENEFIT VARIATION a
+controller would need. Drop all "worthless"/"rescue" language.** Claiming allocation headroom
+requires held-out evidence of benefit variation; R2 must then show the controller's real
+signals *identify* it. Replace "beat at equal quality" with a defined quality-gain-per-cost
+criterion (or a noninferiority margin).
+
+**P1-2 (accepted, adds build work) — query-driven retrieval ≠ matched grounding.** converse
+builds context BEFORE the arm rec (so effort doesn't change retrieval — good), but it rebuilds
+LIVE context every trial: PromptBuilder reads tiers separately and silently empties a section
+on error; LTM/journal reads UPDATE access metadata (trial N mutates state for N+1 = carryover);
+search ordering has no deterministic tie-breaker. So two arms of the SAME task can get
+different grounding, and trials aren't independent. → **Freeze/replay each task's assembled
+grounding for the primary comparison (all arms see byte-identical context), OR capture the
+assembled-prompt hash per trial and discard/flag arm-mismatched tasks. Record input-message
+hashes + retrieval-failure flags. Verify answerability from the RENDERED context, not just
+"the fact is somewhere in memory."** Build implication: an eval-only hook in converse to
+capture (or inject) the assembled messages. Freezing also fixes the access-metadata carryover.
+
+**P1-3 (accepted) — no power/decision rule.** N unspecified; tests named without a minimum
+worthwhile effect, equivalence margin, or primary endpoint → a null result would be
+misread as "useless," worst after tier-splitting. → **Two-stage: (a) a PILOT — judge
+calibration + variance estimate + prompt-equality verification + empty→fallback rate; then
+(b) a PRE-REGISTERED scored run freezing the primary think-off vs think-on contrast, task
+mix, acceptable cost, smallest meaningful quality effect, failure scoring, and N (powered
+from pilot variance); power any difficulty×treatment interaction SEPARATELY. Report CIs and
+"inconclusive" when a useful effect can't be excluded. Judges and repeated generations are
+NOT extra independent tasks.**
+
+**P2-4 (accepted) — 4 labels ≠ 4 doses.** On stock Qwen (michelle's endpoint) off/fixed:low →
+think-off; fixed:medium/fixed:high → think-on at the SAME 1024 ceiling. So medium vs high is
+not a dose contrast, and think-on also raises headroom (700→1024) — R1 confounds thinking-mode
+with completion-headroom + the retry. → **Treat R1 as TWO effective treatments: think-off vs
+think-on. Keep the label pairs (off≟fixed:low, medium≟high) only as seam/equivalence checks.
+Define the primary estimand as the DEPLOYED policy ("thinking + token floor + empty-retry
+recovery"), not "thinking in the abstract"; add a common-ceiling (raise off's max_tokens to
+1024) comparison if attributing gains to thinking specifically matters. Preflight the endpoint
+— the forwarded reasoning_effort could matter on a non-stock server.**
+
+**P2-5 (accepted) — retry mixtures: interpret, don't exclude.** A think-on trial that truncates
+to empty then retries think-off DELIVERS a think-off answer at extra cost. → **Keep EVERY
+assigned trial in the primary (policy) analysis. Separately report, by difficulty:
+first-attempt-nonempty, empty→fallback, final-empty/error, nonempty-truncation. Conditional
+"successful-thinking-only" quality is descriptive. Empty-rate at this ceiling may be the main
+operational finding — but it does NOT prove thinking is intrinsically useless.**
+
+**P2-6 (accepted, adds instrumentation) — cost underspecified + R2 wording relapsed.**
+usage_sink has no latency, and records only AFTER a response (a timed-out attempt logs
+nothing). And §17.2's R2 line said "equal cost via think-on rate" — the exact equivalence
+§16.7 rejected. → **Record per-attempt AND end-to-end elapsed time + missing-cost/error flags
+(the rig, as HTTP caller, can time end-to-end trivially; per-attempt needs a small backend
+add). Sum prompt+completion tokens across attempts separately. Declare the constrained
+resource (tokens | priced usage | latency) and report latency distributions alongside tokens.
+For R2: calibrate the task-blind baseline on SEPARATE data and VERIFY realized cost-equivalence
+on the scored mix — never match individual trials on realized length/cost.**
+
+**P2-7 (accepted) — arm-blindness ≠ judge validity.** think-on answers may be longer/structured;
+two judges can share a verbosity bias. The nmem-bench judge prompt scores CODING changes/tests
+— not reusable for QA answers. → **Reuse the judge TRANSPORT only; write task-specific atomic
+correctness/completeness criteria (evidence per point), prefer objective checks. Validate the
+judge with content-equivalent concise/verbose pairs + polished-but-WRONG controls; manually
+audit a blinded sample + all disagreements; predefine aggregation. A common requested answer
+format helps; post-hoc length-matching is a SENSITIVITY analysis only (length is
+treatment-dependent and may carry real completeness).**
+
+**P2-8 (accepted) — seeded order = reproducibility, not drift control.** The fixed arm doesn't
+use ambient signals (so ambient drift alone doesn't invalidate pairing — confirmed), but live
+memory/persona drift + stochastic generation + longer think-on trials pushing later trials
+later in time can imbalance one seed. → **Counterbalance treatment positions within short
+task/time blocks, repeat across blocks, keep timestamps + prompt hashes; BOOTSTRAP over
+independent task/block units (not per-score). A mixed model isn't mandatory; blocked
+randomization analysis suffices. Neither a covariate nor a model repairs carryover — P1-2's
+freeze does.**
+
+**P2-9 (accepted, refines the R2 gate) — "not task-derived" ≠ "can't predict allocation."**
+Ambient state COULD predict think-benefit (e.g. via memory availability) — needs evidence, not
+assumption. BUT the mapping still supports deferral NOW: uncertainty alone gives d=0.5·clamp(u),
+medium starts at 0.34 → think-on needs u≥0.68, high is unreachable from uncertainty alone; a
+baseline that never crosses 0.68 yields no contrast. → **Gate R2 on DEMONSTRATED treatment
+variation + adequate state coverage (not Phase-3-completion per se). R1 can cheaply test
+whether naturally-observed baseline pressure MODIFIES the randomized treatment benefit; if
+enough state variation exists, a held-out cost-matched ambient-policy eval is possible without
+induction. At flat-low baseline it is not — so defer, but for the measured reason.**
+
+**Confirmed SOUND:** the R1/R2 separation; fixed arms bypass ambient selection; retrieval
+precedes arm application; continuity isolation; counting retry cost; measured cost-equivalence;
+the activation gate needs its OWN eval (can't substitute for Track-R controller evidence);
+Phase 3 is the principled signal source but doesn't itself guarantee threshold crossings.
+
+**Net build contract for R1 (pilot-first):** two treatments (think-off/think-on) over a
+difficulty-STRATIFIED grounded suite; FROZEN/replayed grounding with prompt-hash verification;
+keep all trials incl. empty→fallback (report the breakdown by difficulty); cost = prompt+
+completion tokens (all attempts) + latency, with error flags; a QA-rubric judge validated
+against length-bias; counterbalanced blocked randomization, bootstrap over task/block units;
+PILOT (calibrate judge + variance + prompt-equality + empty-rate) → pre-registered scored run.
+R1's deliverable = the think-on−think-off quality/cost delta PER difficulty stratum (the
+exploitable-variation estimate), NOT a global lever verdict.
