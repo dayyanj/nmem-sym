@@ -224,7 +224,8 @@ def _apply_config_overrides(cfg_mod, bc: BridgeConfig) -> dict[str, Any]:
     # A7: affective integrity needs the relief engine (→ honest discharge) AND concerns (guilt is
     # carried by concerns). Enforce here too since overrides bypass the SymSettings model validator.
     if getattr(settings, "drives_affective_integrity", False):
-        for dep in ("drives_relief_engine", "drives_honest_discharge", "concerns_enabled"):
+        for dep in ("drives_relief_engine", "drives_honest_discharge", "concerns_enabled",
+                    "concern_persistence_enabled"):
             if not getattr(settings, dep, False):
                 log.warning("drives_affective_integrity override requires %s — enabling it.", dep)
                 setattr(settings, dep, True)
@@ -2830,6 +2831,12 @@ class SymbolBridge:
             outcome = "restored+accepted"
         else:
             outcome = "moot"            # contradiction gone/moot → nothing to restore
+        # The contradiction is now settled (resolved or moot), so clear any coherence concern that
+        # an intervening event RE-created for it — otherwise stale coherence pressure keeps
+        # re-scheduling reconciliation of an already-addressed contradiction (the acceptance branch
+        # deliberately does NOT clear it — the clawback restore owns that residual).
+        if outcome in ("resolved", "moot") and self._drives is not None and self._drives.concerns is not None:
+            self._drives.concerns.resolve_target('coherence', orig_kind, dict(orig_ref))
         gkey = (target or {}).get('key')
         if gkey and self._drives is not None and self._drives.concerns is not None:
             self._drives.concerns.resolve(gkey)                    # guilt faced → discharged

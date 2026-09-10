@@ -457,6 +457,14 @@ class SymSettings(BaseSettings):
                     "drives_affective_integrity requires concerns_enabled — guilt is carried by "
                     "'papered_over' concerns; enabling concerns_enabled.", stacklevel=2)
                 self.concerns_enabled = True
+            if not getattr(self, "concern_persistence_enabled", False):
+                # Guilt must SURVIVE restart (durable reckoning + stored clawback residual) — that
+                # requires native-concern persistence. Coerce it on.
+                import warnings
+                warnings.warn(
+                    "drives_affective_integrity requires concern_persistence_enabled — guilt "
+                    "obligations must persist across restart; enabling it.", stacklevel=2)
+                self.concern_persistence_enabled = True
             if self.guilt_debit_base <= 0.0:
                 raise ValueError(
                     "guilt_debit_base must be > 0 so self-deception genuinely accrues lingering "
