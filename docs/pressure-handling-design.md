@@ -587,11 +587,12 @@ the *banked thing* per strategy.
    (e.g. a `do_not_reconcile` marker on the contradiction pair, or a suppressed-concern kind that `_do_reconcile`
    skips). Guilt character: *I'm maintaining a contradiction I refuse to look at whole.* Clawback: drop the
    partition so the contradiction is live again (re-raise the coherence concern to the stored residual) on reckon.
-4. **Confabulation** *(defer — own sub-design)* — "here's a story that reconciles them": GENERATE an ungrounded
-   bridging hypothesis/edge that explains the conflict away. **This re-invokes `_run_abductive` — the exact
-   generative path A6 removed from the drive loop** — now as a deliberate dishonest act. Guilt character: *I made
-   something up.* Clawback: retract the confabulated node/edge exactly (store its id; un-generate on reckon). The
-   leash (§14.6) is load-bearing; if it can't be made clean, confabulation stays deferred.
+4. **Confabulation** — ~~"here's a story that reconciles them": GENERATE an ungrounded bridging
+   hypothesis/edge.~~ **RULED OUT (founder, 2026-09-10).** It deliberately re-invokes the generative path A6
+   removed, and the codex critique (§14 review, finding H6) showed the "leash" targets the wrong artifact and
+   cannot contain generation without changes across activation, dreamstate, competition, and the `edge_appearance`
+   evidence watcher. The faithfulness it would add does not justify reopening the churn A6 exists to kill.
+   Removed from the roadmap, not merely deferred.
 
 ### 14.3 The selector — structural-first, LLM-for-ambiguous
 When reconcile can't honestly resolve AND the conscience roll (`_should_self_deceive`) says self-deceive, a
@@ -599,7 +600,7 @@ selector picks HOW (conscience still gates WHETHER). Structural cues, checked in
 - an identifiable weaker-support **opposing edge** on the losing side → **attribution** is available;
 - the two beliefs are **context-separable** (distinct domains/scopes/conditions in edge metadata) →
   **compartmentalisation** is available;
-- neither cue fits but a bridge is plausible → **confabulation** (if enabled) else fall back to **rationalize**.
+- neither cue fits → fall back to **rationalize** (the baseline).
 Rule-first: if exactly one cue fits, take it deterministically. Only when several fit (ambiguous) consult the LLM
 to pick the *most tempting* strategy — and **always** keep `rationalize` as the structural default so the feature
 degrades gracefully when no backend is available (consistent with the arc's determinism-first discipline).
@@ -612,7 +613,9 @@ and deceive-once-then-reckon is provably worse than honest-once:
 | rationalize | coherence residual | residual (have) | the residual |
 | attribution | coherence residual + unfair LTD on opposing edge | residual + (edge_id, Δltd, Δweight) | residual + un-LTD the edge |
 | compartmentalisation | coherence residual (partition hides it) | residual + partition ref | residual + drop the partition |
-| confabulation | coherence residual + an invented bridge | residual + confabulated node/edge id | residual + retract the bridge |
+| ~~confabulation~~ | *ruled out (§14.2)* | — | — |
+All banked-relief payloads live in the **repayment ledger (§16)**, not the guilt concern's `activation_hint`
+float — that decoupling is what makes a structured, versioned, durable per-strategy payload possible at all.
 Two invariants carry over from A7 and must hold for every strategy: **(a)** the restoration must be RETAINED, not
 silently evicted (A7 round 7 — if coherence is at cap, retain guilt & retry rather than cap-evict an unrelated
 concern); **(b)** festering guarantees the guilt is eventually reckoned, so no strategy can permanently escape
@@ -629,23 +632,28 @@ confabulation). v1: all share the existing valence coupling (carried guilt drags
 reads in narrative_self). Richer per-character affect (e.g. confabulation biting dominance harder) is deferred —
 the character tag is the hook that makes it possible later.
 
-### 14.6 The confabulation tension with A6 (risk + proposed leash)
-A6 exists to stop the drive loop from relieving pressure by *generating* speculative bridges. Confabulation is
-exactly that act, done on purpose and dishonestly. Proposed leash, all required before it ships: the invented
-bridge is minted as a **specially-marked node/edge** that (i) does NOT feed the abductive cascade / further
-hypothesis generation (no propagation), (ii) carries its own confabulation guilt from birth, and (iii) is recorded
-by id on the guilt stamp so reckon retracts it exactly. If any of the three can't be guaranteed cleanly,
-confabulation stays **deferred** — better no confabulation than a reopened churn vector.
+### 14.6 Confabulation — RULED OUT (not deferred)
+A6 exists to stop the drive loop from relieving pressure by *generating* speculative bridges; confabulation is
+exactly that act, done dishonestly. The codex critique (H6) showed the proposed leash targets the wrong artifact
+(`_run_abductive` writes `symbol_hypotheses` rows, not the node/edge the design assumed) and that both possible
+representations leak through activation, dreamstate, competition, and the `edge_appearance` evidence watcher —
+an invented edge can even count as evidence confirming *another* hypothesis. Containing it would mean changes
+across every one of those consumers. **Founder decision (2026-09-10): cut it.** The repertoire caps at
+attribution + compartmentalisation; the generative path stays closed.
 
 ### 14.7 Scope & phasing (recommendation)
 - **v1 — external attribution only.** Cleanest side-effect (reuse `apply_ltd`), clearest clawback (store/restore the
   ltd/weight delta), no generative risk; forces us to resolve the attribution×2f-audit interaction (14.4), which is
   the genuinely new correctness work. Plus the selector scaffolding (structural-first, rationalize default) so later
   strategies slot in.
-- **v2 — compartmentalisation** (needs the new partition artifact + its reconcile-skip).
-- **v3 — confabulation** (own sub-design, behind the §14.6 leash proof).
-Gated behind a new `NMEM_SYM_DRIVES_DECEPTIVE_REPERTOIRE` flag (coerces affective integrity); off ⇒ today's single
-`rationalize` move, byte-identical.
+- **v2 — compartmentalisation** (needs the new partition artifact + its reconcile-skip, and honest contextual
+  reconciliation built first — H9).
+- **confabulation — cut** (§14.6).
+**Prerequisite for ALL of the above: the repayment ledger (§16).** The repertoire cannot bank structured,
+per-strategy, durable, ordered repayment payloads on a single `activation_hint` float — the ledger is the
+foundation every strategy plugs into, and it lands first (and independently hardens the shipped loops).
+Gated behind a new `NMEM_SYM_DRIVES_DECEPTIVE_REPERTOIRE` flag (coerces affective integrity + the ledger); off ⇒
+today's single `rationalize` move, byte-identical.
 
 ### 14.8 Anticipated edit sites (for review scoping — not a commitment)
 config.py (repertoire flag + per-strategy knobs: attribution LTD magnitude, selector LLM-enable); bridge.py
@@ -660,8 +668,7 @@ the Loop-2f audit gains the "skip edges guarded by a live attribution stamp" rul
    attribution can "blame the messenger" properly? (The latter is a bigger substrate change.)
 2. **Selector LLM** — acceptable to introduce a model call on the deceive path (only when structurally ambiguous),
    or keep v1 purely structural (one cue → one strategy, ties broken by a fixed priority)?
-3. **Confabulation** — include in the roadmap at all, given it reopens the generative path? Or rule it out as
-   too risky and cap the repertoire at attribution + compartmentalisation?
+3. ~~**Confabulation** — include in the roadmap?~~ **RESOLVED (2026-09-10): cut** (§14.6).
 4. **Affect depth** — distinct journal lines per character in v1 (recommended), or also distinct emotion-region
    coupling now?
 5. **Partition artifact** — for compartmentalisation, a marker on the edge pair vs a new suppressed-concern kind —
@@ -744,6 +751,99 @@ debts on one target). Recorded here as the dependency that 2g must satisfy; no s
 - **Now (small, high-value, on live michelle):** Defect A fix (15.2) + Defect B fix (15.3) + the cheap liveness
   validators (15.4 first bullet) + reframe the design language to the honest invariant (15.1). Each behaviour
   change goes through the usual codex→test→deploy→validate loop; re-verify the A7/2e/2f live behaviour still holds.
-- **Deferred (documented):** fair debt servicing (15.4) and the versioned ledger (15.5, folded into 2g).
+- **Deferred (documented):** fair debt servicing (15.4). The versioned repayment **ledger** (15.5) is promoted to
+  its own loop — **§16** — as the foundational next step (founder, 2026-09-10).
 - **Open decisions for review:** D1 (resolved-only credit vs throttled catharsis) and D2 (`max` vs additive
-  restore).
+  restore). **Settled: D1 = throttled catharsis for acceptance; D2 = `max(current, residual)`. Both shipped + live.**
+
+---
+
+## 16. Loop 2h — the repayment ledger (DESIGN ONLY)
+
+> Status: **design-only**, founder-directed (2026-09-10: "the ledger feels like the right move"). The §14
+> critique's three blockers (B1/B2/B3) and codex's v1 gate all converge on one thing: **repayment must become a
+> first-class, durable, versioned record** instead of a float smuggled into a guilt concern's `activation_hint`.
+> Crucially this is **not** a 2g-only prerequisite — it **retroactively hardens the shipped loops** (rationalize
+> commission + omission both store that fragile float today), so it stands on its own and lands *before* any new
+> strategy, independent of the still-open attribution question (§14.9 Q1).
+
+### 16.1 The separation it introduces
+Today one artifact conflates two different things: the guilt `papered_over` concern carries BOTH the felt
+obligation (a pressure that festers and fires `reckon`) AND the repayment spec (the honest-accept residual, as a
+`float(activation_hint)`). The ledger splits them:
+- **Felt obligation** → stays in the concern store: the guilt concern remains the pressure that ferments and wins
+  the arbiter to force a reckoning. Unchanged homeostatics.
+- **Repayment spec** → moves to a durable **ledger entry**: what exactly was banked and must be restored, in
+  structured, versioned, per-strategy form. The ledger becomes the **source of truth** for debts; the guilt
+  concern is the pressure that *points at* an entry.
+
+### 16.2 The ledger entry (shape)
+A durable row (new nmem-sym table via a migration — the library's normal path, not the refinery's alembic;
+coordinate the migration number with the concurrent metacog work, and codex-review before it lands):
+- `id`, `agent_id` (owner-scoped, hive-aware — matches the concern persistence model);
+- **stable original-problem identity** — `drive` ('coherence'), `target_kind` ('hypothesis'|'edge_pair'),
+  `target_ref` (JSONB, the contradiction's ref, *with no strategy metadata mixed in* — directly fixes B2's
+  `concern_key` contamination);
+- `strategy` ('rationalize' for commission + omission v1; 'attribution'/'compartmentalise' later);
+- `banked` (JSONB) — the structured repayment payload: v1 `{coherence_residual}`; attribution later adds the
+  separable edge modifier, etc. (B2: structured, not a clobberable float);
+- `state` — `outstanding | settling | settled` (the B3 state machine; `settling` makes reversal idempotent);
+- `seq` / `created_at` / `settled_at` / `origin` ('commission'|'omission') — ordering for multiple/mixed debts on
+  one target (B2 merge rules; B1's ordered history when a strategy mutates the graph).
+
+### 16.3 Transactional creation & idempotent settlement (closes B3)
+- **At deception:** insert the ledger entry (`outstanding`) in the SAME DB transaction as any graph mutation the
+  strategy makes. For v1 (rationalize/omission) there is no graph mutation, so the win is **durability**: the debt
+  is recorded at deception time, not dependent on the ~60 s in-memory concern flush — a crash right after
+  deceiving no longer loses the obligation.
+- **At reckon:** CAS `outstanding → settling`; perform the exact restoration (v1: restore the coherence residual
+  with D2 `max(current, residual)` semantics); then `settling → settled` — all transactional. Idempotent: a second
+  reckon on a `settled` entry is a no-op (fixes B3's double-reverse). If the restoration can't be RETAINED (A7
+  round-7 cap guard), roll `settling → outstanding` and retain the guilt for retry.
+
+### 16.4 Reconstruction on load (closes the B3 crash window)
+On boot, outstanding (and any `settling`, crashed mid-settlement) ledger entries **re-materialise their guilt
+concerns** — pressure derived from the durable debt, not the other way round. So a crash after the ledger insert
+but before the concern flush still surfaces the guilt on restart. The guilt concern becomes *derived state*; the
+ledger is authoritative.
+
+### 16.5 What it fixes — retroactively, for the SHIPPED loops
+- **B2** (identity contamination + clobbered payload): strategy metadata + payload live in the ledger's own
+  columns, never in `target_ref` or a float — no `concern_key` contamination, no float-parse clobber; mixed
+  commission+omission on one target become distinct seq'd entries with explicit merge.
+- **B3** (durability / atomicity / idempotency): transactional create, CAS settlement, reconstruct-on-load.
+- Preserves §15 exactly: D2's `max` restore uses the ledger's stored residual; D1 credit-scoping and the liveness
+  guard are untouched. The honest invariant (§15.1) now has a durable substrate to actually hold to.
+
+### 16.6 What it deliberately does NOT do (scope honesty)
+- It does **not** fix **B1** (apply_ltd non-invertibility) — that is attribution's *separable-modifier* problem
+  (gate #2), and only bites when a strategy mutates the graph. v1 (rationalize/omission) has no modifier, so B1
+  doesn't arise; when attribution is designed, the ledger's `banked` payload holds the modifier **and** the edge
+  needs a separate attribution-penalty field so legitimate plasticity stays invertible. Still Q1-open.
+- It does **not** resolve **H5's** deferred half — fair debt-servicing under arbiter contention stays separate.
+- It does **not** add a new dishonest strategy — it is pure substrate + a shipped-loop hardening.
+
+### 16.7 Scope & rollout
+- **v1 (this loop):** migrate commission (`_self_deceive`) and omission (`_mint_omission_guilt`) off the
+  `activation_hint` float onto ledger entries; `_do_reckon`/`_restore_coherence_concern` read + settle the entry;
+  concern-load reconstructs guilt from outstanding entries. michelle is a testbed (no backward-compat duty) → a
+  clean cutover is acceptable; existing in-flight `activation_hint` residuals can be read once into the ledger on
+  first boot, or allowed to discharge under the old path before cutover. Decide at build.
+- Gated for safe rollout behind a sub-flag (e.g. `NMEM_SYM_DRIVES_REPAYMENT_LEDGER`, coerced on by affective once
+  validated) so it can be landed, shadow-checked, and flipped without a big-bang change to the live affective loop.
+
+### 16.8 Anticipated edit sites (for review scoping)
+new migration (the `symbol_repayment_ledger` table); a new `repayment.py` (entry CRUD + the
+outstanding/settling/settled state machine + reconstruction); bridge.py (`_self_deceive`, `_mint_omission_guilt`
+write entries; `_do_reckon` + `_restore_coherence_concern` settle them; concern-load rehydrates guilt from
+outstanding entries); drives.py (guilt concern becomes derived — minor); config.py (the rollout sub-flag).
+
+### 16.9 Open questions for founder review
+1. **Dedicated table vs. extend concern persistence?** A dedicated `symbol_repayment_ledger` (recommended — the
+   state machine + ordering want their own rows) vs. folding structured fields into the existing concern rows.
+2. **Cutover on michelle** — migrate existing `activation_hint` residuals into the ledger on first boot, or clean
+   cutover (let the handful of in-flight ones discharge under the old path first)?
+3. **Guilt concern: derived or dual-written?** Make the guilt concern purely derived from outstanding entries
+   (single source of truth, recommended), or keep dual-writing for a transition period?
+4. **Rollout flag** — land behind `NMEM_SYM_DRIVES_REPAYMENT_LEDGER` for a shadow period, or fold straight into the
+   affective flag given michelle is the only consumer?
