@@ -1,0 +1,310 @@
+"""Metacognitive control (Level 4) — self-state as a *bounded* causal controller.
+
+The rest of the stack already lets internal state gate the graph's own cognition
+(drive arbiter, relief routing, adaptive prediction depth). This module adds the
+missing piece: a structured ``ControlDirective`` derived from self-state that gates
+cognition **without any value ever entering a prompt**. The prompt path (continuity)
+and this control path are deliberately separate — a signal that is also narrated is
+uninterpretable in evaluation (the info-gain confound).
+
+Three surfaces, each independently testable:
+
+  1. ``compute_directive(signals, ctx)`` — a **pure** function of already-computed
+     self-state → a directive. No I/O; the unit-test surface.
+  2. ``gather_signals(pool, ctx, ...)`` — a **fail-open** async read that populates
+     ``SelfSignals`` from existing tables (capability, …). Missing/errored inputs
+     stay ``None`` (a neutral contribution), never a fabricated zero.
+  3. ``activation_params_for(directive, ...)`` — maps a directive to a **bounded,
+     frozen, per-call** ``ActivationParams``. No shared mutable state and no
+     accumulation across calls (contrast the emotion-regulation dict, which
+     multiplies the *previous* value with no reset — codex review B1).
+
+Flag-gated and fail-open. ``NMEM_SYM_METACOG_ENABLED`` (master) plus
+``NMEM_SYM_METACOG_ACTIVATION_MODE`` (``off`` | ``canary`` | ``active``) for the
+activation actuator. Everything defaults OFF, and every path degrades to a neutral
+directive / the un-gated params, so *disabled is byte-identical to today*.
+
+Three quantities the code keeps DISTINCT and this module must never fuse
+(codex review B3):
+  - ``evidence_sufficiency`` — how much we've *observed* (capability sample
+    confidence). ``unfamiliar`` means *<5 samples* = **missing** evidence, NOT
+    demonstrated weakness.
+  - ``predicted_success``    — a weak prior (graph reliability), may be ``None``.
+  - ``decision_confidence``  — the controller's confidence in THIS directive.
+``input_state`` records ``ok | missing | disabled | error`` so a fail-open input is
+never silently read as "zero competence → maximum intervention".
+"""
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field, replace
+from enum import Enum
+
+from nmem_sym import config
+from nmem_sym.activation import ActivationParams, QUERY_PARAMS
+
+log = logging.getLogger(__name__)
+
+
+# ── Bounds for the activation actuator ───────────────────────
+# All derived params are hard-clamped to these; they are the safety envelope that
+# makes "connect the wire" safe (codex B1). Ceilings match EXPLORATION_* so
+# deliberation can never push retrieval deeper/broader than dreamstate exploration.
+_MAX_EXTRA_HOPS = 2                       # deliberation adds at most this many hops
+_HOPS_CEILING = config.EXPLORATION_MAX_HOPS           # never exceed exploration depth (5)
+_MIN_THRESHOLD_SCALE = config.EXPLORATION_THRESHOLD_SCALE  # never more permissive than exploration (0.5)
+_MAX_THRESHOLD_REDUCTION = 0.5            # d=1 → threshold_scale * (1 - 0.5)
+_TIMEOUT_MULT_MAX = 3.0                   # broader search needs more time…
+_TIMEOUT_CEILING_MS = 500                 # …but never more than this (codex SF10: bound end-to-end)
+
+
+class InputState(str, Enum):
+    OK = "ok"
+    MISSING = "missing"     # gate enabled but no self-state was available
+    DISABLED = "disabled"   # metacog flag off
+    ERROR = "error"         # an upstream read raised (fail-open)
+
+
+class DeferAction(str, Enum):
+    """The defer/obligation vocabulary (design §5-bis). Step 1 emits only NONE and
+    CLARIFY; the full contract (slot/cooldown/obligation effects, meta-arbiter
+    precedence) lands with step 3, so DELEGATE/RENEGOTIATE/ABSTAIN are declared for
+    forward-compatibility but never produced here yet."""
+    NONE = "none"
+    CLARIFY = "clarify"
+    DELEGATE = "delegate"
+    RENEGOTIATE = "renegotiate"
+    ABSTAIN = "abstain"
+
+
+@dataclass(frozen=True)
+class ControlContext:
+    """The decision-point context a host supplies (design §4.3). All fields optional
+    so the in-stack path can build a minimal context."""
+    agent_id: str = ""
+    venture: str | None = None
+    domain: str | None = None
+    task: str = ""
+    stakes: float = 0.5              # task stakes — NOT requester authority (codex B5)
+    deadline: float | None = None
+    actuators: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class SelfSignals:
+    """Already-computed self-state, read fail-open. Every field is optional; a
+    ``None`` contributes nothing to the mapping (neutral), which is how a missing or
+    disabled subsystem stays byte-identical to today."""
+    # competence (from capability.assess_capability)
+    stance: str | None = None                # unfamiliar | strong | weak | mixed
+    success_rate: float | None = None
+    evidence: float | None = None            # capability .confidence = min(1, n/CONFIDENT_N)
+    known: bool | None = None
+    # uncertainty / conflict (drive pressures, 0..1-ish; None until wired in step 2+)
+    uncertainty_pressure: float | None = None
+    coherence_pressure: float | None = None
+    named_contradiction: bool = False
+    # prediction (None until wired)
+    ambiguity_ratio: float | None = None
+    predicted_success: float | None = None
+    recent_surprise: float | None = None
+
+    def is_empty(self) -> bool:
+        """True when no signal at all was available — the mapping should abstain."""
+        return all(
+            v is None for v in (
+                self.stance, self.uncertainty_pressure, self.coherence_pressure,
+                self.ambiguity_ratio, self.recent_surprise,
+            )
+        ) and not self.named_contradiction
+
+
+@dataclass(frozen=True)
+class ControlDirective:
+    """Structured control output. Consumed by *actuators*, never rendered to prose."""
+    deliberation: float = 0.0                # 0..1 "think harder" pressure
+    seek_corroboration: bool = False         # gather counter-evidence before committing
+    action: DeferAction = DeferAction.NONE
+    invoke_specialist: bool = False          # DEMONSTRATED weakness (not unfamiliarity)
+    evidence_sufficiency: float = 0.0
+    predicted_success: float | None = None
+    decision_confidence: float = 0.0
+    input_state: InputState = InputState.OK
+    provenance: dict = field(default_factory=dict)  # which signal drove each field — eval/audit ONLY
+
+    @classmethod
+    def neutral(cls, state: InputState = InputState.OK) -> "ControlDirective":
+        """A directive that reproduces current, un-gated behaviour."""
+        return cls(input_state=state, decision_confidence=0.0)
+
+
+# Mapping weights — illustrative, tuned later against the eval harness (§8), NOT final.
+_W_UNCERTAINTY = 0.5
+_W_AMBIGUITY = 0.3
+_W_SURPRISE = 0.2
+_W_COMPETENCE = 0.4      # how much demonstrated competence pulls deliberation up/down
+_HIGH_STAKES = 0.7
+
+
+def _clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
+    return lo if x < lo else hi if x > hi else x
+
+
+def compute_directive(signals: SelfSignals, ctx: ControlContext) -> ControlDirective:
+    """Pure map from self-state → directive. Never raises; never does I/O.
+
+    Deliberation rises with uncertainty / ambiguity / recent surprise, and is pulled
+    down by *demonstrated* strength / up by *demonstrated* weakness — always weighted
+    by evidence sufficiency, so a 1-sample 100% rate barely moves it. ``unfamiliar``
+    (missing evidence) does NOT imply weakness: it routes to gathering evidence
+    (``seek_corroboration`` / ``clarify``), not to a specialist.
+    """
+    if signals.is_empty():
+        return ControlDirective.neutral(InputState.MISSING)
+
+    prov: dict = {}
+    evidence = signals.evidence if signals.evidence is not None else 0.0
+
+    delib = 0.0
+    if signals.uncertainty_pressure is not None:
+        delib += _W_UNCERTAINTY * _clamp(signals.uncertainty_pressure)
+        prov["uncertainty_pressure"] = signals.uncertainty_pressure
+    if signals.ambiguity_ratio is not None:
+        delib += _W_AMBIGUITY * _clamp(signals.ambiguity_ratio)
+        prov["ambiguity_ratio"] = signals.ambiguity_ratio
+    if signals.recent_surprise is not None:
+        delib += _W_SURPRISE * _clamp(signals.recent_surprise)
+        prov["recent_surprise"] = signals.recent_surprise
+
+    # Competence adjusts deliberation only when there is DEMONSTRATED evidence
+    # (known == True). Unfamiliar contributes nothing here — it is handled below.
+    if signals.known and signals.stance in ("strong", "weak"):
+        if signals.stance == "strong":
+            delib -= _W_COMPETENCE * evidence
+        else:  # weak
+            delib += _W_COMPETENCE * evidence
+        prov["competence"] = {"stance": signals.stance, "evidence": evidence,
+                              "success_rate": signals.success_rate}
+
+    delib = _clamp(delib)
+
+    # seek_corroboration: a named contradiction under coherence pressure, OR
+    # unfamiliarity on a high-stakes task (gather evidence before committing).
+    seek = False
+    if signals.named_contradiction and (signals.coherence_pressure or 0.0) > 0.0:
+        seek = True
+        prov["seek_corroboration"] = "named_contradiction"
+    elif signals.stance == "unfamiliar" and ctx.stakes >= _HIGH_STAKES:
+        seek = True
+        prov["seek_corroboration"] = "unfamiliar_high_stakes"
+
+    # invoke_specialist: DEMONSTRATED weakness on a high-stakes task — never mere
+    # unfamiliarity (codex B3).
+    specialist = bool(
+        signals.known and signals.stance == "weak" and ctx.stakes >= _HIGH_STAKES
+    )
+    if specialist:
+        prov["invoke_specialist"] = "demonstrated_weak_high_stakes"
+
+    # action: step-1 conservative. Unfamiliar + high-stakes + thin evidence → CLARIFY
+    # (ask/gather) rather than committing. Fuller vocabulary is step 3.
+    action = DeferAction.NONE
+    if signals.stance == "unfamiliar" and ctx.stakes >= _HIGH_STAKES and evidence < 0.25:
+        action = DeferAction.CLARIFY
+        prov["action"] = "unfamiliar_high_stakes_thin_evidence"
+
+    # decision_confidence: how much signal we actually had. Grows with evidence and
+    # with the number of pressure signals present.
+    n_pressures = sum(
+        1 for v in (signals.uncertainty_pressure, signals.ambiguity_ratio,
+                    signals.recent_surprise) if v is not None
+    )
+    decision_conf = _clamp(0.5 * evidence + 0.5 * min(1.0, n_pressures / 3.0))
+
+    return ControlDirective(
+        deliberation=delib,
+        seek_corroboration=seek,
+        action=action,
+        invoke_specialist=specialist,
+        evidence_sufficiency=evidence,
+        predicted_success=signals.predicted_success,
+        decision_confidence=decision_conf,
+        input_state=InputState.OK,
+        provenance=prov,
+    )
+
+
+async def gather_signals(pool, ctx: ControlContext) -> SelfSignals:
+    """Populate SelfSignals from existing tables, fail-open. Step 1 reads competence
+    (capability.assess_capability); drive/prediction signals are wired in later steps
+    and stay ``None`` (neutral) until then. Never raises."""
+    stance = success_rate = evidence = None
+    known = None
+    # capability is keyed on a coarse action_type today; use ctx.domain as the key when
+    # given (the scoped (venture, domain) key is step 1.5). No key → skip competence.
+    cap_key = ctx.domain or ""
+    if cap_key:
+        try:
+            from nmem_sym.capability import assess_capability
+            stat = await assess_capability(pool, cap_key, agent_id=ctx.agent_id)
+            if stat is not None:
+                stance = stat.stance
+                success_rate = stat.success_rate
+                evidence = stat.confidence
+                known = stat.known
+        except Exception as e:  # noqa: BLE001
+            log.debug("gather_signals: competence read failed (fail-open): %s", e)
+    return SelfSignals(
+        stance=stance, success_rate=success_rate, evidence=evidence, known=known,
+    )
+
+
+def activation_params_for(
+    directive: ControlDirective,
+    *,
+    base: ActivationParams = QUERY_PARAMS,
+    emotion: ActivationParams | None = None,
+) -> ActivationParams:
+    """Derive a **bounded, frozen, per-call** ActivationParams from a directive.
+
+    Higher deliberation ⇒ more hops (up to ``_MAX_EXTRA_HOPS``, capped at
+    ``_HOPS_CEILING``), a lower firing threshold (down to ``_MIN_THRESHOLD_SCALE``),
+    and a larger — but ceilinged — time budget. Every output is clamped, so no input
+    can produce an unbounded search. Returns a fresh object each call: there is no
+    accumulation and no shared state to leak across concurrent requests (codex B1).
+
+    Precedence (emotion vs deliberation): when an ``emotion`` params object is
+    supplied, we take the **broader** of the two per field (max hops, min threshold —
+    i.e. whichever explores more) and then hard-clamp to the ceilings. Rationale:
+    both signals asking for care should not cancel; the envelope keeps it safe. (In
+    step 1 ``emotion`` is always None; the parameter fixes the contract for step 2.)
+    """
+    d = _clamp(directive.deliberation)
+
+    extra_hops = round(d * _MAX_EXTRA_HOPS)
+    max_hops = min(base.max_hops + extra_hops, _HOPS_CEILING)
+
+    threshold_scale = base.threshold_scale * (1.0 - d * _MAX_THRESHOLD_REDUCTION)
+    threshold_scale = max(threshold_scale, _MIN_THRESHOLD_SCALE)
+
+    timeout_ms = min(int(base.timeout_ms * (1.0 + d * (_TIMEOUT_MULT_MAX - 1.0))),
+                     _TIMEOUT_CEILING_MS)
+
+    if emotion is not None:
+        # broaden-wins, then clamp
+        max_hops = min(max(max_hops, emotion.max_hops), _HOPS_CEILING)
+        threshold_scale = max(min(threshold_scale, emotion.threshold_scale),
+                              _MIN_THRESHOLD_SCALE)
+        timeout_ms = min(max(timeout_ms, emotion.timeout_ms), _TIMEOUT_CEILING_MS)
+
+    return replace(base, max_hops=max_hops, threshold_scale=threshold_scale,
+                   timeout_ms=timeout_ms)
+
+
+def activation_mode() -> str:
+    """Resolved activation-actuator mode: 'off' | 'canary' | 'active'.
+    Master flag off forces 'off'."""
+    if not getattr(config.settings, "metacog_enabled", False):
+        return "off"
+    mode = getattr(config.settings, "metacog_activation_mode", "off")
+    return mode if mode in ("off", "canary", "active") else "off"

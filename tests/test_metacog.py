@@ -1,0 +1,184 @@
+"""Metacognitive control (Level 4) — metacog.py.
+
+Pure-mapping tests (compute_directive), bounded-actuator tests
+(activation_params_for), fail-open gather, and the flag-gated resolver. Everything
+defaults OFF; a disabled gate must be byte-identical to an un-gated call.
+"""
+import pytest
+
+from nmem_sym import config as ccfg
+from nmem_sym import metacog
+from nmem_sym.activation import ActivationParams, QUERY_PARAMS
+from nmem_sym.metacog import (
+    ControlContext,
+    ControlDirective,
+    DeferAction,
+    InputState,
+    SelfSignals,
+    activation_params_for,
+    compute_directive,
+    gather_signals,
+)
+
+
+# ── compute_directive: pure mapping ──────────────────────────
+
+def test_empty_signals_are_neutral_missing():
+    d = compute_directive(SelfSignals(), ControlContext())
+    assert d.input_state is InputState.MISSING
+    assert d.deliberation == 0.0
+    assert d.action is DeferAction.NONE
+    assert not d.invoke_specialist
+    assert d.decision_confidence == 0.0
+
+
+def test_unfamiliar_high_stakes_gathers_evidence_not_specialist():
+    # unfamiliar == MISSING evidence, NOT demonstrated weakness (codex B3)
+    sig = SelfSignals(stance="unfamiliar", success_rate=0.0, evidence=0.1, known=False)
+    d = compute_directive(sig, ControlContext(stakes=0.9))
+    assert d.seek_corroboration is True
+    assert d.action is DeferAction.CLARIFY
+    assert d.invoke_specialist is False          # never on unfamiliarity
+
+
+def test_demonstrated_weak_high_stakes_invokes_specialist_and_raises_deliberation():
+    sig = SelfSignals(stance="weak", success_rate=0.2, evidence=1.0, known=True)
+    d = compute_directive(sig, ControlContext(stakes=0.8))
+    assert d.invoke_specialist is True
+    assert d.deliberation > 0.0                  # weakness pushes deliberation up
+
+
+def test_demonstrated_strong_lowers_deliberation():
+    weak = compute_directive(
+        SelfSignals(stance="weak", evidence=1.0, known=True, uncertainty_pressure=0.6),
+        ControlContext(stakes=0.8),
+    )
+    strong = compute_directive(
+        SelfSignals(stance="strong", evidence=1.0, known=True, uncertainty_pressure=0.6),
+        ControlContext(stakes=0.8),
+    )
+    assert strong.deliberation < weak.deliberation
+
+
+def test_weak_with_thin_evidence_moves_deliberation_less_than_solid_evidence():
+    thin = compute_directive(
+        SelfSignals(stance="weak", evidence=0.1, known=True), ControlContext())
+    solid = compute_directive(
+        SelfSignals(stance="weak", evidence=1.0, known=True), ControlContext())
+    assert thin.deliberation < solid.deliberation   # evidence-weighted
+
+
+def test_named_contradiction_under_coherence_pressure_seeks_corroboration():
+    sig = SelfSignals(named_contradiction=True, coherence_pressure=0.5)
+    d = compute_directive(sig, ControlContext(stakes=0.1))
+    assert d.seek_corroboration is True
+
+
+def test_pressures_raise_and_clamp_deliberation():
+    sig = SelfSignals(uncertainty_pressure=5.0, ambiguity_ratio=5.0, recent_surprise=5.0)
+    d = compute_directive(sig, ControlContext())
+    assert d.deliberation == 1.0                 # clamped to [0,1]
+
+
+def test_unfamiliar_low_stakes_does_not_clarify():
+    sig = SelfSignals(stance="unfamiliar", evidence=0.1, known=False)
+    d = compute_directive(sig, ControlContext(stakes=0.2))
+    assert d.action is DeferAction.NONE
+    assert d.seek_corroboration is False
+
+
+# ── activation_params_for: bounded, per-call, immutable ──────
+
+def test_zero_deliberation_equals_base():
+    p = activation_params_for(ControlDirective(deliberation=0.0))
+    assert p == QUERY_PARAMS                      # byte-identical to un-gated
+
+
+def test_full_deliberation_is_bounded_by_ceilings():
+    p = activation_params_for(ControlDirective(deliberation=1.0))
+    assert p.max_hops == metacog._HOPS_CEILING            # +2 capped at 5
+    assert p.threshold_scale == metacog._MIN_THRESHOLD_SCALE
+    assert p.timeout_ms <= metacog._TIMEOUT_CEILING_MS
+    assert p.max_hops > QUERY_PARAMS.max_hops             # it DID broaden
+
+
+def test_out_of_range_deliberation_still_clamped():
+    p = activation_params_for(ControlDirective(deliberation=99.0))
+    assert p.max_hops <= metacog._HOPS_CEILING
+    assert p.threshold_scale >= metacog._MIN_THRESHOLD_SCALE
+    assert p.timeout_ms <= metacog._TIMEOUT_CEILING_MS
+
+
+def test_no_accumulation_across_calls():
+    d = ControlDirective(deliberation=0.8)
+    first = activation_params_for(d)
+    second = activation_params_for(d)
+    assert first == second                        # frozen, per-call, no shared state
+
+
+def test_emotion_precedence_broaden_wins():
+    # deliberation alone would give modest broadening; a broader emotion params wins,
+    # still clamped to ceilings.
+    emo = ActivationParams(max_hops=5, threshold_scale=0.5, timeout_ms=400)
+    p = activation_params_for(ControlDirective(deliberation=0.1), emotion=emo)
+    assert p.max_hops == metacog._HOPS_CEILING
+    assert p.threshold_scale == metacog._MIN_THRESHOLD_SCALE
+
+
+# ── activation_mode gate ─────────────────────────────────────
+
+def test_mode_off_by_default(monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "metacog_enabled", False, raising=False)
+    monkeypatch.setattr(ccfg.settings, "metacog_activation_mode", "active", raising=False)
+    assert metacog.activation_mode() == "off"     # master off forces off
+
+
+def test_mode_active_when_enabled(monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "metacog_enabled", True, raising=False)
+    monkeypatch.setattr(ccfg.settings, "metacog_activation_mode", "active", raising=False)
+    assert metacog.activation_mode() == "active"
+
+
+def test_unknown_mode_resolves_off(monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "metacog_enabled", True, raising=False)
+    monkeypatch.setattr(ccfg.settings, "metacog_activation_mode", "bogus", raising=False)
+    assert metacog.activation_mode() == "off"
+
+
+# ── gather_signals: fail-open async read ─────────────────────
+
+class _Pool:
+    def __init__(self, row=None, raise_on=None):
+        self._row = row
+        self._raise_on = raise_on
+
+    async def fetchrow(self, sql, *args):
+        if self._raise_on == "fetchrow":
+            raise RuntimeError("boom")
+        return self._row
+
+
+@pytest.mark.asyncio
+async def test_gather_signals_reads_competence(monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "self_capability_enabled", True, raising=False)
+    row = {"agent_id": "", "capability": "outreach", "success_count": 8,
+           "failure_count": 2, "sample_size": 10, "mean_task_success": 0.8,
+           "best_strategy": "", "failure_modes": ""}
+    sig = await gather_signals(_Pool(row=row), ControlContext(domain="outreach"))
+    assert sig.stance == "strong"
+    assert sig.known is True
+    assert sig.evidence == pytest.approx(0.5)     # 10 / CONFIDENT_N(20)
+
+
+@pytest.mark.asyncio
+async def test_gather_signals_no_domain_is_neutral(monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "self_capability_enabled", True, raising=False)
+    sig = await gather_signals(_Pool(), ControlContext())     # no domain key
+    assert sig.is_empty()
+
+
+@pytest.mark.asyncio
+async def test_gather_signals_failopen_on_error(monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "self_capability_enabled", True, raising=False)
+    sig = await gather_signals(_Pool(raise_on="fetchrow"), ControlContext(domain="x"))
+    assert sig.is_empty()                          # error → neutral, never raises

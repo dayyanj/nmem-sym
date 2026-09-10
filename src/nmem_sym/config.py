@@ -201,6 +201,13 @@ class SymSettings(BaseSettings):
     failure_memory_enabled: bool = Field(default=False, description="Distil failing outcomes into symbol_failures and surface analogous prior failures.")
     self_capability_enabled: bool = Field(default=False, description="Accrue per-capability success stats with a metacognitive stance.")
     strategy_memory_enabled: bool = Field(default=False, description="Promote recurring procedure edge-type shapes into portable strategies.")
+
+    # ── Metacognitive control (Level 4) ──────────────────────
+    # Self-state as a bounded causal controller (metacog.py). Master flag OFF →
+    # byte-identical to today. The activation actuator has its own mode so it can be
+    # observed (canary) before it gates anything (active).
+    metacog_enabled: bool = Field(default=False, description="Master switch for metacognitive control (Level 4). Off = no directive is ever applied.")
+    metacog_activation_mode: str = Field(default="off", description="Activation actuator mode: 'off' | 'canary' (log the params it would use) | 'active' (apply bounded per-call params).")
     world_model_enabled: bool = Field(default=False, description="Accumulate (state,action,next_state) transitions and read back P(S'|S,A).")
     dreamstate_gain_budget_enabled: bool = Field(default=False, description="Track each offline op's rolling yield and skip low-return ops.")
 

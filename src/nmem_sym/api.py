@@ -192,7 +192,7 @@ class SymbolGraph:
             source_table=source_table,
         )
 
-    async def activate(self, query: str) -> ActivationResult:
+    async def activate(self, query: str, *, directive=None, params=None) -> ActivationResult:
         """Run spreading activation for a query.
 
         When `config.settings.trace_persist_enabled` is true and the call is sampled
@@ -201,15 +201,56 @@ class SymbolGraph:
         activation_traces. Procedural memory, interoception, and the
         self-model all read from that table; without persistence they
         silently produce no output.
+
+        Metacognitive control (Level 4): pass a `metacog.ControlDirective` as
+        `directive` to let self-state gate retrieval depth/threshold. It is applied
+        ONLY when `NMEM_SYM_METACOG_ENABLED` and `NMEM_SYM_METACOG_ACTIVATION_MODE`
+        is `active`; in `canary` mode the params that *would* be used are logged but
+        not applied; `off` (the default) is byte-identical to a plain call. Explicit
+        `params` always win and bypass the gate. The derived params are bounded and
+        constructed fresh per call — no shared mutable state (see metacog.py). The
+        whole gate is fail-open: any error falls back to the un-gated call.
         """
         emb = self.embedder.encode(query).tolist()
+        params = self._metacog_activation_params(directive, params)
         collector: TraceCollector | None = None
         if config.settings.trace_persist_enabled and random.random() < config.settings.trace_sample_rate:
             collector = TraceCollector(query=query)
-        result = await spread_activation(self.pool, emb, query, observer=collector)
+        result = await spread_activation(self.pool, emb, query, params=params, observer=collector)
         if collector is not None:
             asyncio.create_task(self._persist_activation_trace(collector, result))
         return result
+
+    def _metacog_activation_params(self, directive, params):
+        """Resolve the ActivationParams for an activate() call under the metacog
+        activation gate. Returns `params` unchanged when an explicit params was
+        given, or when the gate is off / no directive / any error (fail-open) — so
+        the default path is untouched. In `canary` it logs but returns None; in
+        `active` it returns the bounded derived params."""
+        if params is not None or directive is None:
+            return params
+        try:
+            from nmem_sym import metacog
+            mode = metacog.activation_mode()
+            if mode == "off":
+                return None
+            gated = metacog.activation_params_for(directive)
+            if mode == "canary":
+                log.info(
+                    "[metacog canary] activation gate would apply: hops %d→%d "
+                    "threshold_scale ×%.3f timeout %d→%dms (deliberation=%.2f, "
+                    "decision_confidence=%.2f, input_state=%s)",
+                    metacog.QUERY_PARAMS.max_hops, gated.max_hops,
+                    gated.threshold_scale,
+                    metacog.QUERY_PARAMS.timeout_ms, gated.timeout_ms,
+                    directive.deliberation, directive.decision_confidence,
+                    directive.input_state.value,
+                )
+                return None
+            return gated  # mode == "active"
+        except Exception as e:  # noqa: BLE001
+            log.debug("metacog activation gate failed (fail-open to un-gated): %s", e)
+            return None
 
     async def _persist_activation_trace(
         self,
