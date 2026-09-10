@@ -362,3 +362,40 @@ def test_bind_full_set():
     rec = bind_directive(d, _ALL)
     assert rec == {"reasoning_effort": "high", "model_tier": "escalate",
                    "pre_answer_retrieval": True, "defer_action": "clarify"}
+
+
+# ── SymbolBridge.control_recommendations (step 2b seam) ──────
+
+from unittest.mock import AsyncMock                     # noqa: E402
+from tests.test_bridge import make_mock_graph          # noqa: E402
+from nmem_sym.bridge import SymbolBridge                # noqa: E402
+
+
+@pytest.mark.asyncio
+async def test_bridge_control_recs_master_off_is_empty(monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "metacog_enabled", False, raising=False)
+    bridge = SymbolBridge(make_mock_graph())
+    rec = await bridge.control_recommendations({"actuators": ["reasoning_effort"]})
+    assert rec == {}                                    # master off → no gating
+
+
+@pytest.mark.asyncio
+async def test_bridge_control_recs_binds_from_live_pressure(
+        _metacog_master_on, _concerns_producer_on):
+    graph = make_mock_graph()
+    graph.pool.fetch = AsyncMock(
+        return_value=[{"drive": "uncertainty", "target_kind": "node", "pressure": 0.9}])
+    bridge = SymbolBridge(graph)
+    rec = await bridge.control_recommendations({"actuators": ["reasoning_effort"]})
+    assert rec.get("reasoning_effort") in ("low", "medium", "high")
+
+
+@pytest.mark.asyncio
+async def test_bridge_control_recs_failopen_to_empty(_metacog_master_on):
+    graph = make_mock_graph()
+    graph.pool.fetch = AsyncMock(side_effect=RuntimeError("boom"))
+    graph.pool.fetchrow = AsyncMock(side_effect=RuntimeError("boom"))
+    bridge = SymbolBridge(graph)
+    # signals fail-open to neutral inside directive_for → bind → {}
+    rec = await bridge.control_recommendations({"actuators": ["reasoning_effort"]})
+    assert rec == {}

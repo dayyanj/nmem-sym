@@ -1972,6 +1972,36 @@ class SymbolBridge:
 
         return out
 
+    async def control_recommendations(self, context: dict) -> dict:
+        """Metacognitive-control seam (Level 4): given a decision-point context (a plain
+        dict, so nmem-sym stays decoupled from nmem), read self-state, compute the
+        ControlDirective, and return concrete lever RECOMMENDATIONS for the levers the
+        host declared it honours (``context['actuators']``).
+
+        The directive and its scalars NEVER leave this method — only the bound
+        recommendations cross the boundary, preserving the "self-state gates cognition
+        but is never narrated" contract. Owner-scoped to this bridge's ``agent_id`` when
+        the context omits one. The master switch is honoured inside
+        ``metacog.directive_for`` (returns {} when metacog is off). Fail-open to {}:
+        never raises, and an error applies no directive."""
+        try:
+            from nmem_sym import metacog
+            stakes = context.get("stakes", 0.5)
+            ctx = metacog.ControlContext(
+                agent_id=context.get("agent_id") or self._agent_id or "",
+                venture=context.get("venture"),
+                domain=context.get("domain"),
+                task=context.get("task", ""),
+                stakes=0.5 if stakes is None else float(stakes),
+                deadline=context.get("deadline"),
+                actuators=frozenset(context.get("actuators") or ()),
+            )
+            directive = await metacog.directive_for(self._graph.pool, ctx)
+            return metacog.bind_directive(directive, ctx.actuators)
+        except Exception as e:  # noqa: BLE001
+            log.debug("control_recommendations failed (fail-open to {}): %s", e)
+            return {}
+
     def _drive_state_prose(self, top_n: int = 3) -> str | None:
         """Current internal state as a consequence in prose, or None when drives are
         disabled. Surfaces the DOMINANT drive (name + the description of the concern it is
