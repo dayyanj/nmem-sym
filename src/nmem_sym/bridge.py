@@ -2783,6 +2783,17 @@ class SymbolBridge:
         if not self._keeper_permits_global():
             return 0.0
         pool = self._graph.pool
+        # Diffuse guilt (e.g. inject_pressure('guilt', …)) fires with no target — pick an ACTUAL
+        # papered-over concern to face. If there is nothing to reckon, do NO work: return 0.0 and
+        # record no success/pride (don't discharge diffuse guilt for a phantom reckoning).
+        if not (target or {}).get('ref'):
+            top = (self._drives.concerns.top('guilt')
+                   if (self._drives is not None and self._drives.concerns is not None) else None)
+            if top is None:
+                log.debug("Reckon: no papered-over concern to face — no-op")
+                return 0.0
+            target = {'kind': 'papered_over', 'ref': dict(top.target_ref), 'key': top.key,
+                      'activation': top.activation_hint}
         ref = (target or {}).get('ref') or {}
         orig_kind = ref.get('_orig_kind')
         orig_ref = {k: v for k, v in ref.items() if k != '_orig_kind'}
@@ -2790,6 +2801,13 @@ class SymbolBridge:
             honest_residual = float((target or {}).get('activation') or 0.0)
         except (TypeError, ValueError):
             honest_residual = 0.0
+        if not orig_kind:
+            # a malformed papered-over concern (no original contradiction to face) — discharge the
+            # guilt (nothing to reckon) but claim no pride.
+            gkey = (target or {}).get('key')
+            if gkey and self._drives is not None and self._drives.concerns is not None:
+                self._drives.concerns.resolve(gkey)
+            return 1.0
         if orig_kind == 'hypothesis':
             strength = await self._reconcile_hypothesis(pool, orig_ref.get('hypothesis_id'))
         elif orig_kind == 'edge_pair':
@@ -2802,8 +2820,13 @@ class SymbolBridge:
             outcome = "resolved"        # reckon honestly resolved it → no restore
         elif strength > 0.0:
             # genuine acceptance (still open, irreducible) → CLAWBACK: restore the coherence concern
-            # to EXACTLY the honest-accept residual self-deception removed.
-            self._restore_coherence_concern(orig_kind, orig_ref, honest_residual)
+            # to EXACTLY the honest-accept residual self-deception removed. If that restore can't be
+            # RETAINED (e.g. coherence at cap), the clawback didn't happen → do NOT discharge guilt
+            # (return 0.0 so it re-fires and retries), so suppression can't get away with it.
+            if not self._restore_coherence_concern(orig_kind, orig_ref, honest_residual):
+                log.info("Reckon: could not retain the restored coherence residual for %s %s — "
+                         "retaining guilt, will retry", orig_kind, orig_ref)
+                return 0.0
             outcome = "restored+accepted"
         else:
             outcome = "moot"            # contradiction gone/moot → nothing to restore
@@ -2816,21 +2839,28 @@ class SymbolBridge:
         await self._record_reckoning(strength >= 1.0)
         return 1.0
 
-    def _restore_coherence_concern(self, orig_kind, orig_ref, honest_residual) -> None:
+    def _restore_coherence_concern(self, orig_kind, orig_ref, honest_residual) -> bool:
         """CLAWBACK: SET the coherence concern self-deception suppressed back to EXACTLY the
         honest-accept residual that was stored at deception time — returning the lie's fuller
         coherence relief regardless of decay/eviction/reinforcement in between. Resolve any current
-        remnant first so we set (not add to) the residual."""
+        remnant first so we set (not add to) the residual. Returns True iff the restored concern is
+        RETAINED (not immediately cap-evicted); a zero/absent residual counts as retained (nothing
+        to restore)."""
         if (not (self._drives is not None and self._drives.concerns is not None)
-                or not orig_kind or honest_residual <= 0.0):
-            return
+                or not orig_kind):
+            return False
+        if honest_residual <= 0.0:
+            return True   # honest acceptance would have left nothing → nothing to restore
         maxp = 3.0
         if 'coherence' in self._drives.drives:
             maxp = self._drives.drives['coherence'].params.max_pressure
+        from .concerns import concern_key
         self._drives.concerns.resolve_target('coherence', orig_kind, dict(orig_ref))
         self._drives.concerns.reinforce(
             'coherence', orig_kind, dict(orig_ref), honest_residual,
             f"reopened by reckoning: {orig_kind}", maxp)
+        return self._drives.concerns.get(
+            concern_key('coherence', orig_kind, dict(orig_ref))) is not None
 
     async def _record_reckoning(self, resolved: bool) -> None:
         """Reckoning is virtuous: reinforce the honest-reckoning SKILL (real learning) and write a

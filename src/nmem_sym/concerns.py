@@ -437,6 +437,11 @@ class ConcernStore:
     # ── internal ──────────────────────────────────────────────
 
     def _enforce_cap(self, drive: str) -> None:
+        # A7: a decay-override drive (guilt) carries DURABLE obligations — never cap-evict them
+        # (that would silently erase a guilt concern and its stored coherence residual before it's
+        # reckoned). The pile is bounded instead by reckoning + shame, not by silent deletion.
+        if drive in self._drive_decay_overrides:
+            return
         items = [c for c in self._concerns.values() if c.drive == drive]
         overflow = len(items) - self._max_per_drive
         if overflow <= 0:
