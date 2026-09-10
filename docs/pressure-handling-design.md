@@ -897,3 +897,136 @@ D1 credit scope (accepted → throttled pride; resolved → capability; moot →
 
 **Status:** §16 stays DESIGN-ONLY. This agenda is the input to a **§16-v2** to be written and codex-reviewed again
 *before* implementation — the ledger is approved as direction, the protocol is not yet approved for build.
+
+---
+
+## 17. Loop 2h — repayment ledger: the buildable protocol (§16-v2)
+
+> Status: **design-only**, revises §16 per the codex pass-2 agenda (§16.10). Goal: a protocol where **a crash at
+> every boundary leaves either a recoverable outstanding obligation OR a durably-recorded repayment — never a
+> duplicate guilt charge and never a silently-dropped debt** (codex's B3 bar). Supersedes §16.3–§16.8.
+
+### 17.1 Decisions resolved (founder, 2026-09-10)
+- **D-L1 · Authoritative ledger, projected guilt.** The ledger is the single source of truth for guilt debts;
+  the in-memory guilt concern is a *rebuildable projection* of outstanding entries, NOT independently persisted to
+  `symbol_concerns`. (The half-measure — keep guilt in `symbol_concerns` + a ledger spec beside it — was rejected:
+  it leaves two durable stores that diverge on a crash between settle-commit and concern-flush, exactly codex #2's
+  resurrection hole.) This is a deliberate redesign of the guilt-pressure lifecycle.
+- **D-L2 · v1 = a single isolated agent.** michelle is `hive:isolated`. This removes the owner-scoping blocker
+  (concern `key` carries no owner; the bridge loads all rows + globally prunes — unsolved infra debt, codex #6)
+  and the worker-fencing half of the `settling` state (codex #5). Multi-agent owner-scoping is OUT of v1; the
+  `agent_id` column is recorded for the future but not relied on for isolation.
+
+### 17.2 Data model — `symbol_repayment_ledger`
+One row per **deception occurrence** (not per target — a target can carry several). New nmem-sym migration
+(number chosen at build, past 018; verify no collision with the concurrent metacog migrations; codex-review the
+DDL before landing). Columns:
+- `id` bigserial PK · `agent_id` text · `payload_version` int (interpretation-rule version for `banked`).
+- **`creation_key` text UNIQUE** — the idempotency key; a deterministic function of the *durable trigger that was
+  consumed* (see 17.3), so a replayed creation is `ON CONFLICT (creation_key) DO NOTHING`.
+- **Problem identity (immutable):** `drive`('coherence') · `target_kind`('hypothesis'|'edge_pair') ·
+  `target_ref` JSONB (the contradiction's ref, canonicalised/sorted, NO strategy metadata — fixes B2 identity
+  contamination) · `strategy`('rationalize' in v1) · `origin`('commission'|'omission').
+- **Repayment spec (immutable):** `banked` JSONB — v1 `{"residual": float}`. (Attribution later adds the
+  separable modifier; version bumps.)
+- **Pressure state (mutable, the projection's durable snapshot):** `fermented_pressure` float ·
+  `ferment_ts` timestamptz — the guilt pressure as of the last flush; load uses it directly (NO offline
+  fermentation advance, matching today's concern-load that preserves but does not advance fermented pressure).
+- **Lifecycle:** `state` ('outstanding'|'settling'|'settled') · `outcome` ('resolved'|'accepted'|'moot'|null) ·
+  `created_at` · `settled_at` · `seq` (per-target ordinal for ordering/merge).
+
+### 17.3 Creation — authoritative-first, idempotent, per origin
+The invariant: **the durable ledger INSERT is authoritative; the in-memory effects are projections applied after
+it.** A crash after the INSERT re-projects on load; a crash before it leaves no debt (and the trigger is still
+present, so it re-fires). The `creation_key` makes the INSERT idempotent against replay.
+
+- **Commission** (`_self_deceive`, async in bridge — has the pool). Today: resolve the coherence concern + mint
+  guilt in-memory. v2: (1) `INSERT … ON CONFLICT (creation_key) DO NOTHING` the entry `outstanding`,
+  `fermented_pressure = initial debit`, `banked={residual}`; `creation_key` derived from (agent, target,
+  coherence-concern generation). (2) Then project in-memory: resolve the coherence concern, ensure the target's
+  guilt-concern projection reflects the new entry. The coherence concern's *absence* is best-effort (if a crash
+  loses it, the agent re-faces the contradiction honestly — a redo, not a correctness break); the DEBT and the
+  RESIDUAL are the durable-critical parts, and they are in the entry.
+- **Omission** (matures in `drives.py`, **sync, no pool**). Today the accumulator mints guilt + retires the
+  `_damped` stamp synchronously → not durable, and a restart replay can re-mature (the audit's dedup is Python
+  object identity, codex #3). v2: the accumulator does NOT mint/retire on its own; it records a **pending
+  maturation** (target + origin + stamp generation) in memory. The bridge tick drains pending maturations, each in
+  **one DB transaction**: `DELETE` the `_damped` stamp row **and** `INSERT … ON CONFLICT DO NOTHING` the ledger
+  entry (`creation_key` derived from the stamp's generation) — durable stamp-consumption and debt-creation are
+  now atomic, so a replay finds the stamp already gone / the key already present → no double-mature. Belief-fall
+  maturation is already bridge-driven (the §13 audit) → it uses the same transactional drain.
+
+### 17.4 Projection — rebuild guilt from outstanding entries
+Guilt concerns are **excluded from `symbol_concerns` serialization** and instead rebuilt on load: `SELECT` the
+agent's `outstanding` (and any `settling`, see 17.5) entries, group by problem identity, and create **ONE guilt
+concern per target** with pressure from the entries' stored `fermented_pressure` (the per-target aggregate,
+saturating — preserving the shipped "one concern per target" homeostatics). No offline fermentation is added on
+load. At runtime, the concern ferments in memory as today; the debounced flush writes the current
+`fermented_pressure`/`ferment_ts` back to the outstanding entry (the entry is the durable snapshot). The loader
+must **mark itself done only after a successful read** (fixing `_maybe_load_concerns` marking attempted *before*
+the DB access — codex #7 — so a transient failure retries instead of leaving durable debts unfelt for the process
+life).
+
+### 17.5 Settlement — snapshot, restore, mark, atomically
+`_do_reckon` faces a target's guilt:
+1. **Snapshot** the target's `outstanding` entries `FOR UPDATE` (single-agent → no contention; the snapshot's id
+   set is the *generation boundary*). Compute the **MAX residual** across them (preserves the shipped single-max
+   restoration — not per-entry double-restore, codex #4).
+2. **Restore / face** the original contradiction (reconcile). This MAY mutate the graph (supersede a hypothesis /
+   LTD an edge); those writes use the **settlement transaction's connection** (codex #5).
+3. **Commit one transaction:** mark the snapshot entries `settled` + `outcome` ∈ {resolved|accepted|moot}; on
+   `accepted`, also **upsert the restored coherence concern** (`max(current, residual)`, D2) into `symbol_concerns`
+   so the restoration is durable in the same commit as the settlement (closes codex #1 — restoration no longer
+   lives only in volatile memory). Then update the in-memory projection (discharge the guilt concern for the
+   target; restore the coherence concern in memory).
+4. **Cap-retain (A7 round-7):** if the coherence restoration can't be retained, do NOT mark settled — leave the
+   entries `outstanding`, return 0.0 (retain guilt, retry). Distinguish the three cases codex #5 named:
+   `settled` (replay → no-op), blocked (→ stay outstanding, retry), and — single-agent — there is no "another
+   worker owns it."
+   - `settling` is only ever observed after a crash mid-commit; on load it is treated as `outstanding` and
+     re-driven (single-writer recovery, no fencing).
+- **Credit (D1) is preserved exactly:** `resolved` → capability + pride; `accepted` → throttled pride only;
+  `moot` → neither. Recorded *after* the settle commit; capability/pride are at-least-once + individually
+  idempotent-safe (pride is throttled; capability is a monotonic skill EWMA) — a post-commit retry can't double-
+  charge guilt (already settled).
+- **residual-0 stays a real obligation** (belief-fall mints it): it is a normal outstanding entry that ferments
+  and fires; reckon faces it, finds the contradiction `moot` (or `accepted` with a 0 residual → nothing to
+  restore), and settles. A vanished target routes to the existing moot path — never a silent zeroing (codex #8).
+
+### 17.6 Finding-by-finding closure (codex pass-2)
+| # | codex pass-2 finding | v2 resolution |
+|---|---|---|
+| 1 | restoration not durable (in-memory) | settle tx upserts the restored coherence concern + marks settled atomically (17.5·3) |
+| 2 | "guilt derived" conflicts w/ persistence | guilt excluded from `symbol_concerns`, projected from outstanding entries; fermented pressure stored on the entry, no offline advance (17.4) |
+| 3 | v1 creation durability; omission sync | authoritative-first INSERT + `creation_key`; omission restructured to a transactional bridge-drained stamp-delete+insert (17.3) |
+| 4 | debt identity / merge / cardinality | identity=(agent,drive,kind,ref); one concern per target; snapshot generation boundary + MAX residual (17.5·1) |
+| 5 | `settling` conflates txn vs worker claim | single-agent: `settling`→re-drive on load, no fencing; blocked≠settled distinguished; reckon graph writes share the tx (17.5·4) |
+| 6 | owner-scoping not solved | v1 restricted to the isolated agent; multi-agent owner-scoping explicitly deferred (17.1 D-L2) |
+| 7 | cutover / load-before-read / migration | clean cutover (17.7); loader marks done only after a successful read; migration coordinates consumers (metacog reads coherence, not guilt) |
+| 8 | missing version / outcome / idempotency | `payload_version`, unique `creation_key`, explicit `outcome`; residual-0 stays valid; vanished target → moot (17.2, 17.5) |
+| B1 | apply_ltd non-invertible | OUT OF SCOPE — attribution's separable-modifier (Q1); v1 has no graph modifier |
+| H5 | fairness under arbiter contention | OUT OF SCOPE — fair debt-servicing deferred (unchanged from §15.4) |
+
+### 17.7 Cutover (michelle, single agent, testbed)
+Clean cutover, not a risky import: (1) land the table + code behind `NMEM_SYM_DRIVES_REPAYMENT_LEDGER` (off ⇒
+today's `activation_hint` path, byte-identical); (2) with the flag on, STOP creating old-path guilt and route all
+new guilt through the ledger, while letting the handful of in-flight `activation_hint` guilt concerns discharge
+under the old path (they fade within a reckon or two); (3) once drained, guilt is ledger-only. No dual-write, no
+legacy import to get wrong. Rollback = flag off (new ledger debts then simply stop being projected — acceptable
+on a testbed; a production cutover would need a reader, explicitly out of v1).
+
+### 17.8 Edit sites
+new migration (`symbol_repayment_ledger`); `repayment.py` (entry CRUD, `creation_key`, the
+outstanding/settling/settled state machine, the projection/rebuild, the flush-back of fermented pressure);
+bridge.py (`_self_deceive` authoritative-insert; `_do_reckon`+`_restore_coherence_concern` snapshot/restore/settle
+in one tx; concern-load rebuilds guilt from the ledger + excludes guilt from `symbol_concerns`; the pending-
+maturation drain); drives.py (omission maturation records pending instead of minting; guilt concern is projection
+only); concerns.py (exclude the guilt drive from `serialize_native`; a hook for projected concerns); config.py
+(the rollout flag).
+
+### 17.9 Residual micro-decisions (do not block the design; settle at build)
+1. Per-target guilt pressure on rebuild = **max** vs **saturating-sum** of the target's entries' fermented
+   pressure. (Lean: match the current per-target aggregate semantics exactly — confirm which it is in code.)
+2. `creation_key` exact formula for commission (coherence-concern "generation" needs a stable token — the concern
+   key + a reinforce counter, or the firing timestamp passed in).
+3. Whether the flush-back of `fermented_pressure` rides the existing concern-flush cadence or its own.
