@@ -687,73 +687,107 @@ missing WRITE: fold real outcomes into the scoped table so competence actually
 accrues per `(agent, venture, domain, capability)`. The hard part is not the write
 — it's getting `(venture, domain)` *to* the write site.
 
-### 12.1 The provenance chain (what exists today)
+### 12.1 The provenance chain (what exists today — corrected per codex 2c review)
 
 ```
-host decision point ──(ControlContext: venture, domain)──> action
-        │                                                     │
-        │ nmem-act ActionProposal (types.py:99)               │ executes
-        │   — carries confidence/est_cost/est_risk,            │
-        │     but NO venture/domain today                      ▼
-        └───────────────────────────────────> bridge.record_action_outcome(**kwargs)
-                                                   (bridge.py:2215)
-                                                       │  reads action_type / status / utility
-                                                       ▼
-                              _record_capability_from_outcome(kwargs)  (bridge.py:2278)
-                                   → record_capability_outcome(capability=action_type, …)   [COARSE, exists]
-                                   ✗ no scoped write, because kwargs has no venture/domain
+michelle pursuit ─ ReferenceRunner ─ make_reflective_sink ─ build_experiential_sink
+   (actuation.py:97)                        │   (nmem agent_core/actuation.py:44)  ← the concrete
+                                            │      adapter that calls the bridge (§12 missed this)
+                                            ▼
+                          bridge.record_action_outcome(**kwargs)   (bridge.py:2215)
+                                            │
+        ┌───────────────────────────────────┴───────────────────────────────────┐
+        │ 1) episodes.record_action_outcome(**kwargs)  (episodes.py:48)           │
+        │    EXPLICIT signature: source, action_type, status, goal_id, utility…   │
+        │    ✗ an unknown `venture=`/`domain=` kwarg → TypeError → the bridge's    │
+        │      guard catches it and returns BEFORE either competence write.        │
+        │ 2) _record_capability_from_outcome(kwargs)  (bridge.py:2278)             │
+        │    → record_capability_outcome(capability=action_type, agent_id="")  [COARSE] │
+        └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-`kwargs` also feed the `(source, action_type)` episode (`episodes.record_action_outcome`,
-episodes.py:48) and the coarse capability stats. **None of these carry venture/domain.**
+**Blocking implication (codex #1):** you cannot just add `venture`/`domain` to
+`kwargs` — the episode write rejects unknown fields and the whole outcome path aborts,
+breaking even the coarse write. Scope must be **extracted from kwargs before the
+episode forward** (or the episode contract explicitly extended).
 
-### 12.2 The tension: host-initiated vs autonomous actions
+Other paths that do NOT reach competence at all (so are not a "coarse fallback"):
+direct `episodes.record_action_outcome` callers (e.g. `benchmarks/real_action_loop.py`),
+`discharge_drive` (drive relief only, bridge.py:1083), and coarse-only writers like
+reckoning (bridge.py:3050). And reflection records *separate* `record_skill` lessons
+(`nmem-act/reflection.py:132`) — those are NOT competence attempts and must not be
+counted as evidence.
 
-- **Host-initiated** (a converse turn, a delegated task): the host built a
-  `ControlContext(venture, domain)` at the decision point, so it *knows* the scope —
-  it just needs a channel to carry it to `record_action_outcome`.
-- **Autonomous** (drive-triggered pursuit/exploration): the action arose from
-  internal pressure, not a venture-scoped task. There is no natural venture/domain.
-  Goals are owner-scoped (`owner_agent`) but **not** venture/domain-tagged.
+### 12.2 The real axis: known scope vs unknown scope (not host vs autonomous)
 
-So a single "thread the context through" solution does not cover autonomous actions
-— and autonomous actions are most of michelle's activity. Forcing a venture/domain
-onto them would fabricate scope (the exact "attribute pooled evidence as if ownership
-were known" trap codex B2 warned against for legacy rows).
+codex #4 corrects the framing. Autonomous execution does not inherently erase
+provenance — the question is only whether *both* labels are known:
 
-### 12.3 Recommended approach (two lanes, honest about coverage)
+- `owner_agent` gives ownership, **not** venture/domain.
+- The **best early source is explicit scope attached to a goal / target at creation**,
+  inherited by pursuit and its descendants — deterministic, needs no centroid
+  classifier. Drive-created goals already retain `objective` text + `source_ref`
+  (`goals.py:209`); a scope field alongside is a small addition.
+- `activation_hint` is free-form (sometimes a numeric residual) — **not** a domain
+  key. michelle also hardcodes `source="drive:novelty"` in its proposal builder
+  (`cognition.py:176`), so `source` cannot recover the firing concern.
 
-1. **Carry scope where it is known (host-initiated).** Add optional
-   `venture: str | None` / `domain: str | None` to the nmem-act `ActionProposal`
-   (types.py) — additive, default None, ignored by existing actuators. The host
-   populates them from the same `ControlContext` it used for `bind_directive`. The
-   OutcomeSink threads them into `record_action_outcome(**kwargs)`.
-2. **Add the scoped writer alongside the coarse one.** New
-   `_record_scoped_capability_from_outcome(kwargs)` in the bridge, called right after
-   `_record_capability_from_outcome` (bridge.py:2252) — reads `kwargs.get("venture")`
-   / `kwargs.get("domain")`; if BOTH present, calls `record_scoped_capability_outcome`
-   (already flag-gated on `metacog_scoped_competence_enabled`, already fail-open). If
-   either is absent → **no scoped write** (coarse still records, as today). This is
-   the honest coverage boundary: scoped competence accrues only where scope is known.
-3. **Autonomous actions stay coarse-only until domain classification exists.** The
-   task→domain-centroid classifier (§4-bis, deferred) is what would let an autonomous
-   action infer a domain from its goal/activation text. Until then, autonomous
-   actions record coarse competence only, and `self_capability_scoped` populates from
-   host-initiated actions. `log()` the drop rate so sparse scoped data is not mistaken
-   for "the agent is uniformly competent."
+So: **known scope → record scoped; genuinely unknown → coarse-only** (correct to keep).
+But keeping *all* autonomous actions coarse-only indefinitely would gut the scoped
+model given michelle's activity mix — so scope-at-goal-creation is the path to cover
+autonomous actions properly, not a deferred classifier.
+
+### 12.3 Recommended approach (corrected)
+
+1. **Extract scope before the episode forward.** In `record_action_outcome`, pop
+   `venture`/`domain` out of `kwargs` before forwarding to
+   `episodes.record_action_outcome` (or extend the episode signature). Non-negotiable —
+   §12.1 #1.
+2. **Write the key the consumer actually reads (codex #2).** `gather_signals` /
+   `assess_scoped_capability` do an EXACT lookup on `(agent_id, venture, domain,
+   capability="")` — the **domain-level aggregate**, with an explicit `agent_id`. So
+   the scoped writer must set `capability=""` and pass the **executing agent_id**
+   explicitly (NOT mirror the coarse writer, which uses `capability=action_type` and
+   defaults `agent_id=""` — those rows are invisible to the reader). Action-specific
+   cells (`capability=action_type`) can wait.
+3. **Scope source = explicit scope on the goal/target, inherited by pursuit.** Add an
+   optional `venture`/`domain` to the goal/target at creation (host-initiated: from the
+   `ControlContext`; drive-created: from the objective's originating scope when one
+   exists). Pursuit passes it to the proposal → outcome. No fabrication: absent scope →
+   coarse-only.
+4. **One recording owner + attempt identity (codex #5).** Coarse+scoped are separate
+   summaries (not double-counting), but the episode table has no unique-proposal
+   constraint and the scoped upsert increments on every call — so recording at multiple
+   layers (e.g. episode + a later `discharge_drive`) would double-count. Designate ONE
+   recording site (the experiential sink) and one attempt identity; michelle's
+   `pursue:{goal_id}` identifies a *goal*, not a unique execution — pick an
+   attempt-unique id. Preserve exclusion of blocked/unattempted actions.
 
 ### 12.4 Reuse vs greenfield
 
-- **Reuse:** `record_scoped_capability_outcome` (step 1.5), the existing
-  `record_action_outcome` → `_record_*_from_outcome` dispatch (bridge.py:2215–2252),
-  the coarse writer as the pattern to mirror.
-- **Greenfield:** optional venture/domain on `ActionProposal` (nmem-act) + OutcomeSink
-  threading; `_record_scoped_capability_from_outcome`; the domain classifier (for the
-  autonomous lane) is a separate, later piece.
+- **Reuse:** `record_scoped_capability_outcome` (step 1.5), the coarse writer as a
+  *contrast* (not a mirror — different key), the existing outcome dispatch.
+- **Greenfield:** scope extraction in `record_action_outcome`;
+  `_record_scoped_capability_from_outcome` (writing `capability=""` + explicit
+  agent_id); scope fields on the goal/target + pursuit inheritance; the concrete
+  threading through **nmem's `build_experiential_sink`** (`agent_core/actuation.py:44`),
+  which §12's first draft omitted; optional venture/domain on `ActionProposal`.
 
-### 12.5 Sequencing note
+### 12.5 Verification (read-after-write, not just canary)
 
-2c should land **after** the michelle canary run confirms the read/directive path
-behaves (the pressure→directive distribution is sane and the seam fires), so we wire
-the writer knowing the consumer works. Until then the scoped table stays empty and
-`gather_signals` competence is simply `None` (neutral) — no harm.
+codex #6: the michelle canary validates the READ/directive path, but an empty scoped
+table **hides both blocking defects** (the TypeError and the key mismatch). So 2c is
+not "done" on canary alone — the exit criterion is a **read-after-write check**: drive
+one attributed outcome through the sink and confirm it changes the corresponding
+`gather_signals` / `assess_scoped_capability` result (5 samples to reach `known`).
+Track eligible attempts, missing-scope skips, and failed writes as separate counters.
+
+### 12.6 codex 2c disposition (2026-09-10)
+
+2 blocking + 3 should-fix + 1 consider, all folded above. Blocking: (#1) kwargs→episode
+TypeError aborts the whole write — extract scope first; (#2) writer must match the
+reader's key (`capability=""` + explicit agent_id), else rows are invisible. Should-fix:
+the real sink is nmem `build_experiential_sink` (missed); reframe host/autonomous →
+known/unknown scope with scope-at-goal-creation covering autonomous; define one
+recording owner + attempt identity. Consider: start with venture/domain + `capability=""`
+only, and gate 2c-complete on a read-after-write check.
