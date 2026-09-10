@@ -171,11 +171,21 @@ class Concern:
 class ConcernStore:
     """Holds all live concerns, keyed by identity, indexed by drive."""
 
-    def __init__(self, *, floor: float, max_per_drive: int, decay_rate: float):
+    def __init__(self, *, floor: float, max_per_drive: int, decay_rate: float,
+                 drive_decay_overrides: dict[str, float] | None = None):
         self._floor = floor
         self._max_per_drive = max_per_drive
         self._decay_rate = decay_rate
+        # A7: per-drive decay overrides. Guilt concerns ('papered_over' under the guilt drive) must
+        # decay at the guilt drive's near-zero rate so guilt LINGERS and accumulates toward a
+        # reckoning — the global concern_decay would evaporate a small guilt debit in seconds,
+        # silently defeating the whole layer.
+        self._drive_decay_overrides: dict[str, float] = dict(drive_decay_overrides or {})
         self._concerns: dict[str, Concern] = {}
+
+    def decay_rate_for(self, drive: str) -> float:
+        """Decay rate for a drive's concerns — the per-drive override if set, else the global."""
+        return self._drive_decay_overrides.get(drive, self._decay_rate)
 
     @property
     def floor(self) -> float:
@@ -352,7 +362,7 @@ class ConcernStore:
         """
         drained: list[str] = []
         for key, c in self._concerns.items():
-            c.decay(dt, self._decay_rate)
+            c.decay(dt, self.decay_rate_for(c.drive))   # A7: guilt concerns decay slowly (linger)
             if c.pressure <= self._floor and not c.acting:
                 drained.append(key)
         for key in drained:

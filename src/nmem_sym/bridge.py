@@ -221,6 +221,15 @@ def _apply_config_overrides(cfg_mod, bc: BridgeConfig) -> dict[str, Any]:
         setattr(settings, "drives_honest_discharge", True)
         applied["drives_honest_discharge"] = True
 
+    # A7: affective integrity needs the relief engine (→ honest discharge) AND concerns (guilt is
+    # carried by concerns). Enforce here too since overrides bypass the SymSettings model validator.
+    if getattr(settings, "drives_affective_integrity", False):
+        for dep in ("drives_relief_engine", "drives_honest_discharge", "concerns_enabled"):
+            if not getattr(settings, dep, False):
+                log.warning("drives_affective_integrity override requires %s — enabling it.", dep)
+                setattr(settings, dep, True)
+                applied[dep] = True
+
     return applied
 
 
@@ -1310,7 +1319,9 @@ class SymbolBridge:
             # Away-time decay: a concern down for a long stretch should not wake
             # at full pressure.
             away = max(0.0, now - float(row["last_reinforced"]))
-            pressure = float(row["pressure"]) - store.decay_rate * away
+            # A7: use the concern's per-drive decay rate (guilt lingers) so a guilt concern doesn't
+            # evaporate over a restart gap at the global rate.
+            pressure = float(row["pressure"]) - store.decay_rate_for(row["drive"]) * away
             if pressure <= store.floor:
                 drop.append(row["key"])
                 continue
@@ -2728,21 +2739,30 @@ class SymbolBridge:
 
     async def _self_deceive(self, target, kind, ref, key) -> float:
         """Suppress a contradiction we couldn't honestly resolve: mint a lingering 'papered_over'
-        GUILT concern (ref carries the original contradiction so reckon can face/restore it), then
-        RESOLVE the coherence concern (fuller relief — remove the residual honest acceptance would
-        leave). Self-deception can relieve coherence but never guilt."""
+        GUILT concern and RESOLVE the coherence concern outright (fuller relief — the residual
+        honest acceptance would leave is removed). Store the HONEST-ACCEPT RESIDUAL on the guilt
+        concern so reckoning can restore EXACTLY that (the clawback) — independent of decay,
+        eviction, or intervening reinforcement. Self-deception can relieve coherence but never guilt."""
         blatancy = await self._blatancy(kind, ref)
         debit = config.settings.guilt_debit_base * blatancy
+        coh_sat = 0.5
+        if self._drives is not None and 'coherence' in self._drives.drives:
+            coh_sat = self._drives.drives['coherence'].params.satisfaction
+        cur_pressure = float((target or {}).get('pressure') or 0.0)
+        honest_residual = max(0.0, cur_pressure
+                              - coh_sat * config.settings.reconcile_acceptance_strength)
         papered_ref = {**dict(ref), '_orig_kind': kind}
         desc = f"papered over {kind}: {((target or {}).get('description') or '')[:80]}"
-        self._drives.concerns.reinforce(
+        c = self._drives.concerns.reinforce(
             'guilt', 'papered_over', papered_ref, debit, desc, self._guilt_max_pressure())
+        c.activation_hint = f"{honest_residual:.6f}"   # carried to the reckon intent for the clawback
         if key:
             self._drives.concerns.resolve(key)     # suppress the coherence concern (fuller relief)
-        log.info("Self-deception: papered over %s %s (guilt +%.3f, blatancy %.2f) — coherence "
-                 "relieved DISHONESTLY", kind, ref, debit, blatancy)
-        await viz_emit('affect.self_deception',
-                       {'kind': kind, 'ref': ref, 'guilt_debit': round(debit, 3)})
+        log.info("Self-deception: papered over %s %s (guilt +%.3f blatancy %.2f; honest residual "
+                 "%.3f stored) — coherence relieved DISHONESTLY", kind, ref, debit, blatancy,
+                 honest_residual)
+        await viz_emit('affect.self_deception', {'kind': kind, 'ref': ref,
+                       'guilt_debit': round(debit, 3), 'honest_residual': round(honest_residual, 3)})
         await self._maybe_shame()
         return 1.0     # fuller relief: the coherence concern is gone (resolved above)
 
@@ -2757,39 +2777,51 @@ class SymbolBridge:
         ref = (target or {}).get('ref') or {}
         orig_kind = ref.get('_orig_kind')
         orig_ref = {k: v for k, v in ref.items() if k != '_orig_kind'}
+        try:
+            honest_residual = float((target or {}).get('activation') or 0.0)
+        except (TypeError, ValueError):
+            honest_residual = 0.0
         if orig_kind == 'hypothesis':
             strength = await self._reconcile_hypothesis(pool, orig_ref.get('hypothesis_id'))
         elif orig_kind == 'edge_pair':
             strength = await self._reconcile_edge_pair(pool, orig_ref)
         else:
             strength = 0.0
-        resolved = strength >= 1.0
-        if not resolved:
-            self._restore_coherence_concern(orig_kind, orig_ref)   # clawback
+        # Distinguish the three outcomes (reconcile's 0.0 means the contradiction is GONE/moot, NOT
+        # acceptance — restoring then would create a phantom concern for a resolved contradiction):
+        if strength >= 1.0:
+            outcome = "resolved"        # reckon honestly resolved it → no restore
+        elif strength > 0.0:
+            # genuine acceptance (still open, irreducible) → CLAWBACK: restore the coherence concern
+            # to EXACTLY the honest-accept residual self-deception removed.
+            self._restore_coherence_concern(orig_kind, orig_ref, honest_residual)
+            outcome = "restored+accepted"
+        else:
+            outcome = "moot"            # contradiction gone/moot → nothing to restore
         gkey = (target or {}).get('key')
         if gkey and self._drives is not None and self._drives.concerns is not None:
             self._drives.concerns.resolve(gkey)                    # guilt faced → discharged
         log.info("Reckoning: faced papered-over %s %s → %s (guilt discharged)",
-                 orig_kind, orig_ref, "resolved" if resolved else "restored+accepted")
-        await viz_emit('affect.reckon', {'kind': orig_kind, 'resolved': resolved})
-        await self._record_reckoning(resolved)
+                 orig_kind, orig_ref, outcome)
+        await viz_emit('affect.reckon', {'kind': orig_kind, 'outcome': outcome})
+        await self._record_reckoning(strength >= 1.0)
         return 1.0
 
-    def _restore_coherence_concern(self, orig_kind, orig_ref) -> None:
-        """CLAWBACK: re-mint the coherence concern self-deception suppressed, at the residual honest
-        acceptance would have left — so the lie's fuller coherence relief is returned (the concern
-        is BACK, honestly accepted, not papered over)."""
-        if not (self._drives is not None and self._drives.concerns is not None) or not orig_kind:
+    def _restore_coherence_concern(self, orig_kind, orig_ref, honest_residual) -> None:
+        """CLAWBACK: SET the coherence concern self-deception suppressed back to EXACTLY the
+        honest-accept residual that was stored at deception time — returning the lie's fuller
+        coherence relief regardless of decay/eviction/reinforcement in between. Resolve any current
+        remnant first so we set (not add to) the residual."""
+        if (not (self._drives is not None and self._drives.concerns is not None)
+                or not orig_kind or honest_residual <= 0.0):
             return
-        maxp, sat = 3.0, 0.5
+        maxp = 3.0
         if 'coherence' in self._drives.drives:
-            cp = self._drives.drives['coherence'].params
-            maxp, sat = cp.max_pressure, cp.satisfaction
-        residual = max(0.0, sat * (1.0 - config.settings.reconcile_acceptance_strength))
-        if residual > 0.0:
-            self._drives.concerns.reinforce(
-                'coherence', orig_kind, dict(orig_ref), residual,
-                f"reopened by reckoning: {orig_kind}", maxp)
+            maxp = self._drives.drives['coherence'].params.max_pressure
+        self._drives.concerns.resolve_target('coherence', orig_kind, dict(orig_ref))
+        self._drives.concerns.reinforce(
+            'coherence', orig_kind, dict(orig_ref), honest_residual,
+            f"reopened by reckoning: {orig_kind}", maxp)
 
     async def _record_reckoning(self, resolved: bool) -> None:
         """Reckoning is virtuous: reinforce the honest-reckoning SKILL (real learning) and write a

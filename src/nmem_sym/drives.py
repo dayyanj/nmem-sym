@@ -582,10 +582,16 @@ class DriveAccumulator:
         self.concerns = None
         if _sym_cfg.settings.concerns_enabled:
             from nmem_sym.concerns import ConcernStore
+            # A7: guilt concerns ('papered_over') decay at the GUILT drive's near-zero rate so guilt
+            # lingers and accumulates toward a reckoning, instead of evaporating at the global rate.
+            overrides = {}
+            if 'guilt' in self.drives:
+                overrides['guilt'] = self.drives['guilt'].params.decay_rate
             self.concerns = ConcernStore(
                 floor=_sym_cfg.settings.concern_floor,
                 max_per_drive=_sym_cfg.settings.concern_max_per_drive,
                 decay_rate=_sym_cfg.settings.concern_decay,
+                drive_decay_overrides=overrides,
             )
 
         self._intent_handlers: list[Callable[[Intent], Awaitable[float | None]]] = []

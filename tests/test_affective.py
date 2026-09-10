@@ -116,6 +116,30 @@ def test_affective_coerces_relief_engine_and_honest():
     assert s.drives_relief_engine and s.drives_honest_discharge      # both coerced on
 
 
+def test_affective_coerces_concerns_enabled():
+    """Guilt is carried by concerns, so affective integrity must coerce concerns_enabled on —
+    otherwise the layer silently no-ops (codex)."""
+    from nmem_sym.config import SymSettings
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        s = SymSettings(drives_affective_integrity=True, concerns_enabled=False)
+    assert s.concerns_enabled is True
+
+
+def test_guilt_concerns_decay_slowly_others_dont():
+    """Guilt concerns must decay at the guilt drive's near-zero rate (linger), not the global
+    concern rate — else a small guilt debit evaporates before it can accumulate (codex P1)."""
+    from nmem_sym.concerns import ConcernStore, concern_key
+    s = ConcernStore(floor=0.05, max_per_drive=50, decay_rate=0.1,
+                     drive_decay_overrides={"guilt": 0.0002})
+    s.reinforce("guilt", "papered_over", {"h": 1}, 0.2, "", 3.0)
+    s.reinforce("coherence", "hypothesis", {"h": 2}, 0.2, "", 3.0)
+    s.decay_all(dt=1.0)
+    assert s.get(concern_key("guilt", "papered_over", {"h": 1})).pressure == pytest.approx(0.1998, abs=1e-4)
+    assert s.get(concern_key("coherence", "hypothesis", {"h": 2})).pressure == pytest.approx(0.1, abs=1e-4)
+
+
 def test_guilt_debit_must_be_positive():
     from nmem_sym.config import SymSettings
     import warnings

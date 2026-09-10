@@ -180,7 +180,7 @@ class SymSettings(BaseSettings):
     drives_conscience: float = Field(default=0.7, description="A7: resistance to self-deception in [0,1]. On a can't-resolve coherence firing, p(self-deceive) rises with current coherence pressure and falls with conscience; 1.0 ≈ never self-deceives (always honest acceptance), 0.0 ≈ always takes the shortcut under pressure. The conscience-tuning dial.")
     self_deception_temptation_gain: float = Field(default=1.0, description="A7: multiplier on the self-deception probability (pressure/max × (1-conscience) × gain), clamped to [0,1]. Lets michelle be tuned to self-deceive more/less often for observing the guilt→reckon→pride/shame loop.")
     guilt_debit_base: float = Field(default=0.4, description="A7: base guilt pressure minted per self-deception, scaled by blatancy (groundedness of the papered-over contradiction). Must be > 0 so guilt genuinely accumulates and lingers.")
-    guilt_blatancy_floor: float = Field(default=0.2, description="A7: minimum blatancy multiplier so even papering over an UNGROUNDED contradiction (michelle's common case) still incurs some guilt — otherwise ungrounded self-deception would be free and never accumulate.")
+    guilt_blatancy_floor: float = Field(default=0.5, description="A7: minimum blatancy multiplier so even papering over an UNGROUNDED contradiction (michelle's common case) still incurs meaningful guilt — floored well above the concern eviction floor (min debit = guilt_debit_base × this) so a single guilt concern doesn't evaporate before it can accumulate toward a reckoning.")
     shame_threshold: float = Field(default=1.5, description="A7: aggregate 'papered_over' guilt pressure above which chronic self-deception is recorded as SHAME in narrative_self ('I've been avoiding hard truths'). A standing assessment, throttled by shame_min_interval_s.")
     shame_min_interval_s: float = Field(default=3600.0, description="A7: minimum seconds between shame narrative writes so it's a standing assessment, not per-event journal spam.")
     reckon_pride_min_interval_s: float = Field(default=300.0, description="A7: minimum seconds between pride narrative writes on reckoning (the reckon still discharges guilt every time; only the durable first-person 'I faced a hard truth' journal entry is throttled).")
@@ -449,6 +449,14 @@ class SymSettings(BaseSettings):
                 self.drives_relief_engine = True
                 if not self.drives_honest_discharge:
                     self.drives_honest_discharge = True
+            if not self.concerns_enabled:
+                # Guilt IS built from concerns ('papered_over'); without the concern store the whole
+                # layer silently no-ops (_affective_on rejects it). Coerce it on.
+                import warnings
+                warnings.warn(
+                    "drives_affective_integrity requires concerns_enabled — guilt is carried by "
+                    "'papered_over' concerns; enabling concerns_enabled.", stacklevel=2)
+                self.concerns_enabled = True
             if self.guilt_debit_base <= 0.0:
                 raise ValueError(
                     "guilt_debit_base must be > 0 so self-deception genuinely accrues lingering "
