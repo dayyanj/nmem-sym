@@ -897,6 +897,29 @@ michelle-ai (30.4 config passthrough + 30.7 source + `register_actuators` at boo
 agent_core pieces (mock pool, injected planner); then LIVE on michelle behind `pursuit.planned.enabled`. Re-run
 the cross-repo codex pass on v2 before building.
 
+## 30.9 BUILT across 4 repos + codex diff review (2026-09-10)
+Commits: nmem-sym `f1bd6bd`+`4f33b7d` · nmem `641c02f`+`564387e` · nmem-act `6508cbc` · michelle-ai `a2033c3`.
+Tests: nmem-sym 1183 · nmem agent_core 109 · nmem-act 9. **4-repo runtime coherence verified on michelle's
+venv** (editable installs of the NAS repos). Codex diff review (3 P1 + 4 P2):
+- **P1 fixed:** (1) committed the `get_actionable_goals(plan_states=)` API + `goal_plan_max_attempts` config
+  that nmem already called (review caught them uncommitted → committed state was broken); (2) `validate_plan`
+  enforces catch_all eligibility on the LLM/injected planner path too (a dispositional goal can't bind the
+  sandbox); (3) `try_plan_goal` transitions only from an OPEN status (can't corrupt a terminal goal).
+- **P2 fixed:** plan_states allowlist (injection surface); owner-scoped plan-step advancement count.
+- **P2 ACCEPTED (G2-LITE limitations, documented):** (a) the two pursuit loops share michelle's single
+  sandbox — double-booking is prevented by the sandbox's HTTP 409 + release-retry, not a lock; mitigate by
+  giving the PLANNED pursuit a LONGER interval. (b) The planned pursuit is GOAL-granular: a one-step catch-all
+  plan resolves the goal (one advancement event, verified correct) but does NOT track `goal_plans`/
+  `goal_plan_steps` state and does NOT honor multi-step deps — so keep `goal_planner_llm_enabled` OFF for it
+  (michelle uses the deterministic single-step catch-all). True per-step dispatch is G2b-full.
+- **Sound (codex-confirmed):** conditional claim/resolve byte-identical for legacy 'none' goals; drive race
+  closed; catch_all plumbing complete (false→true supersedes); recovery selectors disjoint; attempt cap
+  correct; no false novelty discharge; no injection in mark_goal_pursuing.
+
+**Live-enable on michelle (founder-gated):** `NMEM_SYM_GOAL_REGISTRY_ENABLED=1` +
+`cognition.actuation.planned.enabled: true` (+ a longer `interval_seconds` than the drive loop). Then an
+"Establish: X" decomposition goal should go `deferred`→`planned`→`executing`→`achieved` via the sandbox.
+
 ## 12. Build order (founder, 2026-09-10)
 **Goal planning is the FIRST of the three parked designs to build**, then Loop 2h (ledger), then Loop 2g
 (repertoire). Immediate next step is NOT code: both codex passes said "don't build as written," so the next step
