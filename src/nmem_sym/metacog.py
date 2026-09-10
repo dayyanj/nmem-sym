@@ -389,7 +389,15 @@ _EFFORT_MEDIUM = 0.34
 async def directive_for(pool, ctx: ControlContext) -> ControlDirective:
     """Read self-state and compute the directive for a decision point:
     ``gather_signals`` ∘ ``compute_directive``. Fail-open to a neutral directive so a
-    provider can call this unconditionally."""
+    provider can call this unconditionally.
+
+    Honours the master switch: with ``NMEM_SYM_METACOG_ENABLED`` off this returns a
+    neutral DISABLED directive WITHOUT reading self-state — otherwise a host with live
+    concern producers (e.g. michelle's affective-integrity drives) would get
+    recommendations while metacog is nominally off, violating the config guarantee that
+    off means no directive is applied. `bind_directive` then returns ``{}`` for it."""
+    if not getattr(config.settings, "metacog_enabled", False):
+        return ControlDirective.neutral(InputState.DISABLED)
     try:
         signals = await gather_signals(pool, ctx)
         return compute_directive(signals, ctx)

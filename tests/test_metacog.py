@@ -282,12 +282,29 @@ class _RaisingPool:
         raise RuntimeError("boom")
 
 
+@pytest.fixture
+def _metacog_master_on(monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "metacog_enabled", True, raising=False)
+
+
 @pytest.mark.asyncio
-async def test_directive_for_composes_gather_and_compute(_concerns_producer_on):
+async def test_directive_for_composes_gather_and_compute(_metacog_master_on, _concerns_producer_on):
     rows = [_concern("uncertainty", pressure=0.8)]
     d = await directive_for(_Pool(rows=rows), ControlContext())
     assert d.input_state is InputState.OK
     assert d.deliberation > 0.0
+
+
+@pytest.mark.asyncio
+async def test_directive_for_master_off_is_disabled_even_with_live_signals(_concerns_producer_on, monkeypatch):
+    # metacog_enabled defaults False; live concern producers + pressure MUST NOT leak a
+    # directive through the host seam (codex 2a P2). No recommendation is bound.
+    monkeypatch.setattr(ccfg.settings, "metacog_enabled", False, raising=False)
+    rows = [_concern("uncertainty", pressure=0.8)]
+    d = await directive_for(_Pool(rows=rows), ControlContext())
+    assert d.input_state is InputState.DISABLED
+    assert d.deliberation == 0.0
+    assert bind_directive(d, frozenset({"reasoning_effort"})) == {}
 
 
 @pytest.mark.asyncio
