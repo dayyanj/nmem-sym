@@ -57,22 +57,25 @@ async def test_do_recall_offers_and_returns(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_do_recall_defers_relief_when_nothing_surfaced():
+    # nmem surfaced nothing → benign no-op, NOT a bridge error. _do_recall returns
+    # False so the caller reports strength 0.0 (pressure not discharged) without a
+    # traceback. A no-match is the normal outcome on a sparse store or specific query.
     bridge, mem = _bridge_with_memory(False)
-    with pytest.raises(RuntimeError, match="nothing surfaced"):
-        await bridge._do_recall({"description": "unseen topic"})
+    assert await bridge._do_recall({"description": "unseen topic"}) is False
+    mem.request_surface.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_do_recall_raises_without_memory():
+async def test_do_recall_defers_when_no_memory_attached():
+    # no nmem to surface from → benign no-op, returns False (never asks).
     bridge = SymbolBridge(make_mock_graph())
     bridge._memory = None
-    with pytest.raises(RuntimeError, match="no memory attached"):
-        await bridge._do_recall({"description": "x"})
+    assert await bridge._do_recall({"description": "x"}) is False
 
 
 @pytest.mark.asyncio
-async def test_do_recall_raises_without_query():
+async def test_do_recall_defers_when_no_query():
+    # target-less recall pressure → nothing to surface for, returns False without asking.
     bridge, mem = _bridge_with_memory(True)
-    with pytest.raises(RuntimeError, match="no query"):
-        await bridge._do_recall({})
+    assert await bridge._do_recall({}) is False
     mem.request_surface.assert_not_awaited()
