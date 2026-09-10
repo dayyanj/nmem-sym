@@ -348,3 +348,48 @@ config.py (guilt DriveParams + `drives_conscience` + `self_deception_*` + `guilt
 drives.py (guilt drive @519-565 gated; `DRIVE_ACTIONS['guilt']='reckon'`); relief.py (`RECKON` +
 `DRIVE_DEFAULT_RELIEF`/`CONCERN_KIND_RELIEF`); bridge.py (`reconcile` self-deception fork; `_do_reckon`;
 pride/shame journal via `self._memory.journal.add`; capability via `record_capability_outcome`).
+
+---
+
+## 11. Loop 2d — emotion coupling (A7b): making the conscience FELT
+
+A7 tracks guilt as bookkeeping (a drive + concerns + a throttled journal line). A7b couples it to
+michelle's **felt affective state** so the conscience is experienced, not just recorded, and becomes
+**self-correcting**.
+
+### 11.1 Guilt → valence (it hurts to carry)
+The interoceptor derives a normalized `guilt_pressure` signal from the `papered_over` concern
+aggregate (not the diffuse scalar — guilt lives in its concerns) over the guilt drive's
+max_pressure. `_compute_valence` subtracts `emotion_valence_weight_epistemic_guilt ×
+conscientiousness × guilt_pressure`: carrying guilt drags valence down, and a conscientious
+temperament feels it more. **Pride's catharsis is automatic** — reckoning discharges the guilt
+concern, `guilt_pressure` falls, and valence recovers on the next sense() with no extra wiring.
+
+### 11.2 Chronic self-deception → a standing SHAME emotion
+Guilt vs shame: guilt = "I did a bad thing" (action-focused → make amends/reckon); shame = "I am
+the kind of thing that avoids hard truths" (self-focused → loss of agency). So chronic guilt also
+drags **dominance** down (`_compute_dominance` subtracts `emotion_dominance_weight_guilt ×
+guilt_pressure`), and a new **`shame` EMOTION_REGION** (valence very negative, dominance very low —
+below guilt's) classifies that low-valence/low-dominance state as shame. Shame is now a real
+standing emotion in `emotional_states` and the appraisal/regulation loop — it biases every drive
+through the regulator's threshold/hop modulation, not just a narrative line.
+
+### 11.3 Shame → the conscience brake (self-correcting)
+The key integrative behaviour: `_should_self_deceive` raises the EFFECTIVE conscience when the
+current emotion is shame or guilt (by `shame_conscience_boost × intensity`, clamped ≤ 1.0). A
+shamed/guilty michelle self-deceives LESS. This closes a homeostatic loop that biases toward truth
+over time without forbidding the lie: self-deceive → guilt/shame (felt) → higher conscience → fewer
+new self-deceptions → the backlog gets reckoned (festering) → guilt falls → valence recovers, shame
+lifts, conscience relaxes. The felt state regulates the behaviour that produced it.
+
+### 11.4 Scope / edit sites
+interoception.py (`_collect_signals` guilt_pressure; `_compute_valence`; `_compute_dominance`);
+appraisal.py (shame EMOTION_REGION); bridge.py (`_should_self_deceive` reads `_emotion.current_emotion`);
+config.py (3 weights). Gated behind affective integrity AND emotion_enabled (both on for michelle).
+Note the PRE-EXISTING obligation-reliability "guilt" valence term (interoception.py) is SEPARATE —
+that is unmet-obligation guilt; this adds epistemic self-deception guilt. Deferred (§10.5 still):
+wider self-deceptive repertoire; omission-guilt (naivety vs willful blindness).
+config.py (guilt DriveParams + `drives_conscience` + `self_deception_*` + `guilt_*` + flag/validator);
+drives.py (guilt drive @519-565 gated; `DRIVE_ACTIONS['guilt']='reckon'`); relief.py (`RECKON` +
+`DRIVE_DEFAULT_RELIEF`/`CONCERN_KIND_RELIEF`); bridge.py (`reconcile` self-deception fork; `_do_reckon`;
+pride/shame journal via `self._memory.journal.add`; capability via `record_capability_outcome`).

@@ -169,6 +169,16 @@ class Interoceptor:
             sum(drive_pressures.values()) / max(len(drive_pressures), 1)
         )
 
+        # A7b: carried epistemic guilt lives in the 'papered_over' CONCERN aggregate (not the guilt
+        # drive's diffuse scalar, which is ~0), normalised over the guilt drive's max_pressure.
+        # Feeds valence (guilt hurts) and dominance (chronic guilt → shame, loss of agency).
+        signals['guilt_pressure'] = 0.0
+        if getattr(drives, 'concerns', None) is not None and 'guilt' in drives.drives:
+            gmax = drives.drives['guilt'].params.max_pressure
+            if gmax > 0:
+                signals['guilt_pressure'] = min(
+                    1.0, drives.concerns.aggregate('guilt', gmax) / gmax)
+
         # Somatic marker average (single aggregate query)
         try:
             marker_avg = await pool.fetchval("""
@@ -289,6 +299,11 @@ class Interoceptor:
         raw -= (config.settings.emotion_valence_weight_guilt
                 * config.settings.conscientiousness * config.settings.failure_valence_cost
                 * reliability_deficit)
+        # A7b epistemic guilt: carrying papered-over contradictions drags valence down (it hurts),
+        # scaled by conscientiousness. Distinct from the obligation-reliability guilt above.
+        # Reckoning discharges the guilt → guilt_pressure falls → valence recovers (catharsis).
+        raw -= (config.settings.emotion_valence_weight_epistemic_guilt
+                * config.settings.conscientiousness * signals.get('guilt_pressure', 0.0))
         # Center at 0.15 (neutral with default inputs), scale to [-1, +1]
         return (raw - 0.15) / 0.65  # maps ~-0.5→-1.0, ~0.8→+1.0
 
@@ -301,7 +316,12 @@ class Interoceptor:
             - 0.35 * signals.get('impasse_rate', 0.0)
         )
         # Shift and scale: -0.35→0.0, +0.65→1.0
-        return (raw + 0.35) / 1.0
+        dom = (raw + 0.35) / 1.0
+        # A7b: chronic carried guilt is a loss of agency — it drags dominance down so the state
+        # moves toward the SHAME region (low valence + low dominance), distinct from guilt's
+        # moderate dominance. Clamped to [0, 1].
+        dom -= config.settings.emotion_dominance_weight_guilt * signals.get('guilt_pressure', 0.0)
+        return max(0.0, min(1.0, dom))
 
     def _compute_energy(self, signals: dict) -> float:
         """Energy = resource availability."""

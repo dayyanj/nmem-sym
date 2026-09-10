@@ -95,6 +95,17 @@ EMOTION_REGIONS: list[dict] = [
         "action": "make_amends",
     },
     {
+        # Shame (A7b): chronic self-deception — "I am the kind of thing that avoids hard truths".
+        # Self-focused rather than act-focused: MORE negative valence and MUCH lower dominance than
+        # guilt (a loss of agency), with a sunken, low-moderate arousal. Accumulated epistemic guilt
+        # drags valence+dominance here; the affective fork reads this state to brake self-deception.
+        "name": "shame",
+        "arousal": (0.2, 0.55),
+        "valence": (-1.0, -0.45),
+        "dominance": (0.0, 0.22),
+        "action": "withdraw",
+    },
+    {
         "name": "frustration",
         "arousal": (0.6, 1.0),
         "valence": (-1.0, -0.1),

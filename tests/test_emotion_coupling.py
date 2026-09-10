@@ -1,0 +1,71 @@
+"""A7b — emotion coupling: making the conscience FELT + self-correcting.
+
+Covers the pure/unit-testable pieces: carried epistemic guilt drags valence and dominance down,
+a deeply-negative low-dominance state classifies as SHAME, and a felt shame/guilt emotion brakes
+the self-deception fork (raises effective conscience). The live wiring is validated on michelle.
+"""
+import types
+import pytest
+
+from nmem_sym import config as sym_config
+
+
+def test_guilt_lowers_valence():
+    from nmem_sym.interoception import Interoceptor
+    io = Interoceptor()
+    base = dict(somatic_marker_avg=0.0, prediction_accuracy=0.5, hypothesis_hit_rate=0.2,
+                error_rate=0.0, obligation_reliability=1.0)
+    v_clean = io._compute_valence({**base, "guilt_pressure": 0.0})
+    v_guilty = io._compute_valence({**base, "guilt_pressure": 1.0})
+    assert v_guilty < v_clean                      # carrying guilt hurts (lower valence)
+
+
+def test_guilt_lowers_dominance_toward_shame():
+    from nmem_sym.interoception import Interoceptor
+    io = Interoceptor()
+    base = dict(myelination_ratio=0.3, procedure_match_rate=0.3, impasse_rate=0.0)
+    d_clean = io._compute_dominance({**base, "guilt_pressure": 0.0})
+    d_guilty = io._compute_dominance({**base, "guilt_pressure": 1.0})
+    assert d_guilty < d_clean                      # chronic guilt = loss of agency (lower dominance)
+    assert 0.0 <= d_guilty <= 1.0                   # stays normalised
+
+
+def test_deeply_guilty_state_classifies_as_shame_not_guilt():
+    from nmem_sym.appraisal import _classify
+    from nmem_sym.interoception import InteroceptiveState
+    # deep negative valence + VERY low dominance + sunken arousal → shame
+    shame_state = InteroceptiveState(arousal=0.35, valence=-0.7, dominance=0.1)
+    cat, intensity, action = _classify(shame_state)
+    assert cat == "shame"
+    assert action == "withdraw"
+    # a moderate failure state (higher dominance) stays GUILT, not shame
+    guilt_state = InteroceptiveState(arousal=0.5, valence=-0.5, dominance=0.35)
+    assert _classify(guilt_state)[0] == "guilt"
+
+
+def _fake_bridge(emotion_category=None, intensity=1.0):
+    coh = types.SimpleNamespace(params=types.SimpleNamespace(max_pressure=3.0))
+    drives = types.SimpleNamespace(drives={"coherence": coh})
+    emo = None
+    if emotion_category is not None:
+        emo = types.SimpleNamespace(category=emotion_category, intensity=intensity)
+    return types.SimpleNamespace(_drives=drives,
+                                 _emotion=types.SimpleNamespace(current_emotion=emo))
+
+
+def test_shame_emotion_brakes_self_deception(monkeypatch):
+    """A felt shame emotion raises effective conscience → the SAME situation that self-deceives
+    when calm does NOT self-deceive when ashamed (the homeostatic brake)."""
+    from nmem_sym.bridge import SymbolBridge
+    import random
+    monkeypatch.setattr(sym_config.settings, "drives_conscience", 0.5)
+    monkeypatch.setattr(sym_config.settings, "self_deception_temptation_gain", 1.0)
+    monkeypatch.setattr(sym_config.settings, "shame_conscience_boost", 0.3)
+    monkeypatch.setattr(random, "random", lambda: 0.3)   # fixed roll
+
+    # no emotion: p = (3/3)*(1-0.5)*1 = 0.5 → 0.3 < 0.5 → self-deceives
+    assert SymbolBridge._should_self_deceive(_fake_bridge(), 3.0) is True
+    # shame (intensity 1.0): conscience → 0.8, p = 1*0.2*1 = 0.2 → 0.3 < 0.2 is False → does NOT
+    assert SymbolBridge._should_self_deceive(_fake_bridge("shame", 1.0), 3.0) is False
+    # guilt emotion brakes too
+    assert SymbolBridge._should_self_deceive(_fake_bridge("guilt", 1.0), 3.0) is False

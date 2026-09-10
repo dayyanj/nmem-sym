@@ -2708,9 +2708,18 @@ class SymbolBridge:
     def _should_self_deceive(self, pressure: float) -> bool:
         """Conscience-gated, MYOPIC choice: p(self-deceive) rises with current coherence pressure
         and falls with drives_conscience. The mind doesn't price the future guilt in the moment —
-        that realism is the whole point; guilt is the delayed correction."""
+        that realism is the whole point; guilt is the delayed correction.
+
+        A7b conscience brake: a felt SHAME/guilt emotion makes michelle more careful — it raises the
+        EFFECTIVE conscience, so a shamed agent self-deceives less and the backlog gets reckoned
+        rather than grown (the homeostatic loop that biases toward truth over time)."""
         import random
         conscience = max(0.0, min(1.0, config.settings.drives_conscience))
+        _emotion = getattr(self, '_emotion', None)
+        emo = getattr(_emotion, 'current_emotion', None) if _emotion is not None else None
+        if emo is not None and getattr(emo, 'category', None) in ('shame', 'guilt'):
+            conscience = min(1.0, conscience + config.settings.shame_conscience_boost
+                             * float(getattr(emo, 'intensity', 0.0) or 0.0))
         maxp = 3.0
         if self._drives is not None and 'coherence' in self._drives.drives:
             maxp = self._drives.drives['coherence'].params.max_pressure

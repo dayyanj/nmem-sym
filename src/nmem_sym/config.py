@@ -187,6 +187,11 @@ class SymSettings(BaseSettings):
     guilt_ferment_rate: float = Field(default=0.0005, description="A7: rate (per second) at which an OUTSTANDING guilt concern FESTERS — slowly rises rather than decaying away. Unaddressed guilt gnaws: this guarantees even a lone below-threshold obligation eventually crosses the guilt firing threshold and gets reckoned (repaying its coherence clawback), so self-deception can never PERMANENTLY escape repayment. ~0.0005 → a 0.2 debit reaches a 0.7 ceiling in ~17 min.")
     guilt_ferment_ceiling: float = Field(default=0.7, description="A7: pressure a single outstanding guilt concern ferments up to — set just ABOVE the guilt drive's firing threshold so one obligation alone eventually triggers a reckoning; multiple accumulate/saturate faster.")
 
+    # ── A7b — emotion coupling (make the conscience FELT + self-correcting) ───
+    emotion_valence_weight_epistemic_guilt: float = Field(default=0.35, description="A7b: how much carried epistemic guilt (the papered_over aggregate, normalised) drags VALENCE down, scaled by conscientiousness. Reckoning discharges the guilt → valence recovers (pride's catharsis, automatic). Distinct from the existing obligation-reliability guilt valence term.")
+    emotion_dominance_weight_guilt: float = Field(default=0.3, description="A7b: how much chronic carried guilt drags DOMINANCE down — shame is a loss of agency ('I am the kind of thing that avoids hard truths'), so accumulated guilt pushes the state toward the shame region (low valence + low dominance).")
+    shame_conscience_boost: float = Field(default=0.3, description="A7b: how much a felt SHAME/guilt emotion raises EFFECTIVE conscience in the self-deception fork (× emotion intensity, clamped ≤1.0). The homeostatic brake: a shamed agent self-deceives less, so the backlog gets reckoned rather than grown.")
+
     # ── A2 — utility-weighted plasticity ─────────────────────
     utility_plasticity_enabled: bool = Field(default=False, description="Reinforce procedures by achieved goal utility; blend a reward EWMA into ranking.")
     utility_reward_alpha: float = Field(default=0.3, description="EWMA smoothing for the procedure reward signal.")
