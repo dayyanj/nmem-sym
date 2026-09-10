@@ -994,3 +994,225 @@ keep following it.
    the rigs (`recommend_mode=canary→active`, `activation_mode=active`), measured.
 4. Phase 3: build **2c** competence writer per revised §12 (deterministic venture tag) →
    re-run rigs WITH competence = the C14 answer. Phase 4: defer (§5-bis) / L5 / L6 / L7.
+
+---
+
+## 16. Track R design — `/chat` RCT rig, per-request arm control (review before build)
+
+> **REVISED per codex design review 2026-09-10 — read §16.7 first.** The review found the
+> initial rig **cannot answer C14 yet**: on the current wiring `deliberation` is a pure
+> function of `uncertainty_pressure`, so the `on` arm and the `uncertainty_only` baseline are
+> BEHAVIOURALLY IDENTICAL (competence needs `venture`+`domain`, unwired in `_metacog_extra`;
+> prediction signals unwired). The first Track-R experiment is therefore **actuator
+> validation + safety + measurement infrastructure**, NOT the self-model-vs-scalar test. C14
+> is **Phase-3-contingent** (it needs competence threaded so `on` ≠ `uncertainty_only`).
+> §16.1–16.6 below are the ORIGINAL draft; §16.7 is the corrected contract that supersedes
+> them where they conflict.
+
+Wires the REASONING_EFFORT actuator (the lever `/chat` can see, §13.1) into an RCT that
+assigns each request independently to an arm. This section fixes HOW the arm is controlled
+per-request, because `recommend_mode` is process-global; everything else in the rig (task
+suite, judging, stats) is standard and deferred to the runner.
+
+### 16.1 The problem with the obvious approaches
+- **`recommend_mode` is env-level.** Set once at process start → every request in the
+  process gets the same treatment. Can't randomise per-request within one michelle process.
+- **Restart-per-arm confounds the covariate.** michelle's ambient drive pressure (the
+  uncertainty/coherence signals `gather_signals` reads) drifts between restarts and over
+  wall-clock. Batching all of arm A then all of arm B means arm ≡ time ≡ ambient-pressure —
+  the exact covariate the RCT exists to control leaks into the arm assignment. Also slow.
+- **Rig-computes-the-scalar is WRONG for C14.** If the rig precomputes each arm's
+  `reasoning_effort` and just passes a scalar, the RCT tests a *copy* of the controller, not
+  the controller. Worse, arms `on`/`uncertainty_only`/`competence_shuffled` depend on
+  michelle's LIVE self-state at request time (drives, capability tiers) — the rig can't read
+  those; only the stack can. The RCT must exercise the REAL `compute_directive` ∘
+  `bind_directive` path or it proves nothing about the self-model.
+
+### 16.2 Design: a per-request `arm` override on the existing seam
+`control_recommendations(context)` already takes a per-call dict. Add optional
+`context["arm"]` that, **for that call only**, supersedes `recommend_mode`. Absent → the
+current env-gated behaviour, unchanged. Arms are computed IN nmem-sym (real path); the rig
+only names the arm and, for the shuffle, supplies the permuted competence.
+
+Arm dispatch inside `control_recommendations` (all after the existing try/`from nmem_sym
+import metacog`):
+
+| `arm` | behaviour | what it isolates |
+|---|---|---|
+| `None` (default) | env-gated path (today's code) — **production unchanged** | — |
+| `"off"` | return `{}` | the null (no controller) |
+| `"on"` | `bind_directive(directive_for(ctx), actuators)`, returned regardless of `recommend_mode` | the full self-model controller |
+| `"fixed:<level>"` | return `{"reasoning_effort": <level>}` if in actuators, else `{}` | allocation vs amount (equal-cost) |
+| `"uncertainty_only"` | `compute_directive(_only_uncertainty(signals), ctx)` → bind | full model vs bare scalar |
+| `"competence_shuffled"` | `compute_directive(_with_competence(signals, override), ctx)` → bind | competence's marginal signal (Phase 3) |
+
+Signal transforms are pure helpers in `metacog.py` (not the rig):
+- `_only_uncertainty(s)` = `replace(s, stance=None, success_rate=None, evidence=None,
+  known=None, ambiguity_ratio=None, recent_surprise=None, coherence_pressure=None,
+  named_contradiction=False)` — keeps ONLY `uncertainty_pressure`. Same `compute_directive`,
+  impoverished input = the sharpest C14 baseline.
+- `_with_competence(s, ov)` = `replace(s, stance=ov["stance"], success_rate=ov["success_rate"],
+  evidence=ov["evidence"], known=ov["known"])` from `context["competence_override"]` — the
+  rig permutes competence across the suite while everything else stays real.
+
+So the arm'd path is exactly: `gather_signals` → (optional pure signal transform) →
+`compute_directive` → `bind_directive`. Same functions the live controller uses. `off` and
+`fixed:` short-circuit before `compute_directive`.
+
+### 16.3 Safety — production must stay untouchable
+- **Defense-in-depth flag `metacog_eval_enabled` (new, default off).** `arm` in the context
+  is HONOURED ONLY when this flag is on. Off → `arm` is ignored, behaviour is exactly the
+  env-gated path. A stray/injected `arm` param can never perturb an agent that hasn't opted
+  into eval. michelle is the only agent that will ever set it, and only during an eval
+  window. (DJ-AI / Refinery on older nmem-sym never even have this code.)
+- **`arm=None` is byte-identical to today** — the dispatch is a guarded prefix; the existing
+  body is the `else`.
+- **Fail-open preserved:** the whole method stays in its `try/except → {}`. A malformed arm
+  or missing `competence_override` fails open to `{}` (no directive), never raises.
+- **Randomisation, assignment, and the competence permutation live in the RIG**, not the
+  stack. The stack honours one explicit arm per call. No global eval state in nmem-sym.
+
+### 16.4 Threading (all new params default None → no behavioural change)
+`/chat` body gains optional `metacog_arm: str | None`, `metacog_competence_override: dict |
+None` → `converse(..., metacog_arm=None, metacog_competence_override=None)` →
+`_metacog_extra(runtime, message, arm=None, competence_override=None)` → adds
+`{"arm": ..., "competence_override": ...}` to the context it already builds. michelle's
+normal turns pass neither → identical to now.
+
+### 16.5 The binary-actuator subtlety (a rig-side measurement rule, flagged so it isn't lost)
+On Qwen (michelle's brain), `reasoning_effort` collapses to BINARY thinking on/off
+(`_apply_family`, §backend). So "equal compute" is NOT a constant middle `reasoning_effort`
+level. The `fixed` baseline must match the ON-arm's **observed thinking-ON rate**: run `on`
+first, record the fraction of turns that mapped to think-on (medium/high), then the `fixed`
+arm turns thinking on for that same fraction of requests via a seeded Bernoulli (arm value
+`"fixed:medium"` on selected requests, `"fixed:low"` otherwise) — so total thinking-token
+budget matches and the comparison isolates *allocation* from *amount*. A constant `medium`
+would give the fixed arm MORE compute than `on` and make the controller look worse than it
+is. This is the rig's job; the seam just honours whatever `fixed:<level>` it's handed.
+(Note: `Math.random`-style unseeded RNG is unavailable in the workflow layer but the rig is
+plain Python — seed it explicitly for reproducible arm assignment.)
+
+### 16.6 What this section does NOT decide (rig runner, deferred to build)
+Task suite selection, dual-judge reuse from nmem-bench, paired-bootstrap/Wilcoxon on the
+per-arm judged scores, and the ambient-pressure covariate capture (log the live
+`deliberation`/pressures per request for the regression). Standard; specified at build time.
+The ONE architectural decision — per-request arm control without perturbing production — is
+§16.2–16.4 above and is what the codex design pass should tear at.
+
+### 16.7 codex design-review disposition (2026-09-10, `codex-cli 0.153.4`, read-only)
+
+Adversarial pass on §16 before build. 4 P1 / 5 P2 / 1 P3. The per-request seam is **viable**;
+the METHODOLOGY claims were over-stated. Corrected contract below — this supersedes §16.0–16.6
+where they conflict. Every finding is dispositioned; nothing waved off.
+
+**P1-1 (accepted, reshapes the plan) — `on` ≡ `uncertainty_only` today.** `_metacog_extra`
+passes no venture/domain → `gather_signals` reads no competence; prediction signals unwired;
+coherence doesn't feed `deliberation` (only `seek_corroboration`); `/chat` honours only
+`reasoning_effort`. So both arms compute `deliberation = _W_UNCERTAINTY·clamp(uncertainty)`
+= identical. More trials can't recover an absent treatment contrast; `competence_shuffled` vs
+an `on` that has no competence tests *injected-vs-absent*, not *alignment*. **THE SAME HOLDS
+FOR TRACK A** — `activation_params_for` reads only `directive.deliberation`, and the gate has
+no venture/domain either, so gate-active ≡ uncertainty-only there too. → **Reframe: the first
+experiment on BOTH tracks = actuator validation + machinery + measurement, explicitly not
+C14.** C14 (full-model − scalar) is **Phase-3-contingent**: it becomes answerable only once
+venture/domain + scoped competence (and/or prediction signals) are threaded so `deliberation`
+has a non-uncertainty input. Doc headline + roadmap updated to say so.
+
+**P1-2 (accepted) — matching thinking-ON *rate* ≠ equal compute.** Seeded Bernoulli matches
+the rate in expectation, not the realized count; equal counts match only initial ceilings and
+only under identical/stratified budgets; the empty-truncation **retry keeps the raised
+`max_tokens`**, so a 700-tok request can become 1024 (think-on) + another 1024 (think-off
+retry) + a second prompt eval. → **Distinguish equal-INITIAL-budget from equal-REALIZED-cost.
+Use fixed-count randomized allocation within budget strata for the former; RECORD tokens,
+attempts, latency across BOTH backend calls for the latter; make cost-equivalence a MEASURED
+acceptance gate, not a corollary of ON-rate matching.**
+
+**P1-3 (accepted, new build item) — the per-request measurement contract is missing.**
+`control_recommendations` returns only recs; `active` doesn't log the directive; canary logs
+rounded deliberation + truncated task only; `off`/`fixed` skip gathering entirely; and
+`backend.chat` discards `usage`, returns bare text. So the rig can't get the pressure
+covariate, can't tell deliberate-`off` from fail-open-`{}`, can't verify the applied
+treatment, can't harvest competence tuples. And arm-TRANSFORMED deliberation is
+treatment-dependent → invalid as a baseline covariate. → **Add an eval-only, request-linked
+AUDIT CHANNEL (new): per request emit {request-id, assigned arm, UNTRANSFORMED signals + read
+timing/version, transformed directive, input/error status, applied backend settings,
+all-attempt usage}. Gather baseline (untransformed) signals CONSISTENTLY across ALL arms
+(incl. `off`/`fixed`) so the covariate is arm-independent. `backend.chat` returns `usage`
+(all attempts) under eval. Channel stays OUT of prompts and judge inputs.**
+
+**P1-4 (accepted, correctness) — arms disagreed on the master switch.** `on` goes through
+`directive_for` (enforces `metacog_enabled` → neutral DISABLED when master off), but
+`uncertainty_only`/`competence_shuffled` call `compute_directive`→`bind_directive` directly
+(no master check) and `fixed:` applies unconditionally. With eval-on + master-off that
+silently turns the full-controller arm into the null while the ablations still fire. → **ONE
+gate policy for every arm: an override requires BOTH `metacog_eval_enabled` AND
+`metacog_enabled`; the override supersedes only `recommend_mode`, never the master. Record
+config-disabled as its own status so the rig never counts it as a valid treatment.**
+
+**P2-5 (accepted) — real-controller execution proves FIDELITY, not causal ISOLATION.**
+Dropping signals changes deliberation MAGNITUDE, not just its source (unc 0.5 + amb 1 + surp 1
+→ 0.75 = think-on; unc alone → 0.25 = think-off), so a "win" can be pure extra compute.
+Shuffling full competence tuples preserves the marginal but not the thinking-rate (competence
+interacts with uncertainty via clamp/threshold), and tests *correct alignment* not *presence*;
+note `success_rate` contributes no deliberation adjustment (stance/known/evidence do). →
+**Name each estimand precisely; apply the equal-cost criterion to full-vs-scalar and
+full-vs-shuffled too; describe `uncertainty_only` as the controller's INPUT ABLATION, not
+"the strongest scalar baseline"; flag that Track A's `clamp(uncertainty)` construction is
+numerically different again.**
+
+**P2-6 (accepted) — default chat continuity contaminates trials.** `converse` reads continuity
+and writes an agent-keyed checkpoint containing the answer; an earlier arm's output can enter
+a later arm's prompt, and concurrent completion order decides which checkpoint wins. A distinct
+`session_id` alone does NOT isolate the checkpoint. → **Rig runs with `continuity=False` and
+independent per-trial histories.**
+
+**P2-7 (accepted) — "run `on` first" reintroduces the §16.1 time confound.** If those
+outcomes become the comparison group, arm ≡ wall-clock pressure again; if calibration-only,
+their ON-rate may not represent the scored window. → **Separate CALIBRATION from SCORED
+evaluation; freeze the baseline allocation rule; interleave scored arms within task/time
+blocks; verify realized-treatment + cost balance post-hoc. Paired stats require actual matched
+task observations — random assignment alone doesn't create pairs (use within-task blocking).**
+
+**P2-8 (accepted) — isolation needs a scope + compat contract.** `config.settings` is a
+process-global singleton and bridge overrides mutate it → enabling eval on one bridge enables
+override-handling for every bridge in the process (process opt-in, not agent opt-in). And
+§16.4's None-valued context keys change the payload custom providers see even on ordinary
+turns (weakens "byte-identical"). → **Scope eval authorization to the bridge/runtime (not the
+global singleton) OR require an isolated eval process; michelle is single-process/single-agent
+so either suffices for her, but the seam is written bridge-scoped. OMIT absent optional keys
+from the context. For eval-disabled OR `arm=None`, execute the EXISTING body verbatim —
+including the mode check, canary logging, and return semantics.**
+
+**P2-9 (accepted) — the outer try/except doesn't REJECT malformed arms.** `fixed:garbage`
+returns without raising; `known="false"`/non-finite evidence survive construction and skew
+decisions; an unknown arm could fall through to the active production path. → **Explicit
+ALLOWLISTS for arm names and `fixed:<level>` levels; full competence-tuple validation
+(required keys, finite bounded numerics, `known` a real bool); unknown/invalid arm → `{}`
+recorded as REJECTED (distinct from intentional `off`). Skip all override validation when
+eval is disabled.**
+
+**P3-10 (accepted) — `_only_uncertainty` wasn't actually uncertainty-only.** It omitted
+`predicted_success` (present in `SelfSignals`, unwired but counted by `is_empty()`). →
+**Construct positively: `SelfSignals(uncertainty_pressure=s.uncertainty_pressure)` — an
+explicit whitelist, not a field-by-field `replace(..., None)`.**
+
+**Confirmed SOUND (codex, source-probed) — keep as-is:** `is_empty()` counts `uncertainty=0.0`
+(no neutralisation bug); no `decision_confidence` confound (reasoning binding never reads it;
+coherence not in `n_pressures`); per-request transforms need no shared mutable state (fresh
+dicts + frozen replaces are concurrency-safe); live pressure reads aren't a race BUT are not
+the versioned combined snapshot §4.3 promises — **capture the actual per-request inputs, don't
+assume identical snapshots** (folded into P1-3's audit channel); a false eval gate preserves
+production IFF it bypasses ALL arm parsing/transform and reaches the untouched legacy path
+(P2-8); the Track R / Track A actuator split is correct.
+
+**Net effect on the build order.** The elaborate RCT is premature as a C14 test — it would
+compare an arm against a clone of itself. The genuinely valuable, non-throwaway Phase-1
+Track-R deliverables the review leaves standing are: (1) the **safe per-request arm seam**
+(gate policy P1-4, allowlist/validation P2-9, byte-identical-off P2-8, whitelist transform
+P3-10); (2) the **measurement/audit channel** (P1-3) + `usage` return (P1-2); (3) an
+**actuator-validation run** (does deliberation vary? does think-on vs off/fixed move judged
+quality at MEASURED equal cost?) with the continuity/interleaving/calibration discipline
+(P2-6/7). The **C14 self-model contrast waits on Phase 3** (thread venture/domain + scoped
+competence into `_metacog_extra`'s `ControlContext`), which is what makes `on` ≠
+`uncertainty_only` in the first place. This argues for pulling the competence threading
+forward — see the sequencing decision recorded with the founder.
