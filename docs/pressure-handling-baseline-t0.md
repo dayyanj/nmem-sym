@@ -47,3 +47,11 @@ Same queries (`docs/` scratch `t0_metrics.sql`), after ≥~a day of normal use. 
 overwhelm/dominance picture shift or stay pinned (calibration vs real); do guilt concerns / reckons appear
 ORGANICALLY (not seeded); does last-1h hypotheses stay ~0; does the category mix diversify. Hold the affective
 flags + code stable (parked); note if metacog flips to `active`.
+
+## UPDATE (2026-09-10, post-fix e33ef45)
+Arousal-saturation fix deployed. Live confirmation: arousal **~0.92 → ~0.22–0.26**, category
+**overwhelm → boredom**. Raw `dead_end_rate` still ~7.2 in source_signals (diagnostic intact). The
+spurious overwhelm is gone — michelle's true affect is a quiet, low-arousal, **bored** system (no active
+drive pressure). **Dominance still ~0.01** — the faithful signal: ~98% goal impasse + ~0 myelination +
+0 procedure-match (thread #2, next). This resets the affect baseline: the day-later re-read compares
+against "boredom/low-arousal", not the old spurious overwhelm.
