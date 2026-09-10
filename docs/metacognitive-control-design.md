@@ -1406,3 +1406,80 @@ against length-bias; counterbalanced blocked randomization, bootstrap over task/
 PILOT (calibrate judge + variance + prompt-equality + empty-rate) → pre-registered scored run.
 R1's deliverable = the think-on−think-off quality/cost delta PER difficulty stratum (the
 exploitable-variation estimate), NOT a global lever verdict.
+
+---
+
+## 18. Phase 3 build plan — competence into deliberation (the C14 unlock)
+
+**Why now.** R1 (§17) and Track A (§14) independently hit the SAME wall: `deliberation` is a
+pure function of ambient `uncertainty`, so it does not vary per task/item — which makes the
+`on` arm ≡ `uncertainty_only`, `gate_active` ≡ `fixed_compute`, and the whole "does the
+self-model allocate BETTER than a bare scalar" (C14) question unanswerable. Phase 3 makes
+`deliberation` a function of **scoped competence** too, so it varies per item and C14 becomes
+testable. Four pieces; only Piece 1 is the "2c writer" §12 already codex-reviewed.
+
+### 18.1 Piece 1 — the writer core (2c; §12, reviewed — building now)
+Bridge accrues REAL scoped competence from outcomes. Verified against current code
+(`bridge.record_action_outcome` 2282, coarse `_record_capability_from_outcome` 2345, store
+`record_scoped_capability_outcome`/`assess_scoped_capability` gated on
+`metacog_scoped_competence_enabled`):
+- **Extract scope before the episode forward** — `kwargs.pop("venture"/"domain")` at the top
+  of `record_action_outcome`, so `episodes.record_action_outcome(**kwargs)` never sees the
+  unknown fields (§12.1 #1 TypeError).
+- **`_record_scoped_capability_from_outcome`** writes `capability=""` + the EXECUTING
+  `agent_id` (`self._agent_id`) — the exact key the reader does an exact-match lookup on
+  (§12.3 #2), NOT the coarse writer's `capability=action_type`/`agent_id=""`.
+- Gated + best-effort + same status filter (`success|failure|error`, excludes `blocked`);
+  one recording owner (the experiential sink), attempt-unique id (§12.3 #4).
+- **Exit criterion = read-after-write (§12.5):** 5 attributed outcomes through the writer →
+  `assess_scoped_capability` returns `known=True` with the right stance. This validates the
+  writer independent of any /chat threading.
+
+### 18.2 Piece 2 — upstream scope source (goal/target → pursuit → outcome kwargs)
+The writer is inert until something puts `venture`/`domain` INTO the outcome kwargs. §12.3 #3:
+explicit scope on the goal/target at creation, inherited by pursuit — deterministic, no
+classifier. Host-initiated goals take scope from the `ControlContext`; drive-created goals
+from the originating concern's scope when one exists; absent → coarse-only (no fabrication).
+This is the follow-up after Piece 1's core lands + tests green.
+
+### 18.3 Piece 3 — reader threading for the eval (the part §12 didn't cover)
+The C14 measurement runs through the CHAT actuator, but `_metacog_extra` builds a
+`ControlContext` with NO venture/domain, so `gather_signals` never reads competence. Two
+regimes:
+- **Eval (now):** the rig TAGS each task with `(venture, domain)` and passes them in the
+  `/chat` body → `_metacog_extra` → context. Deterministic, controlled, no classifier — the
+  right call for an RCT. (Small thread: `/chat` + `_metacog_extra` accept optional
+  venture/domain, default None → production unchanged.)
+- **Production chat (deferred):** deriving domain from a free-text turn is a classifier/
+  embedding-match problem §12 deliberately avoided; out of scope for the eval.
+
+### 18.4 Piece 4 — the C14 measurement (what actually answers the question)
+Arms over a **domain-spanning** suite (tasks where michelle has GENUINELY DIFFERENT
+competence): `uncertainty_only` (ablate competence), `on` (uncertainty + competence), and
+`competence_shuffled` (competence present but MIS-aligned — the null that isolates alignment
+from mere presence, §16.7 P2-5). C14 is won iff `on` beats BOTH `uncertainty_only` AND
+`competence_shuffled` at MEASURED equal cost. The arm mechanics + `competence_override`
+injection are ALREADY BUILT in the seam.
+
+**The real open question (for codex): where does the eval's competence signal come from?**
+- **(a) Real accrued** — Piece 1+2 let michelle build competence from her own pursuit outcomes.
+  Legitimate, but sparse/slow and uncontrolled: michelle may not have balanced strong/weak
+  cells across the suite's domains for a long time.
+- **(b) Seeded** — record synthetic scoped outcomes to establish known-strong / known-weak
+  cells before the run. Controlled + fast, but the competence is stipulated, not earned.
+- **(c) Injected per-request** — `competence_shuffled`/an aligned variant supplies the tuple
+  at request time (no writer/reader needed). Most controlled; but "aligned" competence must
+  come from somewhere — if we DEFINE it ∝ difficulty, `on` becomes an oracle-difficulty signal
+  and the test risks circularity ("does a correct difficulty hint help?" ≠ "does michelle's
+  earned self-model help").
+The tension: the FULLY-legitimate C14 wants (a) REAL competence; the CLEANEST/fastest wants
+(c) injected. Likely answer: build Piece 1 (real writer) now regardless; for the eval, use
+(b) seeded cells derived from michelle's REAL coarse/scoped history where it exists, and be
+explicit that a stipulated-competence run tests "accurate self-assessment helps allocation"
+(a weaker but real claim) while the earned-competence run is the full C14. **Codex should
+pressure-test which of (a)/(b)/(c) yields a non-circular C14 and how to word the claim.**
+
+### 18.5 Sequencing
+Piece 1 (writer core, reviewed) → codex-review the diff → land. Then this §18 gets a codex
+DESIGN pass for Pieces 2–4 (esp. §18.4's competence-source question) before building them —
+same discipline as §16.7/§17.6.
