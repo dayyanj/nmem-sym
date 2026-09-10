@@ -207,3 +207,72 @@ def test_guilt_debit_must_be_positive():
         with pytest.raises(Exception):
             SymSettings(drives_affective_integrity=True, drives_relief_engine=True,
                         drives_honest_discharge=True, guilt_debit_base=0.0)
+
+
+# ── §15 repayment-integrity fixes (D1 credit scope, D2 restore, liveness) ──────
+
+@pytest.mark.asyncio
+async def test_record_reckoning_credit_scope(monkeypatch):
+    """§15/D1: reckoning credit is scoped so manufacturing-then-reckoning guilt can't farm self-model
+    credit — 'resolved' → capability + pride; 'accepted' → pride only (no capability); 'moot' → neither."""
+    import types
+    from nmem_sym.bridge import SymbolBridge
+    import nmem_sym.capability as capmod
+    calls = {"cap": 0, "pride": 0}
+
+    async def fake_cap(pool, capability, success, agent_id=None):
+        assert capability == "honest_reckoning" and success is True
+        calls["cap"] += 1
+        return True
+
+    async def fake_journal(content, *, title, tags):
+        calls["pride"] += 1
+
+    monkeypatch.setattr(capmod, "record_capability_outcome", fake_cap)
+    monkeypatch.setattr(sym_config.settings, "reckon_pride_min_interval_s", 0.0)
+    fake = types.SimpleNamespace(_graph=types.SimpleNamespace(pool=None), _last_pride_at=0.0)
+    fake._affective_journal = fake_journal
+    rec = SymbolBridge._record_reckoning.__get__(fake)
+
+    await rec("resolved")
+    assert (calls["cap"], calls["pride"]) == (1, 1)     # real work → both
+    await rec("accepted")
+    assert (calls["cap"], calls["pride"]) == (1, 2)     # honest acceptance → pride only, NO capability
+    await rec("moot")
+    assert (calls["cap"], calls["pride"]) == (1, 2)     # return to baseline → neither
+
+
+def test_restore_coherence_concern_is_max_not_set(monkeypatch):
+    """§15/D2: the clawback restores the suppressed residual via max(current, residual) — it must not
+    wipe legitimate pressure intervening evidence added, and must raise a too-low concern up to it."""
+    _affective_settings(monkeypatch, on=True)
+    import types
+    from nmem_sym.bridge import SymbolBridge
+    from nmem_sym.concerns import concern_key
+    acc = DriveAccumulator()
+    fake = types.SimpleNamespace(_drives=acc)
+    kind, ref = "hypothesis", {"hypothesis_id": 5}
+    key = concern_key("coherence", kind, ref)
+    maxp = acc.drives["coherence"].params.max_pressure
+    # intervening evidence re-raised the contradiction to 2.0; the lie had banked only a 0.4 residual
+    acc.concerns.reinforce("coherence", kind, ref, 2.0, "live pressure", maxp)
+    assert SymbolBridge._restore_coherence_concern(fake, kind, ref, 0.4) is True
+    assert acc.concerns.get(key).pressure == pytest.approx(2.0)      # NOT relieved down to 0.4
+    # inverse: a concern below the residual is raised up to it (the suppressed amount restored)
+    acc.concerns.resolve(key)
+    acc.concerns.reinforce("coherence", kind, ref, 0.1, "small", maxp)
+    assert SymbolBridge._restore_coherence_concern(fake, kind, ref, 0.4) is True
+    assert acc.concerns.get(key).pressure == pytest.approx(0.4)
+
+
+def test_ferment_liveness_guard_rejects_unreachable_repayment(monkeypatch):
+    """§15.4: festering must be able to lift guilt ABOVE its firing threshold, else the debt is
+    immortal-but-never-paid — DriveAccumulator construction fails fast on such a config."""
+    _affective_settings(monkeypatch, on=True)
+    monkeypatch.setattr(sym_config.settings, "guilt_ferment_ceiling", 0.5)   # ≤ guilt threshold (0.6)
+    with pytest.raises(ValueError, match="ferment"):
+        DriveAccumulator()
+    monkeypatch.setattr(sym_config.settings, "guilt_ferment_ceiling", 0.7)
+    monkeypatch.setattr(sym_config.settings, "guilt_ferment_rate", 0.0)       # never rises
+    with pytest.raises(ValueError, match="ferment"):
+        DriveAccumulator()

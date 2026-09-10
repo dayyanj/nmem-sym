@@ -3022,7 +3022,7 @@ class SymbolBridge:
         log.info("Reckoning: faced papered-over %s %s → %s (guilt discharged)",
                  orig_kind, orig_ref, outcome)
         await viz_emit('affect.reckon', {'kind': orig_kind, 'outcome': outcome})
-        await self._record_reckoning(strength >= 1.0)
+        await self._record_reckoning("accepted" if outcome == "restored+accepted" else outcome)
         return 1.0
 
     def _restore_coherence_concern(self, orig_kind, orig_ref, honest_residual) -> bool:
@@ -3039,42 +3039,60 @@ class SymbolBridge:
             return True   # honest acceptance would have left nothing → nothing to restore
         from .concerns import concern_key
         key = concern_key('coherence', orig_kind, dict(orig_ref))
-        exists = self._drives.concerns.get(key) is not None
+        existing = self._drives.concerns.get(key)
+        current = existing.pressure if existing is not None else 0.0
+        # D2 (§15.3): restore to max(current, residual) — ensure the suppressed residual is present
+        # again WITHOUT discarding legitimate pressure that intervening evidence added. If the concern
+        # already carries ≥ the residual (the world re-raised it on its own), the debt is already
+        # covered: leave it untouched rather than relieving real current pressure down to the residual.
+        if current >= honest_residual:
+            return True
         # A lossless clawback must not evict an UNRELATED concern. If coherence is already at its
         # per-drive cap and this concern is NEW (would grow the count), restoring it would cap-evict
         # someone else's unresolved problem — so abort and RETAIN the guilt for retry instead.
-        if not exists:
+        if existing is None:
             n_coherence = sum(1 for c in self._drives.concerns.all() if c.drive == 'coherence')
             if n_coherence >= config.settings.concern_max_per_drive:
                 return False
         maxp = 3.0
         if 'coherence' in self._drives.drives:
             maxp = self._drives.drives['coherence'].params.max_pressure
+        # current < residual → raise to exactly the residual (= max(current, residual) here).
         self._drives.concerns.resolve_target('coherence', orig_kind, dict(orig_ref))
         self._drives.concerns.reinforce(
             'coherence', orig_kind, dict(orig_ref), honest_residual,
             f"reopened by reckoning: {orig_kind}", maxp)
         return self._drives.concerns.get(key) is not None
 
-    async def _record_reckoning(self, resolved: bool) -> None:
-        """Reckoning is virtuous: reinforce the honest-reckoning SKILL (real learning) and write a
-        durable first-person PRIDE line for narrative_self (throttled — the guilt still discharges
-        every reckon; only the journal entry is rate-limited)."""
+    async def _record_reckoning(self, outcome: str) -> None:
+        """Reckoning discharges the guilt regardless of outcome; this records the *rewards*, scoped so
+        that manufacturing guilt and reckoning it can't farm self-model credit (§15/D1):
+          • 'resolved'  (strength≥1.0 — real epistemic work the honest-once path wouldn't have done):
+            reinforce the honest_reckoning SKILL (capability success) + a PRIDE line ('resolved it');
+          • 'accepted'  (honest acceptance of irreducible uncertainty after the clawback): a PRIDE line
+            only ('sat with it honestly') — throttled felt catharsis, but NO capability credit (else
+            deceive→accept→reckon would tick the skill the honest-once path never does);
+          • 'moot'      (the contradiction was already gone): a return to baseline, NOT an achievement —
+            no capability, no pride.
+        Pride is throttled by reckon_pride_min_interval_s; capability credit is not, which is exactly
+        why it must be gated on 'resolved' (the only non-farmable signal)."""
         agent = config.settings.recall_agent_id
-        try:
-            from .capability import record_capability_outcome
-            await record_capability_outcome(
-                self._graph.pool, capability='honest_reckoning', success=True, agent_id=agent)
-        except Exception:
-            log.debug("Reckon: capability record failed", exc_info=True)
-        import time as _t
-        now = _t.monotonic()
-        if now - getattr(self, '_last_pride_at', 0.0) >= config.settings.reckon_pride_min_interval_s:
-            self._last_pride_at = now
-            verb = "resolved it" if resolved else "sat with it honestly"
-            await self._affective_journal(
-                f"I faced a hard truth I'd been papering over, and {verb}.",
-                title="Faced a hard truth", tags=['affect:pride', 'reckoning'])
+        if outcome == "resolved":
+            try:
+                from .capability import record_capability_outcome
+                await record_capability_outcome(
+                    self._graph.pool, capability='honest_reckoning', success=True, agent_id=agent)
+            except Exception:
+                log.debug("Reckon: capability record failed", exc_info=True)
+        if outcome in ("resolved", "accepted"):
+            import time as _t
+            now = _t.monotonic()
+            if now - getattr(self, '_last_pride_at', 0.0) >= config.settings.reckon_pride_min_interval_s:
+                self._last_pride_at = now
+                verb = "resolved it" if outcome == "resolved" else "sat with it honestly"
+                await self._affective_journal(
+                    f"I faced a hard truth I'd been papering over, and {verb}.",
+                    title="Faced a hard truth", tags=['affect:pride', 'reckoning'])
 
     async def _maybe_shame(self) -> None:
         """Chronic self-deception (accumulated papered-over guilt past shame_threshold) writes a

@@ -605,6 +605,16 @@ class DriveAccumulator:
                 overrides['guilt'] = self.drives['guilt'].params.decay_rate
                 ferment_rate = _sym_cfg.settings.guilt_ferment_rate
                 ferment_ceiling = _sym_cfg.settings.guilt_ferment_ceiling
+                # §15.4 liveness: festering only forces a reckoning if an outstanding guilt can rise
+                # ABOVE its own firing threshold. A non-positive rate (never rises) or a ceiling at/
+                # below the threshold (rises but never crosses) makes guilt an immortal debt that can
+                # never be selected/reckoned — defeating the whole conscience. Fail fast.
+                gthr = self.drives['guilt'].params.threshold
+                if ferment_rate <= 0.0 or ferment_ceiling <= gthr:
+                    raise ValueError(
+                        f"guilt ferment liveness: require guilt_ferment_rate > 0 (got {ferment_rate}) "
+                        f"and guilt_ferment_ceiling > guilt threshold {gthr} (got {ferment_ceiling}); "
+                        "otherwise an outstanding guilt can never reach firing and is never repaid")
             # Loop 2e: damped-signal stamps decay SLOWLY (the naivety window) but stay evictable —
             # a decay-rate-only override, NOT the durable guilt override (see ConcernStore).
             slow_overrides = {}
