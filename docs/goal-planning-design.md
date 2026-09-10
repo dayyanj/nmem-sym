@@ -10,7 +10,10 @@ The goal lifecycle today: `objective → decompose_goal` (graph-similarity split
 `find_matching_procedures` → if none, `resolve_impasse` sets `impasse_type="no_procedure"`, injects a little
 novelty+competence pressure, and **returns** (goals.py:615-638). Nothing bridges a sub-objective to a concrete
 HOW, and nothing asks whether the goal is even achievable. So a goal with no obvious executor sits at
-`progress=0` until `abandon_stale_goals` culls it (~100 impasse cycles later).
+`progress=0`. Abandonment is PRIORITY-GATED, not time-based as first written: `goal_impasse_threshold`
+defaults to **3**, but `abandon_stale_goals` only culls goals below the priority-abandon threshold — so
+LOW-priority goals abandon fast while HIGH-priority ones are never stale-abandoned and **replan forever** (why
+michelle's 4 seeded objectives sit at 160-271 cycles).
 
 **Evidence (michelle t0):** 112/115 active goals impassed, all `progress=0`, `impasse_type=no_procedure`,
 160-271 cycles, since her creation — her 4 seeded objectives + their decomposed "Establish: …" research
@@ -160,3 +163,28 @@ assessment/acquisition records (also the measurement substrate); (d) a feasibili
 UNOBTAINABLE (or restrict to EXISTS/OBTAINABLE and never assert UNOBTAINABLE cheaply); (e) decouple the dominance
 signal from raw impasse-count and reward only verified advancement. Direction approved; **not buildable as §§1-9
 stand.** Still design-only; no urgency (it's for the rebuilt michelle, not the live system).
+
+## 11. Codex pass-2 (gpt-5.6-terra, diverse prior) — convergence + refinements
+A second, independent adversarial pass on a different model **converged on every P1/P2** from §10 (procedures
+aren't executors; CAN-I not decidable; planner-vs-impasse-state conflict; host acquisition needs a first-class
+contract not telemetry; measurement schema absent; and the same catch that `run_goal_lifecycle` calls
+`resolve_impasse` with NO `drives` accumulator so the competence nudge never fires). Two independent reads agreeing
+is strong evidence these are real. Net-new refinements folded into the v2 agenda:
+- **Feasibility trichotomy: supported / unsupported / UNKNOWN — never infer "impossible" from MISSING evidence.**
+  Absence in the self-model is *unknown*, not unobtainable; an LLM minting a `self_limitation` then terminating
+  would turn sparse evidence into durable FALSE self-belief — the same honesty failure the affective arc guards
+  against (don't manufacture a limitation, as we don't manufacture guilt). This replaces §3b's UNOBTAINABLE→
+  terminate with UNKNOWN→defer (keep, don't self-limit).
+- **Impasse-threshold correction:** default `goal_impasse_threshold=3` (not ~100); abandonment is priority-gated —
+  low-priority abandons fast, high-priority replans forever. The state machine must add `awaiting_approval` /
+  `awaiting_host` / `blocked` states EXCLUDED from stale-abandon, and **attempt-based, not tick-based** failure
+  counting (every lifecycle tick currently increments `impasse_cycles`).
+- **`self_capability_stats` is written unscoped** (`agent_id=""`, bridge.py:2345) despite scoped goal ownership —
+  a pre-existing bug the CAN-I check would inherit; fix scoping before relying on it.
+- **Registry entries need full descriptors** — action schema, authority, parameters, quotas, safety/approval,
+  availability, outcome verifier — bound as immutable capability descriptors + a registry version, revalidated at
+  dispatch. "A host actuator named X exists" ≠ authorized or suitable for this concrete goal.
+Both passes' verdict: **do not build as written; direction is right.** v2 reframing (terra's crisp form):
+feasibility returns supported/unsupported/unknown; planning binds only to a persistent capability registry +
+dispatch contract; acquisition is a durable, correlated state machine; only THEN does success/decline/timeout
+data feed capability beliefs + calibration.
