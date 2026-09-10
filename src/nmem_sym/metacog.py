@@ -253,7 +253,17 @@ async def _read_concern_signals(pool, agent_id: str):
     Pressures are returned RAW (not normalised to [0,1]); ``compute_directive`` clamps
     them. Canary mode will reveal the real pressure scale so normalisation can be
     calibrated before the gate goes ``active``.
+
+    Gated on the PRODUCER settings (drives + concerns + persistence). If any is off the
+    ``symbol_concerns`` rows are no longer maintained, so a stale read would let old
+    pressure drive deliberation forever; we return neutral instead (mirrors the
+    ``self_capability_enabled`` gate on the competence read).
     """
+    s = config.settings
+    if not (getattr(s, "drives_enabled", False)
+            and getattr(s, "concerns_enabled", False)
+            and getattr(s, "concern_persistence_enabled", False)):
+        return None, None, False
     try:
         rows = await pool.fetch(
             """

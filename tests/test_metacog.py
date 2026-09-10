@@ -182,6 +182,13 @@ def _concern(drive, target_kind="node", pressure=0.5):
     return {"drive": drive, "target_kind": target_kind, "pressure": pressure}
 
 
+@pytest.fixture
+def _concerns_producer_on(monkeypatch):
+    """Enable the concern producer flags so persisted signals are considered fresh."""
+    for flag in ("drives_enabled", "concerns_enabled", "concern_persistence_enabled"):
+        monkeypatch.setattr(ccfg.settings, flag, True, raising=False)
+
+
 @pytest.mark.asyncio
 async def test_gather_signals_reads_competence(monkeypatch):
     monkeypatch.setattr(ccfg.settings, "self_capability_enabled", True, raising=False)
@@ -195,7 +202,7 @@ async def test_gather_signals_reads_competence(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_gather_signals_reads_drive_pressure_and_named_contradiction():
+async def test_gather_signals_reads_drive_pressure_and_named_contradiction(_concerns_producer_on):
     rows = [
         _concern("uncertainty", pressure=0.3),
         _concern("uncertainty", pressure=0.7),          # max wins
@@ -209,11 +216,21 @@ async def test_gather_signals_reads_drive_pressure_and_named_contradiction():
 
 
 @pytest.mark.asyncio
-async def test_coherence_on_plain_node_is_not_a_named_contradiction():
+async def test_coherence_on_plain_node_is_not_a_named_contradiction(_concerns_producer_on):
     rows = [_concern("coherence", "node", pressure=0.5)]
     sig = await gather_signals(_Pool(rows=rows), ControlContext())
     assert sig.coherence_pressure == pytest.approx(0.5)
     assert sig.named_contradiction is False
+
+
+@pytest.mark.asyncio
+async def test_producer_disabled_ignores_stale_concern_rows(monkeypatch):
+    # Rows exist but drives/concerns/persistence are OFF → the read must not consume
+    # stale pressure (codex P2). Flags default False here.
+    rows = [_concern("uncertainty", pressure=0.9)]
+    sig = await gather_signals(_Pool(rows=rows), ControlContext())
+    assert sig.uncertainty_pressure is None
+    assert sig.is_empty()
 
 
 @pytest.mark.asyncio

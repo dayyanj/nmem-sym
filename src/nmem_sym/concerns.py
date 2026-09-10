@@ -44,7 +44,13 @@ CREATE TABLE IF NOT EXISTS symbol_concerns (
     times_acted      INTEGER NOT NULL DEFAULT 0,
     created_at       DOUBLE PRECISION NOT NULL,
     last_reinforced  DOUBLE PRECISION NOT NULL,
-    activation_hint  TEXT NOT NULL DEFAULT ''
+    activation_hint  TEXT NOT NULL DEFAULT '',
+    -- Kept in lockstep with migration 017 (owner_agent agency scoping). On a FRESH
+    -- DB this lazy CREATE runs AFTER 017's `ALTER TABLE IF EXISTS`, so 017 no-ops and
+    -- the column must be declared here too; on existing DBs `IF NOT EXISTS` skips this
+    -- CREATE entirely (017 already added the column). Nullable = the isolated-agent
+    -- convention.
+    owner_agent      TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_symbol_concerns_drive ON symbol_concerns (drive);
 """
