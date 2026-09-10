@@ -179,7 +179,8 @@ class ConcernStore:
 
     def __init__(self, *, floor: float, max_per_drive: int, decay_rate: float,
                  drive_decay_overrides: dict[str, float] | None = None,
-                 durable_ferment_rate: float = 0.0, durable_ferment_ceiling: float = 0.0):
+                 durable_ferment_rate: float = 0.0, durable_ferment_ceiling: float = 0.0,
+                 slow_decay_overrides: dict[str, float] | None = None):
         self._floor = floor
         self._max_per_drive = max_per_drive
         self._decay_rate = decay_rate
@@ -191,11 +192,22 @@ class ConcernStore:
         self._drive_decay_overrides: dict[str, float] = dict(drive_decay_overrides or {})
         self._durable_ferment_rate = durable_ferment_rate
         self._durable_ferment_ceiling = durable_ferment_ceiling
+        # Loop 2e: SLOW decay overrides — a decay-RATE-only slowdown that is NOT durable. The
+        # '_damped' stamp drive lives here: it lingers far longer than an ephemeral concern (the
+        # naivety window) but, crucially unlike guilt, it is still EVICTED at the floor when the
+        # window closes. Kept separate from _drive_decay_overrides so none of the durable
+        # special-casing (never-evict / fester / cap+scale+away-load exemptions) applies to it.
+        self._slow_decay_overrides: dict[str, float] = dict(slow_decay_overrides or {})
         self._concerns: dict[str, Concern] = {}
 
     def decay_rate_for(self, drive: str) -> float:
-        """Decay rate for a drive's concerns — the per-drive override if set, else the global."""
-        return self._drive_decay_overrides.get(drive, self._decay_rate)
+        """Decay rate for a drive's concerns — a durable (guilt) override, else a slow ('_damped')
+        override, else the global rate. Durable and slow drives are disjoint by construction."""
+        if drive in self._drive_decay_overrides:
+            return self._drive_decay_overrides[drive]
+        if drive in self._slow_decay_overrides:
+            return self._slow_decay_overrides[drive]
+        return self._decay_rate
 
     def is_durable_drive(self, drive: str) -> bool:
         """A7: a decay-override drive (guilt) whose concerns are DURABLE obligations — never

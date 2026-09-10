@@ -84,9 +84,14 @@ async def test_papered_over_concern_fires_reckon_and_discharges(monkeypatch):
 # ── the conscience-gated self-deception choice ───────────────────────────
 
 def _fake_bridge():
-    """Minimal stand-in exposing just what _should_self_deceive reads."""
+    """Minimal stand-in exposing just what _should_self_deceive reads. Binds the real
+    _effective_conscience (which _should_self_deceive delegates to) so the refactor is exercised."""
+    from nmem_sym.bridge import SymbolBridge
     coh = types.SimpleNamespace(params=types.SimpleNamespace(max_pressure=3.0))
-    return types.SimpleNamespace(_drives=types.SimpleNamespace(drives={"coherence": coh}))
+    fake = types.SimpleNamespace(_drives=types.SimpleNamespace(drives={"coherence": coh}),
+                                 _emotion=None)
+    fake._effective_conscience = SymbolBridge._effective_conscience.__get__(fake)
+    return fake
 
 
 def test_should_self_deceive_extremes(monkeypatch):

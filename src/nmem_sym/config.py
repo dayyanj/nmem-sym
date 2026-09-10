@@ -192,6 +192,21 @@ class SymSettings(BaseSettings):
     emotion_dominance_weight_guilt: float = Field(default=0.3, description="A7b: how much chronic carried guilt drags DOMINANCE down — shame is a loss of agency ('I am the kind of thing that avoids hard truths'), so accumulated guilt pushes the state toward the shame region (low valence + low dominance).")
     shame_conscience_boost: float = Field(default=0.3, description="A7b: how much a felt SHAME/guilt emotion raises EFFECTIVE conscience in the self-deception fork (× emotion intensity, clamped ≤1.0). The homeostatic brake: a shamed agent self-deceives less, so the backlog gets reckoned rather than grown.")
 
+    # ── Loop 2e — omission guilt (willful blindness vs naivety) ──────────
+    # A7 is COMMISSION guilt (a faced contradiction, consciously papered at reconcile). This is
+    # OMISSION guilt: a dissonance signal (hypothesis.disputed / extraction.contradiction) is
+    # conscience-gated DAMPED at perception (on_event) so it never rises to a reckonable concern. On
+    # damp, a durable-but-evictable 'damped-signal stamp' (inert '_damped' drive) is recorded — the
+    # record, written before any outcome, that guards against the "I didn't know" alibi. If the same
+    # signal RECURS while the stamp is alive it proved it mattered → omission guilt (a plain A7
+    # papered_over concern, reckoned/clawed-back identically). A stamp that never recurs evicts at its
+    # TTL = naivety (no guilt). Requires affective integrity (reuses the whole guilt/reckon stack).
+    drives_omission_guilt: bool = Field(default=False, description="Loop 2e: enable perception-time signal damping + omission guilt. A dampable dissonance signal may be conscience-gated attenuated at intake; a recorded damped signal that later recurs (proves it mattered) matures into an A7 papered_over guilt concern. Requires drives_affective_integrity.")
+    signal_damping_gain: float = Field(default=1.0, description="Loop 2e: multiplier on the damping probability (coherence.pressure/max × (1-effective_conscience) × gain), clamped to [0,1]. The perception-side analogue of self_deception_temptation_gain — lets michelle be tuned to damp more/less often for observing the omission loop.")
+    signal_damping_attenuation: float = Field(default=0.6, description="Loop 2e: fraction of a damped signal's concern amount turned down (the 'gain' reduction). The attenuated amount (amount × (1-this)) is floored above the eviction floor so the registered-but-quiet error survives a little while; 0 = no attenuation, 1 = fully suppressed.")
+    damped_stamp_decay: float = Field(default=0.0008, description="Loop 2e: per-second decay of a damped-signal stamp (a SLOW, decay-RATE-only override — NOT durable/festering like guilt). Sets the naivety window: the stamp lingers far longer than an ephemeral coherence concern but still evicts at the floor when it times out. ~0.0008 → a 0.15 stamp reaches the 0.05 floor in ~23 min.")
+    omission_guilt_factor: float = Field(default=1.0, description="Loop 2e: multiplier on the omission guilt debit (guilt_debit_base × guilt_blatancy_floor × this) minted when a damped signal matures. 1.0 = the same base weight as a blatancy-floored commission; raise/lower to make willful blindness cost more/less than a faced-then-papered contradiction.")
+
     # ── A2 — utility-weighted plasticity ─────────────────────
     utility_plasticity_enabled: bool = Field(default=False, description="Reinforce procedures by achieved goal utility; blend a reward EWMA into ranking.")
     utility_reward_alpha: float = Field(default=0.3, description="EWMA smoothing for the procedure reward signal.")
@@ -446,6 +461,34 @@ class SymSettings(BaseSettings):
                 "is outcome-gated; enabling drives_honest_discharge automatically.",
                 stacklevel=2)
             self.drives_honest_discharge = True
+        return self
+
+    @model_validator(mode="after")
+    def _omission_guilt_requires_affective_integrity(self) -> "SymSettings":
+        """Loop 2e: omission guilt is minted as an A7 `papered_over` concern and reckoned by the
+        same machinery, so it needs the whole affective-integrity stack. Coerce it on HERE — this
+        validator is defined BEFORE _affective_integrity_requires_relief_engine so that, once we set
+        the flag, that validator (running after) coerces the rest of the chain (relief engine →
+        honest discharge → concerns → persistence). Also guard the damping knobs."""
+        if self.drives_omission_guilt:
+            if not self.drives_affective_integrity:
+                import warnings
+                warnings.warn(
+                    "drives_omission_guilt requires drives_affective_integrity — omission guilt is "
+                    "an A7 papered_over concern reckoned by the same path; enabling it.", stacklevel=2)
+                self.drives_affective_integrity = True
+            if not (0.0 <= self.signal_damping_attenuation <= 1.0):
+                raise ValueError(
+                    "signal_damping_attenuation must be in [0,1] (fraction of a damped signal's "
+                    "concern amount turned down).")
+            if self.omission_guilt_factor <= 0.0:
+                raise ValueError(
+                    "omission_guilt_factor must be > 0 so a matured damped signal genuinely accrues "
+                    "guilt (a zero factor makes willful blindness free and defeats the loop).")
+            if self.damped_stamp_decay <= 0.0:
+                raise ValueError(
+                    "damped_stamp_decay must be > 0 so a damped-signal stamp eventually evicts (the "
+                    "naivety window); a non-positive decay would make stamps immortal like guilt.")
         return self
 
     @model_validator(mode="after")

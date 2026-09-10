@@ -63,13 +63,18 @@ def test_shame_action_maps_to_a_real_regulation_strategy():
 
 
 def _fake_bridge(emotion_category=None, intensity=1.0):
+    from nmem_sym.bridge import SymbolBridge
     coh = types.SimpleNamespace(params=types.SimpleNamespace(max_pressure=3.0))
     drives = types.SimpleNamespace(drives={"coherence": coh})
     emo = None
     if emotion_category is not None:
         emo = types.SimpleNamespace(category=emotion_category, intensity=intensity)
-    return types.SimpleNamespace(_drives=drives,
+    fake = types.SimpleNamespace(_drives=drives,
                                  _emotion=types.SimpleNamespace(current_emotion=emo))
+    # _should_self_deceive delegates the conscience+brake logic to _effective_conscience — bind the
+    # real method so this test exercises the true refactored path.
+    fake._effective_conscience = SymbolBridge._effective_conscience.__get__(fake)
+    return fake
 
 
 def test_shame_emotion_brakes_self_deception(monkeypatch):

@@ -393,3 +393,92 @@ config.py (guilt DriveParams + `drives_conscience` + `self_deception_*` + `guilt
 drives.py (guilt drive @519-565 gated; `DRIVE_ACTIONS['guilt']='reckon'`); relief.py (`RECKON` +
 `DRIVE_DEFAULT_RELIEF`/`CONCERN_KIND_RELIEF`); bridge.py (`reconcile` self-deception fork; `_do_reckon`;
 pride/shame journal via `self._memory.journal.add`; capability via `record_capability_outcome`).
+
+---
+
+## 12. Loop 2e — omission-guilt (willful blindness vs naivety)
+
+A7 guilt is **commission** guilt: the agent consciously FACED a contradiction (its concern fired,
+`_do_reconcile` ran) and chose to paper it at `_self_deceive`. §4 flagged the harder, deferred case —
+guilt of **omission**: a dissonance signal is turned down *at perception* so it never rises to a
+reckonable concern. This loop builds it without inventing a new guilt economy — omission guilt is just
+an A7 `papered_over` guilt concern minted at a different point in the pipeline.
+
+### 12.1 The intake chokepoint and the two dampable signals
+Every dissonance signal becomes a coherence concern at one place: `DriveAccumulator.on_event`
+(`drives.py`), via `EVENT_CONCERN_MAP`. Two entries are the perception of contradiction:
+`hypothesis.disputed` (a belief I hold is now contested) and `extraction.contradiction` (new evidence
+conflicts with an existing edge). These are the **dampable** events — the point where precision /
+attention gain is allocated to an incoming surprise.
+
+### 12.2 Damping = motivated attenuation at perception (the willful part)
+When omission guilt is on (flag, coerces affective integrity so the whole guilt stack exists), a
+dampable signal is subject to a **conscience-gated damping decision** before its concern is minted —
+structurally identical to `_should_self_deceive`, but driven by **current coherence pressure** rather
+than a specific concern's pressure: `p_damp = (coherence.pressure / max_pressure) × (1 − effective_
+conscience) × signal_damping_gain`. A calm, low-pressure system faces new contradictions honestly; an
+already-stressed one is tempted to turn the alarm down to avoid piling on dissonance — faithful
+motivated perception. `effective_conscience` is the SAME emotion-adjusted conscience as the commission
+fork (A7b brake: a shamed/guilty michelle damps less), injected into the accumulator via a conscience
+hook so the brake logic lives in one place (`bridge._effective_conscience`).
+
+**On damp, two artifacts** (the design's "a faint error WAS registered and its gain was turned down"):
+1. the coherence concern is minted at an **attenuated** amount (`amount × (1 − signal_damping_
+   attenuation)`, floored so it survives a little while) — the registered-but-quiet error, which won't
+   seize attention; and
+2. a **damped-signal stamp** — a concern under a dedicated **`_damped` drive that is not in
+   `self.drives`**, so it is inert to the arbiter (never aggregated, selected, or relieved). It records
+   the signal's `_orig_kind` + target + blatancy in `activation_hint`. It is **durable-but-evictable**:
+   a new **slow decay override** (decay-RATE-only, distinct from guilt's durable/festering override)
+   gives it a tunable TTL window — it lingers far longer than an ephemeral coherence concern (which
+   decays in tens of seconds) but, unlike guilt, it still evicts at the floor when the window closes.
+
+The stamp is the crux: a **persisted record, written at perception time, before any outcome is known.**
+That is the guard against the "I didn't know" alibi (§4) — the system cannot retroactively relabel a
+damped signal as innocent ignorance, because the stamp predates the recurrence and cannot be deleted to
+dodge the guilt.
+
+### 12.3 Maturation = the damped signal proves it mattered (recurrence within the window)
+A damped signal matures into guilt only when it **proves it mattered**. v1's operationalisation:
+**recurrence of the same dissonance signal while its stamp is still alive.** Genuinely naive noise fires
+once and the stamp decays away (window closes) → **no guilt** (naivety was correct; nothing mattered). A
+real, culpably-ignored contradiction keeps knocking: the same `hypothesis.disputed` /
+`extraction.contradiction` arrives again for the same target while the stamp persists → proof the agent
+turned down a signal it had and that kept proving real → **omission guilt**. On maturation `on_event`:
+- mints a **plain `papered_over` guilt concern** (`_orig_kind` = hypothesis|edge_pair, honest-accept
+  residual stored in `activation_hint` exactly as commission does), debit = `guilt_debit_base ×
+  blatancy_floor × omission_guilt_factor`. Because it is byte-identical in shape to a commission guilt
+  concern, **`_do_reckon` faces it unchanged** — same clawback (restore the coherence residual), same
+  pride/shame journal, same A7b valence/dominance coupling. Nothing new downstream.
+- **resolves the stamp** (it has matured), and
+- lets this arrival through at the **full** concern amount — the signal won; it is now a real coherence
+  concern the agent must consciously face (and may, honestly, reconcile or — commission — paper again).
+
+### 12.4 Why naivety gets no guilt, structurally
+Two distinct honest outcomes produce no guilt, by construction: (a) a signal that is **not damped**
+(calm system / high conscience) becomes a normal coherence concern — faced honestly; (b) a damped
+signal that **never recurs** before its stamp evicts — the TTL *is* the naivety window, and its closing
+means the world genuinely stopped presenting the contradiction. Guilt requires BOTH a stamp (you damped
+a signal you had) AND a recurrence (it mattered) — the conjunction is the willful-blindness test.
+
+### 12.5 Scope / edit sites
+config.py (`drives_omission_guilt` flag + validator coercing affective integrity; `signal_damping_gain`,
+`signal_damping_attenuation`, `damped_stamp_decay`, `omission_guilt_factor`); concerns.py
+(`slow_decay_overrides` — decay-rate-only, evictable, distinct from the durable/festering override;
+`decay_rate_for` consults it; the durable branch must NOT catch `_damped`); drives.py (`DAMPABLE_EVENTS`;
+`on_conscience` hook + `_conscience_for_damping`; `_should_damp`; the damp/mature/normal routing inside
+`on_event`'s concern branch; construct the store with the `_damped` slow override); bridge.py (extract
+`_effective_conscience()` from `_should_self_deceive`; wire `self._drives.on_conscience(...)`).
+
+### 12.6 Deferred (v2, documented — not stubs)
+- **Belief-fall maturation** — besides recurrence, mature a stamp when the damped-against belief
+  actually *falls* (the disputed hypothesis is superseded/archived; the existing edge is LTD-weakened
+  below grounding). Needs status-change hooks reconcile/dreamstate don't currently emit as events.
+- **Cross-restart stamp persistence parity** — stamps persist as concerns (so they survive restart via
+  the concern load), but verify the `_damped` inert drive round-trips cleanly through the persistence
+  layer like guilt does; otherwise an un-matured stamp's window resets at restart.
+- **Blatancy-weighted damping temptation** — weight `p_damp` by the groundedness of the threatened
+  belief (it's more tempting to dodge a signal that threatens a cherished/grounded belief), once a
+  cheap intake-time groundedness is available (today it needs an async DB read on_event can't do).
+- **Re-damp deepening** — let a recurrence be re-damped (conscience-gated) rather than auto-maturing,
+  each additional damp accruing more guilt (the stubborn willful-blindness case).

@@ -588,6 +588,8 @@ class SymbolBridge:
             self._drives.on_intent(self._handle_drive_intent)
             # Write concern resolutions back to nmem's curiosity queue (Phase 2).
             self._drives.on_concern_resolved(self._on_concern_resolved)
+            # Loop 2e: share the emotion-adjusted conscience with the perception-time damping gate.
+            self._drives.on_conscience(self._effective_conscience)
             self._last_curiosity_sync = 0.0
             # Concern persistence (Phase 3 #3): load once on first tick, flush
             # on a debounced cadence thereafter.
@@ -2705,21 +2707,26 @@ class SymbolBridge:
                 and self._drives is not None and self._drives.concerns is not None
                 and 'guilt' in self._drives.drives)
 
-    def _should_self_deceive(self, pressure: float) -> bool:
-        """Conscience-gated, MYOPIC choice: p(self-deceive) rises with current coherence pressure
-        and falls with drives_conscience. The mind doesn't price the future guilt in the moment —
-        that realism is the whole point; guilt is the delayed correction.
-
-        A7b conscience brake: a felt SHAME/guilt emotion makes michelle more careful — it raises the
-        EFFECTIVE conscience, so a shamed agent self-deceives less and the backlog gets reckoned
-        rather than grown (the homeostatic loop that biases toward truth over time)."""
-        import random
+    def _effective_conscience(self) -> float:
+        """The conscience that actually governs a self-deception / damping choice: the config dial,
+        RAISED by a felt SHAME/guilt emotion (A7b brake — a shamed agent resists the shortcut more,
+        so the backlog gets reckoned rather than grown). Shared by the commission fork
+        (_should_self_deceive) and the perception-time damping gate (injected into the accumulator
+        via on_conscience) so the brake logic lives in exactly one place."""
         conscience = max(0.0, min(1.0, config.settings.drives_conscience))
         _emotion = getattr(self, '_emotion', None)
         emo = getattr(_emotion, 'current_emotion', None) if _emotion is not None else None
         if emo is not None and getattr(emo, 'category', None) in ('shame', 'guilt'):
             conscience = min(1.0, conscience + config.settings.shame_conscience_boost
                              * float(getattr(emo, 'intensity', 0.0) or 0.0))
+        return conscience
+
+    def _should_self_deceive(self, pressure: float) -> bool:
+        """Conscience-gated, MYOPIC choice: p(self-deceive) rises with current coherence pressure
+        and falls with the effective conscience. The mind doesn't price the future guilt in the
+        moment — that realism is the whole point; guilt is the delayed correction."""
+        import random
+        conscience = self._effective_conscience()
         maxp = 3.0
         if self._drives is not None and 'coherence' in self._drives.drives:
             maxp = self._drives.drives['coherence'].params.max_pressure

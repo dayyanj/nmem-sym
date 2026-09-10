@@ -29,6 +29,7 @@ Drives:
 import asyncio
 import logging
 import math
+import random
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Awaitable, Optional, Any
@@ -454,6 +455,15 @@ EVENT_CONCERN_MAP: dict[str, ConcernSpec] = {
     'sensory.promoted':               ConcernSpec('integration', 'sensory_cluster', 0.02, ('cluster_id',), ()),
 }
 
+# Loop 2e — omission guilt. The perception of contradiction: the two EVENT_CONCERN_MAP entries
+# where an incoming surprise can be motivatedly DAMPED (gain turned down) at intake instead of
+# faced. A damped signal that later RECURS while its stamp is alive matures into omission guilt.
+DAMPABLE_EVENTS: frozenset[str] = frozenset({'hypothesis.disputed', 'extraction.contradiction'})
+
+# The inert drive the damped-signal stamp is parked under. NOT a real drive (never in self.drives),
+# so the arbiter never aggregates/selects/relieves it; it only persists + decays (slow, evictable).
+DAMPED_DRIVE = '_damped'
+
 # Events that resolve a concern for a specific target: (drive, target_kind, ref_keys)
 EVENT_CONCERN_RESOLVE: dict[str, tuple[str, str, tuple[str, ...]]] = {
     'hypothesis.confirmed':      ('coherence', 'hypothesis', ('hypothesis_id',)),
@@ -590,6 +600,11 @@ class DriveAccumulator:
                 overrides['guilt'] = self.drives['guilt'].params.decay_rate
                 ferment_rate = _sym_cfg.settings.guilt_ferment_rate
                 ferment_ceiling = _sym_cfg.settings.guilt_ferment_ceiling
+            # Loop 2e: damped-signal stamps decay SLOWLY (the naivety window) but stay evictable —
+            # a decay-rate-only override, NOT the durable guilt override (see ConcernStore).
+            slow_overrides = {}
+            if _sym_cfg.settings.drives_omission_guilt:
+                slow_overrides[DAMPED_DRIVE] = _sym_cfg.settings.damped_stamp_decay
             self.concerns = ConcernStore(
                 floor=_sym_cfg.settings.concern_floor,
                 max_per_drive=_sym_cfg.settings.concern_max_per_drive,
@@ -597,11 +612,16 @@ class DriveAccumulator:
                 drive_decay_overrides=overrides,
                 durable_ferment_rate=ferment_rate,
                 durable_ferment_ceiling=ferment_ceiling,
+                slow_decay_overrides=slow_overrides,
             )
 
         self._intent_handlers: list[Callable[[Intent], Awaitable[float | None]]] = []
         self._tick_handlers: list[Callable[[dict[str, dict]], None]] = []
         self._concern_resolved_handlers: list[Callable[[dict], Awaitable[None]]] = []
+        # Loop 2e: the bridge injects its emotion-adjusted conscience here so the damping gate and
+        # the commission self-deception gate share ONE brake (A7b: a shamed/guilty michelle damps
+        # less). None → fall back to the raw config conscience (behaviour-preserving).
+        self._conscience_hook: Optional[Callable[[], float]] = None
         self._tick_count: int = 0
         self._last_viz_emit: float = 0.0
         self._running = False
@@ -651,12 +671,8 @@ class DriveAccumulator:
                 target_ref = _extract_ref(spec.ref_keys, data)
                 drive = self.drives.get(spec.drive)
                 if target_ref is not None and drive is not None:
-                    self.concerns.reinforce(
-                        spec.drive, spec.target_kind, target_ref,
-                        spec.amount, _concern_description(event_type, spec, data),
-                        drive.params.max_pressure,
-                    )
-                    concern_drive = spec.drive
+                    concern_drive = self._reinforce_event_concern(
+                        event_type, spec, target_ref, data, drive)
 
             resolve = EVENT_CONCERN_RESOLVE.get(event_type)
             if resolve is not None:
@@ -693,6 +709,108 @@ class DriveAccumulator:
                 self.drives['coherence'].accumulate(0.03)    # shallow activation = poor connectivity
 
         self._request_wake()
+
+    # ── Loop 2e — perception-time signal damping + omission guilt ─────────
+
+    def _reinforce_event_concern(self, event_type: str, spec: "ConcernSpec",
+                                 target_ref: dict, data: dict, drive: "Drive") -> str:
+        """Mint/reinforce the object-bound concern for a provenance event, returning the concern's
+        drive (so on_event withholds the diffuse positive delta).
+
+        For the dampable dissonance signals (Loop 2e), this is the perception-time chokepoint:
+          • a prior DAMPED stamp for this target + this recurrence → the signal proved it mattered:
+            mint omission guilt, retire the stamp, and let the signal through at FULL strength;
+          • else a conscience-gated damping decision may ATTENUATE the signal and record a stamp;
+          • else normal full-strength intake (unchanged behaviour)."""
+        desc = _concern_description(event_type, spec, data)
+        maxp = drive.params.max_pressure
+        if (config.settings.drives_omission_guilt and event_type in DAMPABLE_EVENTS
+                and self.concerns is not None and 'guilt' in self.drives):
+            from nmem_sym.concerns import concern_key
+            stamp_key = concern_key(DAMPED_DRIVE, spec.target_kind, target_ref)
+            if self.concerns.get(stamp_key) is not None:
+                # Recurrence while the stamp is alive → willful blindness exposed.
+                self._mature_omission_guilt(spec, target_ref, desc, stamp_key)
+                self.concerns.reinforce(spec.drive, spec.target_kind, target_ref,
+                                        spec.amount, desc, maxp)  # the signal wins — face it now
+                return spec.drive
+            if self._should_damp():
+                self._damp_signal(spec, target_ref, desc, maxp)
+                return spec.drive
+        self.concerns.reinforce(spec.drive, spec.target_kind, target_ref, spec.amount, desc, maxp)
+        return spec.drive
+
+    def _conscience_for_damping(self) -> float:
+        """Effective conscience for the damping gate — the bridge's emotion-adjusted value if wired
+        (shared with the commission fork, A7b brake), else the raw config conscience. Defensive: a
+        hook that raises falls back to config so a perception event can never crash."""
+        if self._conscience_hook is not None:
+            try:
+                return max(0.0, min(1.0, float(self._conscience_hook())))
+            except Exception:
+                log.debug("conscience hook failed; using config conscience", exc_info=True)
+        return max(0.0, min(1.0, config.settings.drives_conscience))
+
+    def _should_damp(self) -> bool:
+        """Conscience-gated, MYOPIC perception choice (the willful part of willful blindness):
+        p(damp) rises with CURRENT coherence pressure (more tempting to turn down a new alarm when
+        already stressed) and falls with effective conscience. Mirrors _should_self_deceive but at
+        intake. No coherence drive → never damp."""
+        coh = self.drives.get('coherence')
+        if coh is None:
+            return False
+        maxp = coh.params.max_pressure or 3.0
+        p = (coh.pressure / maxp) * (1.0 - self._conscience_for_damping()) \
+            * config.settings.signal_damping_gain
+        return random.random() < max(0.0, min(1.0, p))
+
+    def _damp_signal(self, spec: "ConcernSpec", target_ref: dict, desc: str, maxp: float) -> None:
+        """Turn the incoming signal's gain down: mint the coherence concern at an ATTENUATED amount
+        (the registered-but-quiet error) and record a durable-but-evictable stamp under the inert
+        `_damped` drive (the naivety-alibi guard, written before any outcome). The stamp decays
+        slowly (the naivety window) and evicts if the signal never recurs."""
+        atten = max(0.0, min(1.0, config.settings.signal_damping_attenuation))
+        amount = spec.amount * (1.0 - atten)
+        if amount > 0.0:
+            self.concerns.reinforce(spec.drive, spec.target_kind, dict(target_ref),
+                                    amount, desc, maxp)
+        # Seed the stamp at the full would-be amount so the slow-decay window has real length; its
+        # '_damped' drive keeps it inert to the arbiter (never selected/relieved), only decaying.
+        self.concerns.reinforce(DAMPED_DRIVE, spec.target_kind, dict(target_ref),
+                                spec.amount, f"damped {spec.target_kind}: {desc[:60]}", maxp)
+        log.info("Loop2e: DAMPED %s %s (gain %.3f→%.3f; stamp recorded as the naivety-alibi guard)",
+                 spec.target_kind, target_ref, spec.amount, amount)
+
+    def _mature_omission_guilt(self, spec: "ConcernSpec", target_ref: dict, desc: str,
+                               stamp_key: str) -> None:
+        """A damped signal recurred → it proved it mattered. Mint OMISSION guilt as a plain A7
+        `papered_over` concern (so `_do_reckon` faces it, claws back, and prides/shames identically)
+        and retire the matured stamp. The honest-accept residual is computed from the coherence
+        pressure the full-strength recurrence will carry."""
+        from nmem_sym.concerns import concern_key
+        coh = self.drives.get('coherence')
+        coh_sat = coh.params.satisfaction if coh is not None else 0.5
+        existing = self.concerns.get(concern_key(spec.drive, spec.target_kind, target_ref))
+        projected = (existing.pressure if existing is not None else 0.0) + spec.amount
+        honest_residual = max(0.0, projected
+                              - coh_sat * config.settings.reconcile_acceptance_strength)
+        blatancy = config.settings.guilt_blatancy_floor
+        debit = (config.settings.guilt_debit_base * blatancy
+                 * config.settings.omission_guilt_factor)
+        gmax = self.drives['guilt'].params.max_pressure
+        papered_ref = {**dict(target_ref), '_orig_kind': spec.target_kind}
+        c = self.concerns.reinforce('guilt', 'papered_over', papered_ref, debit,
+                                    f"ignored a damped signal that recurred: {desc[:60]}", gmax)
+        try:
+            prev = float(c.activation_hint) if c.activation_hint else 0.0
+        except (TypeError, ValueError):
+            prev = 0.0
+        stored = max(prev, honest_residual)
+        c.activation_hint = f"{stored:.6f}"
+        self.concerns.resolve(stamp_key)        # the stamp has matured — retire it
+        log.info("Loop2e: MATURED omission guilt for %s %s (guilt +%.3f, residual %.3f) — a damped "
+                 "signal recurred (willful blindness, not naivety)", spec.target_kind, target_ref,
+                 debit, stored)
 
     # ── External pressure injection ───────────────────────
 
@@ -1172,6 +1290,12 @@ class DriveAccumulator:
         """
         if handler not in self._concern_resolved_handlers:
             self._concern_resolved_handlers.append(handler)
+
+    def on_conscience(self, fn: Callable[[], float]) -> None:
+        """Loop 2e: register the effective-conscience provider (the bridge's emotion-adjusted
+        conscience) used by the perception-time damping gate, so the damping and commission
+        self-deception gates share one brake. Without it the gate uses the raw config conscience."""
+        self._conscience_hook = fn
 
     async def _emit_concern_resolved(self, concern) -> None:
         """Notify observers + viz that a concern has been resolved."""
