@@ -759,6 +759,74 @@ now corrected:
   `drive_intent` pursuit. That connects her inert "Establish: X" objectives to the sandbox she already has. THIS is
   the honest G2 integration (supersedes the "rebuild-coupled" language in §§21/24.1/25.1/27).
 
+# 29. G2-INTEGRATION build-spec — connect planned goals to michelle's live nmem-act pursuit (codex target)
+
+Goal: make michelle actually PURSUE her seeded `external` objectives + `decomposition` subgoals via the
+sandbox she already has, through the G2a feasibility→planned pipeline + her EXISTING nmem-act executor. No
+rebuild. Three pieces across three repos, all gated; off = today's behavior.
+
+## 29.1 The seam (verified)
+- **nmem-sym** owns goals + G1/G2a plan-state + the registry (`planning.py`).
+- **nmem `agent_core`**: `SymbolGoalStore` (`goal_store.py`) adapts `symbol_goals`→nmem-act `GoalStore`,
+  FILTERED to `source_type='drive_intent'` + `plan_state IN ('none','executing')` (via `get_actionable_goals`).
+  `runtime._start_pursuit` builds ONE `GoalPursuit` over it; `_pursue_loop` runs it every `interval`.
+- **nmem-act** owns the pursuit lifecycle (claim→execute→outcome) via `GoalPursuit` + the ReferenceRunner.
+- **michelle-ai** (`service/`): the sandbox executor (`actuation.build_runner`, nmem-act Action
+  `pursue_knowledge`) + `_build_pursuit_proposal`. Her pursuit only drains `drive_intent` → seeded/
+  decomposition goals sit inert.
+
+## 29.2 Piece 1 — register michelle's sandbox as a CATCH-ALL knowledge actuator (michelle-ai boot)
+michelle has ONE generic actuator (the sandbox), not N typed tools, so multi-step LLM planning is the wrong
+shape. Register a single **catch-all** descriptor at boot via `bridge.register_actuators(...)`:
+`{name:"pursue_knowledge", action_schema:{properties:{objective:{type:string}},required:["objective"]},
+catch_all:true, authority:"read-only web/desktop knowledge-seeking", outcome_verifier:"finding recorded",
+approval_required:false}`. `catch_all:true` is the host HONESTLY declaring "this actuator attempts any
+knowledge objective" (distinct from the rejected name-match heuristic — the host asserts the capability, it
+isn't inferred). Add `catch_all BOOLEAN` to `capability_registry` (ALTER … ADD COLUMN IF NOT EXISTS).
+
+## 29.3 Piece 2 — deterministic single-step planning for a catch-all actuator (nmem-sym)
+New planner path in `planning.try_plan_goal`, BEFORE the LLM: if a live descriptor has `catch_all=true`, bind
+the goal as a ONE-step plan `{step_index:0, actuator:<catch_all>, args:{objective: goal.objective}}` and
+validate as usual. Deterministic, no LLM, honest (the host declared the generic capability). The LLM planner
+(§25.5) stays the path for multi-tool agents. So on michelle: impassed knowledge goal → `catch_all` plan →
+`plan_state='planned'` + `verdict='supported'`.
+
+## 29.4 Piece 3 — a PLANNED-goal pursuit, disjoint from drive_intent (nmem + nmem-sym)
+A planned goal (any source_type) must reach a `GoalPursuit`. Reuse, don't rebuild:
+- **nmem-sym:** `get_actionable_goals` gains an optional `plan_states` arg (default `('none','executing')` —
+  byte-identical) and `source_type=None`→any. A **planned-dispatch** selector = `plan_states=('planned',
+  'executing')`, `source_type=None`. `mark_goal_pursuing` (claim) also flips `plan_state 'planned'→'executing'`
+  so the two dispatch sets stay DISJOINT (a drive_intent store uses `('none','executing')`+source filter; the
+  planned store uses `('planned','executing')`+any source — a claimed planned goal is 'executing' in both, but
+  `mark_goal_pursuing` is atomic so only one claims it). On resolve, `plan_state`→terminal; on release, back to
+  `'planned'`.
+- **nmem `agent_core`:** `SymbolGoalStore` gains a `plan_states`/`source_type=None` config; `runtime` optionally
+  starts a SECOND `GoalPursuit` over a planned-goal store (config `pursuit.planned.enabled`), sharing the SAME
+  executor + proposal builder. michelle's sandbox pursues a planned goal identically to a drive_intent one.
+- **Advancement/dominance (§23.3):** a resolved planned goal is `achieved` → already a verified-advancement
+  event; no double count (goal-granular, no separate step-done events on this single-step path).
+
+## 29.5 Gating + what's testable now
+Flags: `goal_registry_enabled` (G2a, already) + `pursuit.planned.enabled` (agent_core) + the michelle-ai boot
+registration. All off = today. **Testable now WITHOUT the rebuild** (michelle is live): unit-test the catch-all
+deterministic plan + the `plan_states` selector + claim plan_state transition (mock pool); then LIVE on
+michelle — register the sandbox, enable planned pursuit, watch a `decomposition` "Establish: X" goal go
+`deferred`→`planned`→`executing`→`achieved` via the sandbox (the real "all-intention→action" proof).
+
+## 29.6 Open questions for the G2-integration codex pass
+1. **Disjointness/double-pursuit:** is `mark_goal_pursuing` atomicity enough to prevent the drive_intent store
+   and planned store both pursuing a goal that's 'executing', or does the planned store need to exclude
+   `source_type='drive_intent'`?
+2. **plan_state on claim/resolve:** threading plan_state transitions through `mark_goal_pursuing`/`resolve_goal`
+   /`release` — does it break the G1 eligibility predicates or the §23.1 invariants (e.g. an 'executing' goal
+   is dispatchable AND impasse-invisible — correct)?
+3. **catch_all honesty:** does a `catch_all` actuator reintroduce the "name ≠ suitable" problem, or is a
+   host-declared generic knowledge-seeker legitimately different (it attempts + honestly reports non-findings)?
+4. **failure loop:** a planned goal whose sandbox pursuit fails → back to 'planned' and re-pursued forever? Need
+   an attempt cap (the `attempts` column) → terminal 'failed' after N, so it can't churn the sandbox.
+5. **recover/orphan:** `SymbolGoalStore.recover_orphaned` resets 'pursuing'→'pending'; for a planned goal that
+   must reset plan_state 'executing'→'planned' too, else it's stranded.
+
 ## 12. Build order (founder, 2026-09-10)
 **Goal planning is the FIRST of the three parked designs to build**, then Loop 2h (ledger), then Loop 2g
 (repertoire). Immediate next step is NOT code: both codex passes said "don't build as written," so the next step
