@@ -140,6 +140,19 @@ def test_guilt_concerns_decay_slowly_others_dont():
     assert s.get(concern_key("coherence", "hypothesis", {"h": 2})).pressure == pytest.approx(0.1, abs=1e-4)
 
 
+def test_scale_all_exempts_guilt_concerns():
+    """Emotional suppression (scale_all) must NOT erase a guilt concern — you can't feel-good your
+    way out of a conscience (codex)."""
+    from nmem_sym.concerns import ConcernStore, concern_key
+    s = ConcernStore(floor=0.05, max_per_drive=50, decay_rate=0.1,
+                     drive_decay_overrides={"guilt": 0.0002})
+    s.reinforce("guilt", "papered_over", {"h": 1}, 0.2, "", 3.0)
+    s.reinforce("coherence", "hypothesis", {"h": 2}, 0.8, "", 3.0)
+    s.scale_all(0.1)                                   # emotion 'suppress'
+    assert s.get(concern_key("guilt", "papered_over", {"h": 1})).pressure == pytest.approx(0.2)   # untouched
+    assert s.get(concern_key("coherence", "hypothesis", {"h": 2})).pressure == pytest.approx(0.08)  # scaled
+
+
 def test_guilt_debit_must_be_positive():
     from nmem_sym.config import SymSettings
     import warnings

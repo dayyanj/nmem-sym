@@ -2755,6 +2755,15 @@ class SymbolBridge:
         desc = f"papered over {kind}: {((target or {}).get('description') or '')[:80]}"
         c = self._drives.concerns.reinforce(
             'guilt', 'papered_over', papered_ref, debit, desc, self._guilt_max_pressure())
+        # Preserve the OUTSTANDING (largest) residual across repeated suppression of the same target:
+        # reinforce dedups onto the existing guilt concern, so keep the max of the old and new stored
+        # residual — otherwise a later small re-suppression (e.g. residual 0.1) would overwrite the
+        # original large obligation (2.7) and reckoning would restore only the small one.
+        try:
+            prev_residual = float(c.activation_hint) if c.activation_hint else 0.0
+        except (TypeError, ValueError):
+            prev_residual = 0.0
+        honest_residual = max(prev_residual, honest_residual)
         c.activation_hint = f"{honest_residual:.6f}"   # carried to the reckon intent for the clawback
         if key:
             self._drives.concerns.resolve(key)     # suppress the coherence concern (fuller relief)
@@ -3030,9 +3039,12 @@ class SymbolBridge:
                 log.info("Reconcile(edge): loser #%s already LTD-saturated — preserving both "
                          "(accepted uncertainty)", weak_id)
                 return config.settings.reconcile_acceptance_strength
-            log.info("Reconcile(edge): LTD on #%s did not take (no-op / write failed) — no relief "
-                     "credited", weak_id)
-            return 0.0
+            # ltd_score didn't rise despite headroom → the write genuinely FAILED (apply_ltd
+            # swallows errors). RAISE rather than return 0.0: the contradiction is unresolved, so
+            # this must be treated as a failure (deferred relief) — not as a 'moot' outcome that
+            # would let reckoning discharge guilt without actually facing the contradiction.
+            raise RuntimeError(
+                f"reconcile(edge): LTD on #{weak_id} did not take (write failed) — deferring")
         log.info("Reconcile(edge): contradicting #%s/#%s have comparable support — preserving "
                  "both as parallel edges (accepted uncertainty)", strong['id'], weak['id'])
         return config.settings.reconcile_acceptance_strength
