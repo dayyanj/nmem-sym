@@ -551,6 +551,25 @@ every goal stays `plan_state='none'`, which every eligibility predicate includes
   and verify her 112 `no_procedure` goals move to `deferred` (not abandoned) + dominance stops being floored by
   impasse-count. Then G2 (registry + actuator-bound planning) with the rebuild.
 
+### 24.1 LIVE on michelle (2026-09-10, verified)
+Flipped `NMEM_SYM_GOAL_PLANNING_ENABLED=1` on michelle (dj-ai-03, isolated `michelle_ai` DB; her nmem-sym is an
+EDITABLE install of this repo, so the commits are her runtime). Schema created on boot; the shipped
+`assess_and_defer_goals` (run once, unscoped, as her `_dreamstate_goals` calls it — her goal lifecycle was ~17h
+stale) produced:
+- **124 impassed goals → `plan_state='deferred'`** (was: all `none`); **0 abandoned** — the loop-age-abandon churn
+  is stopped. 124 immutable `goal_feasibility_assessments` rows: `verdict='unknown'`, `assessor_version='g1'`,
+  `basis='no-registry'`, fingerprint `reg0|caps1`, `next_assessment_at`=+24h backstop.
+- **Dominance (her live signals, via the shipped `_collect_signals`+`_compute_dominance`): NEW `0.6506` vs LEGACY
+  `0.0089`.** She has **88 verified-advancement events/24h** (real achievements) but `impasse_rate=0.976` — the
+  legacy formula floored her at 0.0089 *despite* that throughput; the absolute-throughput anchor reads 0.65. The
+  floored-dominance finding was a signal BUG (impasse-ratio), not genuine helplessness. Ungameable: the 124
+  deferrals produced no advancement event → cannot move dominance. (Her own `emotional_states` will show ~0.65 on
+  the next event-tick; `WAKE_MODE=event`, no tick since the 08:29:40 restart.)
+- **Caveat (G2 refinement):** the 88 "achievements" include reaped `drive_intent` verify goals that resolve
+  `achieved` even on prediction *expiry* — so advancement is mildly over-credited by the pre-existing reap
+  semantic. Distinguishing genuine achievement from reap-on-expiry is a G2 measurement refinement, not a G1 blocker.
+- Flag left ON (founder-approved). Env backed up to `~/michelle/michelle.env.bak-g1-*`.
+
 ## 12. Build order (founder, 2026-09-10)
 **Goal planning is the FIRST of the three parked designs to build**, then Loop 2h (ledger), then Loop 2g
 (repertoire). Immediate next step is NOT code: both codex passes said "don't build as written," so the next step
