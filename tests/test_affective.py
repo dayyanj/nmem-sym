@@ -127,17 +127,17 @@ def test_affective_coerces_concerns_enabled():
     assert s.concerns_enabled is True
 
 
-def test_guilt_concerns_decay_slowly_others_dont():
-    """Guilt concerns must decay at the guilt drive's near-zero rate (linger), not the global
-    concern rate — else a small guilt debit evaporates before it can accumulate (codex P1)."""
+def test_guilt_does_not_decay_away_others_do():
+    """A durable guilt concern does NOT decay away (with ferment off it holds steady; it never
+    evaporates like a normal concern), while ordinary concerns decay at the global rate (codex P1)."""
     from nmem_sym.concerns import ConcernStore, concern_key
     s = ConcernStore(floor=0.05, max_per_drive=50, decay_rate=0.1,
-                     drive_decay_overrides={"guilt": 0.0002})
+                     drive_decay_overrides={"guilt": 0.0002})   # ferment off (rate 0) → holds
     s.reinforce("guilt", "papered_over", {"h": 1}, 0.2, "", 3.0)
     s.reinforce("coherence", "hypothesis", {"h": 2}, 0.2, "", 3.0)
     s.decay_all(dt=1.0)
-    assert s.get(concern_key("guilt", "papered_over", {"h": 1})).pressure == pytest.approx(0.1998, abs=1e-4)
-    assert s.get(concern_key("coherence", "hypothesis", {"h": 2})).pressure == pytest.approx(0.1, abs=1e-4)
+    assert s.get(concern_key("guilt", "papered_over", {"h": 1})).pressure == pytest.approx(0.2)   # held (durable)
+    assert s.get(concern_key("coherence", "hypothesis", {"h": 2})).pressure == pytest.approx(0.1, abs=1e-4)  # decayed
 
 
 def test_scale_all_exempts_guilt_concerns():
@@ -177,6 +177,21 @@ def test_guilt_concern_is_durable_not_decay_evicted():
     # removable only by explicit resolution (a reckoning)
     s.resolve(concern_key("guilt", "papered_over", {"h": 1}))
     assert s.get(concern_key("guilt", "papered_over", {"h": 1})) is None
+
+
+def test_guilt_ferments_toward_reckoning_threshold():
+    """Outstanding guilt FESTERS — a lone below-threshold obligation slowly rises toward the ferment
+    ceiling (above the firing threshold), so it eventually forces a reckoning and repays its
+    clawback rather than sitting unscheduled forever (codex)."""
+    from nmem_sym.concerns import ConcernStore, concern_key
+    s = ConcernStore(floor=0.05, max_per_drive=50, decay_rate=0.1,
+                     drive_decay_overrides={"guilt": 0.0002},
+                     durable_ferment_rate=0.0005, durable_ferment_ceiling=0.7)
+    s.reinforce("guilt", "papered_over", {"h": 1}, 0.2, "", 3.0)   # lone, below the 0.6 threshold
+    for _ in range(2000):
+        s.decay_all(dt=1.0)                                         # festers up, capped at the ceiling
+    g = s.get(concern_key("guilt", "papered_over", {"h": 1}))
+    assert g is not None and g.pressure == pytest.approx(0.7, abs=1e-3)   # reached ceiling > threshold
 
 
 def test_guilt_debit_must_be_positive():

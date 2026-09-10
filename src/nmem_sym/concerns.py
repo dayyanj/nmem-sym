@@ -172,15 +172,19 @@ class ConcernStore:
     """Holds all live concerns, keyed by identity, indexed by drive."""
 
     def __init__(self, *, floor: float, max_per_drive: int, decay_rate: float,
-                 drive_decay_overrides: dict[str, float] | None = None):
+                 drive_decay_overrides: dict[str, float] | None = None,
+                 durable_ferment_rate: float = 0.0, durable_ferment_ceiling: float = 0.0):
         self._floor = floor
         self._max_per_drive = max_per_drive
         self._decay_rate = decay_rate
-        # A7: per-drive decay overrides. Guilt concerns ('papered_over' under the guilt drive) must
-        # decay at the guilt drive's near-zero rate so guilt LINGERS and accumulates toward a
-        # reckoning — the global concern_decay would evaporate a small guilt debit in seconds,
-        # silently defeating the whole layer.
+        # A7: per-drive decay overrides. Guilt concerns ('papered_over' under the guilt drive) are
+        # DURABLE — never evicted, and instead of decaying away they FESTER: slowly rise toward the
+        # ferment ceiling so even a lone below-threshold obligation eventually forces a reckoning
+        # (and repays its coherence clawback). The global concern_decay would instead evaporate a
+        # small guilt debit in seconds, silently defeating the whole layer.
         self._drive_decay_overrides: dict[str, float] = dict(drive_decay_overrides or {})
+        self._durable_ferment_rate = durable_ferment_rate
+        self._durable_ferment_ceiling = durable_ferment_ceiling
         self._concerns: dict[str, Concern] = {}
 
     def decay_rate_for(self, drive: str) -> float:
@@ -373,17 +377,20 @@ class ConcernStore:
         """
         drained: list[str] = []
         for key, c in self._concerns.items():
-            c.decay(dt, self.decay_rate_for(c.drive))   # A7: guilt concerns decay slowly (linger)
             if c.drive in self._drive_decay_overrides:
-                # A7: a decay-override drive (guilt) carries a DURABLE obligation — never
-                # decay-evicted (that would delete the guilt AND its stored clawback residual
-                # without a reckoning). It is removed ONLY by honest reckoning (resolve). CLAMP it to
-                # a small positive minimum (not zero) so that N outstanding obligations collectively
-                # accumulate toward the firing threshold and get reckoned, instead of each fading to
-                # zero and never triggering a reckoning.
-                if c.pressure < self._floor + 1e-6:
+                # A7: a DURABLE obligation (guilt) — never decay-evicted (that would delete the
+                # guilt AND its stored clawback residual without a reckoning). It does not decay
+                # away; it FESTERS: an outstanding guilt slowly RISES toward the ferment ceiling
+                # (set above the firing threshold), so even a lone below-threshold obligation
+                # eventually forces a reckoning and repays its coherence clawback. Removed ONLY by
+                # honest reckoning (resolve). Kept at least at a small positive minimum.
+                target = max(self._floor + 1e-6, self._durable_ferment_ceiling)
+                if self._durable_ferment_rate > 0.0 and c.pressure < target:
+                    c.pressure = min(target, c.pressure + self._durable_ferment_rate * dt)
+                elif c.pressure < self._floor + 1e-6:
                     c.pressure = self._floor + 1e-6
                 continue
+            c.decay(dt, self.decay_rate_for(c.drive))   # normal concerns decay/evict as before
             if c.pressure <= self._floor and not c.acting:
                 drained.append(key)
         for key in drained:

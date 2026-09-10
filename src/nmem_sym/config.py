@@ -184,6 +184,8 @@ class SymSettings(BaseSettings):
     shame_threshold: float = Field(default=1.5, description="A7: aggregate 'papered_over' guilt pressure above which chronic self-deception is recorded as SHAME in narrative_self ('I've been avoiding hard truths'). A standing assessment, throttled by shame_min_interval_s.")
     shame_min_interval_s: float = Field(default=3600.0, description="A7: minimum seconds between shame narrative writes so it's a standing assessment, not per-event journal spam.")
     reckon_pride_min_interval_s: float = Field(default=300.0, description="A7: minimum seconds between pride narrative writes on reckoning (the reckon still discharges guilt every time; only the durable first-person 'I faced a hard truth' journal entry is throttled).")
+    guilt_ferment_rate: float = Field(default=0.0005, description="A7: rate (per second) at which an OUTSTANDING guilt concern FESTERS — slowly rises rather than decaying away. Unaddressed guilt gnaws: this guarantees even a lone below-threshold obligation eventually crosses the guilt firing threshold and gets reckoned (repaying its coherence clawback), so self-deception can never PERMANENTLY escape repayment. ~0.0005 → a 0.2 debit reaches a 0.7 ceiling in ~17 min.")
+    guilt_ferment_ceiling: float = Field(default=0.7, description="A7: pressure a single outstanding guilt concern ferments up to — set just ABOVE the guilt drive's firing threshold so one obligation alone eventually triggers a reckoning; multiple accumulate/saturate faster.")
 
     # ── A2 — utility-weighted plasticity ─────────────────────
     utility_plasticity_enabled: bool = Field(default=False, description="Reinforce procedures by achieved goal utility; blend a reward EWMA into ranking.")
