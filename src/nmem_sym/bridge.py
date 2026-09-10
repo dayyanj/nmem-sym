@@ -1197,7 +1197,36 @@ class SymbolBridge:
                 self._drives, self._stats, intents, self._obligations,
             ))
 
+        # Metacognitive canary (Level 4): sample the directive against live self-state
+        # and LOG it — applies nothing. Collects the real pressure→directive distribution.
+        await self._safe("metacog_canary", self._metacog_canary_sample())
+
         return intents
+
+    async def _metacog_canary_sample(self) -> None:
+        """Level-4 canary observer: compute the ControlDirective from live self-state and
+        LOG it (with the raw provenance) when it suggests any deliberation — applies
+        NOTHING. Runs each drive tick when ``NMEM_SYM_METACOG_ENABLED``, so we collect the
+        real pressure→directive distribution and can calibrate the raw-pressure→
+        deliberation scale before any actuator goes active. Fail-open (wrapped by
+        ``_safe``); owner-scoped to this bridge's agent_id. Quiet ticks (no deliberation)
+        log nothing, so this adds no noise when the agent is homeostatically calm."""
+        if not getattr(config.settings, "metacog_enabled", False):
+            return
+        from nmem_sym import metacog
+        ctx = metacog.ControlContext(agent_id=self._agent_id or "")
+        directive = await metacog.directive_for(self._graph.pool, ctx)
+        if directive.input_state is not metacog.InputState.OK or directive.deliberation <= 0.0:
+            return
+        recs = metacog.bind_directive(
+            directive, frozenset({"reasoning_effort", "model_tier", "retrieval", "defer"}))
+        log.info(
+            "[metacog canary] deliberation=%.2f decision_confidence=%.2f "
+            "seek_corroboration=%s specialist=%s action=%s | provenance=%s | would_recommend=%s",
+            directive.deliberation, directive.decision_confidence,
+            directive.seek_corroboration, directive.invoke_specialist,
+            directive.action.value, directive.provenance, recs,
+        )
 
     # ── Curiosity ↔ concern bridge (Phase 2) ──────────────────
 

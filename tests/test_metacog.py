@@ -399,3 +399,27 @@ async def test_bridge_control_recs_failopen_to_empty(_metacog_master_on):
     # signals fail-open to neutral inside directive_for → bind → {}
     rec = await bridge.control_recommendations({"actuators": ["reasoning_effort"]})
     assert rec == {}
+
+
+# ── canary sampler (tick observer) ───────────────────────────
+
+@pytest.mark.asyncio
+async def test_metacog_canary_sample_logs_on_pressure(_metacog_master_on, _concerns_producer_on, caplog):
+    import logging
+    graph = make_mock_graph()
+    graph.pool.fetch = AsyncMock(
+        return_value=[{"drive": "uncertainty", "target_kind": "node", "pressure": 0.9}])
+    bridge = SymbolBridge(graph)
+    with caplog.at_level(logging.INFO):
+        await bridge._metacog_canary_sample()
+    assert "metacog canary" in caplog.text          # deliberation>0 → logs
+
+
+@pytest.mark.asyncio
+async def test_metacog_canary_sample_master_off_is_silent(monkeypatch, caplog):
+    import logging
+    monkeypatch.setattr(ccfg.settings, "metacog_enabled", False, raising=False)
+    bridge = SymbolBridge(make_mock_graph())
+    with caplog.at_level(logging.INFO):
+        await bridge._metacog_canary_sample()
+    assert "metacog canary" not in caplog.text      # master off → no observation
