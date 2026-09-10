@@ -879,3 +879,38 @@ So the two don't compose, and Phase 1 is reordered:
 Net: the RCT+covariate rig + fixed `/chat` suite now target the reasoning_effort actuator
 (Phase 1), which is also the more visible/valuable lever. The in-stack activation gate is
 validated separately on internal cognition. Everything else in §13 holds.
+
+---
+
+## 14. Track A design — activation-gate internal-cognition eval (ready to implement)
+
+Answers codex C14 for the ACTIVATION gate (which `/chat` can't see, §13.1): does
+deliberation-driven retrieval allocation beat (a) more-compute and (b) a bare uncertainty
+scalar? Fully **read-only, no restart, gate code untouched** — synthesize per-arm
+`ActivationParams` and drive the low layer directly.
+
+- **Read-only harness:** call `spread_activation(graph.pool, emb, query, params=arm_params,
+  skip_plasticity=True)` — NOT `graph.activate()` (which records plasticity + coactivations
+  = mutates the live graph). Open a second read pool via `SymbolGraph(dsn, domain=
+  "michelle-cognition")`. Arm order can't contaminate (plasticity skipped, identical graph).
+- **Arms (explicit params, gate bypassed):** gate-off (`QUERY_PARAMS`); gate-active
+  (`activation_params_for(directive)`); fixed-compute (constant elevated params tuned so
+  mean `total_edges_traversed` == arm-active's — isolates *allocation* from *amount*);
+  uncertainty-only (`activation_params_for(ControlDirective(deliberation=clamp(uncertainty_
+  pressure)))` — same mapping, impoverished input = the sharpest C14 baseline). Optional
+  shuffled-allocation null.
+- **Metric (ground truth = the hard part):** activation-weighted mean **query-cosine** of
+  surviving (`hop>0`, `activation≥0.10`) nodes, **split by hop** + a seed-anchored variant
+  (credit associative expansion, not just near-synonyms). `symbol_nodes.embedding vector(384)`
+  + same embedder make this no-label + read-only. Precision proxy (frac cosine≥τ), coverage
+  proxy (overlap w/ top-N by raw cosine). **Validate the proxy against a ~30-query
+  hand-labeled set before trusting the headline** — it structurally under-credits deep
+  associative retrieval (the gate's whole point). If proxy vs labels disagree → escalate to
+  labels or the downstream grounding/prediction proxy (phase 2).
+- **Headline stat:** paired deltas over the shared query set — active−fixed (allocation vs
+  amount) and active−uncertainty-only (full model vs bare scalar); self-model earns its keep
+  iff BOTH are positive + significant (paired bootstrap / Wilcoxon), at equal Σbudget.
+- **Location:** `nmem-bench/activation_bench/` (queries.yaml, arms.py, relevance.py,
+  run_activation_bench.py); clone `spwig_bench/search_tuning.py`'s A/B-over-configs pattern
+  (its `ORDER BY embedding <=> query` cosine SQL, hit_rate/mrr scaffold). nmem-bench judge/
+  runner are for coding-agent benchmarks — not a fit for scoring an ActivationResult.
