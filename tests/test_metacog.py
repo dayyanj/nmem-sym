@@ -32,6 +32,20 @@ def test_empty_signals_are_neutral_missing():
     assert d.decision_confidence == 0.0
 
 
+def test_partial_signal_evidence_only_survives():
+    # evidence alone is real self-state — must not be discarded as empty (codex P2)
+    d = compute_directive(SelfSignals(evidence=1.0), ControlContext())
+    assert d.input_state is InputState.OK
+    assert d.evidence_sufficiency == 1.0
+    assert d.decision_confidence > 0.0
+
+
+def test_partial_signal_predicted_success_only_survives():
+    d = compute_directive(SelfSignals(predicted_success=0.8), ControlContext())
+    assert d.input_state is InputState.OK
+    assert d.predicted_success == 0.8
+
+
 def test_unfamiliar_high_stakes_gathers_evidence_not_specialist():
     # unfamiliar == MISSING evidence, NOT demonstrated weakness (codex B3)
     sig = SelfSignals(stance="unfamiliar", success_rate=0.0, evidence=0.1, known=False)

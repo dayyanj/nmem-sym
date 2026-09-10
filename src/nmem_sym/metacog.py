@@ -110,11 +110,16 @@ class SelfSignals:
     recent_surprise: float | None = None
 
     def is_empty(self) -> bool:
-        """True when no signal at all was available — the mapping should abstain."""
+        """True when no signal at all was available — the mapping should abstain.
+
+        Every independently-optional field counts, including ``evidence`` and
+        ``predicted_success`` (codex step-1 P2): a caller supplying only one of
+        those still carries real self-state that must survive into the directive."""
         return all(
             v is None for v in (
-                self.stance, self.uncertainty_pressure, self.coherence_pressure,
-                self.ambiguity_ratio, self.recent_surprise,
+                self.stance, self.success_rate, self.evidence, self.known,
+                self.uncertainty_pressure, self.coherence_pressure,
+                self.ambiguity_ratio, self.predicted_success, self.recent_surprise,
             )
         ) and not self.named_contradiction
 
