@@ -652,3 +652,272 @@ claim **backoff** → validate each per-target contract → **then** enable enve
 diversity). **Q12 resolved:** plumbing (envelope adapter, key threading) may LAND early but stay
 DISABLED; backoff + valid taxonomy/settlement must exist **before enabling** the new concern types —
 and backoff alone is insufficient because false-positive discharges never enter backoff.
+
+---
+
+## 8. Contract design v3 (resolving §7) — DESIGN-ONLY, for codex review
+
+The foundation (§6.0/§6.1) is committed (`07758b0`): `interoception_rich_signals` is ON by
+default (pure observability), `drive_event_envelope` is disabled. This section specifies the
+controller contract that must exist before the envelope (or any producer) is enabled. Organising idea: a
+**"contract need"** — a drive pressure that carries a full typed attribution record and is the
+ONLY thing the new settlement/backoff/predicate machinery touches. Legacy needs keep today's
+behaviour untouched (I4). Everything here is gated behind `NMEM_SYM_DRIVES_CONTRACT` (default
+off); it composes with — does not replace — the relief engine.
+
+### 8.1 Contract scope + invariant isolation (§7-1)
+- A concern/firing is a **contract need** iff it was minted by a contract-enabled producer and
+  carries an `Attribution` (8.2). Non-contract needs are legacy; the new code is a no-op on them.
+- **Isolate I1/I3 to contract needs.** The legacy relief paths that discharge without a source
+  transition — start-credit (drives.py:1157), reconcile acceptance strength 0.6 (bridge.py:3301),
+  self-deception concern removal (bridge.py:3070), no-handler full relief (drives.py:1237),
+  generic negative diffuse deltas, keyless `record_comms_response` (bridge.py:891) — must **skip**
+  a contract need: each checks `concern.is_contract` and refuses to settle/relieve it (the only
+  settlement path for a contract need is 8.2). Decay/cap-eviction may still *drop* a contract
+  concern, but that is reported as `lapsed`, never `resolved` (8.3).
+- Deliverable: an explicit table of every pressure-relief site × {legacy, contract} behaviour,
+  proving no legacy path can move a contract need.
+
+### 8.2 Attribution schema + durable exactly-once settlement (§7-2)
+- **`Attribution`** (immutable, travels goal→pursuit→sink→discharge): `{owner, drive, action,
+  contract_version, target_kind, target_id (canonical), concern_generation, source_version,
+  attempt_uuid}`. Replaces the bare `source_ref.target_key` and the collision-prone
+  `concern_key()` (concerns.py:59) as the cross-repo identity (canonical, escaped, typed).
+- **Thread it** end-to-end, fixing the drops astra found: `SymbolGoalStore.actionable()` must
+  carry `source_ref`/attribution (goal_store.py:68 drops it); `PursuitGoal` gains an
+  `attribution` field (pursuit.py:48); michelle must stop hardcoding `drive:novelty`
+  (cognition.py:215) and pass the goal's real drive/action.
+- **`attempt_uuid`** generated when execution is *claimed* (not the `pursue:<gid>` goal id,
+  cognition.py:217); stable across delivery retries, new on a genuinely new execution.
+- **Durable settlement:** a `drive_settlements` table, `attempt_uuid` UNIQUE. `discharge()` in
+  contract mode: validate `drive` matches the concern's drive (reject mismatch — kills the
+  novelty-collapse cross-settlement), validate `source_version` current, INSERT the settlement
+  row (ON CONFLICT DO NOTHING → exactly-once), then relieve. Credit is per **source transition**,
+  not per callback — a late/duplicate completion, a re-minted concern generation, or an
+  internal-then-host double payment all collapse to one settlement.
+- Contract-mode missing key ⇒ **fail closed** (no legacy `top()` fallback).
+
+### 8.3 Typed outcome predicate replacing the `verified` boolean (§7-3)
+- The discharge authority becomes a **per-(drive,target_kind) predicate over the source's
+  before/after state**, not michelle's sandbox-status boolean (cognition.py:157):
+  - hypothesis → status moved to `grounded`/`refuted` (note: negative transition is `disputed`,
+    hypothesis.py:1010 — define which retires uncertainty vs creates a coherence obligation);
+  - prediction → the named prediction resolved (before/after), NOT `None`-on-missing-plugin
+    (bridge.py:3494);
+  - capability → measured success-rate delta on the named capability;
+  - recall → a surface receipt: relevant results actually returned for the query;
+  - coverage/region → measured coverage change, not "explore activated text" (bridge.py:2879).
+- **Repair the false-success handlers** so an unmet need returns strength 0.0 instead of a
+  coerced 1.0 (bridge.py:2824): verify must not run abductive generation as "success"
+  (bridge.py:3478); extract must be capability-scoped or 0.0 (bridge.py:3556); curiosity concerns
+  must be predicate-gated, not `resolve_on_action` one-shot (drives.py:1284).
+- Predicate returns `{achieved | no_change | infra_fail}`; only `achieved` discharges; the rest
+  route to 8.4.
+
+### 8.4 Backoff ledger gating firing eligibility (§7-4)
+- **`drive_backoff`** table, owner-scoped, keyed `(owner, target_kind, target_id, action,
+  contract_version)` + `{source_version, no_result_count, first_seen, next_retry_at}`. Durable
+  (survives restart/eviction — unlike concern metadata, concerns.py:340).
+- **Typed outcomes** (from 8.3 + the pursuit lifecycle) decide the ledger write:
+  `searched_no_match` → increment `no_result_count`, push `next_retry_at` (exponential);
+  `infra_fail`/`unsupported`/`cancelled`/`timeout` → admission delay only, **no** futility
+  increment (I5 — never assert "impossible" from a non-attempt; bridge.py:2843/autonomy.py:164);
+  `abandoned` (lifecycle, goals.py:590, no sink) → admission delay only; `achieved` → clear.
+- **Gate everywhere** (not just minting): actionable aggregation (`aggregate`/`_fire_pressure`),
+  `peek_ready`/`next_deadline`, goal admission + existing-goal claim
+  (`get_actionable_goals`/`mark_goal_pursuing`), and producer reseed. A backed-off target's
+  concern is *suspended* (excluded from selection) without being *resolved*. Retry expiry sets a
+  wake deadline. Trap to avoid: a producer that skips a backed-off signal must keep its key in the
+  reconciliation `seen` set (bridge.py:1385), else the mirror cleanup calls `store.resolve()`
+  directly (bridge.py:1397), dropping local state/guards. (Correction per review: that resolve
+  emits NO callback — it does not itself write "addressed" upstream; write-back happens only on
+  completion via `_emit_concern_resolved`. The hazard is lost guard state + a silently-retired
+  need, not a false upstream write.)
+- **This resolves the recall churn** (65% abandon): a no-surface recall query backs off by
+  fingerprint instead of re-firing; reopens only on a `source_version` bump.
+
+### 8.5 Curiosity provenance vs. action target (§7-5)
+- Do **not** re-type the mirrored concern (breaks identity/cleanup/dedup/write-back —
+  bridge.py:1378/1387/1403, goals.py:258). Instead add two optional fields on `Concern`:
+  `need_kind` and `action_target` (a validated graph target), distinct from the identity
+  `target_kind='curiosity_signal'`. `select_relief_action` reads `need_kind` when present, else
+  falls back to today's `target_kind` route.
+- **Blocked on a nmem typed-target contract:** a curiosity signal must supply a *validated*
+  graph target (entity ref → node/edge/hypothesis id, types.py:306) before its concern can carry
+  `action_target`; a `contradiction` trigger with no edge/hypothesis id stays `explore`. Until
+  nmem supplies typed targets, uncertainty/coherence curiosity signals cannot route to
+  verify/reconcile — spec the nmem side (`list_pending_curiosity` gains a typed target) as a
+  prerequisite, not an assumption.
+
+### 8.6 Standing-pressure lifecycle (§7-6)
+- A distinct **`set_standing_pressure(drive, target, level, source_version)`** — a source-derived
+  *projection*, not an additive event and not `mirror`'s `resolve_on_action` (concerns.py:274).
+  Idempotent (re-setting the same version is a no-op), explicit zero/removal, stale-read ordering
+  by `source_version` (a late lower version never overwrites a newer one), and it does **not**
+  decay to eviction (it refreshes from source; absence-of-refresh ≠ zero — a missing item from a
+  bounded top-K query must not read as resolved).
+- Do **not** teach `on_event` to honour `data['pressure']` (drives.py:705) — keep fixed event
+  deltas intact; this is the separate channel the future uncertainty-backlog producer uses.
+
+### 8.7 Emotion→drive injection regulation (D9 — new, from the baseline)
+- Baseline shows diffuse novelty pinned at ~2.99 because `regulation.py:260` injects
+  `novelty +0.1` every approach-mode tick (clamped at max_pressure — it pins at ~3.0, not
+  unbounded growth); with the outward-action config making `explore` retain pressure and diffuse
+  pressure unable to create a goal (D4), relief can't keep pace → saturation + churn. (D9 is a
+  plausible mechanism for the measured 2.99, not proven sole cause; the rich-signals gauge post-
+  restart will show whether novelty lives in the diffuse or concern channel.)
+- The contract must treat emotion injection as a **regulated source**: either cap the standing
+  emotion contribution (a set_standing_pressure projection from affect, 8.6, that saturates and
+  is *replaced* not *accumulated* each tick), or gate the injection on a discharge headroom so it
+  can't pin a drive at max with no actionable outlet. Decide: is approach-mode novelty meant to be
+  a *mood* (bounded standing bias) or an *event* (one-shot)? Today it is neither — it is an
+  unbounded accumulator.
+
+### 8.8 Flags, dependency map, test matrix (§7-7)
+- **Flags** (default off, additive, registered in `agent_core/capabilities.py` with `requires`):
+  `NMEM_SYM_DRIVES_CONTRACT` (master) → requires relief_engine; per-piece sub-flags for
+  settlement / predicate / backoff / curiosity-target / standing-pressure so each lands + is
+  validated independently. `drive_event_envelope` (already shipped, off) gains `requires:
+  drives_contract` in the map so it *cannot* be enabled before the contract exists.
+- **Test matrix** (not a single flag-off emitter test): existing-flags-ON × new-flags-OFF byte
+  identity; each new flag in isolation; mixed combinations; timer AND event wake modes; old
+  persisted goals lacking attribution (fail-closed, not legacy-fallback); restart/replay
+  (durable settlement + backoff survive); concurrent completion (exactly-once); and host
+  implementation/version support (michelle/nmem-act carry the attribution field).
+
+### 8.9 Build sequence (each stage: astra codex diff-review, michelle-only enable, re-measure vs the baseline)
+1. Attribution schema + threading (8.2) — no behaviour change yet (data plumbed, unused).
+2. Durable settlement + drive-match validation (8.2) — fixes cross-drive mis-settlement.
+3. Typed outcome predicate + false-success handler repair (8.3).
+4. Backoff ledger + eligibility gating + typed outcomes (8.4) — **enable, watch recall churn drop**.
+5. Contract-scope invariant isolation (8.1) — legacy paths skip contract needs.
+6. Standing-pressure API (8.6) + emotion-injection regulation (8.7).
+7. Curiosity typed-target (8.5, needs the nmem side) — then, and only then,
+8. Enable `drive_event_envelope` **selectively** per qualified event, and add the uncertainty
+   backlog producer (old Fix #1) on the standing-pressure channel.
+
+### 8.10 Open questions for codex (round on §8)
+- **Q13:** is `drive_settlements` (attempt_uuid UNIQUE) the right exactly-once primitive, or does
+  the internal-handler-then-host double-payment (bridge.py:2679 goal created before handler) need
+  a settlement claimed at *dispatch* rather than at *completion*?
+- **Q14:** `source_version` per target_kind — what concretely bumps it (a new edge/evidence
+  touching the target; a capability-stat update; a new hypothesis in the cluster)? Enumerate per
+  kind; is there a cheap change-detection hook, or must producers stamp it?
+- **Q15:** 8.1 isolation — is a boolean `is_contract` on the concern sufficient, or do the legacy
+  relief sites need a positive allowlist of what they MAY touch (safer against a missed site)?
+- **Q16:** 8.7 — should emotion injection become a standing-pressure projection (bounded mood) for
+  ALL drives it touches (novelty approach, coherence avoid), and does that change the affect
+  dynamics the A7b/regulation loops depend on?
+- **Q17:** sequencing — can stages 1-3 land + enable on michelle while the envelope stays off, so
+  the attribution/predicate machinery is validated on the EXISTING drive_intent pursuits (which
+  already discharge) before any new concern types are activated?
+
+### Appendix A — baseline snapshot (2026-09-10 14:17 UTC, pre-restart, pre-rich-signals)
+- Diffuse drive_pressures: **novelty 2.99 (saturated ~max)**, all others 0.0; affect=boredom;
+  valence 0.038 / arousal 0.26 / dominance 0.651. Saturation source = `regulation.py:260`
+  approach-mode novelty injection (D9).
+- drive_intent goals (lifetime, by true origin drive): novelty 439 ach / 49 aband / 19 fail
+  (9.7% aband); **recall 160 ach / 356 aband / 30 fail (65.2% aband — the live churn, ~all
+  last-24h)**; uncertainty 13 ach / 2 fail; coherence 3 ach; guilt 1 ach / 3 fail; NULL-drive
+  150 ach.
+- Substrate: 6,272 speculative hypotheses (27 grounded); predictions 187 confirmed / 173 pending
+  (0 overdue-pending) / 63 refuted / 4 expired; self_capability_stats = 2; symbol_concerns table
+  empty (concerns in-memory). Verified-yield (pursuit journal, 24h) = 84% (69 fact / 13 obs).
+  All 1381 goals owner_agent NULL (isolated ✓). Queries: `scratchpad/baseline.sql`.
+
+---
+
+## 9. Codex review of §8 (astra) — reconciliation + v4 direction
+
+**Verdict: build-with-changes.** Architecture viable; §8 does not yet *close* §7's seven
+must-changes — identity, settlement, source-evidence, and enablement order need concrete
+decisions before any stage-1 code. Transcript: `scratchpad/codex4_astra.md`. (Factual
+corrections it caught are folded into §8 inline.)
+
+### 9.1 The load-bearing P1s (what §8 under-specified)
+- **8.1 isolation is caller-side, must be boundary-enforced.** More legacy mutation paths bypass
+  the settlement boundary than §8 listed: `scale_all()` affect-suppression eviction
+  (concerns.py:287), `on_event→resolve_target` (drives.py:695), `_do_reconcile` direct removal
+  (bridge.py:3074), ordinary handler-completion mutation (drives.py:1263), curiosity cleanup
+  (bridge.py:1397), persistence away-decay/target-validation drops (bridge.py:1462). Also generic
+  negative deltas touch only DIFFUSE pressure (no concern to flag) → contract pressure must never
+  mix into that scalar. **Fix:** positive mutation *authorization at the store boundary* +
+  a **persisted** contract marker (never infer "legacy" from a missing field — a malformed
+  contract row must stay contract + fail closed).
+- **8.2 `attempt_uuid UNIQUE` dedups deliveries, not transition credit.** Internal-vs-host work,
+  retries, re-minted concerns, and two goals can each carry a different UUID for the *same* source
+  transition. And goal creation precedes internal execution (bridge.py:2776), so internal
+  settlement can precede host settlement. Plus a **crash gap**: settlement row is durable but
+  concern relief is in-memory + debounced-persist → a crash between them leaves a "paid" row and
+  an unpaid concern (or restore of stale pressure). **Fix — three identities, not one:**
+  (1) immutable *need* attribution ≠ a claim-time *attempt/lease*; (2) provenance ≠ action-target
+  ≠ source-revision; (3) attempt-uniqueness ≠ **transition-credit uniqueness** (an authoritative
+  transition id). Settlement must be transactional + recoverable; write-back via an outbox. Owner
+  identity needs isolated-owner normalization (`owner_agent=None` reads as "unrestricted" in
+  existing SQL, not `IS NULL`). `Concern.key`'s ambiguous concatenation still bites locally even
+  if the cross-repo id is replaced.
+- **8.3 "validate source_version current" contradicts before/after.** A success *changes* the
+  revision; comparing claim-old vs post-current would reject success, comparing vs a producer's
+  newer in-memory version races. **Fix:** durable before-state + expected revision + authoritative
+  after-state **transition receipt**. And the per-kind predicates are still incomplete: hypothesis
+  still routes to `reconcile` regardless of drive (relief.py:64 — routing needs the same
+  drive/need/action contract as the verifier); coherence needs a competitor-set predicate, not
+  just the named hypothesis; prediction "resolved" conflates expiry(retirement) with
+  confirm/refute; capability success-rate is **circular** (the sink writes its boolean → stats →
+  reads the stat back as proof, actuation.py:44→bridge.py:2374); extract/explore returning 0.0
+  doesn't help because the caller `_safe()`-swallows it and the primary handler coerces to 1.0
+  (bridge.py:2811/2925). `{achieved,no_change,infra_fail}` is too few states.
+- **8.4 backoff needs a loaded eligibility projection + outcome idempotency.** The synchronous
+  accumulator can't query an async ledger inside every `aggregate()`/`top()` — needs an in-memory
+  eligibility projection refreshed out-of-band. Negative outcomes need idempotency + ordering (a
+  late failure mustn't recreate backoff after a newer achievement); claim/eligibility/attempt need
+  a transactional relationship (current claim is a bare boolean, no fencing token —
+  goal_store.py:98). Recall can't implement the taxonomy without a **typed retrieval receipt**
+  (today `_do_recall` returns bare False for missing-wiring/disabled-autonomy/no-match alike).
+- **8.8/8.9 sequence is unsafe.** Enabling settlement/predicates/backoff (stages 2-4) *before*
+  isolation (stage 5) lets legacy paths still pay/remove contract needs; and with no producer
+  minting contract needs, those stages can't demonstrate anything. The capability map only *warns*
+  by default — it does not *prevent* premature enablement. **Fix:** runtime-**enforced**
+  prerequisites at the contract producer/admission boundary; selective envelope needs an explicit
+  event allowlist (the shipped flag normalizes ALL events).
+
+### 9.2 Resolved open questions (astra)
+- **Q13:** durable claim/lease at dispatch; settlement credit only at completion; separate ops;
+  transition-credit uniqueness + recoverable application.
+- **Q14:** split **source-state revision** / **retry-relevant-input revision** / **transition
+  identity** — one field can't serve all three. Per-kind evidence contract (use writer-stamped
+  *monotonic* revisions where ordering matters; snapshot hashes give equality only):
+  hypothesis = authoritative revision + evidence ids + status + competitor-set changes (transition
+  receipt from the writer; `evaluated_at` misses evidence-only updates); edge-contradiction = the
+  contradiction-set identity + both sides' grounding/weakening before/after; prediction =
+  definition/deadline/status revision + evidence-input revision (confirm/refute achieves, expiry
+  retires); capability = stable assessment→capability map + independently-evaluated deduped trial
+  ids; recall = full normalized query + owner/scope + retrieval-policy version + corpus revision →
+  a durable receipt {attempt, query id, result ids, completeness}; coverage = stable region
+  metric + committed evidence revision (activation counts aren't evidence); curiosity = signal
+  revision + separate typed graph-target revision; affect = explicit affect-state revision, no
+  epistemic credit.
+- **Q15:** persisted contract marker **and** store-boundary mutation authorization; malformed
+  contract rows fail closed.
+- **Q16:** regulate approach/novelty AND avoid/coherence as **bounded affect bias** — modulates
+  eligible work, does NOT create goals or earn settlement credit; clear/replace on strategy change
+  (incl. calm/none); it changes arousal input (drive_pressure_mean) so validate with suppression +
+  A7b on.
+- **Q17:** landing + **shadow** validation yes; authoritative validation on *existing* unattributed
+  pursuits **no** (they lack generation/before-state/source-revision/claim-attempt). A real canary
+  is possible only via **newly-minted** contract needs (recall/prediction bypass the flat-event
+  adapter) once their typed contracts + all guards exist.
+
+### 9.3 v4 direction — narrow to one vertical slice (my recommendation)
+Astra's ordered must-fixes (1 boundary+marker → 2 identity separation → 3 durable claim/settlement/
+transition-credit/outbox → 4 per-kind revision+receipt+predicate for a SMALL allowlist → 5 typed
+outcomes end-to-end → 6 standing/affect lifecycle → 7 enforced enablement order) describe a real
+schema+lifecycle project, not a quick contract. Rather than build the generic machinery first,
+**pick one drive and build its complete vertical contract as the canary — recall.** Rationale:
+it is the live 65%-churn problem (highest payoff), it is a *newly-minted contract need* so it
+satisfies Q17's canary condition, and its evidence contract (a typed retrieval receipt) is
+self-contained. The recall slice exercises every layer once — attribution+claim/lease, transition
+receipt, store-boundary isolation, backoff eligibility projection, typed outcomes — on a single
+drive with the envelope OFF and no other producer touched. Generalize to the other drives only
+after the recall slice is proven on michelle against the Appendix-A baseline. This is the v4
+proposal to spec + review next.
