@@ -626,6 +626,9 @@ class DriveAccumulator:
         # the commission self-deception gate share ONE brake (A7b: a shamed/guilty michelle damps
         # less). None → fall back to the raw config conscience (behaviour-preserving).
         self._conscience_hook: Optional[Callable[[], float]] = None
+        # Loop 2e: set when an omission guilt matures (sync on_event), drained by the bridge's async
+        # tick to run the same thresholded SHAME assessment commission guilt gets via _self_deceive.
+        self._omission_matured_pending: bool = False
         self._tick_count: int = 0
         self._last_viz_emit: float = 0.0
         self._running = False
@@ -738,7 +741,10 @@ class DriveAccumulator:
                 self.concerns.reinforce(spec.drive, spec.target_kind, target_ref,
                                         spec.amount, desc, maxp)  # the signal wins — face it now
                 return spec.drive
-            if self._should_damp():
+            # Damping requires actually turning the gain DOWN — with attenuation 0 the signal is
+            # fully admitted (faced honestly), so it must NOT be stamped, else a later recurrence
+            # would mint omission guilt for a signal that was never suppressed (codex).
+            if config.settings.signal_damping_attenuation > 0.0 and self._should_damp():
                 self._damp_signal(spec, target_ref, desc, maxp)
                 return spec.drive
         self.concerns.reinforce(spec.drive, spec.target_kind, target_ref, spec.amount, desc, maxp)
@@ -816,6 +822,9 @@ class DriveAccumulator:
         stored = max(prev, honest_residual)
         c.activation_hint = f"{stored:.6f}"
         self.concerns.resolve(stamp_key)        # the stamp has matured — retire it
+        # Commission runs _maybe_shame() right after minting; this sync path can't await, so flag
+        # the bridge to run the same thresholded shame assessment on its next async tick (codex).
+        self._omission_matured_pending = True
         log.info("Loop2e: MATURED omission guilt for %s %s (guilt +%.3f, residual %.3f) — a damped "
                  "signal recurred (willful blindness, not naivety)", spec.target_kind, target_ref,
                  debit, stored)

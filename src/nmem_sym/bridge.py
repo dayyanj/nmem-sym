@@ -1181,6 +1181,13 @@ class SymbolBridge:
         # Persist native concerns on a debounced cadence (Phase 3 #3).
         await self._safe("concern_flush", self._maybe_flush_concerns())
 
+        # Loop 2e: if an omission guilt matured in on_event (sync — can't await there), run the same
+        # thresholded SHAME assessment commission guilt gets via _self_deceive → _maybe_shame.
+        if (self._affective_on()
+                and getattr(self._drives, "_omission_matured_pending", False)):
+            self._drives._omission_matured_pending = False
+            await self._safe("omission_shame", self._maybe_shame())
+
         # Emotional processing (if enabled)
         if self._emotion:
             await self._safe("emotion_tick", self._emotion.tick(

@@ -169,6 +169,39 @@ def test_no_damp_mints_a_normal_concern_and_no_stamp(monkeypatch):
     assert _guilt_concerns(acc) == []
 
 
+def test_zero_attenuation_never_damps_or_stamps(monkeypatch):
+    """attenuation=0 admits the full signal (faced honestly) — it must NOT stamp, else a recurrence
+    would mint omission guilt for a signal that was never actually suppressed (codex)."""
+    _omission_settings(monkeypatch, on=True)
+    monkeypatch.setattr(sym_config.settings, "drives_conscience", 0.0)
+    monkeypatch.setattr(sym_config.settings, "signal_damping_attenuation", 0.0)
+    monkeypatch.setattr(random, "random", lambda: 0.0)          # would damp IF attenuation > 0
+    acc = DriveAccumulator()
+    _stress_coherence(acc)
+    acc.on_event(_contradiction())
+    coh = acc.concerns.get(_coh_key())
+    assert coh is not None and coh.pressure == pytest.approx(0.15, abs=1e-6)   # full strength
+    assert acc.concerns.get(_stamp_key()) is None                              # no stamp
+    # and a recurrence therefore can't manufacture guilt
+    acc.on_event(_contradiction())
+    assert _guilt_concerns(acc) == []
+
+
+def test_maturation_flags_the_bridge_for_a_shame_assessment(monkeypatch):
+    """Commission runs _maybe_shame after minting; the sync maturation path can't await, so it must
+    flag the bridge to run the same thresholded shame assessment (codex)."""
+    _omission_settings(monkeypatch, on=True)
+    monkeypatch.setattr(sym_config.settings, "drives_conscience", 0.0)
+    monkeypatch.setattr(random, "random", lambda: 0.0)
+    acc = DriveAccumulator()
+    _stress_coherence(acc)
+    assert acc._omission_matured_pending is False
+    acc.on_event(_contradiction())                              # damp
+    assert acc._omission_matured_pending is False               # damping alone doesn't flag
+    acc.on_event(_contradiction())                              # recurrence → mature
+    assert acc._omission_matured_pending is True                # bridge will drain → _maybe_shame
+
+
 def test_flag_off_is_behaviour_preserving(monkeypatch):
     _omission_settings(monkeypatch, on=False)       # omission guilt OFF (A7 still on)
     monkeypatch.setattr(sym_config.settings, "drives_conscience", 0.0)
