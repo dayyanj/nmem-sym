@@ -958,26 +958,49 @@ when a host declares it → **httpx stays optional** (resolves codex P1#1; add a
    `procedure_ids` in observations) and does NOT self-certify. A structural `Verifier(min_chars=16)` is attached
    INTRINSICALLY (the honest floor); an optional host `judge` adds Layer-2. Naming keeps the door open for a future
    `build_desktop_action` with a different result contract.
-4. **`def computer_use_actions(spec, *, judge=None) -> list[Action]`** — the declarative entry `assemble_registry`
-   calls: build a `SandboxClient` from `spec`, return `[build_research_action(client, judge=judge, …)]`. Add a
-   `computer_use:` branch to `assemble_registry` (single dict, not a list).
+4. **`def computer_use_actions(spec, *, judge=None) -> list[Action]`** — the declarative entry a future
+   `assemble_registry` `computer_use:` branch would call (build a `SandboxClient` from `spec` → `[build_research_
+   action(client, …)]`). **DEFERRED this slice** (see §33.3 — the branch is selector-visible; not wired until the
+   composite-evidence policy exists). Ship the building blocks (1–3, 5); not this declarative wrapper/branch yet.
 5. **`async def register_computer_use_capability(bridge, *, goal_scope, client, action_name)`** — graduate
-   `_register_sandbox_capability` (the catch_all descriptor for the feasibility planner). **Skip when the client is
-   disabled** (P2). Scoped to `goal_scope` — see §33.5.
+   `_register_sandbox_capability` (the catch_all descriptor for the feasibility planner). **Disabled ≠ skip**
+   (codex round-2 P1 stale-descriptor): a descriptor from an earlier enabled boot stays `available` in the
+   PERSISTENT registry and `live_descriptors` (filters `availability='available'`, `planning.py:188`) keeps binding
+   goals to a dead sandbox. So register `availability = 'available' if client.is_enabled() else 'unavailable'` —
+   `availability` is part of `descriptor_hash` (`planning.py:97`), so flipping it SUPERSEDES the stale row (no new
+   nmem-sym code). Scoped to `goal_scope` — see §33.5.
 
-## 33.3 Two dispatch paths, one Action (founder: "both, gated")
-The same `Action` is reachable two ways, and both satisfy `AgentRuntime(build_executor=(bridge)->executor)`:
-- **Direct single-actuator pursuit (michelle today, PRESERVED):** `ReferenceRunner` drives the one `Action`;
-  `GoalPursuit` hands it the NL objective. **ReferenceRunner ENFORCES `Action.verifier`** (`runner._apply_verifier`)
-  — so the intrinsic structural verifier holds here.
-- **Selector tool (DJ-AI-v2 style, now AVAILABLE):** declared in `actors:` → `assemble_registry` → `build_executor`
-  wraps it in a `ToolCallingExecutor`; the selector can pick computer-use among other tools, behind a **TIERED
-  autonomy gate + approval** (it's mutating/powerful — never READ_ONLY in a selector).
-- **Verifier-enforcement boundary (documented, not a blocker):** `ToolCallingExecutor` does NOT call
-  `Action.verifier` (it derives success from the selector's SUCCESS verdict via `_apply_pursuit_contract`). So the
-  structural floor is enforced on the DIRECT path only; on the selector path the selector governs. michelle STAYS
-  on the direct path (behaviour-preserving). Enforcing `Action.verifier` inside `ToolCallingExecutor` is a clean
-  nmem-act follow-up — noted, out of this slice.
+**Single owner (codex round-2 P1):** the client, the `Action`, the capability registrar, and `aclose` must share
+ONE instance — a bare `list[Action]` factory leaves no handle for `register_computer_use_capability(client=…)` or
+`client.aclose()`. michelle's thin `sandbox_client` shim owns the one `SandboxClient`; `build_research_action` and
+`register_computer_use_capability` both take it explicitly.
+
+## 33.3 Dispatch: DIRECT path only this slice; selector DEFERRED (codex round-2)
+The same `Action` is reachable two ways via `AgentRuntime(build_executor=(bridge)->executor)`, but **only the
+direct path ships now**:
+- **Direct single-actuator pursuit (michelle today, PRESERVED — THIS SLICE):** `ReferenceRunner` drives the one
+  `Action`; `GoalPursuit` hands it the NL objective. **ReferenceRunner ENFORCES `Action.verifier`**
+  (`runner._apply_verifier`) — the intrinsic structural floor holds. michelle stays exactly here, `READ_ONLY`,
+  register-after-start ordering unchanged → behaviour-preserving.
+- **Selector tool (DJ-AI-v2 style — DEFERRED, NOT wired this slice):** codex round-2 found a real **composite
+  dishonest-success hole**: `ToolCallingExecutor` *does* enforce `Action.verifier` per step (`tool_calling.py:123`,
+  `:200` → `runner._apply_verifier`), BUT the selector's `Done(succeeded=True)` (`tool_calling.py:197`) makes
+  `_composite()` SUCCESS *even with a verifier-rejected step* (`tool_calling.py:263`), and the reduced step trace
+  drops the nested verifier verdict (`:248`) so `_apply_pursuit_contract` (`actors/__init__.py:109`) re-derives
+  `verified=True` → sink records success + drive discharges + goal resolves `achieved`. That re-opens the §32
+  honesty hole. Fixing it is a **cross-tool composite-evidence rule** (a `Done(True)` can't convert a
+  verifier-rejected research result into proof), NOT a migration detail. So: **do not expose computer-use to the
+  selector until that policy exists.**
+- **Non-exposure is enforced by code, not intent (codex P1):** adding a `computer_use:` branch to
+  `assemble_registry` would make it selector-visible in the generic/Studio path (`studio_server` feeds the
+  assembled registry to `build_executor`; the envelope enumerates every action). Therefore **this slice does NOT
+  add the `assemble_registry` branch** — the module is used only by michelle's hand-built `ReferenceRunner`. The
+  declarative branch (+ a selector-exposure flag filtered in `_envelope`, + the gate/approval wiring below) is a
+  documented follow-up gated on the composite-evidence rule.
+- **Selector gate/approval (follow-up requirements, codex P1):** when wired, classify it `HIGH_RISK` (only
+  HIGH_RISK requests approval in tiered mode — `autonomy.py:62`); allowlist BOTH `pursue_knowledge` and the
+  composite `llm_tool_call`; supply a real approval hook (Studio passes none); define approval scope (composite vs
+  per-call); and note `capability_registry.approval_required` is metadata, NOT enforcement (`planning.py:145`).
 
 ## 33.4 Verification intrinsic; the judge adapter stays host-side (codex P1#3)
 Phase A is proven live (§32.8: 21/31 false→honest) and codex confirms intrinsic structural is behaviour-preserving
@@ -1017,14 +1040,18 @@ DJ-AI **v1** has the verbatim client → can delete it and declare the actor lat
 the repo). DJ-AI **v2** currently has NO computer-use at all (read-only curated tools only) → when it wants it, it
 adds `actors: {computer_use: {url, …}}` to `djai.yaml` with ZERO code. That pure-config adoption IS the payoff.
 
-## 33.8 Build order & verify
-`nmem` (`agent_core/actors/computer_use.py` + the `assemble_registry` branch + the `computer-use` pyproject extra)
-→ michelle-ai (thin `sandbox_client` shim; `actuation.build_runner`; `cognition._register_sandbox_capability`;
-delete graduated code + off-gate; `agent.yaml` untouched except optional `verify_judge`) → codex diff review →
-restart michelle → verify a live pursuit runs end-to-end (planned "Establish: X" → sandbox → honest
-verified/failed) + `/health` sandbox block intact + the §32.8 re-audit metric holds. Tests: `agent_core`
-computer_use unit tests (mock `SandboxClient`: enabled-gate→infra; structural verifier attached; scope passed
-through) + a declarative `assemble_registry({computer_use:…})` smoke.
+## 33.8 Build order & verify (direct-path slice)
+`nmem` (`agent_core/actors/computer_use.py` = `SandboxClient` + `drive_sandbox` + `build_research_action` +
+`register_computer_use_capability`; `computer-use` pyproject extra; **NO `assemble_registry` branch**) → michelle-ai
+(thin `sandbox_client` shim owning the one client; `actuation.build_runner` uses `build_research_action(client,
+judge=_build_judge() if verify_judge)`; `cognition._register_sandbox_capability` → `register_computer_use_capability`
+with `goal_scope=_runtime.hive.agent_id`; delete `_sandbox_handler`/`_is_nonfinding`/`_build_verifier` + off-gate;
+keep `_build_judge`/`_build_pursuit_proposal` untouched; `agent.yaml` untouched except optional `verify_judge`) →
+codex diff review → restart michelle → verify a live pursuit runs end-to-end (planned "Establish: X" → sandbox →
+honest verified/failed) + `/health` sandbox block intact + the §32.8 re-audit metric holds. Tests: `agent_core`
+computer_use units (mock `SandboxClient`: disabled→`infra` before dispatch; disabled→descriptor registered
+`unavailable`; structural verifier attached + enforced by `ReferenceRunner`; `goal_scope` vs `memory_agent_id`
+kept distinct). Selector path + declarative branch = documented follow-up (§33.3), gated on the composite-evidence rule.
 
 ## 30.10 LIVE on michelle (2026-09-10) + a scope bug fixed live
 Enabled on michelle (registry + planned pursuit @600s). **Planning half VERIFIED live:** after the sandbox
