@@ -4488,26 +4488,28 @@ class SymbolBridge:
         pool = self._graph.pool
         # jsonb ?| takes a text[]; the activated node ids are bigints.
         node_ids_text = [str(i) for i in node_ids]
-        try:
-            rows = await pool.fetch(
-                """
+        # Overlap prefilter — TYPE-AGNOSTIC and GIN-indexed. path_nodes is stored as jsonb
+        # *numbers* in some deployments ([37,83]) and *strings* in others (["37","83"]).
+        # `?|` only matches string elements, so on numeric path_nodes it silently matches
+        # nothing (dead C1 surfacing — the debug-swallowed failure this was written against).
+        # The `@>` arms below match numeric elements. EXPLAIN confirms both arms resolve to a
+        # BitmapOr over the partial idx_symbol_hypotheses_path_nodes, so this stays the cheap
+        # indexed prefilter at 250k-row scale — the ratio subquery still only runs on the
+        # handful of genuinely-overlapping rows. Params: $1 bigint[] (ratio), $2 text[] (?|),
+        # $3.. single-element jsonb arrays (numeric @>). Node ids are ints → f-string builds
+        # only jsonb literals + placeholder names (no user data in the SQL text).
+        contain_params = [f"[{int(i)}]" for i in node_ids]
+        contain_or = " OR ".join(
+            f"path_nodes @> ${k}::jsonb" for k in range(3, 3 + len(contain_params)))
+        overlap_pred = "path_nodes ?| $2::text[]" + (f" OR {contain_or}" if contain_or else "")
+        query = f"""
                 WITH candidates AS (
-                    -- GIN-indexed prefilter (idx_symbol_hypotheses_path_nodes):
-                    -- keep only hypotheses whose path_nodes overlap the activated
-                    -- set BEFORE computing overlap_ratio. Without ?| the ratio
-                    -- subquery expands jsonb_array_elements over EVERY
-                    -- speculative/grounded hypothesis (250k+ rows) on every turn
-                    -- — the dominant per-turn cost (~750ms-1s). The ?| operator
-                    -- is satisfiable from the partial GIN index, so this scans
-                    -- only the handful of genuinely overlapping rows.
-                    -- path_edges/path_nodes are carried through for the surfacing
-                    -- ledger (the concrete edges credit assignment reinforces).
                     SELECT id, description, plausibility, confidence, status,
                            novelty_score, path_nodes, path_edges
                     FROM symbol_hypotheses
                     WHERE status IN ('speculative', 'grounded')
                       AND jsonb_array_length(path_nodes) > 0
-                      AND path_nodes ?| $2::text[]
+                      AND ({overlap_pred})
                 ),
                 scored AS (
                     SELECT
@@ -4526,10 +4528,9 @@ class SymbolBridge:
                 WHERE overlap_ratio > 0
                 ORDER BY confidence * overlap_ratio DESC, plausibility DESC
                 LIMIT 8
-                """,
-                node_ids,
-                node_ids_text,
-            )
+                """
+        try:
+            rows = await pool.fetch(query, node_ids, node_ids_text, *contain_params)
         except Exception as e:
             log.debug("Hypothesis surfacing failed: %s", e)
             return "", {}
