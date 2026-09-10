@@ -1299,6 +1299,16 @@ class SymbolBridge:
             return
         recs = metacog.bind_directive(
             directive, frozenset({"reasoning_effort", "model_tier", "retrieval", "defer"}))
+        # Log on CHANGE only — the drive tick fires every few seconds and a homeostatic
+        # baseline (e.g. a flat resting uncertainty) would otherwise emit an identical
+        # line each tick (~17k/day). Dedup on the salient fields so we capture the
+        # distribution's structure (each distinct directive once) without flooding.
+        key = (round(directive.deliberation, 2), directive.invoke_specialist,
+               directive.seek_corroboration, directive.action.value,
+               tuple(sorted(recs.items())))
+        if key == getattr(self, "_last_metacog_canary_key", None):
+            return
+        self._last_metacog_canary_key = key
         log.info(
             "[metacog canary] deliberation=%.2f decision_confidence=%.2f "
             "seek_corroboration=%s specialist=%s action=%s | provenance=%s | would_recommend=%s",

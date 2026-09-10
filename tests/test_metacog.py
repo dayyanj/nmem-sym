@@ -423,3 +423,17 @@ async def test_metacog_canary_sample_master_off_is_silent(monkeypatch, caplog):
     with caplog.at_level(logging.INFO):
         await bridge._metacog_canary_sample()
     assert "metacog canary" not in caplog.text      # master off → no observation
+
+
+@pytest.mark.asyncio
+async def test_metacog_canary_sample_dedups_identical(_metacog_master_on, _concerns_producer_on, caplog):
+    import logging
+    graph = make_mock_graph()
+    graph.pool.fetch = AsyncMock(
+        return_value=[{"drive": "uncertainty", "target_kind": "node", "pressure": 0.9}])
+    bridge = SymbolBridge(graph)
+    with caplog.at_level(logging.INFO):
+        await bridge._metacog_canary_sample()       # logs (first)
+        await bridge._metacog_canary_sample()       # identical → suppressed
+        await bridge._metacog_canary_sample()       # identical → suppressed
+    assert caplog.text.count("metacog canary") == 1  # only the change is logged
