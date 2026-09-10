@@ -167,6 +167,13 @@ def test_guilt_concern_is_durable_not_decay_evicted():
         s.decay_all(dt=1.0)
     g = s.get(concern_key("guilt", "papered_over", {"h": 1}))
     assert g is not None                                                      # DURABLE — still present
+    assert g.pressure >= 0.05                                                 # clamped to a positive min
+    # N outstanding obligations collectively accumulate toward the firing threshold (not zero)
+    for i in range(20):
+        s.reinforce("guilt", "papered_over", {"h": 100 + i}, 0.2, "", 3.0)
+    for _ in range(2000):
+        s.decay_all(dt=1.0)                                                   # decay them all to the min
+    assert s.aggregate("guilt", 3.0) > 0.6                                    # accumulates past threshold
     # removable only by explicit resolution (a reckoning)
     s.resolve(concern_key("guilt", "papered_over", {"h": 1}))
     assert s.get(concern_key("guilt", "papered_over", {"h": 1})) is None

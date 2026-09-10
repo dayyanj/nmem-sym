@@ -374,13 +374,17 @@ class ConcernStore:
         drained: list[str] = []
         for key, c in self._concerns.items():
             c.decay(dt, self.decay_rate_for(c.drive))   # A7: guilt concerns decay slowly (linger)
-            # A7: a decay-override drive (guilt) carries a DURABLE obligation — never decay-evict it
-            # (that would delete the guilt AND its stored clawback residual without a reckoning, so
-            # a lone below-threshold self-deception could escape the clawback). It is removed ONLY by
-            # honest reckoning (resolve); its low pressure still accumulates toward the firing
-            # threshold as further self-deceptions add up. (Also never evict an in-flight concern.)
-            if (c.pressure <= self._floor and not c.acting
-                    and c.drive not in self._drive_decay_overrides):
+            if c.drive in self._drive_decay_overrides:
+                # A7: a decay-override drive (guilt) carries a DURABLE obligation — never
+                # decay-evicted (that would delete the guilt AND its stored clawback residual
+                # without a reckoning). It is removed ONLY by honest reckoning (resolve). CLAMP it to
+                # a small positive minimum (not zero) so that N outstanding obligations collectively
+                # accumulate toward the firing threshold and get reckoned, instead of each fading to
+                # zero and never triggering a reckoning.
+                if c.pressure < self._floor + 1e-6:
+                    c.pressure = self._floor + 1e-6
+                continue
+            if c.pressure <= self._floor and not c.acting:
                 drained.append(key)
         for key in drained:
             self._concerns.pop(key, None)
