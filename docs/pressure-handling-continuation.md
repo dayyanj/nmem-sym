@@ -19,6 +19,13 @@ Design lives in `pressure-handling-design.md` (§1–11). This file is the opera
   attenuated concern + a durable-but-evictable `_damped` stamp (inert drive, slow-decay TTL = the naivety
   window). Same signal recurring while stamped → matures into a plain A7 `papered_over` guilt concern (reckoned
   identically). Flag `NMEM_SYM_DRIVES_OMISSION_GUILT=1`.
+- **§15 integrity correction** `535c216` (**codex clean**) — a codex critique of the (design-only) Loop 2g
+  surfaced two pre-existing defects in the SHIPPED loops, now fixed + live: reckoning credit is outcome-scoped
+  (resolved→capability+pride, accepted→throttled pride only, moot→neither) so guilt can't be farmed for
+  self-model credit (D1); the clawback restores `max(current, residual)` so it never relieves legitimate
+  intervening pressure (D2); a ferment-liveness guard fails fast if guilt can't rise above its firing threshold.
+  The "strictly worse than honest-once" claim is reframed to a narrower provable invariant (design §15.1).
+  Deferred: fair debt-servicing under arbiter contention; the versioned repayment ledger (load-bearing at 2g).
 - **Loop 2f** `c1b288b`→`e2ba672` (**2 codex rounds, 2 P2**) — BELIEF-FALL maturation (design §13), completes
   omission guilt + unlocks damping `hypothesis.disputed` (both signals now dampable). A read-only periodic
   AUDIT (`bridge._audit_damped_stamps`, debounced in tick_drives BEFORE the shame drain) matures a damped stamp
