@@ -726,7 +726,8 @@ actuators; stops there. **G2b (execution) stays deferred to the rebuild.**
   (bumps on EVERY mutation) folded into the feasibility fingerprint → a registered actuator re-opens deferred goals
   promptly; supported assessments recorded `assessor_version='g2a'` + real generation.
 - **`bridge.py`:** `register_actuators(descriptors)` (host → nmem-sym).
-- **Codex:** spec pass (§26, 8 P1 → G2a/G2b split) + diff pass (3 P1 + 1 P2, all fixed in `9de90d3`).
+- **Codex:** spec pass (§26, 8 P1 → G2a/G2b split) + diff pass (3 P1 + 1 P2, fixed `9de90d3`) + verify
+  pass (2 follow-on P1 — recursive nested-schema validation + per-owner re-assessment, fixed `be81d43`).
 - **No LIVE change on michelle** (registry empty until the rebuilt host calls `register_actuators`); G2a's
   verification is the test suite. It lights up when actuators are registered.
 - **NEXT:** G2b (dispatch ledger + lease/idempotency + verifier + approval + advancement-from-steps +
