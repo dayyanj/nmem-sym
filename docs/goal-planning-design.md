@@ -113,3 +113,50 @@ it's earned, not cosmetic). Needed by the rebuilt michelle (with `computer_use`)
    UNOBTAINABLE false-positives), to keep it from becoming an optimism generator.
 5. **Relationship to the competence drive** — does an acquisition subgoal satisfy/!replace the competence-pressure
    nudge, and how does acquisition success feed `self_capability`?
+
+## 10. Codex pass-1 outcome — direction sound, design under-specified (5 P1 + 4 P2)
+The adversarial pass confirmed the DIRECTION but found the design under-specifies its integration with the
+existing (intricate) goal machinery and rests on a few unsupported assumptions. A v2 must resolve these before
+build. The standouts reframe the design:
+
+- **P1 · Procedures are NOT executable callables (reframes §4).** A `Procedure` is an edge/node sequence +
+  preconditions + expected outcome; `find_matching_procedures` is embedding-similarity and doesn't check
+  preconditions hold. A "real procedure id" can be irrelevant/unusable. **The real executors are the HOST
+  ACTUATORS** — plans must bind to those; procedures are remembered *approaches*, not callables. Also "steps
+  become subgoals" loses ORDERING (the host selector ranks by priority, has no dependency-readiness, excludes
+  `pursuing`), so plan order isn't preserved.
+- **P1 · Planning hooks conflict with the existing impasse state machine (§§2,6-7).** Need explicit states
+  (planning / executable / running / awaiting-acquisition / retryable / terminal) + rules for what advances/resets
+  impasse age and blocks legacy re-decomposition — else low-priority acquisition is abandoned instantly while
+  high-priority acquisition loops.
+- **P1 · CAN-I is not decidable from the current self-model (§3).** `self_capability`/`self_limitation` +
+  `self_capability_stats` are too coarse to conclude a *concrete* goal is UNOBTAINABLE.
+- **P1 · compose/learn acquisition is unresolved (§5).** Procedures come ONLY from promoted episodes; there's no
+  on-demand compose/learn mechanism — those routes are hand-wavy as written.
+- **P1 · Host-mediated acquisition is expressible but not a protocol (§§5-6).** The request→execute→register-back
+  contract across the nmem-sym/host boundary must be defined, not assumed.
+- **P2 · The gate/cooldown don't bound system-wide planning or preserve urgency** (top-20-by-priority admission
+  lets high-priority goals monopolize; re-decompose doesn't dedup; cache "until inputs change" must exclude
+  ordinary `updated_at` churn) — need inherited urgency + root/per-agent budgets + admission fairness.
+- **P2 · "Honestly terminate" can leave a stuck tree or regenerate the goal.** Parent progress = achieved / ALL
+  children, so an abandoned acquisition child blocks the parent; resolving a parent doesn't cancel descendants;
+  A5 dedups only vs OPEN goals so the same concern respawns; an abandoned goal doesn't close its obligation. Need
+  active-plan membership, descendant cancellation, retry-suppression that survives terminalization, and
+  `credit_procedures=False` on feasibility rejection (don't penalise a stored procedure without a trial).
+- **P2 · OBTAINABLE→obtained isn't measurable with the current schema** — no assessment/requirement-id/method/
+  verified-registered records; needs immutable linked assessment+acquisition records distinguishing
+  unattempted / pending-approval / denied / failed / verified-obtained.
+- **P2 · Dominance/competence payoff is not implied — and has a perverse incentive.** Dominance counts every
+  active goal with `impasse_cycles>0` as impassed, so a *valid long-running plan still depresses dominance*, while
+  **terminating goals improves the ratio without any execution** (an abandon-to-feel-agentic trap). The formula
+  rewards `procedure_match_rate`, not host-actuator availability; and the competence/novelty nudge needs a
+  `drives` accumulator both lifecycle callers OMIT (competence's action is `extract`, not acquire). Dominance must
+  be decoupled from raw impasse-count and measured on *verified advancement*, not plan-creation.
+
+**v2 agenda (before any build):** (a) define the goal state machine + how planning interacts with impasse-age /
+abandon / re-decompose; (b) bind plans to HOST ACTUATORS with an ordering/dependency contract (procedures are
+hints, not executors); (c) the host acquisition protocol (request→execute→register-back) + immutable
+assessment/acquisition records (also the measurement substrate); (d) a feasibility model that can actually decide
+UNOBTAINABLE (or restrict to EXISTS/OBTAINABLE and never assert UNOBTAINABLE cheaply); (e) decouple the dominance
+signal from raw impasse-count and reward only verified advancement. Direction approved; **not buildable as §§1-9
+stand.** Still design-only; no urgency (it's for the rebuilt michelle, not the live system).
