@@ -1726,3 +1726,43 @@ estimate, or a genuine per-turn uncertainty. Competence (the 2c/scoped work) is 
 but it is NOT the lever that captures the R1 payoff — so DON'T prioritise scoped-competence
 accrual for this actuator's C14. Recommendation: hold 2c/Piece 2 scoped accrual; the higher-
 leverage need is a per-item difficulty/uncertainty signal wired into `compute_directive`.
+
+### 18.10 Prediction-plugin per-item signal — investigated, REJECTED (2026-09-10, read-only)
+
+§18.9 named the prediction plugin as the leading candidate for a per-item difficulty signal.
+Investigated read-only on michelle's live graph; it is per-query (`predict(action)`), enabled,
+cheap (~50–250ms adaptive coarse→deep, causal-edge-filtered), and her graph has causal edges
+(causes 268 / prevents 58 / triggers 40). BUT a validation run — `predict()` on a per-tier
+sample of the R1 v2 tasks — shows its ambiguity/confidence does **NOT track task difficulty**:
+
+| tier | mean outcome-confidence (lower=ambiguous) | deep-scans/n |
+|---|---|---|
+| easy | 0.074 | 2/3 |
+| medium | 0.000 | 3/3 |
+| hard | 0.083 | 1/3 |
+
+Confidence is uniformly near-zero and non-monotone (medium lowest, hard highest); deep-scan
+frequency is INVERSE to difficulty. Cause: `predict()` forecasts ACTION OUTCOMES via
+causal-forward activation, but QA queries all seed into the same dense "Spwig platform" cluster
+→ the ambiguity reflects graph-neighbourhood branchiness, not the query's reasoning demand.
+**⇒ prediction-plugin ambiguity is NOT the per-item difficulty signal; wiring it into
+`compute_directive` would inject noise.** Rejected before any wiring (read-only scoping win).
+
+**Where this leaves the per-item signal search.** None of michelle's existing self-model
+machinery represents per-query reasoning-demand: competence is domain-level+uniform (§18.9),
+drive uncertainty is ambient (§18.8), prediction ambiguity is neighbourhood-branchiness (here),
+and graph topology is dominated by the one dense Spwig cluster (all queries seed alike). The
+signal R1 showed matters (per-task difficulty) is simply not in the current representation.
+Remaining candidates, in rough order of promise:
+1. **Query-RESPONSIVE uncertainty from the drive/concern system** once the founder's drive fix
+   lands — IF hard/contradictory queries then raise coherence/uncertainty concerns at answer
+   time (testable post-fix; today uncertainty is ambient, not query-driven).
+2. A **learned difficulty predictor** (features of the query/retrieval; new machinery).
+3. An **LLM difficulty self-assessment** — but that is a NARRATED/prompt signal, which the
+   whole program is designed to avoid (the point is non-narrated causal control), so it only
+   fits as a coarse gate, not the self-state controller.
+Recommendation: the per-item signal hunt is blocked behind the drive fix (candidate 1 is the
+only one that fits the program's "non-narrated self-state" thesis without new learned
+machinery). Hold controller-signal wiring; re-open when drives produce query-responsive
+uncertainty. The reasoning-effort payoff (R1 v2) is real; the open problem is that michelle's
+self-model doesn't yet carry a signal that PREDICTS it per-item.
