@@ -1632,3 +1632,63 @@ Piece 1 (writer, `4b82ffe`) remains correct + a prerequisite for #2. Pieces 2–
 behind #1–#3. Recommendation to founder: fix the uncertainty-input wiring (#1) first — it's the
 root blocker for every track — then decide graded-actuator (#3) vs. hunting a weak-domain regime
 (#2).
+
+### 18.8 Root-cause investigation — why michelle's `symbol_concerns` is empty (2026-09-10)
+
+Read-only investigation (founder: report before changing). Traced the whole path; the empty
+table is NOT a broken write — it's a **source mismatch between where michelle's pressure lives
+and what the controller reads.**
+
+**The path works as designed:**
+- `_maybe_flush_concerns` (bridge.py:1480) runs every drive tick (bridge.py:1197), debounced
+  60s; it UPSERTS `store.serialize_native()` and PRUNES rows not in `native_keys()`.
+- `serialize_native()` (concerns.py:318) persists ONLY concerns with `resolve_on_action=False`
+  (native). **Mirrored concerns (`resolve_on_action=True`) — curiosity signals synced from nmem
+  — are DELIBERATELY excluded** (re-derived from their durable source each sync).
+- `_read_concern_signals` (metacog.py:245) — what the controller reads — sources
+  uncertainty/coherence ONLY from persisted `symbol_concerns` rows (`drive='uncertainty'` /
+  `'coherence'`). The canary reads the SAME `directive_for`, so canary≡controller source (the
+  earlier "0.15" was just a moment a native uncertainty concern existed).
+
+**What michelle actually generates (3h of live logs):**
+- **novelty fired 132×; uncertainty and coherence fired 0×.** novelty is pinned at max (3.0 /
+  0.7 threshold), re-injected +0.10 every ~5s ("emotion: approach mode") → constant `explore`.
+- Curiosity→drive map (bridge.py:1323): her dominant triggers `missing_information`/`gap` →
+  **novelty**; `unusual_pattern`→uncertainty, `contradiction`/`conflict`→coherence (both rare).
+- So michelle's concerns are ~all MIRRORED curiosity→novelty (not persisted); native
+  uncertainty/coherence concerns are near-never created (those drives are ~silent), and any that
+  briefly form are low-pressure and get away-decayed/pruned (esp. across today's restarts).
+
+**Root cause (high confidence):** michelle is in a **novelty-saturated exploration regime**. The
+controller's `deliberation` is a function ONLY of uncertainty/coherence concerns read from the
+persisted native-concern table — but (a) her uncertainty/coherence drives are near-silent, (b)
+the concerns she does have are mirrored curiosity (mostly novelty), deliberately not persisted,
+and (c) `compute_directive` doesn't even map novelty (her dominant drive) to deliberation. So
+`symbol_concerns` is empty and the controller reads `uncertainty=None`. TWO structural gaps:
+1. **Source gap:** the controller reads a narrow persisted slice (native uncertainty/coherence
+   concerns); michelle's real, current pressure lives in the LIVE drives store + mirrored
+   concerns that never reach that table.
+2. **Mapping gap:** even the pressure that IS live+dominant (novelty) isn't a deliberation input
+   — `compute_directive` only responds to uncertainty/ambiguity/surprise/competence.
+
+**Fix options (NOT yet implemented — for founder decision):**
+- **(A) Read live drive pressure, not the persisted table.** Point the controller's
+  uncertainty/coherence read at `self._drives` (the live pressures the arbiter uses) instead of
+  `symbol_concerns`. Reflects michelle's actual state; decouples from the persistence slice.
+  Requires threading the drives handle into the control read (`gather_signals` takes only a pool
+  today). NOTE: won't manufacture uncertainty she doesn't have — she's novelty-dominated, so
+  uncertainty would still read ~0.
+- **(B) Widen the deliberation mapping** to consider the dominant drive / a general arousal, not
+  only uncertainty. But "novelty→think harder" is semantically wrong (novelty = explore).
+- **(C) Put michelle in an uncertainty-generating regime.** The controller has no signal because
+  she's calmly exploring, not grappling with hard/contradictory problems. This is the SAME
+  conclusion as §18.7 L3 (need genuinely-hard domains) — an uncertainty/deliberation signal only
+  arises when the task actually creates it. Ties the input problem to the C14 regime problem.
+
+**Recommendation:** (A) is the right architectural fix (the controller should read the agent's
+LIVE self-state, not a narrow persisted rumination slice), BUT it is necessary-not-sufficient:
+michelle's novelty-saturation means there's little uncertainty/coherence signal to read
+regardless. The real unlock is (C) — exercising michelle on tasks that GENERATE uncertainty/
+coherence pressure — which is exactly the weak/hard-domain regime C14 needs anyway. So (A)+(C)
+together, not (A) alone. Investigate separately why novelty is pinned at max in "approach mode"
+(possible runaway) — tangential but it starves every other drive.
