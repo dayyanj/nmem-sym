@@ -379,6 +379,17 @@ def activation_mode() -> str:
     return mode if mode in ("off", "canary", "active") else "off"
 
 
+def recommend_mode() -> str:
+    """Resolved host-actuator recommendation mode: 'off' | 'canary' | 'active'.
+    Governs whether control_recommendations returns applicable recs (active), just
+    observes them (canary → logs, returns {}), or is silent (off). Master flag off
+    forces 'off'."""
+    if not getattr(config.settings, "metacog_enabled", False):
+        return "off"
+    mode = getattr(config.settings, "metacog_recommend_mode", "off")
+    return mode if mode in ("off", "canary", "active") else "off"
+
+
 # ── Host seam: composition + reference binding (step 2a) ─────
 # The stack-side of the host seam (design §4.3). `directive_for` is the single entry
 # point a control provider / host calls at a decision point; `bind_directive`

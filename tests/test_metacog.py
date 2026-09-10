@@ -381,7 +381,8 @@ async def test_bridge_control_recs_master_off_is_empty(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_bridge_control_recs_binds_from_live_pressure(
-        _metacog_master_on, _concerns_producer_on):
+        _metacog_master_on, _concerns_producer_on, monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "metacog_recommend_mode", "active", raising=False)
     graph = make_mock_graph()
     graph.pool.fetch = AsyncMock(
         return_value=[{"drive": "uncertainty", "target_kind": "node", "pressure": 0.9}])
@@ -391,7 +392,8 @@ async def test_bridge_control_recs_binds_from_live_pressure(
 
 
 @pytest.mark.asyncio
-async def test_bridge_control_recs_failopen_to_empty(_metacog_master_on):
+async def test_bridge_control_recs_failopen_to_empty(_metacog_master_on, monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "metacog_recommend_mode", "active", raising=False)
     graph = make_mock_graph()
     graph.pool.fetch = AsyncMock(side_effect=RuntimeError("boom"))
     graph.pool.fetchrow = AsyncMock(side_effect=RuntimeError("boom"))
@@ -399,6 +401,39 @@ async def test_bridge_control_recs_failopen_to_empty(_metacog_master_on):
     # signals fail-open to neutral inside directive_for → bind → {}
     rec = await bridge.control_recommendations({"actuators": ["reasoning_effort"]})
     assert rec == {}
+
+
+# ── recommend_mode resolver + control_recommendations gate ───
+
+def test_recommend_mode_off_by_default(monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "metacog_enabled", False, raising=False)
+    monkeypatch.setattr(ccfg.settings, "metacog_recommend_mode", "active", raising=False)
+    assert metacog.recommend_mode() == "off"        # master off forces off
+
+
+def test_recommend_mode_active_when_enabled(monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "metacog_enabled", True, raising=False)
+    monkeypatch.setattr(ccfg.settings, "metacog_recommend_mode", "active", raising=False)
+    assert metacog.recommend_mode() == "active"
+
+
+@pytest.mark.asyncio
+async def test_bridge_control_recs_mode_gate(_metacog_master_on, _concerns_producer_on, monkeypatch):
+    graph = make_mock_graph()
+    graph.pool.fetch = AsyncMock(
+        return_value=[{"drive": "uncertainty", "target_kind": "node", "pressure": 0.9}])
+    bridge = SymbolBridge(graph)
+    ctx = {"actuators": ["reasoning_effort"]}
+    # off → {} even with live pressure
+    monkeypatch.setattr(ccfg.settings, "metacog_recommend_mode", "off", raising=False)
+    assert await bridge.control_recommendations(ctx) == {}
+    # canary → observe only, {} returned (host applies nothing)
+    monkeypatch.setattr(ccfg.settings, "metacog_recommend_mode", "canary", raising=False)
+    assert await bridge.control_recommendations(ctx) == {}
+    # active → recs returned
+    monkeypatch.setattr(ccfg.settings, "metacog_recommend_mode", "active", raising=False)
+    rec = await bridge.control_recommendations(ctx)
+    assert rec.get("reasoning_effort") in ("low", "medium", "high")
 
 
 # ── canary sampler (tick observer) ───────────────────────────

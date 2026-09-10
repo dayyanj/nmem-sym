@@ -2099,11 +2099,15 @@ class SymbolBridge:
         The directive and its scalars NEVER leave this method — only the bound
         recommendations cross the boundary, preserving the "self-state gates cognition
         but is never narrated" contract. Owner-scoped to this bridge's ``agent_id`` when
-        the context omits one. The master switch is honoured inside
-        ``metacog.directive_for`` (returns {} when metacog is off). Fail-open to {}:
-        never raises, and an error applies no directive."""
+        the context omits one. Gated by ``metacog.recommend_mode()``: ``active`` returns
+        the recs; ``canary`` logs them and returns {} (host applies nothing); ``off`` and
+        the master switch both return {}. Fail-open to {}: never raises, and an error
+        applies no directive."""
         try:
             from nmem_sym import metacog
+            mode = metacog.recommend_mode()
+            if mode == "off":
+                return {}
             stakes = context.get("stakes", 0.5)
             ctx = metacog.ControlContext(
                 agent_id=context.get("agent_id") or self._agent_id or "",
@@ -2115,7 +2119,15 @@ class SymbolBridge:
                 actuators=frozenset(context.get("actuators") or ()),
             )
             directive = await metacog.directive_for(self._graph.pool, ctx)
-            return metacog.bind_directive(directive, ctx.actuators)
+            recs = metacog.bind_directive(directive, ctx.actuators)
+            if mode == "active":
+                return recs
+            # canary: observe only — log what WOULD be applied, apply nothing.
+            if recs:
+                log.info("[metacog canary] recommend (not applied): %s "
+                         "(deliberation=%.2f, task=%.60s)",
+                         recs, directive.deliberation, ctx.task)
+            return {}
         except Exception as e:  # noqa: BLE001
             log.debug("control_recommendations failed (fail-open to {}): %s", e)
             return {}
