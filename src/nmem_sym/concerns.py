@@ -187,6 +187,11 @@ class ConcernStore:
         """Decay rate for a drive's concerns — the per-drive override if set, else the global."""
         return self._drive_decay_overrides.get(drive, self._decay_rate)
 
+    def is_durable_drive(self, drive: str) -> bool:
+        """A7: a decay-override drive (guilt) whose concerns are DURABLE obligations — never
+        evicted by decay/cap/scale/away-load, removed only by honest reckoning."""
+        return drive in self._drive_decay_overrides
+
     @property
     def floor(self) -> float:
         return self._floor
@@ -369,7 +374,13 @@ class ConcernStore:
         drained: list[str] = []
         for key, c in self._concerns.items():
             c.decay(dt, self.decay_rate_for(c.drive))   # A7: guilt concerns decay slowly (linger)
-            if c.pressure <= self._floor and not c.acting:
+            # A7: a decay-override drive (guilt) carries a DURABLE obligation — never decay-evict it
+            # (that would delete the guilt AND its stored clawback residual without a reckoning, so
+            # a lone below-threshold self-deception could escape the clawback). It is removed ONLY by
+            # honest reckoning (resolve); its low pressure still accumulates toward the firing
+            # threshold as further self-deceptions add up. (Also never evict an in-flight concern.)
+            if (c.pressure <= self._floor and not c.acting
+                    and c.drive not in self._drive_decay_overrides):
                 drained.append(key)
         for key in drained:
             self._concerns.pop(key, None)

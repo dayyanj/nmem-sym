@@ -153,6 +153,25 @@ def test_scale_all_exempts_guilt_concerns():
     assert s.get(concern_key("coherence", "hypothesis", {"h": 2})).pressure == pytest.approx(0.08)  # scaled
 
 
+def test_guilt_concern_is_durable_not_decay_evicted():
+    """A guilt obligation persists until RECKONED — it is never decay-evicted, even below the floor,
+    so a lone below-threshold self-deception can't escape the clawback by decaying away (codex)."""
+    from nmem_sym.concerns import ConcernStore, concern_key
+    s = ConcernStore(floor=0.05, max_per_drive=50, decay_rate=0.1,
+                     drive_decay_overrides={"guilt": 0.0002})
+    s.reinforce("guilt", "papered_over", {"h": 1}, 0.2, "", 3.0)
+    s.reinforce("coherence", "hypothesis", {"h": 2}, 0.06, "", 3.0)
+    s.decay_all(dt=1.0)
+    assert s.get(concern_key("coherence", "hypothesis", {"h": 2})) is None    # normal concern evicted
+    for _ in range(2000):                                                     # decay guilt well past floor
+        s.decay_all(dt=1.0)
+    g = s.get(concern_key("guilt", "papered_over", {"h": 1}))
+    assert g is not None                                                      # DURABLE — still present
+    # removable only by explicit resolution (a reckoning)
+    s.resolve(concern_key("guilt", "papered_over", {"h": 1}))
+    assert s.get(concern_key("guilt", "papered_over", {"h": 1})) is None
+
+
 def test_guilt_debit_must_be_positive():
     from nmem_sym.config import SymSettings
     import warnings

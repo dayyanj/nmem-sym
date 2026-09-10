@@ -1324,8 +1324,13 @@ class SymbolBridge:
             # evaporate over a restart gap at the global rate.
             pressure = float(row["pressure"]) - store.decay_rate_for(row["drive"]) * away
             if pressure <= store.floor:
-                drop.append(row["key"])
-                continue
+                if store.is_durable_drive(row["drive"]):
+                    # a DURABLE guilt obligation — never dropped by away-decay; kept at a small
+                    # durable minimum so it persists and remains reckonable across a long gap.
+                    pressure = store.floor + 1e-6
+                else:
+                    drop.append(row["key"])
+                    continue
             if not await self._concern_target_valid(row["target_kind"], ref):
                 drop.append(row["key"])
                 continue
