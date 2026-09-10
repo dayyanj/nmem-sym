@@ -2863,16 +2863,24 @@ class SymbolBridge:
             return False
         if honest_residual <= 0.0:
             return True   # honest acceptance would have left nothing → nothing to restore
+        from .concerns import concern_key
+        key = concern_key('coherence', orig_kind, dict(orig_ref))
+        exists = self._drives.concerns.get(key) is not None
+        # A lossless clawback must not evict an UNRELATED concern. If coherence is already at its
+        # per-drive cap and this concern is NEW (would grow the count), restoring it would cap-evict
+        # someone else's unresolved problem — so abort and RETAIN the guilt for retry instead.
+        if not exists:
+            n_coherence = sum(1 for c in self._drives.concerns.all() if c.drive == 'coherence')
+            if n_coherence >= config.settings.concern_max_per_drive:
+                return False
         maxp = 3.0
         if 'coherence' in self._drives.drives:
             maxp = self._drives.drives['coherence'].params.max_pressure
-        from .concerns import concern_key
         self._drives.concerns.resolve_target('coherence', orig_kind, dict(orig_ref))
         self._drives.concerns.reinforce(
             'coherence', orig_kind, dict(orig_ref), honest_residual,
             f"reopened by reckoning: {orig_kind}", maxp)
-        return self._drives.concerns.get(
-            concern_key('coherence', orig_kind, dict(orig_ref))) is not None
+        return self._drives.concerns.get(key) is not None
 
     async def _record_reckoning(self, resolved: bool) -> None:
         """Reckoning is virtuous: reinforce the honest-reckoning SKILL (real learning) and write a
