@@ -14,10 +14,18 @@ Design lives in `pressure-handling-design.md` (§1–11). This file is the opera
 - **Loop 2d** `9086f89`,`4f409e8`,`7aadacd`,`3290b6e` (**3 codex rounds**) — A7b emotion coupling: carried guilt
   drags valence + dominance down (felt); chronic → `shame` region; shame/guilt emotion raises effective conscience
   in `_should_self_deceive` (self-correcting brake). Validated live (guilt drove valence −0.51, dominance 0.001).
+- **Loop 2e** `dd6c981`→`ff5b262` (**4 codex rounds, 6 P2**) — OMISSION guilt (willful blindness vs naivety,
+  design §12): a dissonance signal is conscience-gated DAMPED at perception (`DriveAccumulator.on_event`) →
+  attenuated concern + a durable-but-evictable `_damped` stamp (inert drive, slow-decay TTL = the naivety
+  window). Same signal recurring while stamped → matures into a plain A7 `papered_over` guilt concern (reckoned
+  identically). v1 damps ONLY `extraction.contradiction` (hypothesis.disputed can't recur → deferred to v2
+  belief-fall). Flag `NMEM_SYM_DRIVES_OMISSION_GUILT=1`. Validated via an integration proof against michelle's
+  real config (damp→recurrence→omission guilt→stamp retired→shame-flag); michelle healthy post-deploy.
 
 **michelle env flags (`~/michelle/michelle.env`, live):** `NMEM_SYM_DRIVES_ENABLED`, `RELIEF_ENGINE=1`,
 `HONEST_DISCHARGE=1`, `CONCERNS_ENABLED`, `CONCERN_PERSISTENCE_ENABLED=1`, `AFFECTIVE_INTEGRITY=1`,
-`CONSCIENCE=0.5` (testbed observability), `EMOTION_ENABLED`. Config validators coerce the deps.
+`CONSCIENCE=0.5` (testbed observability), `EMOTION_ENABLED`, `OMISSION_GUILT=1` (Loop 2e). Config
+validators coerce the deps.
 
 ## ⚠ Concurrent work on nmem-sym
 Another session (DJ-AI, "metacognitive control", causal self-model Levels 4-7 — see the
@@ -66,12 +74,14 @@ Coherence fires only on cognitive-dissonance events; idle michelle won't trigger
   `activation_hint` = the stored residual). Chronic pile → valence/dominance crash.
 - **Always clean up**: `DELETE FROM symbol_concerns` (michelle stopped) + restore `CONSCIENCE=0.5`.
 
-## Next loops (deferred — design §10.5)
-- **Omission-guilt (willful blindness vs naivety)** — the deep one the founder designed. Needs a *perception-time*
-  SIGNAL-DAMPING hook (attenuate a surprise/refutation at intake and RECORD it — the stamp), then guilt only when a
-  damped signal later proves it mattered; naivety (no signal ever registered) → no guilt; the record is the guard
-  against the "I didn't know" alibi. Hook candidates: the surprise/PredictionPlugin machinery, hypothesis.disputed,
-  extraction.contradiction. Metacognitive audit + naivety-alibi guard required.
+## Next loops (deferred)
+- ~~**Omission-guilt (willful blindness vs naivety)**~~ — SHIPPED as Loop 2e (design §12). v1 damps only
+  `extraction.contradiction`; maturation is recurrence-within-window.
+- **Belief-fall maturation (design §12.6)** — the natural next step: besides recurrence, mature a damped stamp when
+  the damped-against belief actually *falls* (disputed hypothesis superseded/archived; existing edge LTD-weakened
+  below grounding). Needs status-change hooks that reconcile/dreamstate don't currently emit as events. This is the
+  prerequisite that UNLOCKS damping `hypothesis.disputed` (a once-emitted signal with no recurrence path, excluded
+  from Loop 2e v1).
 - **Wider self-deceptive repertoire** — external attribution / compartmentalisation / confabulated narrative beyond
   the one `rationalize` action; each stamped with its own guilt character; selector chooses among dishonest
   strategies (LLM-for-ambiguous territory).
