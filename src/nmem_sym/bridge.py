@@ -1317,18 +1317,18 @@ class SymbolBridge:
             ref = row["target_ref"]
             if isinstance(ref, str):
                 ref = json.loads(ref)
-            # Away-time decay: a concern down for a long stretch should not wake
-            # at full pressure.
             away = max(0.0, now - float(row["last_reinforced"]))
-            # A7: use the concern's per-drive decay rate (guilt lingers) so a guilt concern doesn't
-            # evaporate over a restart gap at the global rate.
-            pressure = float(row["pressure"]) - store.decay_rate_for(row["drive"]) * away
-            if pressure <= store.floor:
-                if store.is_durable_drive(row["drive"]):
-                    # a DURABLE guilt obligation — never dropped by away-decay; kept at a small
-                    # durable minimum so it persists and remains reckonable across a long gap.
-                    pressure = store.floor + 1e-6
-                else:
+            if store.is_durable_drive(row["drive"]):
+                # A7: a DURABLE guilt obligation does NOT decay — it ferments (rises). So do NOT
+                # subtract away-decay (that would let repeated restarts knock a fermented obligation
+                # back below the reckoning threshold indefinitely). Preserve the persisted (already
+                # fermented) pressure, floored at the durable minimum. Never dropped.
+                pressure = max(float(row["pressure"]), store.floor + 1e-6)
+            else:
+                # Away-time decay: a normal concern down for a long stretch should not wake at full
+                # pressure.
+                pressure = float(row["pressure"]) - store.decay_rate_for(row["drive"]) * away
+                if pressure <= store.floor:
                     drop.append(row["key"])
                     continue
             if not await self._concern_target_valid(row["target_kind"], ref):
