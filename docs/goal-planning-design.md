@@ -1046,6 +1046,26 @@ Codex (3 P1 + 4 P2 + 2 P3): right intent, fixes the empty-note bug, but NOT buil
 
 **v2 build order:** nmem-act (Verifier attached to Action + runner enforcement + `verify` structural-core + `Judge` contract) → nmem-sym (decompose-pending `plan_state='none'` filter; `outcome_verifier` enum) → agent_core sink (journal verification_status+reason) → michelle-ai (register Action w/ verifier, backend→Judge adapter, surface `completion_reason`, keep `_is_nonfinding` as flag-off) → gated build → re-audit. Flags: `actuator_verify_enabled` (master) + `actuator_verify_judge` (Layer 2, calibration-gated).
 
+## 32.8 BUILT + LIVE on michelle (Phase A, 2026-09-10)
+Commits: nmem-act `97a9b7d`+`11ef581` · nmem-sym `f7fab28` · nmem `29f4a9e` · michelle-ai `e30045a`+`b4ed38c`.
+Tests: nmem-act verify 12 · nmem-sym goals 31 · nmem agent_core 105. Codex diff review: 2 P1 + 3 P2 + 1 P3;
+both P1 fixed (structural markers made a SUPERSET of legacy `_is_nonfinding` — a narrow set would've let
+"couldn't find…" pass, weaker than what it replaced; strict default-FAIL judge parser — `startswith` alone
+accepted "VERIFIED? No…"). Enabled `ACTUATOR_VERIFY_ENABLED=1` on michelle (structural only; judge OFF).
+- **RE-AUDIT (shipped verifier vs the 31 historical "achieved" planned goals): 21 flip to honest FAILED
+  (empty/hollow + blocked #302 reCAPTCHA), 10 stay VERIFIED.** ~68% of false achievements corrected by
+  structural alone. The 10 remaining include the genuine findings + the non-empty MISMATCHED cohort (#429
+  graphing-prose for a verify-goal) that only Layer-2 catches.
+- **Live effect (forward):** every new pursuit is runner-verified at pursuit time → hollow/blocked → `failed`
+  → the G2 attempt cap engages → dominance/advancement/the feasibility ledger de-inflate to honest levels.
+- **Phase B (deferred, gated `actuator_verify_judge`):** the single skeptical judge for the mismatch cohort —
+  enable only AFTER held-out panel+human calibration (self-bias; it's a heuristic not proof).
+- **Deferred follow-ups (codex P2/P3, not regressions):** structured `completion_reason` metadata (vs prose
+  markers, to stop false-failing a genuine finding that contains a marker as content); the
+  `capability_registry.outcome_verifier` validated-enum→policy seam (michelle wires the verifier directly for
+  now). michelle-ai's `_is_nonfinding` stays as the flag-OFF path until Phase A is proven over time, then
+  deleted (completes the thin-host migration).
+
 ## 12. Build order (founder, 2026-09-10)
 **Goal planning is the FIRST of the three parked designs to build**, then Loop 2h (ledger), then Loop 2g
 (repertoire). Immediate next step is NOT code: both codex passes said "don't build as written," so the next step
