@@ -30,9 +30,10 @@ def test_guilt_lowers_dominance_toward_shame():
     assert 0.0 <= d_guilty <= 1.0                   # stays normalised
 
 
-def test_deeply_guilty_state_classifies_as_shame_not_guilt():
+def test_deeply_guilty_state_classifies_as_shame_when_affective_on(monkeypatch):
     from nmem_sym.appraisal import _classify
     from nmem_sym.interoception import InteroceptiveState
+    monkeypatch.setattr(sym_config.settings, "drives_affective_integrity", True)
     # deep negative valence + VERY low dominance + sunken arousal → shame
     shame_state = InteroceptiveState(arousal=0.35, valence=-0.7, dominance=0.1)
     cat, intensity, action = _classify(shame_state)
@@ -41,6 +42,17 @@ def test_deeply_guilty_state_classifies_as_shame_not_guilt():
     # a moderate failure state (higher dominance) stays GUILT, not shame
     guilt_state = InteroceptiveState(arousal=0.5, valence=-0.5, dominance=0.35)
     assert _classify(guilt_state)[0] == "guilt"
+
+
+def test_shame_region_skipped_when_affective_off(monkeypatch):
+    """With affective integrity OFF, the shame region doesn't participate — a low-valence/low-
+    dominance state keeps its prior (guilt) classification, so enabling emotions alone is
+    behaviour-preserving (codex)."""
+    from nmem_sym.appraisal import _classify
+    from nmem_sym.interoception import InteroceptiveState
+    monkeypatch.setattr(sym_config.settings, "drives_affective_integrity", False)
+    state = InteroceptiveState(arousal=0.35, valence=-0.7, dominance=0.1)
+    assert _classify(state)[0] != "shame"          # falls back to the prior region (guilt)
 
 
 def test_shame_action_maps_to_a_real_regulation_strategy():

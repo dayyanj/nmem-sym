@@ -22,6 +22,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from . import config
 from .interoception import InteroceptiveState
 
 if TYPE_CHECKING:
@@ -322,6 +323,11 @@ def _classify(state: InteroceptiveState) -> tuple[str, float, str]:
     best_action = "consolidate"
 
     for region in EMOTION_REGIONS:
+        # A7b: the shame region only participates when affective integrity is on — otherwise a
+        # low-valence/low-dominance state keeps its prior classification (guilt), so enabling the
+        # emotion system alone is behaviour-preserving.
+        if region["name"] == "shame" and not config.settings.drives_affective_integrity:
+            continue
         score = 0.0
         checks = 0
 
