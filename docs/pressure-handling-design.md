@@ -1030,3 +1030,40 @@ only); concerns.py (exclude the guilt drive from `serialize_native`; a hook for 
 2. `creation_key` exact formula for commission (coherence-concern "generation" needs a stable token — the concern
    key + a reinforce counter, or the firing timestamp passed in).
 3. Whether the flush-back of `fermented_pressure` rides the existing concern-flush cadence or its own.
+
+### 17.10 Codex pass-3 outcome — the root cause, and the strategic fork
+Pass-3 (5 P1 + 3 P2) confirmed §17 improves the transaction boundaries but still does NOT meet the B3 bar. It
+also corrected the agenda in our favour: **shipped guilt is already one concern per target** (not per deception),
+so §17's cardinality + MAX-residual are right. The open P1s: no durable *occurrence* identity for commission
+creation (1); pending omission maturation lost on a pre-drain crash — the stamp records "damped", not "recurred"
+(2); the recovery path still lets a transient load-failure's flush **globally delete** the restored coherence row,
+and `rehydrate` skips duplicates so a weaker same-key concern beats the durable restoration (3); per-entry
+fermented pressure has no coherent round-trip to the shipped single-concern once-fermentation (4); the "clean
+cutover" is really a crash-unsafe hybrid (5).
+
+**Root cause (the real finding across all three passes):** the drive/concern substrate is **in-memory-first with
+a debounced, globally-destructive flush** (`_maybe_flush_concerns` upserts from memory AND prunes persisted rows
+absent from memory; `rehydrate` skips duplicates). Durable-transactional guilt cannot be bolted onto that without
+fighting it at every boundary. A ledger *table* is necessary but not sufficient.
+
+**The strategic fork (founder call — blocks §17-v3):**
+- **(A) Full durable protocol.** Specify all five P1 protocols (durable occurrence id; durable/replayable
+  maturation intake; a recovery barrier + non-destructive flush for ledger-backed concerns + authoritative merge;
+  a per-target durable-pressure allocation algorithm; a true drain-then-switch cutover). Most rigorous; several
+  more design passes. Warranted **only if the ledger is meant to generalise to the fleet.**
+- **(B) Narrow the claim (recommended for a testbed).** Deliver **B2 in full** — a structured, versioned, durable
+  debt spec that kills the `activation_hint` fragility — plus **happy-path atomic settlement**, and *explicitly
+  document* the bounded crash-window behaviours as acceptable on michelle (a frequently-restarting, single,
+  quiescent testbed): a crash in the narrow settle-commit↔memory-install window may re-present a contradiction or
+  drop a pride tick, but — because the ledger is authoritative for outstanding/settled — it will **not double-charge
+  guilt or lose a recorded debt**. Full crash-safety deferred to the fleet-generalisation work (where owner-scoping
+  is built anyway).
+- **(C) Root-cause refactor.** Make guilt a first-class **ledger obligation that bypasses the ConcernStore
+  persistence path entirely** — the arbiter reads a *derived, read-only* guilt pressure projected from the ledger,
+  and guilt never participates in flush/rehydrate/prune. Fixes the whole bug class at the source; a larger refactor
+  of how one drive feeds the arbiter, but it removes the wall rather than working around it.
+
+**Recommendation:** (B) now for michelle (ships the real value — structured durable debt — without chasing
+distributed-systems rigor a single testbed doesn't need), with (C) as the path *if/when* the ledger generalises.
+The deciding question is exactly that: **is this ledger a michelle-only hardening, or the fleet's foundation?**
+Status: §17 design-only, NOT approved for build pending this fork.
