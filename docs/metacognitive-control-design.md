@@ -1582,3 +1582,53 @@ production domain inference — those stay explicitly out of scope.
 scoped competence; (iii) the cost-calibrated comparator + fair-shuffle null + injected-aligned
 arm; (iv) frozen-taxonomy held-out eval. This is a larger, more careful build than §18 first
 implied — flag to the founder before committing to it.
+
+### 18.7 C14 go/no-go preflight — VERDICT: NO-GO on the current setup (2026-09-10)
+
+Founder chose the cheap preflight before any earned-competence build. Reusing R1 data + the
+real controller mapping + a live michelle probe, it returns a clear **NO-GO**, blocked at THREE
+independent levels — each cheaply diagnosed, saving a large futile build (the pilot-first win
+again):
+
+**Level 1 — the controller reads NO live input.** A live `/chat` probe (`arm=off`) returned
+`baseline_signals` ALL null — `uncertainty_pressure=None`. Producer flags are on
+(drives/concerns/concern_persistence), but **`symbol_concerns` has 0 rows**, so
+`gather_signals`→`_read_concern_signals` reads nothing. (The canary's ~0.15 came from live
+drive state, a DIFFERENT source than the persisted `symbol_concerns` table the controller
+reads.) ⇒ deliberation=0 → think-off always; `on` ≡ `uncertainty_only` ≡ off regardless of
+competence. The controller is input-starved on this path.
+
+**Level 2 — the binary actuator's competence window is narrow** (§18.6 preflight): at plausible
+u, competence flips think-ON only for a MATURE WEAK cell (evidence ≥0.66 ⇒ n≥14 at success ≤0.4);
+strong cells only ever suppress.
+
+**Level 3 — michelle is UNIFORMLY STRONG on her real domains.** Per-domain success from the R1
+dual-judge scores (frozen semantic taxonomy, by topic not tier): architecture 0.88 (n=54),
+cocosbotanica 0.84 (n=27), licensing 1.00 (n=27). All ≥ `STRONG_RATE=0.7` → all "strong" → no
+weak cells → competence would suppress uniformly, never DIFFERENTIATE. There is nothing to route
+on in her core knowledge.
+
+**The deeper tension (codex P2-7, now concrete):** C14 needs michelle genuinely WEAK (and
+well-sampled) in some domains and strong in others. Her core (Spwig) knowledge is uniformly
+strong; the domains where she'd be "weak" are unfamiliar territory where thinking may not recover
+missing grounding anyway. The competence→effort sweet spot on THIS actuator+agent is narrow to
+empty.
+
+**Verdict.** Do NOT build the earned-competence C14 harness yet — it would measure a null by
+construction. Prerequisites, in order:
+1. **Feed the controller a live uncertainty signal** — resolve why `symbol_concerns` is empty
+   despite the flags (persistence not firing / cleared / read-scope), so `gather_signals` sees
+   michelle's real drive pressure. Without this, NOTHING moves the controller. (Necessary for
+   Track R AND Track A, and for any C14.)
+2. **Obtain genuine competence CONTRAST + evidence** — a calibration set spanning domains where
+   michelle is really weak (well-sampled, n≥~14) AND where thinking can actually help. If no
+   such regime exists, competence-routing has no room on this actuator.
+3. **Then reconsider the actuator:** the binary think on/off is the core limiter (Level 2). A
+   GRADED lever (radiance `reasoning_effort`, retrieval depth, model-tier) would let competence
+   modulate continuously instead of needing to cross one threshold — likely the higher-leverage
+   pivot than forcing the binary case.
+
+Piece 1 (writer, `4b82ffe`) remains correct + a prerequisite for #2. Pieces 2–4 are PARKED
+behind #1–#3. Recommendation to founder: fix the uncertainty-input wiring (#1) first — it's the
+root blocker for every track — then decide graded-actuator (#3) vs. hunting a weak-domain regime
+(#2).
