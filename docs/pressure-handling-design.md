@@ -666,3 +666,84 @@ the Loop-2f audit gains the "skip edges guarded by a live attribution stamp" rul
    coupling now?
 5. **Partition artifact** — for compartmentalisation, a marker on the edge pair vs a new suppressed-concern kind —
    which fits the concern model better? (Affects v2, not v1.)
+
+---
+
+## 15. Revisiting the SHIPPED loops — repayment integrity (DESIGN ONLY)
+
+> Status: **design-only**, for founder review. Prompted by the §14 adversarial critique (codex), which
+> found that two of its sharpest objections are not about Loop 2g at all — they are **pre-existing weaknesses
+> in the shipped A7 / 2e / 2f affective loops**. Before building more on top of the clawback, the claim it
+> rests on has to be made honest. All three findings below were **verified against the current code**.
+
+### 15.1 The core reframe: what the clawback actually guarantees
+A7 claims self-deception is "strictly worse than honest-once" because reckoning restores the suppressed
+coherence residual (the clawback). The critique shows that is **overstated**, because:
+- reckoning grants goods the honest-once path never earns — a `honest_reckoning` **capability success** and a
+  **pride** narrative line (15.2); and
+- the two currencies (felt affect over the fester interval vs. narrative/self-model credit at reckon) are
+  **not commensurable**, so "the guilt cost dominates the pride benefit" is asserted, not proved.
+
+**Proposed honest invariant (narrower, provable):** *"A recorded coherence debt is settled exactly (the
+suppressed residual is restored without relieving unrelated pressure), guilt is discharged ONLY by facing the
+original contradiction, and reckoning a self-inflicted guilt confers no net self-model/narrative reward beyond
+returning to the pre-deception baseline."* We prove THIS; we explicitly drop the unprovable global-utility
+claim from the design language. The natural, non-gameable reward for honesty is the **valence recovery** when
+guilt discharges (A7b) — symmetric: the deceiver pays the guilt interval and returns to neutral; the honest
+agent never left neutral. The extras bolted on top (15.2) are what make the loop gameable.
+
+### 15.2 Defect A (#7a) — reckoning self-inflicted guilt farms self-model credit
+`bridge._record_reckoning` records `record_capability_outcome('honest_reckoning', success=True)` **every**
+reckon, **unthrottled** and **regardless of outcome** — including a moot reckon or a residual-0 acceptance
+(the belief-fall / omission path mints residual 0 *by construction*, §13.2). So "manufacture guilt → reckon it"
+accrues a capability the honest-once path never gets, biasing the self-model toward "I am good at honest
+reckoning" earned by self-inflicted dilemmas. The pride journal is at least throttled
+(`reckon_pride_min_interval_s`); the **capability tick is not** — it is the farmable surface.
+- **Fix:** grant the capability success (and the pride line) **only when the reckon did real epistemic work**
+  — `strength ≥ 1.0`, i.e. it actually *resolved* the contradiction the honest path would not have. A moot /
+  acceptance reckon still **discharges the guilt** (the obligation is met) but records **no** capability
+  success and **no** pride — it is a return to baseline, not an achievement. Do NOT record a capability
+  *failure* there either (that would punish honest acceptance). Shame (chronic) is unchanged.
+- **Open decision D1:** is "resolved-only credit" the right line, or should acceptance-after-reckon still earn
+  a (smaller, throttled) pride line as a felt catharsis? The former closes the hole cleanly; the latter keeps
+  more of A7's original affective texture at the cost of a small, throttled residual reward.
+
+### 15.3 Defect B (#7b) — the clawback discards legitimate intervening pressure
+`_restore_coherence_concern` resolves the current concern and reinforces at **exactly** the stored residual
+("set, not add"). If genuine new evidence re-raised that coherence concern to, say, 2.0 since the deception,
+reckoning **wipes it to 0.4** — repaying the old debt *and* relieving 1.6 of legitimate current pressure. The
+clawback is supposed to restore what the lie removed, not erase what the world has since added.
+- **Fix:** restore so the concern ends at **`max(current_pressure, stored_residual)`** (ensure the suppressed
+  residual is present again without discarding higher legitimate accumulation), rather than setting to the
+  residual. The cap-retain guard (A7 round 7) still applies.
+- **Open decision D2:** `max(current, residual)` (recommended — simple, never relieves real pressure) vs. an
+  additive re-injection of the originally-suppressed amount on top of current (more "exact" to what was banked,
+  but can over-restore if the concern partly re-formed). Recommend `max`.
+
+### 15.4 Defect C (#5) — festering proves ELIGIBILITY, not repayment
+Ferment lifts an outstanding guilt to `guilt_ferment_ceiling` (0.7) above the guilt threshold (0.6), which only
+makes it **selectable**; the winner-take-all arbiter still picks the highest actionable pressure, so sustained
+competing drives or an obligation win (meta-arbiter) can **starve** guilt indefinitely, and `ConcernStore.top`'s
+first-wins tie-break lets one restoration-blocked concern starve its peers. Config adds no liveness constraints
+(the affective validator checks only `guilt_debit_base > 0`).
+- **Fix (cheap, now):** add validators — when affective integrity is on, require `guilt_ferment_rate > 0` and
+  `guilt_ferment_ceiling > ` the guilt drive's firing threshold (else ferment can't reach firing and the debt is
+  immortal-but-never-paid). Document the **scheduler assumption** explicitly: repayment liveness holds while the
+  guilt drive is not permanently out-competed (true on michelle's quiescent testbed).
+- **Deferred (bigger): fair debt servicing** — e.g. an age/blocked-count priority boost so a long-outstanding or
+  repeatedly-restoration-blocked guilt eventually wins regardless of competition. Documented as a known bound, not
+  built now.
+
+### 15.5 Forward note — the single-float repayment record
+The critique's structural point (a versioned durable repayment *ledger* vs. a single float in `activation_hint`)
+is **not yet a defect for the shipped loops** — they only ever store one residual scalar per guilt concern, which
+the float carries fine. It becomes load-bearing at Loop 2g (structured per-strategy payloads, multiple/mixed
+debts on one target). Recorded here as the dependency that 2g must satisfy; no shipped-loop change now.
+
+### 15.6 Scope recommendation
+- **Now (small, high-value, on live michelle):** Defect A fix (15.2) + Defect B fix (15.3) + the cheap liveness
+  validators (15.4 first bullet) + reframe the design language to the honest invariant (15.1). Each behaviour
+  change goes through the usual codex→test→deploy→validate loop; re-verify the A7/2e/2f live behaviour still holds.
+- **Deferred (documented):** fair debt servicing (15.4) and the versioned ledger (15.5, folded into 2g).
+- **Open decisions for review:** D1 (resolved-only credit vs throttled catharsis) and D2 (`max` vs additive
+  restore).
