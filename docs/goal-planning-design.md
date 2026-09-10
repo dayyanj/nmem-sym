@@ -188,3 +188,13 @@ Both passes' verdict: **do not build as written; direction is right.** v2 refram
 feasibility returns supported/unsupported/unknown; planning binds only to a persistent capability registry +
 dispatch contract; acquisition is a durable, correlated state machine; only THEN does success/decline/timeout
 data feed capability beliefs + calibration.
+
+## 12. Build order (founder, 2026-09-10)
+**Goal planning is the FIRST of the three parked designs to build**, then Loop 2h (ledger), then Loop 2g
+(repertoire). Immediate next step is NOT code: both codex passes said "don't build as written," so the next step
+is a **v2 design** that resolves the §10 + §11 agenda (bind plans to host actuators; feasibility =
+supported/unsupported/UNKNOWN; explicit goal state machine + attempt-based failure + awaiting-* states excluded
+from stale-abandon; host acquisition request→execute→register-back protocol + immutable records; decouple the
+dominance signal from raw impasse-count) → codex-review the v2 → then build. Much of the core (feasibility/UNKNOWN
+path, the state machine, the dominance decouple) is buildable + testable on CURRENT michelle without actuators;
+the acquisition/host-contract + `computer_use` parts align with the michelle rebuild.
