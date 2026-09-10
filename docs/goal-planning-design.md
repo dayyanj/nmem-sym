@@ -827,6 +827,76 @@ michelle — register the sandbox, enable planned pursuit, watch a `decompositio
 5. **recover/orphan:** `SymbolGoalStore.recover_orphaned` resets 'pursuing'→'pending'; for a planned goal that
    must reset plan_state 'executing'→'planned' too, else it's stranded.
 
+# 30. G2-INTEGRATION v2 — resolve codex pass (7 P1 + P2); build contract
+
+Pass verdict: "do not build §29 as written; happy path viable, 7 build-blockers." Resolutions (each supersedes
+§29 where they conflict). One is a behavior decision for the founder (30.3).
+
+## 30.1 ONE transition owner + conditional plan_state (P1-1, P1-2, P2)
+- **Claim must admit `planned`:** `mark_goal_pursuing` gains a `plan_states` param (default `('none','executing')`
+  = byte-identical). The planned store claims with `('planned','executing')`. The claim CONDITIONALLY advances
+  state: `plan_state = CASE WHEN plan_state='planned' THEN 'executing' ELSE plan_state END` — so a claimed legacy
+  drive goal (`none`) stays `none`, a claimed planned goal → `executing`. (Fixes the "claim always false" deadlock
+  AND the "blanket flip drive goals to executing" P2.)
+- **Planning only transitions UNCLAIMED goals:** `try_plan_goal`'s UPDATE adds `AND status <> 'pursuing'` so the
+  lifecycle can't plan a goal the drive loop is actively pursuing (kills the orphaned-accepted-plan race, P1-2).
+- **Resolve/release conditional:** `resolve_goal` sets `plan_state` terminal ONLY when it was `executing`
+  (`CASE WHEN plan_state='executing' THEN 'done'/'failed' ELSE plan_state END`); release sets `executing`→`planned`
+  only (never manufactures a planned-without-plan). Legacy drive goals (`plan_state='none'`) are untouched.
+
+## 30.2 catch_all — full registry plumbing (P1-3)
+Not just an ALTER: add `catch_all BOOLEAN DEFAULT FALSE` to `capability_registry` DDL, to `_HASH_FIELDS` (so
+false→true SUPERSEDES the descriptor), to the `register_actuators` INSERT, and to the `live_descriptors` SELECT +
+returned dict. Otherwise the flag is stored-false / invisible / hash-invariant.
+
+## 30.3 Knowledge-goal ELIGIBILITY — the behavior decision (P1-4)
+codex's sharpest catch: michelle's `external` objectives include DISPOSITIONAL goals ("Challenge the reasoning of
+DJ and DJ-AI", "Offer a genuinely different view", `identity.py:20`). A catch-all KNOWLEDGE sandbox + the handler's
+"completed-without-a-non-finding-phrase = verified" rule would FALSELY mark such a goal `achieved` from an
+unrelated article. So auto-planning must be SCOPED to genuinely knowledge-seekable goals, not "any source_type".
+- **Contract:** the catch_all descriptor declares `accepts_source_types` (e.g. `['decomposition']`). The
+  deterministic planner binds a goal to it ONLY if `goal.source_type ∈ accepts_source_types`. **Conservative
+  default = `decomposition` only** → michelle's "Establish: X" knowledge subgoals get planned+pursued; her 4
+  high-level dispositional `external` objectives stay `deferred` (honest — a knowledge sandbox can't "achieve" a
+  disposition). `drive_intent` already has its own loop. **FOUNDER DECISION (30.3):** is `decomposition`-only the
+  right scope, or should some `external` objectives also auto-plan? (Recommendation: decomposition-only now;
+  revisit once there's a goal-class tag richer than source_type.)
+- Verification-quality (did the finding actually satisfy the goal, vs a plausible-but-off answer) is a deeper
+  sandbox-handler issue — noted as a follow-up; the existing non-finding detection + attempt cap (30.5) bound the
+  damage (an unsatisfiable subgoal fails honestly rather than looping).
+
+## 30.4 Config passthrough + second pursuit task (P1-5)
+- **michelle-ai `cognition.py`:** stop clobbering the whole `pursuit` dict (`:79`) — merge/pass through
+  `pursuit.planned.*` so it reaches agent_core.
+- **nmem `agent_core` `runtime._start_pursuit`:** when `pursuit.planned.enabled`, build a SECOND `GoalPursuit`
+  over a planned store (`plan_states=('planned','executing')`, `source_type=None`) sharing the same executor +
+  proposal builder; `_pursue_loop`/recover own both tasks.
+
+## 30.5 Failure/retry policy + attempt cap (P1-6)
+Define it (currently contradictory: unverified→terminal `failed` one-shot; infra→released forever; `attempts`
+column unused). Policy: on a COMPLETED-but-unverified outcome, `attempts += 1`; `attempts < goal_plan_max_attempts`
+→ release to `planned` (retry later); `>= cap` → terminal `failed`. Infra/exception → release WITHOUT incrementing
+(not the goal's fault). Wire the `attempts` read/write in the planned store's `resolve`; add
+`goal_plan_max_attempts` (default 3). Consistent terminal state; bounded sandbox churn.
+
+## 30.6 Selector-aware recovery (P1-7)
+`recover_orphaned` currently resets EVERY `pursuing` goal for the owner → the planned pursuit's recover could reset
+a goal the drive pursuit is live-executing (double-claim). Make recover selector-aware: each store recovers only
+goals matching ITS selector, and the planned store transitions `executing`→`planned` (not blind
+`pursuing`→`pending`). 
+
+## 30.7 Proposal source (P2)
+michelle-ai `_build_pursuit_proposal` hard-codes `source="drive:novelty"` (`:176`) → a successful
+external/decomposition pursuit would wrongly discharge the NOVELTY drive. Derive `source` from the goal
+(`goal:{source_type}`), so only genuine drive goals discharge drives.
+
+## 30.8 Build order (all gated; off = today)
+nmem-sym (30.1 conditional transitions + `plan_states` params + 30.2 catch_all + 30.3 eligibility) →
+nmem agent_core (30.4 second pursuit + 30.6 selector-aware recover) → nmem-act/goal_store (30.5 attempts cap) →
+michelle-ai (30.4 config passthrough + 30.7 source + `register_actuators` at boot). Unit-test the nmem-sym/
+agent_core pieces (mock pool, injected planner); then LIVE on michelle behind `pursuit.planned.enabled`. Re-run
+the cross-repo codex pass on v2 before building.
+
 ## 12. Build order (founder, 2026-09-10)
 **Goal planning is the FIRST of the three parked designs to build**, then Loop 2h (ledger), then Loop 2g
 (repertoire). Immediate next step is NOT code: both codex passes said "don't build as written," so the next step
