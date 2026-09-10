@@ -1227,3 +1227,29 @@ michelle.** So there is no urgency forcing a rushed build. Recommendation: treat
 and **build it as a deliberate, sequenced effort when the repertoire is actually pursued**, contract by contract,
 rather than now. Status: option C approved as direction + scoped; **not scheduled for build** pending founder
 appetite to pursue the repertoire.
+
+---
+
+## 19. Decision: PARK 2g (repertoire) + 2h (ledger) — value assessment (2026-09-10)
+
+Founder + assistant assessed whether the repertoire earns the ~8-contract guilt-substrate refactor (§18.10)
+BEFORE committing to build. Verdict: **low value relative to cost — parked as design-of-record, not built.**
+- **The conscience is already functionally complete + live:** A6→A7→A7b→2e/2f→§15 deliver a felt conscience that
+  biases toward honesty (self-deceive→guilt→fester→reckon→clawback→pride/shame→narrative_self, felt via
+  valence/dominance, omission covered). The repertoire adds *which flavour* of self-deception, not a new behaviour.
+- **Both remaining strategies are substrate-undermined:** attribution as designed is cosmetic (LTD changes
+  activation, NOT the groundedness/source/confidence ranking reconcile uses — H8 — so it wouldn't change the
+  belief outcome; making it real needs a per-source credibility substrate that doesn't exist). Compartmentalisation
+  needs honest contextual reconciliation built FIRST (reconcile ignores edge `conditions` — H9); the legitimate
+  half is the valuable part, the dishonest strategy a side-effect.
+- **Cost is front-loaded:** the ledger substrate refactor is a prerequisite for ANY strategy, so the whole cost is
+  paid before any strategy value, and its marginal durability gain over the already-persisting, §15-hardened guilt
+  is modest on a testbed.
+- **The valuable part is separable from the expensive part:** richer self-deception *narrative texture* (for the
+  twin/peer character goal) can be had cheaply within the existing `rationalize` move (varied guilt characters /
+  journal framings) with NO ledger + NO structural graph-mutating strategies.
+
+**Kept as design-of-record (§14–18 + the 8 contracts in §18.10); build only if the repertoire is ever actively
+pursued, starting from the contract list.** Two adjacent items with STANDALONE value if a next step in this area
+is wanted: (a) **honest contextual reconciliation** (reconcile uses edge `conditions` → fewer false contradictions
+& false guilt — a coherence-engine win, not self-deception); (b) cheap **narrative variety** on the existing move.
