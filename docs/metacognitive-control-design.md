@@ -1483,3 +1483,102 @@ pressure-test which of (a)/(b)/(c) yields a non-circular C14 and how to word the
 Piece 1 (writer core, reviewed) → codex-review the diff → land. Then this §18 gets a codex
 DESIGN pass for Pieces 2–4 (esp. §18.4's competence-source question) before building them —
 same discipline as §16.7/§17.6.
+
+### 18.6 codex design-review disposition + C14 preflight (2026-09-10)
+
+Adversarial pass on §18 (4 P1 / 4 P2). **Headline: threading competence does NOT by itself make
+C14 testable** — three independent reasons, all folded. A cheap preflight (below) confirms the
+first empirically. This supersedes §18.4's "already built" + "automatically unlocks" wording.
+
+**C14 PREFLIGHT (ran the real `compute_directive` + Qwen band mapping; codex P1-1).** Does
+competence ever flip the binary think decision (delib ≥ 0.34)?
+
+| ambient u | absent | strong n5 | strong n20 | weak n5 r.2 | weak n14 r.2 | weak n20 r.2 |
+|---|---|---|---|---|---|---|
+| 0.15 | off | off | off | off | **ON** | **ON** |
+| 0.30 | off | off | off | off | **ON** | **ON** |
+| 0.50 | off | off | off | **ON** | **ON** | **ON** |
+| 0.68 | **ON** | off | off | **ON** | **ON** | **ON** |
+
+Reading: at michelle's ~0.15 baseline, ONLY a **mature weak cell (evidence ≥ 0.66 ⇒ n ≥ 14 at
+success ≤ 0.4)** flips think-ON; strong cells only ever SUPPRESS (delib→0, a no-op when already
+off). Competence differentiates richly only at elevated uncertainty. **⇒ C14 is testable on this
+binary actuator ONLY with genuinely-weak, well-sampled cells, or at higher ambient uncertainty.**
+Adopt a hard **go/no-go GATE**: before the expensive eval, run the frozen suite's ACTUAL cells ×
+observed uncertainty through the controller+backend and require task-level differences in
+`enable_thinking`. If none, C14 is untestable without recalibrating bands/weights or raising u —
+learn that for ~free, not after a full build.
+
+**P1-2 (accepted) — the scalar ablation is not a cost-matched comparator.** At u=0.15
+`uncertainty_only` is entirely think-off; a competence policy that ADDS think-on can't be
+"equal cost" vs an all-off baseline (quality bought with compute). → Keep the raw
+`uncertainty_only` arm as the INPUT ABLATION, but add a separately-specified **cost-calibrated
+uncertainty-only allocation policy** (fitted on calibration data to the same think-on rate;
+task-blind fixed-count randomized allocation to resolve ties at flat u). Freeze policies before
+scoring; require measured cost-equivalence within a declared margin or report the trade-off.
+
+**P1-3 (accepted) — synthetic "alignment" can't establish EARNED self-model value.** Defining
+"weak" from eval difficulty makes `on` a designer-supplied difficulty oracle (circular for the
+"michelle learned it" claim). Injection (c) is fine ONLY as a faithful transport of an
+INDEPENDENTLY-EARNED, frozen assessment; recording invented outcomes through the real writer
+(b) is still fabrication. → Competence must come from michelle's outcomes on a **disjoint
+calibration set** (fixed execution policy, independently-scored success), frozen before
+held-out eval. Natural correlation of earned estimates with held-out difficulty is legitimate
+prediction, not circularity.
+
+**P1-4 (accepted) — pursuit competence may be unreadable/irrelevant to the QA eval.** Key
+mismatch: the graph `grounding_domain` is NOT a competence-domain key; the reader needs exact
+`(agent_id, venture, domain, capability='')`. Construct mismatch: the pursuit sink records
+executor verification, not grounded-answer correctness. And coarse action-type aggregates can't
+be reconstructed into scoped cells (info absent). → Lack of pursuit coverage forces FRESH
+QA-relevant calibration evidence (or a narrower transfer claim), NOT fabrication. A coverage
+manifest must link each eval task to an exact earned cell.
+
+**P2-5 — rig-supplied scope is sound only if assigned INDEPENDENTLY of expected performance.**
+A deterministic tag can still smuggle difficulty (hard→weak cell = oracle routing renamed). →
+Freeze a SEMANTIC venture/domain taxonomy before observing outcomes; multiple difficulty levels
+within a domain where possible; routing metadata out of the prompt; state the deployment
+boundary ("control GIVEN supplied correct scope", not production inference).
+
+**P2-6 — tuple-shuffle isn't automatically a fair null.** Moving a weak tuple to a
+different-uncertainty request changes think-on counts; permuting unequal-sized domains changes
+the task-weighted distribution. → Specify the permutation unit, preserve the tuple distribution,
+use balanced domain blocks / uncertainty-budget strata, multiple prespecified permutations,
+verify cost equivalence. The contrast is **correct vs randomized assignment of the SAME
+evidence**, not real-vs-fabricated.
+
+**P2-7 — weakness ≠ think-benefit.** A weak domain may lack recoverable grounding; different
+success rates may all be "strong" → identical actions. → Retain §17.6's baseline-vs-
+incremental-benefit distinction; the pilot must show benefit VARIES and that earned competence
+PREDICTS it, then test the frozen policy held-out.
+
+**P2-8 (accepted, factual fix) — the injected-aligned arm is NOT already built.** `on`
+(arm_recommendations) uses GATHERED signals and ignores `competence_override`; only
+`competence_shuffled` applies it. → An injected-aligned condition must use the same validated
+injection path (competence_shuffled's mechanism with the aligned tuple); a separate arm or an
+explicit `competence_aligned` label. §18.4's "already built" was wrong.
+
+**SOUND:** §18.1 exact-key writer + read-after-write (Piece 1, LANDED 4b82ffe); §18.2 scope
+inheritance + absent-scope fallback; §18.3's missing-chat-scope diagnosis; §18.4's insistence on
+alignment-not-presence + beat-both-comparators + measured-equal-cost. NOT sound: "Phase 3
+automatically yields per-item variation / unlocks C14" (too strong — P1-1); "chat threading
+unlocks Track A" (Track A's scope path + actuator are separate).
+
+**Revised plan (codex recommendation): controlled REAL ACCRUAL (accelerated variant of a) +
+transport via (c).** Run michelle on a DISJOINT QA calibration set → earn genuine per-domain
+outcome counts (aim for mature weak cells so the actuator can move) → freeze → inject the frozen
+earned snapshot on HELD-OUT tasks. Defensible claim iff both gates pass:
+
+> On held-out grounded-QA tasks with supplied domain scope, michelle's frozen competence
+> estimates — earned from separate calibration outcomes — improved quality at equivalent measured
+> cost over a cost-calibrated uncertainty-only policy and over shuffled assignments of the same
+> estimates.
+
+It does NOT demonstrate autonomous-pursuit→chat transfer, continuous self-model learning, or
+production domain inference — those stay explicitly out of scope.
+
+**Sequencing impact:** Piece 1 (writer) stays (correct + needed). Pieces 2–4 are REPLACED by:
+(i) the go/no-go preflight gate on real cells; (ii) a disjoint QA calibration harness earning
+scoped competence; (iii) the cost-calibrated comparator + fair-shuffle null + injected-aligned
+arm; (iv) frozen-taxonomy held-out eval. This is a larger, more careful build than §18 first
+implied — flag to the founder before committing to it.
