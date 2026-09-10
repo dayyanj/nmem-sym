@@ -150,3 +150,58 @@ async def test_inject_goal_delegates_to_create_goal(monkeypatch):
     assert gid == 99
     assert cg.await_args.kwargs["objective"] == "investigate outage"
     assert cg.await_args.kwargs["priority"] == 0.8
+
+
+# ── R1: recall goal-creation gated by the recall contract (design §10) ──
+
+def _recall_intent():
+    return Intent(
+        drive_name="recall", action="recall", pressure=1.0,
+        context={"reason": "surface memory about deploys",
+                 "target": {"key": "recall:recall_query:q=deploys", "description": "deploys"}},
+    )
+
+
+@pytest.mark.asyncio
+async def test_recall_goal_gated_when_contract_on(monkeypatch):
+    """R1: with the recall contract on, a recall intent does NOT spawn a goal (its
+    internal _do_recall handler is its complete path) — and the gate returns before
+    any pool access, so nothing touches the DB."""
+    monkeypatch.setattr(sym_config.settings, "drives_create_goals", True)
+    monkeypatch.setattr(sym_config.settings, "goals_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "drives_contract_recall", True)
+    cgfi = AsyncMock()
+    monkeypatch.setattr(goals, "create_goal_from_intent", cgfi)
+    b = SymbolBridge(make_mock_graph())
+    b._graph.pool.fetchval = AsyncMock(side_effect=AssertionError("pool touched before gate"))
+    await b._maybe_create_goal_from_intent(_recall_intent())
+    cgfi.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_recall_goal_created_when_contract_off(monkeypatch):
+    """OFF = byte-identical: recall still spawns a goal (today's behaviour)."""
+    monkeypatch.setattr(sym_config.settings, "drives_create_goals", True)
+    monkeypatch.setattr(sym_config.settings, "goals_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "drives_contract_recall", False)
+    cgfi = AsyncMock()
+    monkeypatch.setattr(goals, "create_goal_from_intent", cgfi)
+    b = SymbolBridge(make_mock_graph())
+    b._graph.pool.fetchval = AsyncMock(return_value=None)   # no existing goal
+    await b._maybe_create_goal_from_intent(_recall_intent())
+    cgfi.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_non_recall_goal_still_created_when_contract_on(monkeypatch):
+    """The gate is recall-specific: a novelty/explore intent still spawns a goal even
+    with the recall contract on."""
+    monkeypatch.setattr(sym_config.settings, "drives_create_goals", True)
+    monkeypatch.setattr(sym_config.settings, "goals_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "drives_contract_recall", True)
+    cgfi = AsyncMock()
+    monkeypatch.setattr(goals, "create_goal_from_intent", cgfi)
+    b = SymbolBridge(make_mock_graph())
+    b._graph.pool.fetchval = AsyncMock(return_value=None)
+    await b._maybe_create_goal_from_intent(_targeted_intent())   # coherence/dreamstate
+    cgfi.assert_awaited_once()

@@ -2640,6 +2640,14 @@ class SymbolBridge:
         symbol_goals table may be absent, so it would be an orphan row."""
         if not config.settings.drives_create_goals or not config.settings.goals_enabled:
             return
+        # R1 (recall contract, design §10): recall's real action is the internal
+        # _do_recall/request_surface handler, which runs regardless in _execute_intent.
+        # Spawning a durable goal for it hands a memory-retrieval need to the host's
+        # computer-use sandbox pursuit, which cannot surface nmem memory → it flails and
+        # abandons (the observed ~65% recall churn). Gate recall goal-creation off; the
+        # internal handler is recall's complete path. Default off = byte-identical.
+        if config.settings.drives_contract_recall and intent.action == 'recall':
+            return
         target = (intent.context or {}).get("target")
         key = target.get("key") if target else None
         if not key:
