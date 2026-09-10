@@ -324,6 +324,12 @@ def test_bind_neutral_directive_is_empty():
     assert bind_directive(ControlDirective.neutral(InputState.MISSING), _ALL) == {}
 
 
+def test_bind_bare_neutral_is_empty():
+    # bare neutral() must NOT recommend anything (default state is non-OK) — else it
+    # would emit 'low' and downgrade host effort (codex 2a should-fix).
+    assert bind_directive(ControlDirective.neutral(), {"reasoning_effort"}) == {}
+
+
 def test_bind_no_actuators_is_empty():
     d = ControlDirective(deliberation=0.9, input_state=InputState.OK)
     assert bind_directive(d, frozenset()) == {}      # host honours nothing → no-op

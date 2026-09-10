@@ -138,8 +138,11 @@ class ControlDirective:
     provenance: dict = field(default_factory=dict)  # which signal drove each field — eval/audit ONLY
 
     @classmethod
-    def neutral(cls, state: InputState = InputState.OK) -> "ControlDirective":
-        """A directive that reproduces current, un-gated behaviour."""
+    def neutral(cls, state: InputState = InputState.MISSING) -> "ControlDirective":
+        """A directive that reproduces current, un-gated behaviour. Defaults to a
+        NON-OK state so ``bind_directive`` returns ``{}`` for it — a neutral directive
+        must never recommend a lever (a bare ``neutral()`` binding to 'low' effort would
+        silently downgrade the host below its baseline; codex 2a should-fix)."""
         return cls(input_state=state, decision_confidence=0.0)
 
 
@@ -420,6 +423,12 @@ def bind_directive(directive: ControlDirective, actuators: frozenset[str]) -> di
 
     Returns ``{}`` when the directive carries no usable signal (``input_state`` not OK)
     or the host declared no actuators — i.e. a strict no-op, byte-identical to un-gated.
+
+    Master-switch boundary: the ``NMEM_SYM_METACOG_ENABLED`` guarantee is enforced at
+    the entry point ``directive_for`` (which returns a DISABLED directive when off, so
+    binding yields ``{}``). ``compute_directive`` + ``bind_directive`` are intentionally
+    pure and do NOT re-check the flag — calling them directly (tests/advanced hosts)
+    bypasses the switch by design; production hosts go through ``directive_for``.
     """
     rec: dict = {}
     if directive.input_state is not InputState.OK or not actuators:
