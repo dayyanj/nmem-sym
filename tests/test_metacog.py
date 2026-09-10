@@ -490,7 +490,7 @@ def _eval_on(monkeypatch):
 
 
 def _inject_signals(monkeypatch, signals):
-    async def _fake(pool, ctx):
+    async def _fake(pool, ctx, **kw):        # accept live_concerns= kwarg (§18.8 fix A)
         return signals
     monkeypatch.setattr(metacog, "gather_signals", _fake)
 
@@ -628,7 +628,7 @@ async def test_arm_competence_shuffled_malformed_override_rejected(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_arm_recommendations_failopen(monkeypatch):
-    async def _boom(pool, ctx):
+    async def _boom(pool, ctx, **kw):
         raise RuntimeError("db down")
     monkeypatch.setattr(metacog, "gather_signals", _boom)
     out = await arm_recommendations(None, ControlContext(actuators=_RE), "on")
@@ -730,3 +730,48 @@ async def test_scoped_writer_skips_blocked_status(_scoped_writer_on, monkeypatch
     await bridge.record_action_outcome(
         venture="spwig", domain="architecture", action_type="answer", status="blocked")
     assert not sc                   # 'blocked' is not an attempt — excluded (§12.3 #4)
+
+
+# ── §18.8 fix A: live-concern-signal source for the controller ──
+class _FakeStore:
+    def __init__(self, unc, coh, named):
+        self._s = (unc, coh, named)
+    def concern_signals(self):
+        return self._s
+
+
+@pytest.mark.asyncio
+async def test_gather_signals_reads_live_concerns_when_enabled(monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "metacog_live_concern_signals", True, raising=False)
+    sig = await gather_signals(_Pool(), ControlContext(),
+                               live_concerns=_FakeStore(0.9, 0.3, True))
+    assert sig.uncertainty_pressure == pytest.approx(0.9)
+    assert sig.coherence_pressure == pytest.approx(0.3)
+    assert sig.named_contradiction is True
+
+
+@pytest.mark.asyncio
+async def test_gather_signals_ignores_live_when_flag_off(_concerns_producer_on, monkeypatch):
+    # flag off → read the PERSISTED table (byte-identical), NOT the live store
+    monkeypatch.setattr(ccfg.settings, "metacog_live_concern_signals", False, raising=False)
+    rows = [_concern("uncertainty", pressure=0.7)]
+    sig = await gather_signals(_Pool(rows=rows), ControlContext(),
+                               live_concerns=_FakeStore(0.1, 0.1, False))
+    assert sig.uncertainty_pressure == pytest.approx(0.7)     # DB value; live ignored
+
+
+@pytest.mark.asyncio
+async def test_gather_signals_live_none_falls_back_to_db(_concerns_producer_on, monkeypatch):
+    # flag ON but no live store supplied → still the DB path (byte-identical)
+    monkeypatch.setattr(ccfg.settings, "metacog_live_concern_signals", True, raising=False)
+    rows = [_concern("uncertainty", pressure=0.4)]
+    sig = await gather_signals(_Pool(rows=rows), ControlContext(), live_concerns=None)
+    assert sig.uncertainty_pressure == pytest.approx(0.4)
+
+
+@pytest.mark.asyncio
+async def test_directive_for_uses_live_concerns(_metacog_master_on, monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "metacog_live_concern_signals", True, raising=False)
+    d = await directive_for(_Pool(), ControlContext(), live_concerns=_FakeStore(1.0, None, False))
+    assert d.input_state is InputState.OK
+    assert d.deliberation > 0.0        # live uncertainty drove deliberation

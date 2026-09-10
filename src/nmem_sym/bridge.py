@@ -1294,7 +1294,8 @@ class SymbolBridge:
             return
         from nmem_sym import metacog
         ctx = metacog.ControlContext(agent_id=self._agent_id or "")
-        directive = await metacog.directive_for(self._graph.pool, ctx)
+        directive = await metacog.directive_for(self._graph.pool, ctx,
+                                                live_concerns=self._live_concerns())
         if directive.input_state is not metacog.InputState.OK or directive.deliberation <= 0.0:
             return
         recs = metacog.bind_directive(
@@ -2099,6 +2100,14 @@ class SymbolBridge:
 
         return out
 
+    def _live_concerns(self):
+        """The agent's LIVE concern store for the metacog controller's live-signal read
+        (§18.8 fix A), or None when drives/concerns are absent. gather_signals consults it
+        only when ``metacog_live_concern_signals`` is on (otherwise it reads the persisted
+        symbol_concerns table, byte-identical to before)."""
+        d = self._drives
+        return d.concerns if (d is not None and getattr(d, "concerns", None) is not None) else None
+
     async def control_recommendations(self, context: dict) -> dict:
         """Metacognitive-control seam (Level 4): given a decision-point context (a plain
         dict, so nmem-sym stays decoupled from nmem), read self-state, compute the
@@ -2134,7 +2143,8 @@ class SymbolBridge:
                 deadline=context.get("deadline"),
                 actuators=frozenset(context.get("actuators") or ()),
             )
-            directive = await metacog.directive_for(self._graph.pool, ctx)
+            directive = await metacog.directive_for(self._graph.pool, ctx,
+                                                    live_concerns=self._live_concerns())
             recs = metacog.bind_directive(directive, ctx.actuators)
             if mode == "active":
                 return recs
@@ -2168,6 +2178,7 @@ class SymbolBridge:
             outcome = await metacog.arm_recommendations(
                 self._graph.pool, ctx, context.get("arm"),
                 competence_override=context.get("competence_override"),
+                live_concerns=self._live_concerns(),
             )
             return {"__metacog_arm__": True, "recs": outcome.recs, "audit": outcome.audit}
         except Exception as e:  # noqa: BLE001

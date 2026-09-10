@@ -294,7 +294,7 @@ async def _read_concern_signals(pool, agent_id: str):
     return unc, coh, named
 
 
-async def gather_signals(pool, ctx: ControlContext) -> SelfSignals:
+async def gather_signals(pool, ctx: ControlContext, *, live_concerns=None) -> SelfSignals:
     """Populate SelfSignals from existing tables, fail-open. Never raises.
 
     Reads venture+domain-scoped competence (capability.assess_scoped_capability) and
@@ -320,7 +320,14 @@ async def gather_signals(pool, ctx: ControlContext) -> SelfSignals:
         except Exception as e:  # noqa: BLE001
             log.debug("gather_signals: scoped competence read failed (fail-open): %s", e)
 
-    unc, coh, named = await _read_concern_signals(pool, ctx.agent_id)
+    # uncertainty/coherence: read the agent's LIVE concern store when wired + enabled
+    # (§18.8 fix A — the persisted symbol_concerns slice is empty for a novelty-dominated
+    # agent while live pressure exists), else the persisted table (default; byte-identical).
+    if (getattr(config.settings, "metacog_live_concern_signals", False)
+            and live_concerns is not None):
+        unc, coh, named = live_concerns.concern_signals()
+    else:
+        unc, coh, named = await _read_concern_signals(pool, ctx.agent_id)
 
     return SelfSignals(
         stance=stance, success_rate=success_rate, evidence=evidence, known=known,
@@ -400,7 +407,7 @@ _EFFORT_HIGH = 0.67
 _EFFORT_MEDIUM = 0.34
 
 
-async def directive_for(pool, ctx: ControlContext) -> ControlDirective:
+async def directive_for(pool, ctx: ControlContext, *, live_concerns=None) -> ControlDirective:
     """Read self-state and compute the directive for a decision point:
     ``gather_signals`` ∘ ``compute_directive``. Fail-open to a neutral directive so a
     provider can call this unconditionally.
@@ -413,7 +420,7 @@ async def directive_for(pool, ctx: ControlContext) -> ControlDirective:
     if not getattr(config.settings, "metacog_enabled", False):
         return ControlDirective.neutral(InputState.DISABLED)
     try:
-        signals = await gather_signals(pool, ctx)
+        signals = await gather_signals(pool, ctx, live_concerns=live_concerns)
         return compute_directive(signals, ctx)
     except Exception as e:  # noqa: BLE001
         log.debug("directive_for failed (fail-open to neutral): %s", e)
@@ -572,7 +579,7 @@ class ArmOutcome:
 
 
 async def arm_recommendations(pool, ctx: ControlContext, arm: str,
-                              competence_override=None) -> ArmOutcome:
+                              competence_override=None, live_concerns=None) -> ArmOutcome:
     """EVAL-ONLY. Compute lever recs for one RCT arm, driving the REAL controller with
     per-arm-ablated input signals. The caller (bridge) MUST have already checked
     ``eval_enabled()`` — so the master switch is guaranteed on and computing the
@@ -593,7 +600,7 @@ async def arm_recommendations(pool, ctx: ControlContext, arm: str,
     try:
         # fixed:<level> is a constant — but still gather baseline signals for the covariate.
         fixed_level = _parse_fixed_level(arm) if isinstance(arm, str) else None
-        signals = await gather_signals(pool, ctx)
+        signals = await gather_signals(pool, ctx, live_concerns=live_concerns)
 
         if arm == "off":
             return _mk({}, "off", signals, None)

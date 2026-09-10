@@ -357,3 +357,30 @@ def test_analyze_concern_neglect_flags_only_the_neglected():
     assert len(obs) == 1
     assert obs[0].trigger == "concern_neglect"
     assert obs[0].data["target_ref"] == {"hypothesis_id": 1}
+
+
+# ── concern_signals(): live controller read (§18.8 fix A) ────
+def test_concern_signals_aggregates_uncertainty_coherence_named():
+    from nmem_sym.concerns import ConcernStore
+    s = ConcernStore(floor=0.05, max_per_drive=50, decay_rate=0.1)
+    s.reinforce("uncertainty", "node", {"n": 1}, 0.3, "", 3.0)
+    s.reinforce("uncertainty", "node", {"n": 2}, 0.7, "", 3.0)   # max wins
+    s.reinforce("coherence", "edge_pair", {"e": 1}, 0.6, "", 3.0)  # NAMED contradiction
+    unc, coh, named = s.concern_signals()
+    assert unc == pytest.approx(0.7)
+    assert coh == pytest.approx(0.6)
+    assert named is True
+
+
+def test_concern_signals_empty_store_is_none():
+    from nmem_sym.concerns import ConcernStore
+    s = ConcernStore(floor=0.05, max_per_drive=50, decay_rate=0.1)
+    assert s.concern_signals() == (None, None, False)
+
+
+def test_concern_signals_coherence_on_plain_node_not_named():
+    from nmem_sym.concerns import ConcernStore
+    s = ConcernStore(floor=0.05, max_per_drive=50, decay_rate=0.1)
+    s.reinforce("coherence", "node", {"n": 1}, 0.5, "", 3.0)
+    unc, coh, named = s.concern_signals()
+    assert unc is None and coh == pytest.approx(0.5) and named is False
