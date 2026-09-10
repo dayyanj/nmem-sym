@@ -1692,3 +1692,37 @@ regardless. The real unlock is (C) — exercising michelle on tasks that GENERAT
 coherence pressure — which is exactly the weak/hard-domain regime C14 needs anyway. So (A)+(C)
 together, not (A) alone. Investigate separately why novelty is pinned at max in "approach mode"
 (possible runaway) — tangential but it starves every other drive.
+
+### 18.9 Key insight — competence is the WRONG axis for the R1 payoff (2026-09-10)
+
+Prompted by "flick metacog_scoped_competence_enabled so work accrues scoped now." Two findings:
+
+**(1) The flag alone is a no-op.** The scoped writer (§18.1) writes only when `venture` AND
+`domain` are in the outcome kwargs. Verified: `build_experiential_sink`
+(nmem/agent_core/actuation.py:44) calls `record_action_outcome` with NO scope, and nothing
+else supplies it (Piece 2 unbuilt). So enabling the flag creates an empty `self_capability_
+scoped` table and skips every write. michelle's autonomous pursuits also have no natural
+venture/domain, and §18.6 P1-4 says pursuit-competence (executor verification) wouldn't
+transfer to the QA eval anyway. Accruing USABLE scoped competence needs a deliberate
+venture/domain-tagged QA CALIBRATION harness, not a flag-flick.
+
+**(2) The deeper point — competence can't capture the signal R1 v2 found exploitable.** R1 v2
+showed the reasoning-effort payoff is on HARD TASKS (+0.076 sig), a gradient that cuts ACROSS
+domains (each domain has easy+medium+hard tasks). But scoped competence is aggregated per
+`(venture, domain)` — ONE value per domain (capability=''), shared by all its tasks. So
+domain-competence is ORTHOGONAL to task difficulty: it cannot tell a hard task from an easy one
+within the same domain. Compounding it, michelle is UNIFORMLY STRONG across her real domains
+(§18.7 L3), so competence wouldn't vary at all. **⇒ Routing reasoning-effort by competence would
+NOT capture the R1 gain.** The signal that predicts think-benefit here is PER-TASK DIFFICULTY.
+
+**Unifying insight across the session.** The exploitable signal is **per-task difficulty**, but
+NEITHER of the controller's self-model axes provides it: competence is domain-level +
+uniform-strong (orthogonal to difficulty), and uncertainty is AMBIENT drive pressure (novelty),
+not task-derived (§18.8). **For C14 on the reasoning-effort actuator to work, the controller
+needs a per-ITEM difficulty/uncertainty estimate** — something that rises with the specific
+task's demand. Candidates: a prediction/ambiguity signal computed on the task (prediction plugin
+— currently unwired into the directive), a graph-based "how well can I ground this query"
+estimate, or a genuine per-turn uncertainty. Competence (the 2c/scoped work) is a real capability
+but it is NOT the lever that captures the R1 payoff — so DON'T prioritise scoped-competence
+accrual for this actuator's C14. Recommendation: hold 2c/Piece 2 scoped accrual; the higher-
+leverage need is a per-item difficulty/uncertainty signal wired into `compute_directive`.
