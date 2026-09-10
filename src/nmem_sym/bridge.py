@@ -2282,17 +2282,22 @@ class SymbolBridge:
                           owner_agent=owner_agent, drives=self._drives)
 
     async def register_actuators(self, descriptors: list[dict],
-                                 *, agent_id: str | None = None) -> dict:
+                                 *, agent_id: str | None = "__bridge_default__") -> dict:
         """G2a (§25.3): the host declares the actuators this agent actually has, as immutable,
         versioned capability descriptors the planner may bind goals to. Idempotent (same descriptor =
         no-op); a changed descriptor supersedes the live row (resolve-current-by-name stays valid).
-        Scopes to this bridge's agent_id by default. Returns {registered, updated, unchanged}; {} if
+
+        `agent_id` MUST match the scope the agent's goals/pursuit/lifecycle use, so `live_descriptors`
+        and the feasibility fingerprint resolve it. Omit to default to this bridge's agent_id; or pass
+        an EXPLICIT value — INCLUDING `None` for an unscoped/isolated agent whose goals are
+        owner_agent=NULL (an explicit None is honored, NOT coerced to the bridge default — that
+        coercion was the michelle scope-mismatch bug). Returns {registered, updated, unchanged}; {} if
         the graph is unavailable. nmem-sym STORES + binds — it never invents actuators."""
         if self._graph is None:
             return {}
         from nmem_sym import planning
-        return await planning.register_actuators(
-            self._graph.pool, agent_id if agent_id is not None else self._agent_id, descriptors)
+        scope = self._agent_id if agent_id == "__bridge_default__" else agent_id
+        return await planning.register_actuators(self._graph.pool, scope, descriptors)
 
     async def inject_goal(
         self, objective: str, *, priority: float = 0.5,
