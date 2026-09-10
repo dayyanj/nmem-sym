@@ -308,8 +308,8 @@ async def test_directive_for_master_off_is_disabled_even_with_live_signals(_conc
 
 
 @pytest.mark.asyncio
-async def test_directive_for_failopen_is_neutral_error():
-    # Even if gather somehow raises past its own guards, directive_for stays neutral.
+async def test_directive_for_failopen_is_neutral_error(_metacog_master_on):
+    # With metacog ON, if gather raises past its own guards directive_for stays neutral.
     d = await directive_for(_RaisingPool(), ControlContext())
     assert d.input_state in (InputState.MISSING, InputState.ERROR)
     assert d.deliberation == 0.0
