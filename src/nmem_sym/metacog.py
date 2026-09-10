@@ -456,3 +456,165 @@ def bind_directive(directive: ControlDirective, actuators: frozenset[str]) -> di
     if "defer" in actuators and directive.action is not DeferAction.NONE:
         rec["defer_action"] = directive.action.value
     return rec
+
+
+# ── EVAL-ONLY: per-request RCT arm control (design §16.7) ─────
+# These support the actuator-validation / C14 rig. NONE of this runs in production:
+# the entry gate `eval_enabled()` requires BOTH the master switch AND the eval flag,
+# and the bridge only consults an `arm` when eval_enabled() is true — otherwise the
+# arm is ignored and behaviour is byte-identical to the env-gated path. Arms drive the
+# REAL `compute_directive`∘`bind_directive` (never a copy), so the RCT exercises the
+# actual controller; only the INPUT SIGNALS are ablated per arm.
+
+# Allowlists — an unknown arm/level is REJECTED to {} (codex P2-9), never fallen
+# through to the production path.
+_VALID_ARMS = frozenset({"off", "on", "uncertainty_only", "competence_shuffled"})
+_VALID_EFFORT_LEVELS = frozenset({"low", "medium", "high", "xhigh"})
+_VALID_STANCES = frozenset({"unfamiliar", "strong", "weak", "mixed"})
+
+
+def eval_enabled() -> bool:
+    """True iff the per-request arm override is authorised. Requires BOTH the master
+    switch and the eval flag (codex P1-4: eval never supersedes the master, only
+    ``recommend_mode``). Default off → arms are ignored, production untouched."""
+    return bool(getattr(config.settings, "metacog_enabled", False)
+                and getattr(config.settings, "metacog_eval_enabled", False))
+
+
+def _only_uncertainty(s: SelfSignals) -> SelfSignals:
+    """The controller's INPUT ABLATION to uncertainty alone (NOT "the strongest scalar
+    baseline" — codex P2-5). Positive whitelist so no field can leak in (codex P3-10:
+    a field-by-field ``replace(..., None)`` silently kept ``predicted_success``)."""
+    return SelfSignals(uncertainty_pressure=s.uncertainty_pressure)
+
+
+def _validate_competence_override(ov) -> dict | None:
+    """Validate a rig-supplied competence tuple for the ``competence_shuffled`` arm.
+    Returns the coerced dict, or None if malformed (→ the arm is REJECTED, codex P2-9):
+    a raw ``try/except`` around construction would let ``known="false"`` or a non-finite
+    ``evidence`` survive and skew the directive. Requires all four fields with correct
+    types and finite, bounded numerics."""
+    if not isinstance(ov, dict):
+        return None
+    stance = ov.get("stance")
+    known = ov.get("known")
+    if stance not in _VALID_STANCES or not isinstance(known, bool):
+        return None
+    out = {"stance": stance, "known": known}
+    for k in ("success_rate", "evidence"):
+        v = ov.get(k)
+        if not isinstance(v, (int, float)) or isinstance(v, bool):
+            return None
+        v = float(v)
+        if v != v or v < 0.0 or v > 1.0:      # NaN / out of [0,1]
+            return None
+        out[k] = v
+    return out
+
+
+def _with_competence(s: SelfSignals, comp: dict) -> SelfSignals:
+    """Replace ONLY the competence fields with a validated override (Phase-3 arm; the
+    rig permutes competence across the suite while uncertainty/conflict stay real).
+    Tests correct-alignment vs shuffled-alignment — NOT presence-vs-absence."""
+    return replace(s, stance=comp["stance"], success_rate=comp["success_rate"],
+                   evidence=comp["evidence"], known=comp["known"])
+
+
+def _parse_fixed_level(arm: str) -> str | None:
+    """``"fixed:medium"`` → ``"medium"`` if in the allowlist, else None (→ rejected)."""
+    if not arm.startswith("fixed:"):
+        return None
+    level = arm.split(":", 1)[1]
+    return level if level in _VALID_EFFORT_LEVELS else None
+
+
+def _signals_snapshot(s: SelfSignals | None) -> dict | None:
+    """JSON-safe snapshot of the UNTRANSFORMED baseline signals — the arm-independent
+    covariate the rig regresses on (codex P1-3). Captured per request; NOT the versioned
+    combined snapshot §4.3 aspires to — it is the actual inputs read this call."""
+    if s is None:
+        return None
+    return {
+        "stance": s.stance, "success_rate": s.success_rate, "evidence": s.evidence,
+        "known": s.known, "uncertainty_pressure": s.uncertainty_pressure,
+        "coherence_pressure": s.coherence_pressure, "named_contradiction": s.named_contradiction,
+        "ambiguity_ratio": s.ambiguity_ratio, "predicted_success": s.predicted_success,
+        "recent_surprise": s.recent_surprise,
+    }
+
+
+def _directive_snapshot(d: ControlDirective | None) -> dict | None:
+    """JSON-safe snapshot of the (arm-transformed) directive — for verifying the APPLIED
+    treatment. Treatment-dependent, so the rig must NOT use this as a baseline covariate
+    (that is ``baseline_signals``)."""
+    if d is None:
+        return None
+    return {
+        "deliberation": d.deliberation, "seek_corroboration": d.seek_corroboration,
+        "action": d.action.value, "invoke_specialist": d.invoke_specialist,
+        "evidence_sufficiency": d.evidence_sufficiency,
+        "predicted_success": d.predicted_success,
+        "decision_confidence": d.decision_confidence, "input_state": d.input_state.value,
+        "provenance": d.provenance,
+    }
+
+
+@dataclass
+class ArmOutcome:
+    """Result of an eval arm: the lever recs the host applies + a request-linked audit
+    record (kept OUT of prompts/judge). ``status``: ``applied`` (recs computed, may be
+    empty if the directive carried no signal) | ``off`` (deliberate null arm) |
+    ``rejected`` (unknown/malformed arm — distinct from ``off`` so the rig never counts
+    it as a valid treatment) | ``error`` (fail-open)."""
+    recs: dict
+    status: str
+    audit: dict
+
+
+async def arm_recommendations(pool, ctx: ControlContext, arm: str,
+                              competence_override=None) -> ArmOutcome:
+    """EVAL-ONLY. Compute lever recs for one RCT arm, driving the REAL controller with
+    per-arm-ablated input signals. The caller (bridge) MUST have already checked
+    ``eval_enabled()`` — so the master switch is guaranteed on and computing the
+    directive directly here is faithful to ``directive_for``'s live path.
+
+    Baseline (untransformed) signals are gathered ONCE and recorded in the audit for
+    EVERY arm (incl. ``off``/``fixed``) so the covariate is arm-independent (codex P1-3).
+    Fail-open to a rejected/empty outcome; never raises."""
+    def _mk(recs: dict, status: str, signals: SelfSignals | None,
+            directive: ControlDirective | None) -> ArmOutcome:
+        return ArmOutcome(recs=recs, status=status, audit={
+            "arm": arm,
+            "status": status,
+            "baseline_signals": _signals_snapshot(signals),
+            "directive": _directive_snapshot(directive),
+        })
+
+    try:
+        # fixed:<level> is a constant — but still gather baseline signals for the covariate.
+        fixed_level = _parse_fixed_level(arm) if isinstance(arm, str) else None
+        signals = await gather_signals(pool, ctx)
+
+        if arm == "off":
+            return _mk({}, "off", signals, None)
+        if fixed_level is not None:
+            recs = ({"reasoning_effort": fixed_level}
+                    if "reasoning_effort" in ctx.actuators else {})
+            return _mk(recs, "applied" if recs else "off", signals, None)
+        if arm == "on":
+            directive = compute_directive(signals, ctx)
+            return _mk(bind_directive(directive, ctx.actuators), "applied", signals, directive)
+        if arm == "uncertainty_only":
+            directive = compute_directive(_only_uncertainty(signals), ctx)
+            return _mk(bind_directive(directive, ctx.actuators), "applied", signals, directive)
+        if arm == "competence_shuffled":
+            comp = _validate_competence_override(competence_override)
+            if comp is None:
+                return _mk({}, "rejected", signals, None)
+            directive = compute_directive(_with_competence(signals, comp), ctx)
+            return _mk(bind_directive(directive, ctx.actuators), "applied", signals, directive)
+        # Unknown arm — REJECT to {} (never fall through to the production path).
+        return _mk({}, "rejected", signals, None)
+    except Exception as e:  # noqa: BLE001
+        log.debug("arm_recommendations failed (fail-open): %s", e)
+        return ArmOutcome(recs={}, status="error", audit={"arm": arm, "status": "error"})

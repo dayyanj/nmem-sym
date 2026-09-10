@@ -2105,6 +2105,13 @@ class SymbolBridge:
         applies no directive."""
         try:
             from nmem_sym import metacog
+            # EVAL-ONLY per-request arm override (design §16.7). Honoured ONLY when
+            # eval_enabled() (master AND eval flag) — otherwise `arm` is ignored and we
+            # fall through to the byte-identical env-gated body below. Supersedes
+            # recommend_mode for this call, never the master switch (codex P1-4).
+            arm = context.get("arm")
+            if arm is not None and metacog.eval_enabled():
+                return await self._arm_recommendations(context, metacog)
             mode = metacog.recommend_mode()
             if mode == "off":
                 return {}
@@ -2130,6 +2137,32 @@ class SymbolBridge:
             return {}
         except Exception as e:  # noqa: BLE001
             log.debug("control_recommendations failed (fail-open to {}): %s", e)
+            return {}
+
+    async def _arm_recommendations(self, context: dict, metacog) -> dict:
+        """EVAL-ONLY arm path for the RCT rig (design §16.7). Returns a sentinel-tagged
+        dict ``{"__metacog_arm__": True, "recs": {...}, "audit": {...}}`` (still a plain
+        dict, so ``mem.control_recommendations`` passes it through unchanged; only
+        ``_metacog_extra`` unpacks it). Fail-open to bare ``{}`` on any error so a broken
+        eval harness never gates a turn."""
+        try:
+            stakes = context.get("stakes", 0.5)
+            ctx = metacog.ControlContext(
+                agent_id=context.get("agent_id") or self._agent_id or "",
+                venture=context.get("venture"),
+                domain=context.get("domain"),
+                task=context.get("task", ""),
+                stakes=0.5 if stakes is None else float(stakes),
+                deadline=context.get("deadline"),
+                actuators=frozenset(context.get("actuators") or ()),
+            )
+            outcome = await metacog.arm_recommendations(
+                self._graph.pool, ctx, context.get("arm"),
+                competence_override=context.get("competence_override"),
+            )
+            return {"__metacog_arm__": True, "recs": outcome.recs, "audit": outcome.audit}
+        except Exception as e:  # noqa: BLE001
+            log.debug("arm_recommendations dispatch failed (fail-open to {}): %s", e)
             return {}
 
     def _drive_state_prose(self, top_n: int = 3) -> str | None:

@@ -227,6 +227,7 @@ class SymSettings(BaseSettings):
     metacog_activation_mode: str = Field(default="off", description="Activation actuator mode: 'off' | 'canary' (log the params it would use) | 'active' (apply bounded per-call params).")
     metacog_recommend_mode: str = Field(default="off", description="Host-actuator recommendation mode for control_recommendations (reasoning_effort etc.): 'off' | 'canary' (log recs, apply nothing) | 'active' (return recs for the host to apply).")
     metacog_scoped_competence_enabled: bool = Field(default=False, description="Accrue/read venture+domain-scoped competence (self_capability_scoped, keyed agent/venture/domain/capability). Independent of the coarse self_capability_stats.")
+    metacog_eval_enabled: bool = Field(default=False, description="EVAL-ONLY (RCT rig). When on (AND metacog_enabled), a per-request context['arm'] supersedes metacog_recommend_mode for that call and control_recommendations returns an audit record. NEVER for production: off = context['arm'] is ignored and behaviour is byte-identical to the env-gated path. Requires the master switch; overrides only recommend_mode, never the master.")
     world_model_enabled: bool = Field(default=False, description="Accumulate (state,action,next_state) transitions and read back P(S'|S,A).")
     dreamstate_gain_budget_enabled: bool = Field(default=False, description="Track each offline op's rolling yield and skip low-return ops.")
 

@@ -472,3 +472,187 @@ async def test_metacog_canary_sample_dedups_identical(_metacog_master_on, _conce
         await bridge._metacog_canary_sample()       # identical → suppressed
         await bridge._metacog_canary_sample()       # identical → suppressed
     assert caplog.text.count("metacog canary") == 1  # only the change is logged
+
+
+# ── EVAL-ONLY per-request arm control (design §16.7) ─────────
+from nmem_sym.metacog import (                             # noqa: E402
+    arm_recommendations, eval_enabled, _only_uncertainty,
+    _validate_competence_override, _parse_fixed_level,
+)
+
+_RE = frozenset({"reasoning_effort"})
+
+
+@pytest.fixture
+def _eval_on(monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "metacog_enabled", True, raising=False)
+    monkeypatch.setattr(ccfg.settings, "metacog_eval_enabled", True, raising=False)
+
+
+def _inject_signals(monkeypatch, signals):
+    async def _fake(pool, ctx):
+        return signals
+    monkeypatch.setattr(metacog, "gather_signals", _fake)
+
+
+def test_eval_enabled_requires_both_flags(monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "metacog_enabled", True, raising=False)
+    monkeypatch.setattr(ccfg.settings, "metacog_eval_enabled", False, raising=False)
+    assert eval_enabled() is False
+    monkeypatch.setattr(ccfg.settings, "metacog_eval_enabled", True, raising=False)
+    assert eval_enabled() is True
+    monkeypatch.setattr(ccfg.settings, "metacog_enabled", False, raising=False)
+    assert eval_enabled() is False               # eval never supersedes the master (P1-4)
+
+
+def test_only_uncertainty_is_a_positive_whitelist():
+    s = SelfSignals(stance="strong", success_rate=0.9, evidence=0.8, known=True,
+                    uncertainty_pressure=0.6, coherence_pressure=0.5,
+                    named_contradiction=True, ambiguity_ratio=0.4,
+                    predicted_success=0.7, recent_surprise=0.3)
+    u = _only_uncertainty(s)
+    assert u.uncertainty_pressure == 0.6
+    assert u.predicted_success is None           # the P3-10 leak a replace(...) missed
+    assert u.stance is None and u.known is None and u.coherence_pressure is None
+    assert u.named_contradiction is False
+
+
+@pytest.mark.parametrize("ov", [
+    None, "notadict", {}, {"stance": "strong"},
+    {"stance": "bogus", "known": True, "success_rate": 0.5, "evidence": 0.5},
+    {"stance": "strong", "known": "yes", "success_rate": 0.5, "evidence": 0.5},   # known not bool
+    {"stance": "strong", "known": True, "success_rate": 1.5, "evidence": 0.5},    # out of range
+    {"stance": "strong", "known": True, "success_rate": float("nan"), "evidence": 0.5},
+    {"stance": "strong", "known": True, "success_rate": True, "evidence": 0.5},   # bool not number
+])
+def test_validate_competence_override_rejects_malformed(ov):
+    assert _validate_competence_override(ov) is None
+
+
+def test_validate_competence_override_accepts_valid():
+    comp = _validate_competence_override(
+        {"stance": "weak", "known": True, "success_rate": 0.2, "evidence": 0.9})
+    assert comp == {"stance": "weak", "known": True, "success_rate": 0.2, "evidence": 0.9}
+
+
+def test_parse_fixed_level():
+    assert _parse_fixed_level("fixed:medium") == "medium"
+    assert _parse_fixed_level("fixed:garbage") is None
+    assert _parse_fixed_level("on") is None
+
+
+@pytest.mark.asyncio
+async def test_arm_off_returns_empty_but_records_baseline(monkeypatch):
+    _inject_signals(monkeypatch, SelfSignals(uncertainty_pressure=0.9))
+    out = await arm_recommendations(None, ControlContext(actuators=_RE), "off")
+    assert out.recs == {} and out.status == "off"
+    assert out.audit["baseline_signals"]["uncertainty_pressure"] == 0.9   # covariate present
+
+
+@pytest.mark.asyncio
+async def test_arm_fixed_applies_constant_level(monkeypatch):
+    _inject_signals(monkeypatch, SelfSignals(uncertainty_pressure=0.0))
+    out = await arm_recommendations(None, ControlContext(actuators=_RE), "fixed:medium")
+    assert out.recs == {"reasoning_effort": "medium"} and out.status == "applied"
+
+
+@pytest.mark.asyncio
+async def test_arm_fixed_without_actuator_is_off(monkeypatch):
+    _inject_signals(monkeypatch, SelfSignals(uncertainty_pressure=0.0))
+    out = await arm_recommendations(None, ControlContext(actuators=frozenset()), "fixed:medium")
+    assert out.recs == {} and out.status == "off"
+
+
+@pytest.mark.asyncio
+async def test_arm_fixed_garbage_level_rejected(monkeypatch):
+    _inject_signals(monkeypatch, SelfSignals(uncertainty_pressure=0.0))
+    out = await arm_recommendations(None, ControlContext(actuators=_RE), "fixed:garbage")
+    assert out.recs == {} and out.status == "rejected"
+
+
+@pytest.mark.asyncio
+async def test_arm_unknown_is_rejected_not_applied(monkeypatch):
+    _inject_signals(monkeypatch, SelfSignals(uncertainty_pressure=0.9))
+    out = await arm_recommendations(None, ControlContext(actuators=_RE), "make_me_a_sandwich")
+    assert out.recs == {} and out.status == "rejected"      # never falls through to production
+
+
+@pytest.mark.asyncio
+async def test_arm_on_high_uncertainty_thinks(monkeypatch):
+    _inject_signals(monkeypatch, SelfSignals(uncertainty_pressure=1.0))   # delib = 0.5·1.0
+    out = await arm_recommendations(None, ControlContext(actuators=_RE), "on")
+    assert out.status == "applied"
+    assert out.recs.get("reasoning_effort") == "medium"
+    assert out.audit["directive"]["deliberation"] == pytest.approx(0.5)
+
+
+@pytest.mark.asyncio
+async def test_arm_on_equals_uncertainty_only_on_current_wiring(monkeypatch):
+    # codex P1-1 regression guard: with only uncertainty available, the full controller and
+    # the uncertainty-only ablation are IDENTICAL. C14 needs competence threaded (Phase 3).
+    _inject_signals(monkeypatch, SelfSignals(uncertainty_pressure=0.8))
+    on = await arm_recommendations(None, ControlContext(actuators=_RE), "on")
+    uo = await arm_recommendations(None, ControlContext(actuators=_RE), "uncertainty_only")
+    assert on.recs == uo.recs
+    assert on.audit["directive"]["deliberation"] == uo.audit["directive"]["deliberation"]
+
+
+@pytest.mark.asyncio
+async def test_arm_uncertainty_only_ignores_competence(monkeypatch):
+    # strong demonstrated competence LOWERS deliberation under `on`; the ablation ignores it
+    _inject_signals(monkeypatch, SelfSignals(uncertainty_pressure=1.0, stance="strong",
+                                             known=True, evidence=1.0))
+    on = await arm_recommendations(None, ControlContext(actuators=_RE), "on")
+    uo = await arm_recommendations(None, ControlContext(actuators=_RE), "uncertainty_only")
+    assert on.audit["directive"]["deliberation"] == pytest.approx(0.1)   # 0.5 - 0.4·1.0
+    assert uo.audit["directive"]["deliberation"] == pytest.approx(0.5)
+
+
+@pytest.mark.asyncio
+async def test_arm_competence_shuffled_applies_override(monkeypatch):
+    _inject_signals(monkeypatch, SelfSignals(uncertainty_pressure=1.0))
+    ov = {"stance": "strong", "known": True, "success_rate": 0.9, "evidence": 1.0}
+    out = await arm_recommendations(None, ControlContext(actuators=_RE),
+                                    "competence_shuffled", competence_override=ov)
+    assert out.status == "applied"
+    assert out.audit["directive"]["deliberation"] == pytest.approx(0.1)   # 0.5 - 0.4·1.0
+
+
+@pytest.mark.asyncio
+async def test_arm_competence_shuffled_malformed_override_rejected(monkeypatch):
+    _inject_signals(monkeypatch, SelfSignals(uncertainty_pressure=1.0))
+    out = await arm_recommendations(None, ControlContext(actuators=_RE),
+                                    "competence_shuffled", competence_override={"stance": "nope"})
+    assert out.recs == {} and out.status == "rejected"
+
+
+@pytest.mark.asyncio
+async def test_arm_recommendations_failopen(monkeypatch):
+    async def _boom(pool, ctx):
+        raise RuntimeError("db down")
+    monkeypatch.setattr(metacog, "gather_signals", _boom)
+    out = await arm_recommendations(None, ControlContext(actuators=_RE), "on")
+    assert out.recs == {} and out.status == "error"
+
+
+@pytest.mark.asyncio
+async def test_bridge_arm_path_returns_sentinel_under_eval(_eval_on, monkeypatch):
+    _inject_signals(monkeypatch, SelfSignals(uncertainty_pressure=1.0))
+    bridge = SymbolBridge(make_mock_graph())
+    out = await bridge.control_recommendations(
+        {"agent_id": "michelle", "task": "x", "actuators": ["reasoning_effort"], "arm": "on"})
+    assert out["__metacog_arm__"] is True
+    assert out["recs"].get("reasoning_effort") == "medium"
+    assert out["audit"]["arm"] == "on"
+    assert out["audit"]["baseline_signals"]["uncertainty_pressure"] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_bridge_arm_ignored_when_eval_off(_metacog_master_on, monkeypatch):
+    # master ON but eval OFF → arm is IGNORED; env-gated path (recommend_mode off → {}).
+    monkeypatch.setattr(ccfg.settings, "metacog_eval_enabled", False, raising=False)
+    monkeypatch.setattr(ccfg.settings, "metacog_recommend_mode", "off", raising=False)
+    bridge = SymbolBridge(make_mock_graph())
+    out = await bridge.control_recommendations(
+        {"agent_id": "michelle", "task": "x", "actuators": ["reasoning_effort"], "arm": "on"})
+    assert out == {}                    # not a sentinel dict — arm silently ignored
