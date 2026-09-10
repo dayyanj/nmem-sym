@@ -1183,10 +1183,13 @@ async def run_goal_lifecycle(pool, graph, *, owner_agent: str | None = None,
           AND ($1::text IS NULL OR owner_agent = $1)
     """, owner_agent)
 
-    # 3. activate + decompose this agent's pending goals (children inherit the parent's owner)
+    # 3. activate + decompose this agent's pending goals (children inherit the parent's owner).
+    #    plan_state='none' only (§32.7 P2-4): a released planned goal is status='pending' +
+    #    plan_state='planned' — it must NOT be re-decomposed (that spawns duplicate children each
+    #    retry); the planned pursuit re-claims it instead. Flag-off (all 'none') = byte-identical.
     pending = await pool.fetch("""
         SELECT id FROM symbol_goals
-        WHERE status = 'pending'
+        WHERE status = 'pending' AND plan_state = 'none'
           AND ($1::text IS NULL OR owner_agent = $1)
         ORDER BY priority DESC
         LIMIT 5
@@ -1346,10 +1349,11 @@ class GoalPlugin:
               AND {PLAN_IMPASSE_AGING}
         """)
 
-        # 2. Decompose any pending goals
+        # 2. Decompose any pending goals (plan_state='none' only — §32.7 P2-4: don't re-decompose a
+        #    released planned goal; flag-off = byte-identical since all goals are 'none').
         pending = await pool.fetch("""
             SELECT id FROM symbol_goals
-            WHERE status = 'pending'
+            WHERE status = 'pending' AND plan_state = 'none'
             ORDER BY priority DESC
             LIMIT 5
         """)
