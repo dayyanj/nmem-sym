@@ -977,6 +977,59 @@ verifier (michelle LOSES it, doesn't gain anything).
   the verification fix (§30.3 follow-up) is built: it lands as "nmem-act owns the general actuator + its outcome
   judgement," not a patch in michelle-ai.
 
+# 32. ACHIEVEMENT-VERIFICATION FIX — honest outcome classification in nmem-act (build spec)
+
+## 32.1 The audit that justifies it (2026-09-10)
+Of 26 achieved PLANNED goals (resolved 10:35→15:16 under code unchanged since 2026-09-08 — NOT stale): **~15%
+genuine** (#381/#391/#392), ~12% blocked/truncated (#302 reCAPTCHA, #390 budget-wander), ~8% mismatched (#429 — a
+graphing run for a "verify product offerings" goal), and **~60% HOLLOW** (empty/no finding, yet `achieved`). Root:
+`verified = (status=='achieved') and not _is_nonfinding(note)` — an **empty note passes** (`_is_nonfinding("")` is
+False), so empty/blocked/truncated/mismatched sandbox runs read "achieved." This silently inflates dominance,
+advancement, and the feasibility ledger's `supported→obtained`. It's the same honesty failure the affective arc
+fights (don't manufacture guilt/incapacity → don't manufacture ACHIEVEMENT). The ActionResult→Outcome field
+mapping is correct (`_to_outcome: actual_outcome=result.outcome`), so a real finding DOES reach the sink — the bug
+is **classification** (empty/blocked ≠ success), not plumbing.
+
+## 32.2 Single-judge constraint (locked)
+Production verification runs with a **single judge** (the agent's own backend) — an arbitrary nmem-act agent has
+one LLM, not a fleet. A multi-model PANEL is a **dev/calibration luxury only** (validate the single judge against
+panel + human labels on the audit set, then ship the single judge). So the design is **structural-first** (most
+failures need no judge) + a **thin, adversarial, default-to-FAIL single judge** for the semantic case. Self-bias
+(the actor's model judging its own work) is mitigated by structural-first + adversarial framing + default-fail;
+a host MAY designate a separate verifier backend but the design must not REQUIRE it.
+
+## 32.3 Design — `nmem-act.verify_outcome(objective, finding, *, judge=None)` → (verified, reason)
+Generic, reusable, lives in nmem-act (the general actuator's outcome verification):
+- **Layer 1 — structural (deterministic, no LLM, always on):** `failed` if the finding is empty/whitespace, too
+  short/insubstantial, or matches an INCOMPLETE/BLOCKED signal set (expanded, proper `_is_nonfinding`): "could not",
+  "unable to", "cannot proceed", "reCAPTCHA", "blocked", "no connection", "step limit", "step budget", "timed out",
+  "not verif", "no answer". Catches the ~72% hollow+blocked+truncated with zero LLM cost.
+- **Layer 2 — single skeptical judge (gated, only if L1 passes + a judge is supplied):** one call — "OBJECTIVE: …
+  FINDING: … Did the finding DIRECTLY and SUBSTANTIVELY establish the objective? Answer VERIFIED only if so; else
+  FAILED. Default FAILED if unsure." `response_format`-structured `{verified: bool, reason: str}`; default-FAIL on
+  error/ambiguity. Catches the mismatched case (#429) structure can't see.
+
+## 32.4 Wiring (honest failure flows through the machinery we already built)
+- **michelle-ai** `_sandbox_handler`: return the raw finding + call `nmem_act.verify_outcome(obj, note,
+  judge=<michelle backend, gated>)`; **DELETE `_is_nonfinding`** (migration win — michelle-ai shrinks). michelle
+  keeps only sandbox I/O.
+- A NOT-verified outcome → honest `failed` → the G2-integration **attempt cap engages** (retry < cap, terminal
+  `failed` at cap) and the sink records it as an `observation` (not a `fact`). Empty/blocked/mismatched stop being
+  `achieved`.
+- **capability_registry.outcome_verifier** descriptor declares the level per actuator (`structural` |
+  `structural+judge`) — the seam from §31/G2a, finally used.
+
+## 32.5 Flags + byte-identical-off
+`actuator_verify_enabled` (master; off ⇒ legacy `_is_nonfinding` path, byte-identical) + `actuator_verify_judge`
+(Layer-2 gate; off ⇒ structural-only, still fixes ~72%). Default: structural on for the general actuator once
+validated; judge opt-in after calibration.
+
+## 32.6 Validation target
+Re-run the §32.1 audit after landing: genuine-rate should JUMP (hollow/blocked/truncated/mismatched → honestly
+`failed`); the attempt cap starts firing (previously 0); dominance/advancement/the feasibility ledger de-inflate to
+honest levels. Calibrate the single Layer-2 judge against the multi-model panel + human labels on the 26-goal audit
+set (the panel's only production-relevant use). Discipline: design → codex → gated build → re-audit.
+
 ## 12. Build order (founder, 2026-09-10)
 **Goal planning is the FIRST of the three parked designs to build**, then Loop 2h (ledger), then Loop 2g
 (repertoire). Immediate next step is NOT code: both codex passes said "don't build as written," so the next step
