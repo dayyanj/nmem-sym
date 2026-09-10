@@ -239,10 +239,55 @@ def compute_directive(signals: SelfSignals, ctx: ControlContext) -> ControlDirec
     )
 
 
+async def _read_concern_signals(pool, agent_id: str):
+    """Read live uncertainty/coherence pressure + a named-contradiction flag from the
+    persisted ``symbol_concerns`` table. Fail-open: returns ``(None, None, False)`` on
+    any error (table absent, no ``owner_agent`` column on a pre-017 DB, etc.).
+
+    Owner scoping: an empty ``agent_id`` reads all rows; otherwise rows owned by the
+    agent OR unowned (``owner_agent IS NULL`` — the isolated-agent convention, e.g.
+    michelle). NOTE: the concern-persist path writes ``owner_agent`` as NULL today, so
+    on a SHARED multi-agent DB this can read cross-agent pressure until owner_agent is
+    populated — enable the activation gate only on an isolated agent until then.
+
+    Pressures are returned RAW (not normalised to [0,1]); ``compute_directive`` clamps
+    them. Canary mode will reveal the real pressure scale so normalisation can be
+    calibrated before the gate goes ``active``.
+    """
+    try:
+        rows = await pool.fetch(
+            """
+            SELECT drive, target_kind, pressure
+            FROM symbol_concerns
+            WHERE ($1 = '' OR owner_agent = $1 OR owner_agent IS NULL)
+            """,
+            agent_id,
+        )
+    except Exception as e:  # noqa: BLE001
+        log.debug("_read_concern_signals failed (fail-open): %s", e)
+        return None, None, False
+
+    unc = coh = None
+    named = False
+    for r in rows:
+        drive = r["drive"]
+        p = float(r["pressure"]) if r["pressure"] is not None else 0.0
+        if drive == "uncertainty":
+            unc = p if unc is None else max(unc, p)
+        elif drive == "coherence":
+            coh = p if coh is None else max(coh, p)
+            if r["target_kind"] in ("edge_pair", "hypothesis"):
+                named = True   # a coherence concern bound to a NAMED contradiction
+    return unc, coh, named
+
+
 async def gather_signals(pool, ctx: ControlContext) -> SelfSignals:
-    """Populate SelfSignals from existing tables, fail-open. Step 1 reads competence
-    (capability.assess_capability); drive/prediction signals are wired in later steps
-    and stay ``None`` (neutral) until then. Never raises."""
+    """Populate SelfSignals from existing tables, fail-open. Never raises.
+
+    Reads competence (capability.assess_capability) and live drive pressure
+    (uncertainty/coherence + named-contradiction, from symbol_concerns). Prediction
+    signals (ambiguity_ratio, predicted_success, recent_surprise) are wired in a later
+    step and stay ``None`` (neutral) until then."""
     stance = success_rate = evidence = None
     known = None
     # capability is keyed on a coarse action_type today; use ctx.domain as the key when
@@ -259,8 +304,12 @@ async def gather_signals(pool, ctx: ControlContext) -> SelfSignals:
                 known = stat.known
         except Exception as e:  # noqa: BLE001
             log.debug("gather_signals: competence read failed (fail-open): %s", e)
+
+    unc, coh, named = await _read_concern_signals(pool, ctx.agent_id)
+
     return SelfSignals(
         stance=stance, success_rate=success_rate, evidence=evidence, known=known,
+        uncertainty_pressure=unc, coherence_pressure=coh, named_contradiction=named,
     )
 
 

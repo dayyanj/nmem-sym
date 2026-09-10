@@ -162,14 +162,24 @@ def test_unknown_mode_resolves_off(monkeypatch):
 # ── gather_signals: fail-open async read ─────────────────────
 
 class _Pool:
-    def __init__(self, row=None, raise_on=None):
-        self._row = row
+    def __init__(self, row=None, rows=None, raise_on=None):
+        self._row = row              # fetchrow → competence
+        self._rows = rows or []      # fetch → concern rows
         self._raise_on = raise_on
 
     async def fetchrow(self, sql, *args):
         if self._raise_on == "fetchrow":
             raise RuntimeError("boom")
         return self._row
+
+    async def fetch(self, sql, *args):
+        if self._raise_on == "fetch":
+            raise RuntimeError("no such table")
+        return self._rows
+
+
+def _concern(drive, target_kind="node", pressure=0.5):
+    return {"drive": drive, "target_kind": target_kind, "pressure": pressure}
 
 
 @pytest.mark.asyncio
@@ -185,14 +195,44 @@ async def test_gather_signals_reads_competence(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_gather_signals_no_domain_is_neutral(monkeypatch):
+async def test_gather_signals_reads_drive_pressure_and_named_contradiction():
+    rows = [
+        _concern("uncertainty", pressure=0.3),
+        _concern("uncertainty", pressure=0.7),          # max wins
+        _concern("coherence", "edge_pair", pressure=0.6),  # NAMED contradiction
+    ]
+    sig = await gather_signals(_Pool(rows=rows), ControlContext())
+    assert sig.uncertainty_pressure == pytest.approx(0.7)
+    assert sig.coherence_pressure == pytest.approx(0.6)
+    assert sig.named_contradiction is True
+    assert not sig.is_empty()
+
+
+@pytest.mark.asyncio
+async def test_coherence_on_plain_node_is_not_a_named_contradiction():
+    rows = [_concern("coherence", "node", pressure=0.5)]
+    sig = await gather_signals(_Pool(rows=rows), ControlContext())
+    assert sig.coherence_pressure == pytest.approx(0.5)
+    assert sig.named_contradiction is False
+
+
+@pytest.mark.asyncio
+async def test_gather_signals_no_domain_no_concerns_is_neutral(monkeypatch):
     monkeypatch.setattr(ccfg.settings, "self_capability_enabled", True, raising=False)
-    sig = await gather_signals(_Pool(), ControlContext())     # no domain key
+    sig = await gather_signals(_Pool(), ControlContext())     # no domain, no rows
     assert sig.is_empty()
 
 
 @pytest.mark.asyncio
-async def test_gather_signals_failopen_on_error(monkeypatch):
+async def test_gather_signals_failopen_on_competence_error(monkeypatch):
     monkeypatch.setattr(ccfg.settings, "self_capability_enabled", True, raising=False)
     sig = await gather_signals(_Pool(raise_on="fetchrow"), ControlContext(domain="x"))
     assert sig.is_empty()                          # error → neutral, never raises
+
+
+@pytest.mark.asyncio
+async def test_gather_signals_failopen_on_missing_concerns_table():
+    # symbol_concerns absent (concerns never enabled) → fetch raises → neutral
+    sig = await gather_signals(_Pool(raise_on="fetch"), ControlContext())
+    assert sig.uncertainty_pressure is None
+    assert sig.is_empty()
