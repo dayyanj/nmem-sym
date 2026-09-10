@@ -1222,6 +1222,13 @@ class SymbolBridge:
         if now - getattr(self, "_last_stamp_audit", 0.0) < config.settings.belief_fall_audit_interval_s:
             return
         self._last_stamp_audit = now
+        # Settle lazy concern decay FIRST (event wake mode applies decay lazily in evaluate(), which
+        # runs after this audit). Otherwise a stamp whose naivety window already elapsed still looks
+        # live here and would mature guilt outside its window, and the guilt minted below would later
+        # absorb this idle interval's fermentation when evaluate() settles. Advancing _last_settle
+        # here makes that later settle a ~0 no-op. Timer mode decays via tick(dt) — don't double it.
+        if config.settings.drives_wake_mode == "event":
+            self._drives.settle_all(now)
         stamps = self._drives.damped_stamps()
         if not stamps:
             return
@@ -1248,6 +1255,11 @@ class SymbolBridge:
         thresh = config.settings.edge_fall_ltd_score
         matured = vindicated = 0
         for s in stamps:
+            # Revalidate: on_event could have matured/retired (or re-damped) this stamp while the
+            # fetch above was suspended. Only act if the SAME stamp object is still live, else we'd
+            # double-charge omission guilt or consume a fresh replacement stamp (codex).
+            if self._drives.concerns.get(s.key) is not s:
+                continue
             if s.target_kind == "hypothesis":
                 hid = s.target_ref.get("hypothesis_id")
                 if hid is None:
