@@ -272,11 +272,19 @@ class Interoceptor:
         return signals
 
     def _compute_arousal(self, signals: dict, stability: float) -> float:
-        """Arousal = how activated is the system overall."""
+        """Arousal = how activated is the system overall.
+
+        Every term is a [0,1] rate weighted into a bounded sum — EXCEPT dead_end_rate, which is an
+        UNBOUNDED ratio (dead-ends per hop reached; easily ≫1 on a fragmented/sparse graph, e.g. ~5.9
+        observed on michelle). Fed raw it single-handedly pinned arousal near max whenever traversal
+        dead-ended, producing a chronic spurious 'overwhelm'. Saturate it to [0,1] here so it behaves
+        like the other rates; the raw value stays in source_signals for diagnosis (it's a real graph-
+        fragmentation signal, just not a [0,1] arousal input)."""
+        dead_ends = min(1.0, max(0.0, signals.get('dead_end_rate', 0.0)))
         return (
             config.settings.emotion_arousal_weight_drives * signals.get('drive_pressure_mean', 0.3)
             + config.settings.emotion_arousal_weight_errors * signals.get('error_rate', 0.0)
-            + config.settings.emotion_arousal_weight_dead_ends * signals.get('dead_end_rate', 0.0)
+            + config.settings.emotion_arousal_weight_dead_ends * dead_ends
             + config.settings.emotion_arousal_weight_instability * (1.0 - stability)
             # Pressing obligations are activating (0.9.0).
             + config.settings.emotion_arousal_weight_obligation

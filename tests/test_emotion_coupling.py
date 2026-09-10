@@ -93,3 +93,21 @@ def test_shame_emotion_brakes_self_deception(monkeypatch):
     assert SymbolBridge._should_self_deceive(_fake_bridge("shame", 1.0), 3.0) is False
     # guilt emotion brakes too
     assert SymbolBridge._should_self_deceive(_fake_bridge("guilt", 1.0), 3.0) is False
+
+
+# ── interoception: unbounded dead_end_rate must not pin arousal (overwhelm bug) ──
+
+def test_arousal_saturates_unbounded_dead_end_rate():
+    """dead_end_rate is an unbounded ratio (dead-ends per hop, ≫1 on a fragmented graph). It must be
+    saturated to [0,1] before weighting, else it single-handedly pins arousal → chronic spurious
+    'overwhelm' (michelle t0: dead_end_rate ~5.89 → arousal ~0.92 with every other signal at zero)."""
+    from nmem_sym.interoception import Interoceptor
+    io = Interoceptor()
+    quiet = dict(drive_pressure_mean=0.0, error_rate=0.0, obligation_pressure=0.0)
+    a_frag = io._compute_arousal({**quiet, "dead_end_rate": 5.89}, stability=0.99)
+    a_sat = io._compute_arousal({**quiet, "dead_end_rate": 1.0}, stability=0.99)
+    assert a_frag == pytest.approx(a_sat)          # 5.89 clamps to 1.0 → identical arousal
+    assert a_frag < 0.25                            # a quiet system now reads LOW arousal, not ~0.9
+    # and it still scales monotonically within [0,1]
+    assert io._compute_arousal({**quiet, "dead_end_rate": 0.0}, stability=0.99) \
+        < io._compute_arousal({**quiet, "dead_end_rate": 0.5}, stability=0.99) < a_sat
