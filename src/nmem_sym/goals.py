@@ -739,29 +739,39 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None, graph=
     #     capability evidence) re-opens the goal PROMPTLY instead of waiting out the 24h backstop.
     #     The current fingerprint is per-owner (self_capability evidence), so compute it once.
     current_fp = await _feasibility_fingerprint(pool, owner_agent)
-    stale = await pool.fetch("""
-        SELECT g.id, g.objective, g.owner_agent, a.id AS assess_id, a.input_fingerprint AS fp,
-               (a.next_assessment_at <= NOW()) AS clock_due
-        FROM symbol_goals g
-        JOIN LATERAL (
-            SELECT id, input_fingerprint, next_assessment_at
-            FROM goal_feasibility_assessments
-            WHERE goal_id = g.id
-            ORDER BY created_at DESC
-            LIMIT 1
-        ) a ON TRUE
-        WHERE g.plan_state = 'deferred'
-          AND (a.next_assessment_at <= NOW() OR a.input_fingerprint <> $2)
-          AND ($1::text IS NULL OR g.owner_agent = $1)
-    """, owner_agent, current_fp)
-    # The SQL pre-filter compares against the LIFECYCLE owner's fingerprint ($2). Under an UNSCOPED
-    # lifecycle (owner_agent=None) that processes OWNED goals, a goal whose owner has a nonzero
-    # registry generation stores a different fingerprint → it matches `<>` every tick. Decide PER
-    # OWNER in Python so such a goal is only re-processed when its clock is due OR its OWN owner's
-    # fingerprint actually changed (codex P1) — else skip (no re-plan, no assessment-row churn). For
-    # the common case (scoped lifecycle, or michelle's all-NULL-owner goals) owner_fp == current_fp,
-    # so nothing is ever spuriously skipped or re-run.
-    fp_cache: dict = {None if owner_agent is None else owner_agent: current_fp}
+    # The fingerprint is PER OWNER, so a single SQL fingerprint pre-filter is only valid for a SCOPED
+    # lifecycle (one owner). Under an UNSCOPED lifecycle (owner_agent=None) over OWNED goals, comparing
+    # to the NULL-owner fingerprint both (a) over-selects rows whose owner genuinely didn't change and
+    # (b) — worse — can UNDER-select a row whose owner's fingerprint changed to a value that still
+    # equals the NULL fingerprint (codex P1). So: scoped → keep the efficient SQL pre-filter; unscoped
+    # → fetch ALL deferred rows and decide PER OWNER in Python (clock-due OR owner-fingerprint changed).
+    if owner_agent is not None:
+        stale = await pool.fetch("""
+            SELECT g.id, g.objective, g.owner_agent, a.id AS assess_id, a.input_fingerprint AS fp,
+                   (a.next_assessment_at <= NOW()) AS clock_due
+            FROM symbol_goals g
+            JOIN LATERAL (
+                SELECT id, input_fingerprint, next_assessment_at FROM goal_feasibility_assessments
+                WHERE goal_id = g.id ORDER BY created_at DESC LIMIT 1
+            ) a ON TRUE
+            WHERE g.plan_state = 'deferred' AND g.owner_agent = $1
+              AND (a.next_assessment_at <= NOW() OR a.input_fingerprint <> $2)
+        """, owner_agent, current_fp)
+    else:
+        stale = await pool.fetch("""
+            SELECT g.id, g.objective, g.owner_agent, a.id AS assess_id, a.input_fingerprint AS fp,
+                   (a.next_assessment_at <= NOW()) AS clock_due
+            FROM symbol_goals g
+            JOIN LATERAL (
+                SELECT id, input_fingerprint, next_assessment_at FROM goal_feasibility_assessments
+                WHERE goal_id = g.id ORDER BY created_at DESC LIMIT 1
+            ) a ON TRUE
+            WHERE g.plan_state = 'deferred'
+        """)
+    # Per-owner decision (the authority): re-process only when the clock is due OR the goal's OWN
+    # owner's fingerprint changed. No-op churn-free for unchanged owners (scoped, or michelle's
+    # all-NULL-owner goals). fp_cache avoids recomputing a fingerprint per row.
+    fp_cache: dict = {owner_agent: current_fp} if owner_agent is not None else {}
     for row in stale:
         row_owner = owner_agent if owner_agent is not None else row["owner_agent"]
         if row_owner not in fp_cache:
