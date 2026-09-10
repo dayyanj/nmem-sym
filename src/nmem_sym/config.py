@@ -377,6 +377,22 @@ class SymSettings(BaseSettings):
     goal_reinforce_similarity: float = Field(default=0.85, description="Before creating a drive_intent goal, if the nearest OPEN drive_intent goal (owner-scoped) is at least this cosine-similar to the new intent's target, REINFORCE it (bump priority) and SKIP create+LLM-enrich — fixes per-signal-id goal churn where a stream of near-duplicate curiosity/recall signals each spawn a fresh goal. Fail-open: below threshold falls through to normal creation (never worse than today). >=1.0 disables. Conservative default; lower (~0.72) for agents whose drive goals cluster tightly on one topic.")
     goal_decomposition_min_similarity: float = Field(default=0.4, description="Minimum similarity for graph-driven goal decomposition.")
 
+    # ── Goal planning / feasibility (G1) ─────────────────────
+    # Design: docs/goal-planning-design.md §23 (v2.1). G1 = plan_state machine + eligibility
+    # predicates + assess-before-abandon + absolute-throughput dominance + wiring fixes. MASTER
+    # FLAG off = byte-identical to today (every goal stays plan_state='none', which every
+    # eligibility predicate treats as the legacy/unmanaged path).
+    goal_planning_enabled: bool = Field(default=False, description="G1 master flag: enable the plan_state machine (assess-before-abandon → UNKNOWN→deferred, attempt/plan_state-gated impasse tick, absolute-throughput dominance, drives into resolve_impasse). Off = byte-identical to today (all goals stay plan_state='none'). No registry yet (G2), so G1 feasibility is honestly UNKNOWN→defer; it stops the loop-age-abandon churn and de-games dominance, it does NOT do feasibility planning.")
+    goal_feasibility_reassess_interval_s: float = Field(default=86400.0, description="G1 backstop: a deferred goal is re-assessed at most once per this interval (next_assessment_at) EVEN IF its input_fingerprint is unchanged — catches missed signals. On current michelle (no registry/acquisition events to change the fingerprint) a deferred goal simply re-confirms UNKNOWN at this cadence; the real re-assessment trigger is a fingerprint change (a registered actuator in G2).")
+    # Dominance (§23.3 REDESIGN): anchored on ABSOLUTE verified-advancement events in a trailing
+    # window (goals achieved + verified plan-steps done), saturating via 1-exp(-k·events), NOT an
+    # active-goal ratio (which both abandon AND defer could game). Only applied when
+    # goal_planning_enabled; otherwise the legacy -0.35·impasse_rate term stands.
+    dominance_advancement_window_h: float = Field(default=24.0, description="G1 dominance: trailing window (hours) over which verified-advancement events (goals achieved + verified plan-steps) are counted for the absolute-throughput agency term.")
+    dominance_advancement_k: float = Field(default=0.5, description="G1 dominance: saturation rate in agency = 1-exp(-k·events). k=0.5 → ~2 events≈0.63, ~5≈0.92. Ungameable by abandon/defer (they produce no advancement event).")
+    emotion_dominance_weight_myelination: float = Field(default=0.35, description="G1 dominance weight on myelination_ratio (real structural competence). With weight_advancement sums to the [0,1] raw range (no shift needed, unlike the legacy formula).")
+    emotion_dominance_weight_advancement: float = Field(default=0.65, description="G1 dominance weight on the absolute verified-advancement term. On a zero-actuator agent (no verified steps, no achievements) this is ~0 → honestly low dominance that rises only with EARNED advancement.")
+
     # ── Emotional architecture ───────────────────────────────
     emotion_enabled: bool = Field(default=False, description="Synthesize internal signals into continuous affective state (needs drives_enabled).")
     emotion_arousal_weight_drives: float = Field(default=0.3, description="Arousal weight: drive pressure.")

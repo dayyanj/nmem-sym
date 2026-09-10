@@ -24,6 +24,7 @@ Opt-in via NMEM_SYM_EMOTION_ENABLED=1 (requires DRIVES_ENABLED=1).
 from __future__ import annotations
 
 import logging
+import math
 import statistics
 import time
 from collections import deque
@@ -258,6 +259,34 @@ class Interoceptor:
         else:
             signals['error_rate'] = 0.0
 
+        # Verified-advancement events (G1 §23.3): ABSOLUTE count of earned advancement in a
+        # trailing window — goals ACHIEVED + plan-steps VERIFIED-done — the ungameable anchor for
+        # dominance (abandon/defer produce NO event). Flag-gated (no cost when off). goal_plan_steps
+        # is a G2 table; absent in G1 → 0 (guarded), so on a zero-actuator agent this is
+        # achievements-only, honestly ~0.
+        if config.settings.goal_planning_enabled:
+            try:
+                win_h = config.settings.dominance_advancement_window_h
+                achieved = await pool.fetchval("""
+                    SELECT COUNT(*) FROM symbol_goals
+                    WHERE status = 'achieved'
+                      AND resolved_at > NOW() - (INTERVAL '1 hour' * $1)
+                """, win_h)
+                steps = 0
+                try:
+                    steps = await pool.fetchval("""
+                        SELECT COUNT(*) FROM goal_plan_steps
+                        WHERE state = 'done'
+                          AND updated_at > NOW() - (INTERVAL '1 hour' * $1)
+                    """, win_h)
+                except Exception:
+                    steps = 0  # G2 table absent in G1
+                signals['verified_advancement_events'] = float((achieved or 0) + (steps or 0))
+            except Exception:
+                signals['verified_advancement_events'] = 0.0
+        else:
+            signals['verified_advancement_events'] = 0.0
+
         # Cached self-model stats (refreshed on dreamstate, not per-tick)
         signals['prediction_accuracy'] = self._cached_stats.get(
             'predictions', {}
@@ -317,14 +346,31 @@ class Interoceptor:
 
     def _compute_dominance(self, signals: dict) -> float:
         """Dominance = control vs helplessness. Normalized to [0, 1]."""
-        # Raw range: -0.35 to +0.65 → normalize to [0, 1]
-        raw = (
-            0.35 * signals.get('myelination_ratio', 0.0)
-            + 0.30 * signals.get('procedure_match_rate', 0.0)
-            - 0.35 * signals.get('impasse_rate', 0.0)
-        )
-        # Shift and scale: -0.35→0.0, +0.65→1.0
-        dom = (raw + 0.35) / 1.0
+        if config.settings.goal_planning_enabled:
+            # G1 (§23.3 REDESIGN): anchor on ABSOLUTE verified-advancement events, NOT an active-
+            # goal ratio. The old `-0.35·impasse_rate` term punished valid long plans AND rewarded
+            # abandonment/deferral (both lower an active-goal ratio with zero execution). Here
+            # dominance rises ONLY with EARNED advancement (a saturating fn of achievements +
+            # verified plan-steps in a trailing window); abandon/defer produce no event → cannot
+            # move it. Helplessness = the ABSENCE of advancement while goals exist. Weights sum to
+            # 1.0 so `raw` is already in [0, 1] (no shift, unlike the legacy formula).
+            events = signals.get('verified_advancement_events', 0.0)
+            advancement = 1.0 - math.exp(-config.settings.dominance_advancement_k * events)
+            raw = (
+                config.settings.emotion_dominance_weight_myelination
+                * signals.get('myelination_ratio', 0.0)
+                + config.settings.emotion_dominance_weight_advancement * advancement
+            )
+            dom = raw
+        else:
+            # Legacy formula. Raw range: -0.35 to +0.65 → normalize to [0, 1].
+            raw = (
+                0.35 * signals.get('myelination_ratio', 0.0)
+                + 0.30 * signals.get('procedure_match_rate', 0.0)
+                - 0.35 * signals.get('impasse_rate', 0.0)
+            )
+            # Shift and scale: -0.35→0.0, +0.65→1.0
+            dom = (raw + 0.35) / 1.0
         # A7b: chronic carried guilt is a loss of agency — it drags dominance down so the state
         # moves toward the SHAME region (low valence + low dominance), distinct from guilt's
         # moderate dominance. Clamped to [0, 1].

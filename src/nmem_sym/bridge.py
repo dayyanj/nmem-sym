@@ -1893,7 +1893,7 @@ class SymbolBridge:
             return
         try:
             rows = await self._graph.pool.fetch(
-                "SELECT id, status, impasse_cycles FROM symbol_goals "
+                "SELECT id, status, impasse_cycles, plan_state FROM symbol_goals "
                 "WHERE id = ANY($1::bigint[])",
                 list(goal_to_obl.keys()))
         except Exception as e:
@@ -1910,7 +1910,14 @@ class SymbolBridge:
                              obl_id, row["id"])
                     await self._safe("obligation_event", self._emit_obligation_event(ev))
             else:
-                ledger.set_impasse(obl_id, (row["impasse_cycles"] or 0) > 0)
+                # G1 (§23.1 context-visible): a DEFERRED/awaiting goal is parked (no route yet), not
+                # impassed — it must not raise its obligation's pressure. Only an impasse-visible
+                # goal with real impasse cycles flags the obligation. plan_state='none' (flag-off /
+                # unmanaged) reproduces today's `impasse_cycles>0`.
+                impasse_visible = (row.get("plan_state") or "none") in (
+                    "none", "assessing", "feasible")
+                ledger.set_impasse(
+                    obl_id, impasse_visible and (row["impasse_cycles"] or 0) > 0)
 
     # ── Obligation persistence (Phase 2b) ─────────────────────
 
@@ -2254,7 +2261,11 @@ class SymbolBridge:
         if self._graph is None:
             return {}
         from nmem_sym.goals import run_goal_lifecycle as _run
-        return await _run(self._graph.pool, self._graph, owner_agent=owner_agent)
+        # G1 (§23.3 wiring fix): thread this bridge's drives accumulator through so
+        # resolve_impasse's competence/novelty nudge can actually fire (the legacy call omitted it).
+        # run_goal_lifecycle only uses it when goal_planning_enabled → flag-off stays byte-identical.
+        return await _run(self._graph.pool, self._graph,
+                          owner_agent=owner_agent, drives=self._drives)
 
     async def inject_goal(
         self, objective: str, *, priority: float = 0.5,
@@ -2363,9 +2374,14 @@ class SymbolBridge:
         util = kwargs.get("utility") or {}
         ts = util.get("task_success") if isinstance(util, dict) else None
         from .capability import record_capability_outcome
+        # G1 (§23.6 wiring fix): scope the coarse write to THIS agent. It was writing agent_id=''
+        # while assess_capability reads scoped ([capability.py]) → the CAN-I feasibility check
+        # (G2) would inherit invisible rows. On isolated/legacy agents self._agent_id is '' → the
+        # write is unchanged (byte-identical); on a scoped agent (michelle) it lands correctly.
         await record_capability_outcome(
             self._graph.pool, capability=capability,
-            success=(kwargs.get("status") == "success"), task_success=ts)
+            success=(kwargs.get("status") == "success"), task_success=ts,
+            agent_id=self._agent_id or "")
 
     async def _record_scoped_capability_from_outcome(self, kwargs: dict, venture: str,
                                                      domain: str) -> None:

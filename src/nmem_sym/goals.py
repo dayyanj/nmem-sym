@@ -62,6 +62,15 @@ CREATE TABLE IF NOT EXISTS symbol_goals (
 -- Backfill for a pre-B-i table (CREATE TABLE IF NOT EXISTS is a no-op if it already exists,
 -- so the owner index below would fail on the missing column). Idempotent; mirrors migration 017.
 ALTER TABLE symbol_goals ADD COLUMN IF NOT EXISTS owner_agent TEXT;
+-- Goal-planning G1 (docs/goal-planning-design.md §23). `plan_state` is ORTHOGONAL to `status`
+-- (§23.1): it defaults to 'none' = the legacy/unmanaged path, which every eligibility predicate
+-- treats as today's behavior, so goal_planning_enabled=off is byte-identical. `attempts` is the
+-- attempt-based (not tick-based) failure counter (§23.10), forward-used by G2 dispatch.
+ALTER TABLE symbol_goals ADD COLUMN IF NOT EXISTS plan_state TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE symbol_goals ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_goals_plan_state
+    ON symbol_goals (plan_state)
+    WHERE plan_state <> 'none';
 CREATE INDEX IF NOT EXISTS idx_goals_status
     ON symbol_goals (status)
     WHERE status IN ('pending', 'active', 'decomposed', 'pursuing');
@@ -80,6 +89,50 @@ CREATE INDEX IF NOT EXISTS idx_goals_objective_emb
 
 # Active statuses for filtering
 ACTIVE_STATUSES = ('pending', 'active', 'decomposed', 'pursuing')
+
+
+# ── Goal-planning G1 (§23) ─────────────────────────────────
+# Immutable feasibility-assessment ledger: one INSERT per assessment (never UPDATE), `supersedes_id`
+# links the prior. `input_fingerprint` is the cache key (a changed input — e.g. a G2-registered
+# actuator — forces re-assessment); `next_assessment_at` is the backstop clock (§23.5). The G1
+# verdict is always 'unknown' (no capability registry yet → defer, never self-limit — §23.4/§23.6).
+FEASIBILITY_ASSESSMENTS_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS goal_feasibility_assessments (
+    id                        BIGSERIAL PRIMARY KEY,
+    goal_id                   BIGINT NOT NULL REFERENCES symbol_goals(id) ON DELETE CASCADE,
+    agent_id                  TEXT,
+    verdict                   TEXT NOT NULL,               -- supported | unsupported | unknown
+    requirements              JSONB NOT NULL DEFAULT '[]',
+    confidence                FLOAT NOT NULL DEFAULT 0.0,
+    assessor_version          TEXT NOT NULL DEFAULT 'g1',
+    registry_version_snapshot INTEGER NOT NULL DEFAULT 0,
+    input_fingerprint         TEXT NOT NULL DEFAULT '',
+    supersedes_id             BIGINT REFERENCES goal_feasibility_assessments(id) ON DELETE SET NULL,
+    next_assessment_at        TIMESTAMP WITH TIME ZONE,
+    created_at                TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_feasibility_goal
+    ON goal_feasibility_assessments (goal_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_feasibility_reassess
+    ON goal_feasibility_assessments (next_assessment_at)
+    WHERE next_assessment_at IS NOT NULL;
+"""
+
+# Eligibility predicates — ONE per PURPOSE (§23.1), inlined into every consumer so there is no
+# scattered ad-hoc `NOT IN`. plan_state='none' is in EVERY predicate → a goal the planner never
+# touched behaves exactly as today (goal_planning_enabled=off keeps all goals 'none', so these are
+# no-ops). Managed states gate as designed: deferred/blocked/awaiting_* are parked (not the agent's
+# fault), executing/planned are in-flight.
+#   dispatchable    — offered to a host actuator / get_actionable_goals / mark_goal_pursuing
+#   impasse-aging   — the impasse_cycles++ tick (BOTH lifecycle + legacy dreamstate sites)
+#   impasse-visible — detect_impasses / resolve_impasse entry
+#   abandon-ok      — abandon_stale_goals (never abandon a parked/in-flight goal)
+PLAN_DISPATCHABLE = "plan_state IN ('none', 'executing')"
+PLAN_IMPASSE_AGING = "plan_state IN ('none', 'assessing', 'feasible')"
+PLAN_IMPASSE_VISIBLE = "plan_state IN ('none', 'assessing', 'feasible')"
+PLAN_ABANDON_OK = ("plan_state NOT IN "
+                   "('deferred', 'blocked', 'awaiting_host', 'awaiting_approval', "
+                   "'executing', 'planned')")
 
 
 # ── Data types ──────────────────────────────────────────────
@@ -528,12 +581,13 @@ async def abandon_stale_goals(pool, max_impasse_cycles: int | None = None,
     threshold = max_impasse_cycles or config.settings.goal_impasse_threshold
     abandon_priority = config.settings.goal_priority_abandon_threshold
 
-    rows = await pool.fetch("""
+    rows = await pool.fetch(f"""
         SELECT id, objective, priority, impasse_cycles
         FROM symbol_goals
         WHERE status IN ('active', 'decomposed', 'pursuing')
           AND impasse_cycles >= $1
           AND priority < $2
+          AND {PLAN_ABANDON_OK}
           AND ($3::text IS NULL OR owner_agent = $3)
     """, threshold, abandon_priority, owner_agent)
 
@@ -546,6 +600,141 @@ async def abandon_stale_goals(pool, max_impasse_cycles: int | None = None,
     return len(rows)
 
 
+# ── Goal-planning G1: feasibility assess-before-abandon (§23.2/§23.4/§23.5) ──
+
+
+async def _feasibility_fingerprint(pool, owner_agent: str | None) -> str:
+    """The input_fingerprint that keys a feasibility assessment's cache (§23.5). A CHANGE here is
+    the real re-assessment trigger. In G1 there is no capability registry, so the only moving input
+    is the agent's accrued capability evidence; `reg0` encodes "registry version 0 / absent". G2
+    folds the registry_version in → a newly-registered actuator changes the fingerprint and forces
+    a re-assessment that can finally return `supported`."""
+    caps = 0
+    try:
+        caps = await pool.fetchval(
+            "SELECT COUNT(*) FROM self_capability_stats WHERE agent_id = $1",
+            owner_agent or "") or 0
+    except Exception:
+        caps = 0
+    return f"reg0|caps{caps}"
+
+
+async def _assess_feasibility_g1(pool, goal_row, owner_agent: str | None) -> tuple:
+    """G1 structural feasibility (§23.4): with NO capability registry, no requirement is backed by a
+    dispatchable actuator → the verdict is honestly **unknown** (defer, keep the goal). It
+    deliberately does NOT read coarse `action_type` capability stats as `supported` (a past success
+    ≠ the current host exposes/authorizes it — §23.4) and NEVER mints a `self_limitation` from
+    absence (§23.6). Returns (verdict, requirements, confidence, fingerprint)."""
+    fingerprint = await _feasibility_fingerprint(pool, owner_agent)
+    requirements = [{
+        "requirement_id": "r0",
+        "text": (goal_row["objective"] or "")[:200],
+        "bucket": "unknown",
+        "basis": "no-registry",
+        "capability_ref": None,
+        "method": None,
+    }]
+    return "unknown", requirements, 0.0, fingerprint
+
+
+async def _write_assessment(pool, *, goal_id, agent_id, verdict, requirements,
+                            confidence, fingerprint, supersedes_id, reassess_interval_s) -> None:
+    """Append one immutable assessment row (§23.5). next_assessment_at = NOW()+interval is the
+    backstop clock; a fingerprint change re-assesses sooner."""
+    await pool.execute("""
+        INSERT INTO goal_feasibility_assessments
+            (goal_id, agent_id, verdict, requirements, confidence, assessor_version,
+             registry_version_snapshot, input_fingerprint, supersedes_id, next_assessment_at)
+        VALUES ($1, $2, $3, $4::jsonb, $5, 'g1', 0, $6, $7,
+                NOW() + ($8 || ' seconds')::interval)
+    """, goal_id, agent_id, verdict, json.dumps(requirements), confidence,
+        fingerprint, supersedes_id, str(reassess_interval_s))
+
+
+async def assess_and_defer_goals(pool, *, owner_agent: str | None = None) -> dict:
+    """G1 (§23.2): assess feasibility of ALL impasse-visible, impassed goals and DEFER the unknown
+    ones BEFORE the abandon pass — so a no-route goal is parked honestly (plan_state='deferred')
+    instead of aged-then-abandoned (the churn at the heart of michelle's 112 no_procedure goals).
+    Unbounded over ALL eligible rows (NOT detect_impasses' LIMIT 20 — else only the top 20 defer
+    before abandon reaps the rest, §23.2).
+
+    Two cohorts:
+      (1) NEW: impasse-visible (plan_state∈none/assessing/feasible) AND impasse_cycles≥threshold →
+          assess → unknown (G1) → plan_state='deferred' + assessment row.
+      (2) RE-ASSESS: plan_state='deferred' with next_assessment_at elapsed → recompute fingerprint;
+          re-confirm (G1 stays unknown) and push the clock. On current michelle nothing changes the
+          fingerprint, so deferred is stable by design (honest — nothing changed to re-decide).
+    Gated by the caller on goal_planning_enabled. Returns {'deferred': n, 'reassessed': m}."""
+    threshold = config.settings.goal_impasse_threshold
+    interval = config.settings.goal_feasibility_reassess_interval_s
+    deferred = 0
+    reassessed = 0
+
+    # (1) NEW deferrals — assess every eligible row (paged, not LIMIT 20).
+    new_rows = await pool.fetch(f"""
+        SELECT id, objective FROM symbol_goals
+        WHERE status IN ('active', 'decomposed', 'pursuing')
+          AND impasse_cycles >= $1
+          AND {PLAN_IMPASSE_VISIBLE}
+          AND ($2::text IS NULL OR owner_agent = $2)
+        ORDER BY priority DESC
+    """, threshold, owner_agent)
+    for row in new_rows:
+        verdict, requirements, confidence, fp = await _assess_feasibility_g1(
+            pool, row, owner_agent)
+        # Atomic: park the goal AND record the assessment in one txn so the abandon pass in the
+        # SAME lifecycle run can never see it still un-deferred (§23.2).
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                # UNKNOWN → deferred (keep the goal). A future `supported` verdict (G2) would set
+                # 'feasible' here instead; G1 only ever defers.
+                moved = await conn.fetchval(f"""
+                    UPDATE symbol_goals SET plan_state = 'deferred', updated_at = NOW()
+                    WHERE id = $1
+                      AND status IN ('active', 'decomposed', 'pursuing')
+                      AND {PLAN_IMPASSE_VISIBLE}
+                    RETURNING id
+                """, row["id"])
+                if moved is None:
+                    continue  # raced (reaped/resolved) — skip
+                await _write_assessment(
+                    conn, goal_id=row["id"], agent_id=owner_agent, verdict=verdict,
+                    requirements=requirements, confidence=confidence, fingerprint=fp,
+                    supersedes_id=None, reassess_interval_s=interval)
+        deferred += 1
+
+    # (2) RE-ASSESS deferred goals whose backstop clock elapsed (or whose inputs changed).
+    stale = await pool.fetch("""
+        SELECT g.id, g.objective, g.owner_agent, a.id AS assess_id, a.input_fingerprint AS fp
+        FROM symbol_goals g
+        JOIN LATERAL (
+            SELECT id, input_fingerprint, next_assessment_at
+            FROM goal_feasibility_assessments
+            WHERE goal_id = g.id
+            ORDER BY created_at DESC
+            LIMIT 1
+        ) a ON TRUE
+        WHERE g.plan_state = 'deferred'
+          AND a.next_assessment_at <= NOW()
+          AND ($1::text IS NULL OR g.owner_agent = $1)
+    """, owner_agent)
+    for row in stale:
+        verdict, requirements, confidence, fp = await _assess_feasibility_g1(
+            pool, row, owner_agent)
+        # G1 verdict is always unknown → stays deferred; write a re-confirmation row (bounded to
+        # once/interval) that pushes the clock and records any fingerprint change for §20 audit.
+        await _write_assessment(
+            pool, goal_id=row["id"], agent_id=owner_agent, verdict=verdict,
+            requirements=requirements, confidence=confidence, fingerprint=fp,
+            supersedes_id=row["assess_id"], reassess_interval_s=interval)
+        reassessed += 1
+
+    if deferred or reassessed:
+        log.info("Goal feasibility: deferred %d new, re-assessed %d (owner=%s)",
+                 deferred, reassessed, owner_agent or "-")
+    return {"deferred": deferred, "reassessed": reassessed}
+
+
 # ── Impasse detection and resolution ──────────────────────
 
 
@@ -554,13 +743,14 @@ async def detect_impasses(pool, owner_agent: str | None = None) -> list[Goal]:
 
     Hive agency scoping (Path B / B-ii): when owner_agent is set, only THAT agent's impassed goals
     are returned. None = unscoped = today's behavior (additive)."""
-    rows = await pool.fetch("""
+    rows = await pool.fetch(f"""
         SELECT id, objective, priority, status, parent_id, depth,
                progress, impasse_cycles, impasse_type, procedure_ids,
                source_type, source_ref
         FROM symbol_goals
         WHERE status IN ('active', 'decomposed', 'pursuing')
           AND impasse_cycles >= $1
+          AND {PLAN_IMPASSE_VISIBLE}
           AND ($2::text IS NULL OR owner_agent = $2)
         ORDER BY priority DESC
         LIMIT 20
@@ -730,11 +920,12 @@ async def get_actionable_goals(
     Hive agency scoping (Path B / B-i): when `owner_agent` is given, returns ONLY that
     agent's goals (strict `= :me`); `None` = unscoped = today's behavior (additive).
     """
-    rows = await pool.fetch("""
+    rows = await pool.fetch(f"""
         SELECT id, objective, priority, status, parent_id, depth, progress,
                impasse_cycles, impasse_type, procedure_ids, source_type, source_ref
         FROM symbol_goals
         WHERE status IN ('pending', 'active', 'decomposed')
+          AND {PLAN_DISPATCHABLE}
           AND priority >= $1
           AND ($2::text IS NULL OR source_type = $2)
           AND ($4::text IS NULL OR owner_agent = $4)
@@ -769,9 +960,10 @@ async def mark_goal_pursuing(pool, goal_id: int, owner_agent: str | None = None)
     the goal to be owned by that agent — one agent can never claim another's goal. `None` =
     unscoped = today's behavior (additive).
     """
-    row = await pool.fetchrow("""
+    row = await pool.fetchrow(f"""
         UPDATE symbol_goals SET status = 'pursuing', updated_at = NOW()
         WHERE id = $1 AND status IN ('pending', 'active', 'decomposed')
+          AND {PLAN_DISPATCHABLE}
           AND ($2::text IS NULL OR owner_agent = $2)
         RETURNING id
     """, goal_id, owner_agent)
@@ -829,27 +1021,36 @@ async def reap_orphaned_drive_goals(pool, owner_agent: str | None = None) -> int
     return reaped
 
 
-async def run_goal_lifecycle(pool, graph, *, owner_agent: str | None = None) -> dict:
+async def run_goal_lifecycle(pool, graph, *, owner_agent: str | None = None,
+                             drives: "DriveAccumulator | None" = None) -> dict:
     """Per-agent goal-lifecycle tick (Path B / B-ii Decision 2).
 
     Runs ONE agent's goal maintenance, owner-scoped, in the EXACT order the pre-D2 dreamstate
     cycle ran it: reap orphaned verify goals → impasse-cycle tick → decompose pending →
-    detect + resolve impasses → abandon stale. This is the single entrypoint the runtime drives
-    per-agent (agent_core `_lifecycle_loop`), so goal-lifecycle is AGENCY (per-agent) — it no
-    longer rides the keeper's global dreamstate cycle.
+    [G1: assess+defer] → detect + resolve impasses → abandon stale. This is the single entrypoint
+    the runtime drives per-agent (agent_core `_lifecycle_loop`), so goal-lifecycle is AGENCY
+    (per-agent) — it no longer rides the keeper's global dreamstate cycle.
 
     ORDER IS LOAD-BEARING (reap FIRST): pre-D2, the reap ran inside `dreamstate_once()` (Step 9b,
     dreamstate.py) and `_dreamstate_goals` ran AFTER it as a post-dreamstate hook — so reap
     resolved orphaned verify goals BEFORE the tick/detect/abandon could touch them. Reaping last
     would let `abandon_stale`/`resolve_impasse` grab a low-priority impassed verify goal (whose
     prediction resolved) and abandon it — `abandoned` (credit_procedures=True → a false A2 failure
-    trial) instead of the old `achieved` (credit_procedures=False). The §7 parity gate
-    (`test_lifecycle_parity_unscoped_equals_old_dreamstate_set`) asserts this equivalence.
+    trial) instead of the old `achieved` (credit_procedures=False).
 
     `owner_agent=None` runs the EXACT unscoped set that runs inside dreamstate today (isolated /
-    legacy, byte-identical). Returns a small stats dict. Idempotent-safe EXCEPT the impasse-cycle
-    tick (a monotonic counter): this must be the SOLE driver of that increment — the dreamstate-
-    embedded copy is removed in the same round the runtime starts calling this (co-land)."""
+    legacy, byte-identical). `drives` (G1 §23.3 wiring fix) is threaded into `resolve_impasse` so the
+    competence/novelty nudge can actually fire — the legacy call omitted it; passed only when
+    goal_planning_enabled so flag-off stays byte-identical.
+
+    G1 (§23): the impasse tick is gated by the impasse-aging predicate (deferred/awaiting goals no
+    longer age — they're parked, not the agent's fault), and an assess-before-abandon pass runs
+    BEFORE detect/abandon so a no-route goal defers (honest) instead of ages-then-abandons. Both are
+    no-ops with the flag off (every goal stays plan_state='none', which the predicate includes).
+    NOTE (§23.10): this changes the impasse-tick increment rule — tick-parity with the old
+    dreamstate set is DELIBERATELY RETIRED (it was the whole point); tests assert the new rule at
+    both this site and the legacy `_dreamstate_goals` tick."""
+    planning = config.settings.goal_planning_enabled
     # 1. reap this agent's orphaned/resolved verify goals FIRST (as Step 9b did, pre-tick).
     #    Bounded EXACTLY as pre-D2 Step 9b was (dreamstate.py: try/except around the reap): a reap
     #    failure must NOT abort the rest of the lifecycle — pre-D2 the tick/decompose/detect/abandon
@@ -860,11 +1061,14 @@ async def run_goal_lifecycle(pool, graph, *, owner_agent: str | None = None) -> 
         log.warning("run_goal_lifecycle: reap failed, continuing lifecycle: %s", e)
         reaped = 0
 
-    # 2. impasse-cycle tick on this agent's active goals (reaped goals are now terminal → excluded)
-    await pool.execute("""
+    # 2. impasse-cycle tick — ONLY on impasse-aging goals (§23.1). 'none' is in the predicate, so
+    #    flag-off (all goals 'none') ticks everything exactly as before; flag-on skips parked/
+    #    in-flight goals.
+    await pool.execute(f"""
         UPDATE symbol_goals
         SET impasse_cycles = impasse_cycles + 1, updated_at = NOW()
         WHERE status IN ('active', 'decomposed', 'pursuing')
+          AND {PLAN_IMPASSE_AGING}
           AND ($1::text IS NULL OR owner_agent = $1)
     """, owner_agent)
 
@@ -881,16 +1085,29 @@ async def run_goal_lifecycle(pool, graph, *, owner_agent: str | None = None) -> 
             "UPDATE symbol_goals SET status='active', updated_at=NOW() WHERE id=$1", row["id"])
         await decompose_goal(pool, graph, row["id"])
 
-    # 4. detect + resolve this agent's impasses
+    # 3b. G1 (§23.2): assess feasibility of ALL impasse-visible impassed goals and defer the
+    #     unknown ones BEFORE detect/abandon — so they park honestly instead of aging→abandon.
+    assessed = {"deferred": 0, "reassessed": 0}
+    if planning:
+        try:
+            assessed = await assess_and_defer_goals(pool, owner_agent=owner_agent)
+        except Exception as e:
+            log.warning("run_goal_lifecycle: assess-and-defer failed, continuing: %s",
+                        e, exc_info=True)
+
+    # 4. detect + resolve this agent's impasses (deferred goals are now impasse-invisible)
     impasses = await detect_impasses(pool, owner_agent=owner_agent)
     for goal in impasses:
-        await resolve_impasse(pool, graph, goal, owner_agent=owner_agent)
+        await resolve_impasse(pool, graph, goal,
+                              drives=drives if planning else None,
+                              owner_agent=owner_agent)
 
-    # 5. abandon this agent's stale goals
+    # 5. abandon this agent's stale goals (abandon-ok excludes deferred/awaiting/in-flight)
     abandoned = await abandon_stale_goals(pool, owner_agent=owner_agent)
 
     return {"decomposed": len(pending), "impasses": len(impasses),
-            "abandoned": abandoned, "reaped": reaped}
+            "abandoned": abandoned, "reaped": reaped,
+            "deferred": assessed["deferred"], "reassessed": assessed["reassessed"]}
 
 
 def format_goal_context(goals: list[Goal]) -> str:
@@ -965,6 +1182,8 @@ class GoalPlugin:
     async def setup(self):
         """Create tables if needed (idempotent)."""
         await self._graph.pool.execute(GOALS_TABLE_SQL)
+        # G1 feasibility ledger (§23.5) — idempotent, additive (unused with goal_planning_enabled off).
+        await self._graph.pool.execute(FEASIBILITY_ASSESSMENTS_TABLE_SQL)
         log.info("Goal-directed reasoning: tables ready")
 
     def register_dreamstate(self, bridge: "SymbolBridge"):
@@ -999,12 +1218,14 @@ class GoalPlugin:
         pool = self._graph.pool
         t0 = time.monotonic()
 
-        # 1. Increment impasse cycles on all active goals
-        await pool.execute("""
+        # 1. Increment impasse cycles — impasse-aging goals only (§23.1/§23.10, same rule as the
+        #    external lifecycle). 'none' is in the predicate → flag-off is byte-identical.
+        await pool.execute(f"""
             UPDATE symbol_goals
             SET impasse_cycles = impasse_cycles + 1,
                 updated_at = NOW()
             WHERE status IN ('active', 'decomposed', 'pursuing')
+              AND {PLAN_IMPASSE_AGING}
         """)
 
         # 2. Decompose any pending goals
@@ -1021,6 +1242,14 @@ class GoalPlugin:
                 WHERE id = $1
             """, row["id"])
             await decompose_goal(pool, self._graph, row["id"])
+
+        # 2b. G1 (§23.2): assess+defer no-route goals before detect/abandon.
+        if config.settings.goal_planning_enabled:
+            try:
+                await assess_and_defer_goals(pool)
+            except Exception as e:
+                log.warning("dreamstate goals: assess-and-defer failed, continuing: %s",
+                            e, exc_info=True)
 
         # 3. Detect and resolve impasses
         impasses = await detect_impasses(pool)
