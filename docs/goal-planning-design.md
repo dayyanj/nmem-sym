@@ -530,6 +530,27 @@ capability registry + dispatch protocol + descriptor-hash + actuator-bound plann
 substrate the rebuild stands on) vs fold G1 wholesale into the michelle rebuild. A focused codex verification on
 **23.3 (dominance anchor)** + **23.1 (predicates)** is the recommended gate before G1 code lands.
 
+## 24. G1 — BUILT (2026-09-10), gated OFF, codex-clean
+Founder chose **build honest-G1 now**. Landed behind `goal_planning_enabled` (default **off** = byte-identical;
+every goal stays `plan_state='none'`, which every eligibility predicate includes). Commits: `70fa871` (build) +
+`6616abe` (codex P2 fixes). Full suite **1150 passed / 18 skipped**; 10 new tests in `tests/test_goal_planning_g1.py`.
+- **Schema** (`goals.py`): `symbol_goals.plan_state`/`attempts` (ALTER … IF NOT EXISTS) + `goal_feasibility_assessments`
+  ledger (immutable, `input_fingerprint` cache-key + `next_assessment_at` clock).
+- **§23.1 predicates** (`PLAN_DISPATCHABLE`/`PLAN_IMPASSE_AGING`/`PLAN_IMPASSE_VISIBLE`/`PLAN_ABANDON_OK`) wired into
+  every consumer: `get_actionable_goals`, `mark_goal_pursuing`, `detect_impasses`, `abandon_stale_goals`, both
+  impasse ticks, obligation-sync.
+- **§23.2/§23.4** `assess_and_defer_goals`: assess ALL impassed impasse-visible goals (unbounded) BEFORE abandon →
+  G1 verdict always `unknown` → `plan_state='deferred'` + assessment row. Never mints a `self_limitation`.
+- **§23.3** dominance = `w_myel·myelination + w_adv·(1−e^(−k·events))` (absolute verified-advancement; owner-scoped);
+  legacy `−0.35·impasse_rate` retained when flag off.
+- **§23.10** impasse tick impasse-aging-gated at BOTH sites; tick-parity retired. **Wiring:** drives → `resolve_impasse`
+  on both lifecycle paths; coarse `self_capability_stats` write + its readers scoped to the agent.
+- **Codex diff review** (base `7c2d41d`, terra): 0 P1, 4 P2 — all fixed in `6616abe` (scoped cap readers,
+  owner-scoped advancement count, fingerprint-change re-assessment, dreamstate-path drives).
+- **NEXT (founder-gated):** flip `goal_planning_enabled=1` on michelle (isolated + `goal_lifecycle_external=True`)
+  and verify her 112 `no_procedure` goals move to `deferred` (not abandoned) + dominance stops being floored by
+  impasse-count. Then G2 (registry + actuator-bound planning) with the rebuild.
+
 ## 12. Build order (founder, 2026-09-10)
 **Goal planning is the FIRST of the three parked designs to build**, then Loop 2h (ledger), then Loop 2g
 (repertoire). Immediate next step is NOT code: both codex passes said "don't build as written," so the next step
