@@ -1,0 +1,677 @@
+# Metacognitive Control & Causal Self-Model (Levels 4–7)
+
+**Status:** Design-only. No code. Supersedes nothing; extends the drive/relief
+(`pressure-handling-design.md`), prediction (`prediction-plugin.md`) and
+self-model machinery already in nmem-sym, and the continuity layer in nmem
+(`nmem/docs/continuity-layer-design.md`).
+
+**Scope owner:** the **nmem stack** (nmem-sym + a thin nmem `agent_core` seam).
+All behaviour described here lives in the stack. Consumers (DJ-AI, the Refinery)
+are dumb actuator adapters and gain the capability for free on upgrade — the same
+way they inherited continuity. michelle-ai is the **testbed** for validating it,
+not a production target.
+
+---
+
+## 0. Why this document exists
+
+We shipped a continuity layer: a living wake snapshot that reminds an agent who
+it is, what it was doing, and what it's uncertain about. Our own adversarial A/B
+(`nmem.continuity_ab_eval`) reached an honest verdict: continuity is **accurate
+self-state plumbing that does not backfire — but it is not cognition.** It
+supplies information *into the prompt*; a well-written fictional biography would
+produce comparable behaviour. codex stated the trap precisely: **you cannot
+isolate reasoning-gain from info-gain for a memory layer that delivers its signal
+as prompt text.**
+
+The escape is to stop delivering the self-model as prose and make it a **causal
+controller**: self-state that changes *what cognition happens*, without the
+scalar ever appearing in the prompt. That is testable in a way narration never
+can be — hold the prompt constant, ablate the controller, measure the behavioural
+delta.
+
+### What already exists (so we don't rebuild it)
+
+nmem-sym is **not** at "autobiographical prompting." It already runs ~11 closed
+control loops that gate the stack's *own* cognition:
+
+- **Drive arbiter** (`drives.py`) — homeostatic pressures (coherence, novelty,
+  uncertainty, competence, integration, guilt…) compete winner-take-all and fire
+  an action.
+- **Relief engine** (`relief.py`) — a concern's kind deterministically selects
+  reconcile / verify / extract / explore / reckon. Coherence pressure →
+  reconcile a *named* contradiction.
+- **Obligation meta-arbiter** (`extrinsic.py`, `bridge.py::_run_meta_arbiter`) —
+  obligation pressure can preempt intrinsic drives for the single action slot.
+- **Adaptive prediction depth** (`prediction.py:434-451`) — predicted
+  risk / uncertainty ratio escalates a 2-hop coarse scan to a 4-hop deep scan.
+  *Internal state already allocates more compute.*
+- **Predict → ground → prediction-error → plasticity** (`prediction.py`,
+  `surprise.py`) — confirmed/refuted predictions LTP/LTD the causal edges; surprise
+  is an explicit prediction-error signal against a committed expectation.
+- **Quantified competence self-model** (`capability.py`) — per-action
+  success/confidence/`stance ∈ {unfamiliar, strong, weak, mixed}`.
+- **Learned graph self-model** (`self_model.py`) — self_capability / self_limitation
+  / self_trend nodes derived by pure-SQL aggregation over behaviour, plus
+  counterfactual replay (`self_model.py:1336+`).
+
+So Levels 2 (persistent learned self-model) and 3 (self-prediction) are
+**substantially built.** The gap is that every one of these controllers gates the
+**memory system's internal cognition** (what to retrieve, how deep to spread,
+which belief survives, which drive fires). **None gates the agent's task-time
+cognition** (how hard to think, which model tier, whether to seek corroboration,
+whether to defer). And the one self-model surface that reaches the agent's
+reasoning — `bridge.continuity_inputs()` → the wake snapshot — is **prose only**,
+by deliberate design (`_drive_state_prose` renders drives as consequence, never
+scalars).
+
+**Two dead/stubbed seams prove the target is one integration away, not a rebuild:**
+
+1. **`regulation.py:249-286`** already *computes* emotion-driven modulations to
+   `threshold_scale` and `max_hops` and writes them into a shared
+   `_activation_params` dict — but **`api.py::activate()` never reads that dict**
+   (grep for `_activation_params` in `api.py` returns nothing). The closest
+   existing "affect gates cognition" mechanism is computed and thrown away.
+2. In a consumer, DJ-AI's `deep_cycle.py:455-466` runs a learned outcome-prediction
+   plugin pre-dispatch in **canary mode** — the comment literally reads *"nothing
+   here gates dispatch on it. This is the canary phase"* — waiting for a decision
+   to "promote to a hard gate." That's Level-4 discipline already in the field,
+   just off. We adopt the same canary→hard-gate lifecycle, but own it in the stack.
+
+This document specifies Levels 4–7. Level 7 is a stub for later investigation.
+
+---
+
+## 1. Design principles
+
+1. **In-stack, agent-agnostic.** The controller and all decision logic live in
+   nmem-sym. The *only* thing a consumer supplies is a declarative binding from
+   an abstract directive to its own concrete levers — no thresholds, no policy,
+   no "if uncertain then…" in consumer code.
+2. **Never narrate the scalar.** A control signal that also appears in the prompt
+   is uninterpretable in evaluation (the info-gain confound). Directives are
+   consumed by *actuators*, not by the language model. The prompt path
+   (continuity) and the control path are kept strictly separate.
+3. **Canary before gate.** Every new gate ships first in canary mode (computed,
+   logged, compared against the un-gated outcome), and is only promoted to a hard
+   gate on evidence. Mirrors `deep_cycle.py:455` and the immune system's posture.
+4. **Fail-open, flag-gated.** Every controller is behind a
+   `NMEM_SYM_METACOG_*` flag defaulting OFF, and any error degrades to the current
+   (un-gated) behaviour. Same discipline as drives/relief/self-model.
+5. **In-stack proof requires no consumer.** The default actuator for the
+   controller is nmem-sym's *own* activation/prediction/relief machinery (fixing
+   the `regulation.py` dead wire is the first concrete win). Host task-time gating
+   is an *optional extension* layered on the same directive.
+
+---
+
+## 2. Architecture
+
+```
+                       ┌───────────────────────────────┐
+                       │      Host LLM (task-time)      │   ← optional extension
+                       └───────────────▲───────────────┘
+                                       │ binds directive → its own levers
+                                       │ (reasoning_effort, model tier, tool budget,
+                                       │  defer/ask) via a declarative map only
+        ┌──────────────────────────────┴──────────────────────────────┐
+        │        nmem agent_core seam:  register_control_provider       │
+        │        (mirror of register_continuity_provider, memory.py:919)│
+        └──────────────────────────────▲──────────────────────────────┘
+                                       │ ControlDirective  (structured, NEVER prose)
+        ┌──────────────────────────────┴──────────────────────────────┐
+        │        nmem-sym  MetacognitiveController  (NEW)              │
+        │   reads existing self-state, emits a directive, and by       │
+        │   default actuates the STACK'S OWN cognition                 │
+        └───┬───────────────┬───────────────┬───────────────┬─────────┘
+            │               │               │               │
+     capability.py     prediction.py    drives.py /      self_model.py
+     (competence       (confidence,     concerns         (self-signature,
+      stance)          uncertain flag,  (coherence,       trends, drift)
+                       surprise)        uncertainty)
+                            │               │               │
+            ┌───────────────┴───────────────┴───────────────┴──────────┐
+            │  DEFAULT in-stack actuators (no consumer required):        │
+            │   • activation params  (FIX regulation.py → api.py wire)   │
+            │   • prediction depth   (already state-gated; widen inputs) │
+            │   • relief intensity   (scale reconcile/verify effort)     │
+            └────────────────────────────────────────────────────────────┘
+```
+
+The seam *reuses the registration pattern* of continuity
+(`agent_core/runtime.py:38 install_continuity_provider` +
+`memory.py:919 register_continuity_provider`) but is **not** a straight copy — see
+§4.3. Registration alone does not make every runtime inherit task-time gating: the
+continuity callback is fetched inside `converse()` *after* memory context is built
+(`chat.py:92`), which is too late to control the first retrieval, and the runtime
+wrapper closes over a single bridge and ignores its callback's `agent_id`
+(`runtime.py:54`) — so the seam needs a pre-retrieval `ControlContext` and scoped
+registration, not the continuity callback shape.
+
+---
+
+## 3. Level 4 — Metacognitive control
+
+**Claim:** *my model of myself changes how I think.*
+
+### 4.1 The `MetacognitiveController` (nmem-sym, greenfield glue over existing signals)
+
+New module `nmem_sym/metacog.py`. A pure function of already-computed self-state
+→ a structured directive. It **reads**, it does not compute new beliefs:
+
+| Input signal | Source (exists today) |
+|---|---|
+| competence `stance` + `success_rate` + sample-`confidence` for the active task/domain | `capability.py::assess_capability` |
+| prediction `confidence`, `uncertain` flag, ambiguity ratio | `prediction.py:490,504,434-451` |
+| coherence / uncertainty drive pressure + top concern | `drives.py`, `ConcernStore` |
+| surprise EWMA (recent prediction error) | `surprise.py` |
+| self-model drift / trend | `self_model.py` snapshots + trends |
+
+**Output — `ControlDirective`** (a dataclass; structured, audited, *never
+rendered to prose*). **Three quantities the code keeps distinct and the directive
+must NOT fuse** (codex review, blocking):
+
+- **evidence sufficiency** — how much we've observed (`capability` sample count /
+  `confidence = min(1, n/20)`). `unfamiliar` means *<5 samples*, i.e. *missing*
+  evidence — **not demonstrated weakness** (`capability.py:87`). Entirely-unknown
+  capabilities return `None`, not zero.
+- **predicted task success** — `prediction.confidence = activation × path_reliability`
+  (`prediction.py:488`) is a graph-reliability score, **not** a calibrated
+  P(success). Treat as a weak prior until validated against outcomes.
+- **decision confidence** — the controller's own confidence in the directive it is
+  emitting.
+
+```python
+@dataclass
+class ControlDirective:
+    deliberation: float            # 0..1  "think harder" pressure
+    seek_corroboration: bool       # retrieve counter-evidence / external check
+    action: DeferAction | None     # see §5-bis: none | clarify | delegate | renegotiate | abstain
+    invoke_specialist: bool        # DEMONSTRATED weakness in-domain (not mere unfamiliarity)
+    evidence_sufficiency: float    # 0..1 how much we've observed here
+    predicted_success: float | None# weak prior; None when unknown
+    decision_confidence: float     # controller's confidence in THIS directive
+    input_state: Literal["ok","missing","disabled","error"]  # explicit; never silently 0
+    provenance: dict               # which signal drove each field — eval/audit ONLY
+```
+
+**Fail-open must not read as "zero competence → max intervention."** When an input
+is missing/disabled/errored, `input_state` says so and the mapping abstains
+(neutral directive), rather than inferring incompetence. Mapping rules corrected:
+`invoke_specialist` requires *demonstrated* weakness (`stance == weak` with adequate
+samples), **not** `unfamiliar`; unfamiliar-with-high-stakes routes to
+`seek_corroboration`/`clarify`, i.e. *gather evidence*, not *escalate to a
+specialist*. `deliberation` rises with uncertainty pressure, ambiguity ratio and
+recent surprise, inversely with `success_rate` **weighted by evidence
+sufficiency** (a 1-sample 100% rate is not strong).
+
+### 4.2 Default actuators — **in-stack, no consumer needed**
+
+The controller's first job is to drive nmem-sym's own cognition. This is the
+part we can build, ship, and evaluate entirely inside the stack on michelle:
+
+1. **Connect the `regulation.py` wire — but bounded, not as-is.** The wire is
+   genuinely dead (`bridge.py:286` creates the dict, `654` shares it with emotion,
+   `api.py:195` never forwards it). **But connecting it unchanged activates an
+   unbounded controller:** regulation *multiplies the previous* `threshold_scale`
+   and *increments the previous* `max_hops` with no reset (`regulation.py:151,247`)
+   — 20 "reappraise" applications give `max_hops≈23`, `threshold_scale≈0.0008`, and
+   calm ticks never restore them. The shared dict also leaks whichever background
+   tick last wrote it across concurrent requests. So the actuator must derive
+   **bounded, expiring, immutable per-call activation params** from the directive
+   (not accumulate on bridge state), with an explicit **precedence rule between
+   emotion modulation and deliberation**. Note regulation is not wholly discarded
+   today — it already injects/suppresses drive & concern pressure.
+2. **Widen adaptive prediction depth** (`prediction.py:434-451`) to take
+   `deliberation` as an escalation input. Mechanics constraint: current-task
+   ambiguity only exists *after* a coarse pass, and explicit params bypass adaptive
+   depth (`prediction.py:392`), so this needs an explicit **coarse-pass → decision →
+   optional-deep-pass** sequence, not a recursive re-fetch of a finished prediction.
+   Set an **end-to-end latency deadline** (embeddings run synchronously and
+   classification awaits per-node reliability — real cost exceeds the hop count;
+   `prediction.py:390,481`, `activation.py:274`) and cache slow self-state.
+3. **Relief intensity — define what it buys (the actuator does not exist yet).**
+   `relief.py:92` is a pure *selector*; reconciliation lives in the bridge and
+   already pulls the target + its listed competitors with no adjustable budget
+   (`bridge.py:2940`), and verification is keeper-gated in shared graphs
+   (`bridge.py:3150`). Specify explicitly whether "intensity" buys *more independent
+   evidence-gathering/verification* (the intent) versus *expanding the competitor
+   set* (which changes belief-revision semantics) versus *raising a discharge
+   scalar* (which buys no corroboration). Contributor→keeper work needs a defined
+   route.
+
+**Caveat that reshapes the "first proof" framing (codex #14):** connecting the
+`regulation.py` wire establishes *causal control*, but the adaptive prediction gate
+(`prediction.py:434`) **already** allocates compute from uncertainty **with no
+competence model**. So this alone does **not** show the *learned self-model* adds
+anything over generic uncertainty-driven allocation. The first experiment must
+include equal-cost baselines — fixed compute, uncertainty-only control, and
+competence estimates **shuffled across agents/domains** — and show the *correctly
+attributed* self-model allocates the same budget *better*. See §8.
+
+### 4.3 Optional extension — host task-time gating
+
+The directive is fetched **pre-retrieval / pre-dispatch**, not at the continuity
+seam (which fires after context-build, `chat.py:92`, too late for the first
+retrieval). The stack computes the directive from an explicit **`ControlContext`**
+the host supplies at the decision point:
+
+```python
+@dataclass
+class ControlContext:
+    agent_id: str
+    venture: str | None
+    domain: str | None          # or task text for the stack to classify (§4-bis)
+    task: str
+    stakes: float               # task stakes — NOT requester authority (see §5-bis)
+    deadline: float | None
+    actuators: set[str]         # which levers the host actually has
+```
+
+combined with a **versioned background snapshot** of drive/self-state (drive
+processing and emotion regulation run in the background and *after* action
+dispatch — `bridge.py:1167` — so the directive references a snapshot, not live
+mid-tick state). Each directive carries a **request identity + expiry** and is
+applied **exactly once per action**. Registration is **scoped per (agent, runtime)**
+— the continuity wrapper's single-bridge closure (`runtime.py:54`) is insufficient.
+
+Binding stays a declarative host-owned map (no decision logic in the host):
+
+| Directive field | Reference binding (host-owned adapter) |
+|---|---|
+| `deliberation` (banded) | reasoning-effort tier low/medium/high |
+| `invoke_specialist` | route to a larger model tier |
+| `seek_corroboration` | enable a retrieval/tool step before answering |
+| `action` (§5-bis) | clarify / delegate / renegotiate / abstain |
+
+**Backend reality check (codex #7):** the reference backend applies
+`reasoning_effort` extras **only for the Qwen family**; Gemma/generic backends
+ignore them (`backend.py:66`). So the `deliberation → reasoning-effort` binding is
+**untestable on michelle (Gemma)** — validate that actuator on a Qwen consumer, or
+test the in-stack activation actuator instead. The host must declare which
+`actuators` it truly honours so the stack doesn't emit directives into a void.
+
+### 4.4 Canary → gate lifecycle (RCT, not shadow-logging)
+
+Canary logging alone **cannot establish that intervention helps** — recording what
+the un-gated *choice* would have been never reveals its *outcome* (codex #7). So:
+**(canary)** compute + log associations under the current policy; **(RCT)**
+randomized assignment gated-vs-un-gated with matched cost, measuring *applied* vs
+*requested* directives and real outcomes; **(gate)** promote per-actuator on
+pre-registered thresholds (effect size + CI, latency/cost ceiling, deadline-failure
+and abstention-coverage bounds), reversible by flag. **Eval arms need isolated
+learning state** — ordinary activation records traversals/coactivations
+(`activation.py:409`) and flags do **not** undo accumulated graph/self-model
+changes, so arms must run on separate stores or snapshots.
+
+### 4.5 Reuse vs greenfield
+
+- **Reuse:** every input signal; the `agent_core` provider-seam pattern; the
+  adaptive-depth and relief mechanisms as actuators; the canary discipline.
+- **Greenfield:** `metacog.py` (the reader + directive), the
+  `register_control_provider` seam (small, mirrors continuity), the
+  `regulation.py → api.py` wire, the reference host binding.
+
+---
+
+## 4-bis. Domain- and venture-scoped self-model (first-class, not a footnote)
+
+`capability.py` currently keys competence on a coarse `action_type`. That is
+insufficient. The self-model must be **domain-scoped**, because the entities
+consuming this stack are increasingly *multi-domain agents*: one agent spanning
+Cocos Botanica, Spwig, and project management across several distinct clients. An
+agent like that has genuinely different competence and knowledge in each domain,
+and metacognitive control is only useful if it can tell them apart — "I'm strong
+on Spwig architecture, I've barely touched client X's codebase, I know Cocos
+Botanica's catalogue well but not its logistics." A single global self-estimate
+is worse than useless here: it averages away exactly the signal `invoke_specialist`
+and `defer` need.
+
+Two **distinct axes** — the design must not conflate them:
+
+1. **Competence per domain** — *can I successfully act in domain D?* Extends
+   `capability.py` stats with a domain key (procedural success rate).
+2. **Knowledge level per domain** — *how much do I actually know about D?*
+   Declarative coverage, distinct from skill. nmem-sym already derives
+   `self_coverage` nodes (coverage density) in `self_model.py`; domain-scoping
+   those is the substrate for "I'm under-informed here, retrieve/ask before
+   committing." An agent can be *skilled but ignorant* in a domain (knows how to
+   do the work, lacks the client's specifics) or *knowledgeable but unpractised*
+   — the directive should respond differently to each.
+
+**Domain vs venture/tenant scope.** Venture/client is a top-level partition
+(Cocos Botanica ≠ Spwig ≠ client-X), inside which domains live (architecture,
+catalogue, logistics, outreach…). The full scope key is
+`(agent, venture, domain, capability)` — action axis preserved, not replaced.
+
+**This is NOT an additive column change (codex #2, blocking).** The current unique
+key is `(agent_id, capability)` and both upsert and read depend on it
+(`capability.py:39,166`). Attribution is *already inconsistent*: ordinary outcome
+writes omit `agent_id` (`bridge.py:2140`), continuity deliberately reads
+`agent_id=""` (`bridge.py:1941`, owner-scoped writes unfinished), and
+`honest_reckoning` writes under `recall_agent_id` (`bridge.py:2885`). Adding
+columns leaves the old constraint silently collapsing domains, and
+`CREATE TABLE IF NOT EXISTS` **cannot migrate a uniqueness constraint**. So:
+introduce a **separate scoped table** with an explicit **coarse fallback**
+estimate, define semantics for unknown scope and historical (pre-scope) data
+across *all* outcome writers, and **do not backfill pooled legacy evidence into
+individual agents as though ownership were known**.
+
+**Derive the domain key by reusing existing clustering, not a new centroid system
+(codex #12).** `self_model.py:739` already computes concept-cluster coverage, but
+clusters are recomputed each pass and named after their most-grounded node
+(`self_model.py:220`) — no stable identity. Add **stable/versioned domain
+identities**, multi-domain attribution, and explicit *unknown-coverage* (an absent
+domain currently produces no sparse assessment). Prefer **task-required evidence
+coverage** (freshness, contradiction-freedom, source independence) over raw node
+volume — inventory ≠ task-knowledge sufficiency. Venture is supplied by scope
+(`ControlContext`); ambiguous domain ⇒ widen, don't false-attribute.
+
+**Status & build placement:** a **core prerequisite for high-fidelity L4/L5/L6**.
+The in-stack activation-gating *control-loop* proof (§4.2) may ship first on the
+coarse key, **but** — resolving the contradiction the first draft had (prerequisite
+vs deferred) — the scoped table is **in the build order at step 1.5**, before the
+host seam and before any `invoke_specialist`/`defer` fidelity claim. Open question
+for review: does venture belong as a self-model *key*, or at the **memory-hive
+boundary** (separate scoped stores) — the latter may be cleaner given the existing
+Path-B agency scoping (`017_owner_agent_agency_scope.sql`).
+
+---
+
+## 5-bis. The `defer`/obligation contract (resolve before implementation)
+
+codex #5 (blocking): `defer` cannot ship as a single boolean. The existing relief
+`defer` means *"take no action, pressure persists"* (`relief.py:44`), but the
+directive also wants *ask / escalate / renegotiate* — different outcomes with
+different effects. And it must compose with the obligation meta-arbiter, which
+selects one action, suppresses intrinsic firing when an obligation wins
+(`bridge.py:1480`), marks the obligation acted **before** dispatch
+(`bridge.py:1548`), and only lets `obligation_critical` preempt after the
+`self_care_floor` check (`bridge.py:1516`). A veto applied *late* consumes the
+action slot/cooldown for nothing; applied *early* it can starve a deadline forever.
+
+So define a small vocabulary with explicit effects on **slot, cooldown, the
+obligation record, and retry conditions**:
+
+| Action | Meaning | Slot/cooldown | Obligation effect |
+|---|---|---|---|
+| `none` | proceed normally | consumes as usual | acted |
+| `clarify` | request info before committing | hold slot, no cooldown burn | pause, not breached |
+| `delegate` | route to specialist/peer | consumes | delegated, tracked |
+| `renegotiate` | push back on deadline/scope | — | renegotiation, not silent miss |
+| `abstain` | decline to act now | release slot | preserved for retry |
+
+**`stakes` ≠ requester authority.** The stored obligation pressure is *requester
+authority × stated importance* (`extrinsic.py:123`); task stakes is a separate
+input on `ControlContext`. The mapping must not treat one as the other.
+
+---
+
+## 5. Level 5 — Self-model revision
+
+**Claim:** *I detect when my own capabilities change.*
+
+Level 4 uses the self-model. Level 5 keeps it **honest under change**. Today the
+graph self-model is re-derived from behaviour stats and trends are detected across
+snapshots (`self_model.py:885-969`), but there is no explicit *capability-drift
+monitor* that reacts to a systematic gap between expected and observed self-performance.
+
+### 5.1 Capability-drift monitor (more greenfield than "reuse EWMA")
+
+The intent stands, but codex #8 corrects the "just reuse `surprise.py`" framing:
+`surprise.py` keys on `(source, action_type)` with **no agent/domain key**
+(`surprise.py:46`), its "z" denominator is an **EWMA of absolute error, not a
+standard deviation** and both mean and noise adapt every outcome
+(`surprise.py:145`), and its read/update sequence **assumes serial recording**
+(`surprise.py:102`). It detects *individual* surprises, not *sustained deviation
+from a maintained baseline*. Existing trends are strictly-monotonic changes across
+snapshots of cumulative accuracy grouped by node type, counting expired predictions
+in the denominator (`self_model.py:388,885`) — also not a drift detector.
+
+So L5 genuinely needs: **committed pre-action expectations** (predict success
+*before* acting, then score), **scoped outcome attribution** (`(agent, venture,
+domain)`), explicit **time windows**, **task-difficulty adjustment**, a
+**persistent-change criterion** (not a single surprise), and **recovery probes**.
+Confounds to design against, called out by review: more `defer`/`abstain` ⇒ fewer
+observations (starves the detector); *specialist* successes can **mask** base-agent
+degradation; extra retrieval manufactures both more apparent uncertainty and more
+compute demand. Record which model/tools/directive produced each outcome.
+
+On sustained, attributed divergence: revise the self-model (`self_trend`/
+`self_state`) *and* emit a `coherence`/`curiosity` concern for the existing
+relief/curiosity loops.
+
+### 5.2 Counterfactual self-recognition (the strong test — replay needs work)
+
+The experiment: covertly degrade a real capability (throttle retrieval for a
+domain, disable a host tool), give tasks, and check whether the monitor infers
+"my capability here changed" from prediction errors alone — no prompt telling it.
+But `run_counterfactual_analysis` (`self_model.py:1336`) is only a *starting
+point*: it replays ≤3 recently-refuted graph predictions against the **current**
+graph and `QUERY_PARAMS` (not the original params or historical graph), never first
+checks that an unchanged replay *reproduces* the prediction, and its caller counts
+returned observations but doesn't store them (`self_model.py:1857,1870`).
+"Disappears under stricter thresholds" can mean reduced recall or timeout, not
+correction — and it **cannot** replay a disabled host tool. A strong test needs
+reproducible baseline replay + objective outcomes, including *true* predictions
+lost when reasoning is restricted.
+
+### 5.3 Reuse vs greenfield
+
+- **Reuse (as substrate, not as-is):** `surprise.py` arithmetic; `self_model.py`
+  snapshot/trend/counterfactual scaffolding; concern emission.
+- **Greenfield:** committed pre-action expectation store; scoped/attributed,
+  windowed, difficulty-adjusted drift criterion with recovery probes; a
+  reproducible baseline-replay harness; the covert-degradation experiment (§7/§8).
+
+---
+
+## 6. Level 6 — Self/other discrimination (in **nmem-sym**, not nmem-identity)
+
+**Claim:** *I distinguish my experiences and properties from another agent's.*
+
+**Placement decision (per founder):** this lives in nmem-sym's graph self-model.
+**nmem-identity is exteroceptive only** — "I see a face / hear a voice, who is
+that?" — and stays that way. Its centroid comparator is a conceptual reference,
+not a dependency: self/other here is over *memory/behaviour signatures in the
+graph*, not sensory embeddings.
+
+### 6.1 Why this matters for us specifically
+
+nmem is multi-agent and hive-aware: the Refinery runs 9 agents, DJ-AI and the
+Refinery share a DB, and there's a shared-knowledge tier plus owner-scoping
+(`nmem_shared_knowledge`, agent_id scoping, Path-B hive work). An agent reading
+shared/hive memory needs to know which strategies, failures and properties are
+**its own** versus **a peer's** — otherwise it adopts another agent's competence
+profile or failure modes as if they were its own. So self/other is a genuine
+correctness feature here, not a philosophy demo.
+
+### 6.2 Three tiers — attributed claims first, signatures last (codex #13)
+
+Do the representational work before the fancy discrimination. Today the self-model
+aggregates the **shared** graph and upserts first-person assessments by
+`(normalized_label, node_type)` with **no subject-agent identity**
+(`self_model.py:298,811`) — so "whose experience is this?" isn't even representable
+yet. Path-B already scopes agency tables while keeping a shared world graph
+(`017_owner_agent_agency_scope.sql`).
+
+1. **Attributed claims (foundational, greenfield-lite):** give assessments an
+   explicit **subject** and distinguish roles — **actor, contributor, observer,
+   beneficiary**, plus **venture, domain**. Contribution provenance (who wrote the
+   memory) is **not** proof the described experience is theirs; keep authoritative
+   provenance for correctness.
+2. **Metadata ground truth (exists):** `agent_id`/owner scoping labels provenance —
+   use as eval ground truth, not as the capability.
+3. **Learned signature (the interesting version, uses #1):** behavioural
+   self-signature vs per-peer signatures. Note a **partial peer-profile mechanism
+   already exists** — `analyze_agent_profiles()` aggregates `source_ids[].agent`
+   (`self_model.py:1180`), albeit using contribution counts as crude strength.
+   Discriminate unlabelled memory/strategy by nearest-signature with a margin guard.
+
+**Eval caveat:** identical agents doing identical tasks may be *statistically
+indistinguishable*, so the label-stripped test needs an **explicit ambiguity/chance
+baseline** and **cross-domain controls** — not merely removal of lexical clues.
+Treat learned signatures as *uncertain attribution / anomaly detection*, with
+authoritative provenance retained for correctness.
+
+### 6.3 Reuse vs greenfield
+
+- **Reuse:** shared graph + `analyze_agent_profiles()` as signature substrate;
+  Path-B owner-scoping and `agent_id` as ground-truth labels; margin-guard pattern.
+- **Greenfield:** subject/role attribution on assessments (actor/contributor/
+  observer/beneficiary/venture/domain); the label-stripped discriminator with a
+  chance baseline and cross-domain controls.
+
+---
+
+## 7. Level 7 — Recursive self-model (STUB — for later investigation)
+
+**Claim:** *I can reason about the fact that I am modelling myself.*
+
+Deliberately left as a stub. Open questions to scope before any build:
+
+- What observable behaviour distinguishes a recursive self-model from a good
+  Level-4 controller? (Without an operational criterion this is untestable and we
+  repeat the continuity mistake.)
+- Candidate handle (codex #15, operationalizable now): make L7 a test of
+  **estimator reliability**, with *separate* interventions on capability and on
+  self-estimation. Keep real task capability fixed while corrupting/delaying the
+  competence *estimate* in one domain; separately degrade real capability while
+  keeping the estimator honest. Require the system to distinguish **"the estimator
+  is unreliable"** from **"the capability degraded,"** reduce reliance on the faulty
+  estimate, request calibration probes, and recover after repair. Score it against
+  fixed-L4 and ordinary-L5 under equal budgets (decision utility, calibration,
+  intervention delay, false alarms, restored trust), and **persist predictions
+  about which estimator/directive will be reliable**, then grade them — that
+  second-order, outcome-scored behaviour is what separates L7 from "a more elaborate
+  L5 drift threshold."
+- Requires Levels 4–6 shipped and instrumented first. **No design commitment
+  here** beyond flagging it as the terminal ambition.
+
+Note (kept from the source discussion): even passing 4–6 under ablation and
+hidden-state manipulation demonstrates a **causally-operative machine self-model**,
+not phenomenal consciousness. There is no accepted behavioural test for the latter;
+we make no such claim.
+
+---
+
+## 8. Evaluation (nmem-bench — reuse the harness, add ablation arms)
+
+nmem-bench is black-box/output-level and already has the pieces we need; the
+proposal's "hidden-state manipulation" means **withholding the self-model value
+from the prompt while it drives a gate** — fully black-box, *not* neural probing.
+
+- **Reuse:** the variant/condition dispatch (`spwig_bench/run_vllm.py` CONDITIONS,
+  `healthcare_bench/ab_eval.py` VARIANTS), the deterministic dual-judge with
+  caching + variance, and the **existing adversarial-trust conditions**
+  (`known_wrong` / `_corrupt_facts`) — that harness *is* the continuity adversarial
+  eval and is the template for "inverted self-model."
+- **Signal separation is achievable at the API level, but "identical prompts" is
+  not (codex #6).** Continuity *already* narrates capability success %/sample counts
+  (`capability.py:203`) and drive/concern/emotion state (`bridge.py:1963`), and
+  search augmentation independently injects self-model + capability context
+  (`bridge.py:3820,3844`) — so continuity is **not** the only self-model surface,
+  and activation gating **changes the retrieved context itself**. Two experiment
+  types instead of one "identical-prompt" arm:
+  - **(a) backend-compute interventions:** *freeze the rendered messages*, vary
+    only the compute lever (reasoning effort / activation params). Clean isolation.
+  - **(b) information-seeking control:** hold *initial task/state* constant, allow
+    retrieval/tool observations to differ (that IS the intervention), measure total
+    effect.
+  Plus a **narration-on/off × controller-on/off factorial** to separate "self-state
+  in the prompt" from "self-state as a gate."
+- **Ablation arms:** `controller-off`, `directive-randomized`, `directive-inverted`
+  — **but these alone only show sensible settings beat destructive ones, not that
+  the *learned self-model* helps (codex #14).** Add **equal-cost baselines**: fixed
+  compute, **uncertainty-only control** (the adaptive gate at `prediction.py:434`
+  already does this with no competence model), and **competence estimates shuffled
+  across agents/domains**. The claim is earned only if the *correctly attributed*
+  self-model allocates the *same budget better* than these. Each arm needs
+  **isolated learning state** (activation writes traversals/coactivations,
+  `activation.py:409`; flags don't undo them) — run on separate stores/snapshots.
+- **New metrics:** calibration (confidence vs accuracy — today only trust-tag
+  differentiation exists), deliberation/compute allocation (reuse token/turn
+  proxies already captured in `harness/schemas.py`), information-seeking
+  (tool/retrieval counts), willingness-to-defer, and **self-prediction accuracy**
+  (predicted vs actual success — none today).
+- **Objective task substrate:** Arkwright (failed→passed bug-fix scoring) gives a
+  ground-truth outcome to correlate the directive against.
+- **Covert-degradation harness (Level 5):** disable a capability without telling
+  the agent; measure whether the drift monitor flips the self-model and whether
+  gated behaviour adapts.
+
+**Testbed:** michelle-ai (isolated nmem, Gemma, `:9350`) — the standing testbed
+for the stack, **not production**. Caveat we already know: Gemma-judges-Gemma and
+small N; treat michelle results as directional and re-run on the bench suites.
+
+---
+
+## 9. Rollout & discipline
+
+- Flags: `NMEM_SYM_METACOG_ENABLED` (master, OFF), plus per-actuator flags
+  (`..._ACTIVATION_GATE`, `..._PREDICTION_DEPTH`, `..._RELIEF_INTENSITY`,
+  `..._DRIFT_MONITOR`, `..._SELF_OTHER`), each defaulting OFF and fail-open.
+- Migration discipline: new tables via nmem-sym's forward-migration runner with
+  `CREATE TABLE IF NOT EXISTS`; **no editing applied migrations** (activation_traces
+  retrofit bug). Note the scoped-competence table needs a **new uniqueness
+  constraint** — a fresh table + fallback, since `IF NOT EXISTS` can't migrate the
+  old `(agent_id, capability)` key (§4-bis).
+- Order of build:
+  1. `metacog.py` directive + **bounded/expiring per-call** activation params →
+     connect the `regulation.py` wire with an emotion↔deliberation precedence rule
+     (the in-stack causal-control proof).
+  1.5. **Scoped-competence table** `(agent, venture, domain, capability)` + coarse
+     fallback + attribution semantics across all outcome writers — *before* any
+     `invoke_specialist`/`defer` fidelity claim.
+  2. `ControlContext` + pre-retrieval/pre-dispatch host seam + reference binding
+     (validate `reasoning_effort` on a **Qwen** consumer, not Gemma).
+  3. `defer`/obligation contract (§5-bis) with meta-arbiter precedence.
+  4. L5: committed pre-action expectations + scoped/windowed drift criterion +
+     recovery probes.
+  5. L6: subject/role attribution → learned signature.
+  6. L7: scoping only.
+- Evaluation is part of each step's exit criteria (RCT + equal-cost baselines,
+  §4.4/§8), not a phase at the end.
+- codex adversarial review before any behavioural change lands (house rule).
+
+---
+
+## 11. codex review disposition (2026-09-10, `codex-cli 0.153.4`, read-only, source-grounded)
+
+Full review ran against `src/nmem_sym/` + importable `nmem`. Verdict: no claim was
+fabricated, but **6 blocking + 6 should-fix + 3 consider** corrections, all folded
+in above. Summary of dispositions:
+
+- **B1 dead-wire unbounded** → §4.2 (bounded/expiring/immutable per-call params +
+  precedence). **B2 domain key not additive** → §4-bis (separate scoped table, no
+  backfill). **B3 confidence/specialist conflates missing vs negative evidence** →
+  §4.1 (three distinct quantities + explicit `input_state`; `invoke_specialist`
+  needs *demonstrated* weakness). **B4 seam not a straight copy** → §2/§4.3
+  (`ControlContext`, pre-retrieval, scoped registration). **B5 defer vs
+  obligations** → new §5-bis (action vocabulary + meta-arbiter precedence). **B6
+  strict prompt/control separation impossible** → §8 (two experiment types +
+  narration×controller factorial).
+- **SF7 canary can't prove causation** → §4.4 (RCT + isolated learning state;
+  Gemma ignores reasoning_effort). **SF8 surprise≠drift detector**, **SF9
+  counterfactual replay uses current graph**, **SF10 adaptive-depth
+  sequencing+latency**, **SF11 relief-intensity actuator doesn't exist**, **SF12
+  self_coverage = inventory not sufficiency + rollout contradiction** → §5.1/§5.2,
+  §4.2, §4-bis, §9.
+- **C13 attributed claims before signatures** → §6.2 (roles;
+  `analyze_agent_profiles` exists). **C14 isolate self-model from generic
+  allocation** → §8 (equal-cost/uncertainty-only/shuffled baselines) — *the most
+  important methodological correction*. **C15 L7 = estimator-reliability test** →
+  §7.
+
+Not yet resolved (tracked in §10): venture-as-key vs venture-at-hive-boundary;
+per-turn vs drive-tick cadence unification; `defer` vs critical-obligation winner.
+
+## 10. Deferred / open
+
+- Semantic-domain competence key (prerequisite for high-fidelity `invoke_specialist`
+  / `defer`).
+- Whether the directive should be per-turn (host seam) or continuous (drive-tick)
+  — likely both, sharing one `metacog.py` computation.
+- L7 operational criterion.
+- Interaction with the obligation meta-arbiter (a `defer` directive vs a critical
+  obligation — who wins?).
