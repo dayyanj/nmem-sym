@@ -16,7 +16,9 @@ from nmem_sym.metacog import (
     InputState,
     SelfSignals,
     activation_params_for,
+    bind_directive,
     compute_directive,
+    directive_for,
     gather_signals,
 )
 
@@ -268,3 +270,72 @@ async def test_gather_signals_failopen_on_missing_concerns_table():
     sig = await gather_signals(_Pool(raise_on="fetch"), ControlContext())
     assert sig.uncertainty_pressure is None
     assert sig.is_empty()
+
+
+# ── directive_for: composition, fail-open ────────────────────
+
+class _RaisingPool:
+    async def fetchrow(self, *a):
+        raise RuntimeError("boom")
+
+    async def fetch(self, *a):
+        raise RuntimeError("boom")
+
+
+@pytest.mark.asyncio
+async def test_directive_for_composes_gather_and_compute(_concerns_producer_on):
+    rows = [_concern("uncertainty", pressure=0.8)]
+    d = await directive_for(_Pool(rows=rows), ControlContext())
+    assert d.input_state is InputState.OK
+    assert d.deliberation > 0.0
+
+
+@pytest.mark.asyncio
+async def test_directive_for_failopen_is_neutral_error():
+    # Even if gather somehow raises past its own guards, directive_for stays neutral.
+    d = await directive_for(_RaisingPool(), ControlContext())
+    assert d.input_state in (InputState.MISSING, InputState.ERROR)
+    assert d.deliberation == 0.0
+
+
+# ── bind_directive: abstract → host levers, actuator-filtered ─
+
+_ALL = frozenset({"reasoning_effort", "model_tier", "retrieval", "defer"})
+
+
+def test_bind_neutral_directive_is_empty():
+    assert bind_directive(ControlDirective.neutral(InputState.MISSING), _ALL) == {}
+
+
+def test_bind_no_actuators_is_empty():
+    d = ControlDirective(deliberation=0.9, input_state=InputState.OK)
+    assert bind_directive(d, frozenset()) == {}      # host honours nothing → no-op
+
+
+def test_bind_deliberation_bands():
+    ok = InputState.OK
+    assert bind_directive(ControlDirective(deliberation=0.9, input_state=ok),
+                          {"reasoning_effort"})["reasoning_effort"] == "high"
+    assert bind_directive(ControlDirective(deliberation=0.5, input_state=ok),
+                          {"reasoning_effort"})["reasoning_effort"] == "medium"
+    assert bind_directive(ControlDirective(deliberation=0.1, input_state=ok),
+                          {"reasoning_effort"})["reasoning_effort"] == "low"
+
+
+def test_bind_only_includes_declared_actuators():
+    d = ControlDirective(deliberation=0.9, invoke_specialist=True,
+                         seek_corroboration=True, action=DeferAction.CLARIFY,
+                         input_state=InputState.OK)
+    # host only honours model_tier + defer
+    rec = bind_directive(d, {"model_tier", "defer"})
+    assert rec == {"model_tier": "escalate", "defer_action": "clarify"}
+    assert "reasoning_effort" not in rec and "pre_answer_retrieval" not in rec
+
+
+def test_bind_full_set():
+    d = ControlDirective(deliberation=0.9, invoke_specialist=True,
+                         seek_corroboration=True, action=DeferAction.CLARIFY,
+                         input_state=InputState.OK)
+    rec = bind_directive(d, _ALL)
+    assert rec == {"reasoning_effort": "high", "model_tier": "escalate",
+                   "pre_answer_retrieval": True, "defer_action": "clarify"}

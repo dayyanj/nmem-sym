@@ -374,3 +374,57 @@ def activation_mode() -> str:
         return "off"
     mode = getattr(config.settings, "metacog_activation_mode", "off")
     return mode if mode in ("off", "canary", "active") else "off"
+
+
+# ── Host seam: composition + reference binding (step 2a) ─────
+# The stack-side of the host seam (design §4.3). `directive_for` is the single entry
+# point a control provider / host calls at a decision point; `bind_directive`
+# translates the abstract directive into concrete lever RECOMMENDATIONS for whatever
+# levers the host declared it honours. The host contains NO decision logic — it applies
+# whatever bind_directive returns to its own knobs. Deliberation bands:
+_EFFORT_HIGH = 0.67
+_EFFORT_MEDIUM = 0.34
+
+
+async def directive_for(pool, ctx: ControlContext) -> ControlDirective:
+    """Read self-state and compute the directive for a decision point:
+    ``gather_signals`` ∘ ``compute_directive``. Fail-open to a neutral directive so a
+    provider can call this unconditionally."""
+    try:
+        signals = await gather_signals(pool, ctx)
+        return compute_directive(signals, ctx)
+    except Exception as e:  # noqa: BLE001
+        log.debug("directive_for failed (fail-open to neutral): %s", e)
+        return ControlDirective.neutral(InputState.ERROR)
+
+
+def bind_directive(directive: ControlDirective, actuators: frozenset[str]) -> dict:
+    """Translate a directive into concrete lever recommendations, INCLUDING ONLY the
+    levers the host declared it honours (``ControlContext.actuators``). Pure. A host
+    applies the returned dict to its own mechanisms verbatim — the "when to think
+    harder" intelligence stays here, the "how" stays in the host.
+
+    Reference lever vocabulary (host maps each name to its own knob):
+      - ``reasoning_effort``: 'low' | 'medium' | 'high'  — from deliberation bands
+      - ``model_tier``: 'escalate'                       — demonstrated weakness in-domain
+      - ``pre_answer_retrieval``: True                   — gather counter-evidence first
+      - ``defer_action``: DeferAction value              — clarify / delegate / …
+
+    Returns ``{}`` when the directive carries no usable signal (``input_state`` not OK)
+    or the host declared no actuators — i.e. a strict no-op, byte-identical to un-gated.
+    """
+    rec: dict = {}
+    if directive.input_state is not InputState.OK or not actuators:
+        return rec
+    if "reasoning_effort" in actuators:
+        d = directive.deliberation
+        rec["reasoning_effort"] = (
+            "high" if d >= _EFFORT_HIGH else "medium" if d >= _EFFORT_MEDIUM else "low"
+        )
+    if "model_tier" in actuators and directive.invoke_specialist:
+        rec["model_tier"] = "escalate"
+    if "retrieval" in actuators and directive.seek_corroboration:
+        rec["pre_answer_retrieval"] = True
+    if "defer" in actuators and directive.action is not DeferAction.NONE:
+        rec["defer_action"] = directive.action.value
+    return rec
