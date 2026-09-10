@@ -920,6 +920,21 @@ venv** (editable installs of the NAS repos). Codex diff review (3 P1 + 4 P2):
 `cognition.actuation.planned.enabled: true` (+ a longer `interval_seconds` than the drive loop). Then an
 "Establish: X" decomposition goal should go `deferred`→`planned`→`executing`→`achieved` via the sandbox.
 
+## 30.10 LIVE on michelle (2026-09-10) + a scope bug fixed live
+Enabled on michelle (registry + planned pursuit @600s). **Planning half VERIFIED live:** after the sandbox
+registered, the assess pass moved **120 `decomposition` goals `deferred`→`planned`** (each bound to
+`pursue_knowledge`), while her **4 dispositional `external` objectives stayed `deferred`** — the eligibility
+gate (accepts=`['decomposition']`) working exactly as the founder scoped it. Execution (`planned`→`executing`
+→`achieved`) then runs on her 600s planned-pursuit loop via the sandbox.
+- **Scope bug found + fixed live (nmem-sym `4bb6af2`, michelle-ai `97f27f4`):** michelle is ISOLATED →
+  `hive.agent_id` is None → her goals are `owner_agent=NULL` (correct for isolated mode — `owner_agent` is for
+  SHARED hive graphs; NO data fix needed). Registering the actuator under her DISPLAY identity
+  (`identity.AGENT_ID="michelle"`) while goals/pursuit run unscoped left `live_descriptors(None)` + the
+  fingerprint unable to resolve it → nothing planned (first attempt: planned 0). Fix: register under the
+  runtime's effective pursuit scope (`hive.agent_id`=None), and `bridge.register_actuators` now honors an
+  EXPLICIT `None` (sentinel default) instead of coercing it to the bridge id. Registry/goals/pursuit/fingerprint
+  must share ONE scope.
+
 ## 12. Build order (founder, 2026-09-10)
 **Goal planning is the FIRST of the three parked designs to build**, then Loop 2h (ledger), then Loop 2g
 (repertoire). Immediate next step is NOT code: both codex passes said "don't build as written," so the next step
