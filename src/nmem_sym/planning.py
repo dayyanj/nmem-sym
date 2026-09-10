@@ -203,47 +203,63 @@ _JSON_TYPES = {
 }
 
 
+def _check_value(val, schema: dict, loc: str) -> str | None:
+    """Recursively check one value against a (sub)schema node. Covers type/enum/numeric-bounds/
+    string-length, plus ARRAY `items` and nested OBJECT `properties`/`required`/`additionalProperties`
+    (codex §26 P1 follow-up: a non-recursive check accepted `[1]` for items:string and skipped nested
+    required). Dependency-free; unknown keywords are permissive (never a false reject)."""
+    if not isinstance(schema, dict):
+        return None
+    loc = loc or "value"
+    t = schema.get("type")
+    if isinstance(t, str) and t in _JSON_TYPES:
+        # bool is a subclass of int — don't let True satisfy integer/number.
+        if t in ("integer", "number") and isinstance(val, bool):
+            return f"{loc} must be {t}"
+        if not isinstance(val, _JSON_TYPES[t]):
+            return f"{loc} must be {t}"
+    if "enum" in schema and val not in schema["enum"]:
+        return f"{loc} not in enum {schema['enum']}"
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if "minimum" in schema and val < schema["minimum"]:
+            return f"{loc} below minimum {schema['minimum']}"
+        if "maximum" in schema and val > schema["maximum"]:
+            return f"{loc} above maximum {schema['maximum']}"
+    if isinstance(val, str):
+        if "minLength" in schema and len(val) < schema["minLength"]:
+            return f"{loc} shorter than minLength {schema['minLength']}"
+        if "maxLength" in schema and len(val) > schema["maxLength"]:
+            return f"{loc} longer than maxLength {schema['maxLength']}"
+    if isinstance(val, list) and isinstance(schema.get("items"), dict):
+        for i, item in enumerate(val):
+            err = _check_value(item, schema["items"], f"{loc}[{i}]")
+            if err:
+                return err
+    if isinstance(val, dict):
+        props = schema.get("properties") or {}
+        for rk in schema.get("required") or []:
+            if rk not in val:
+                return f"missing required arg {rk!r} in {loc}"
+        if schema.get("additionalProperties") is False:
+            extra = [k for k in val if k not in props]
+            if extra:
+                return f"unexpected arg(s) {extra} in {loc}"
+        for k, sub in props.items():
+            if k in val and isinstance(sub, dict):
+                err = _check_value(val[k], sub, f"{loc}.{k}" if loc != "value" else k)
+                if err:
+                    return err
+    return None
+
+
 def _validate_args(args: dict, schema: dict) -> str | None:
     """Dependency-free structural check of an invocation against a descriptor's action_schema
     (codex §26 P1: `required`-only is insufficient — a host can't invoke a schema-violating call).
-    Covers the constraints an actuator invocation realistically declares: per-property `type`, `enum`,
-    numeric `minimum`/`maximum`, string `minLength`/`maxLength`, and top-level `additionalProperties:
-    false`. Not a full JSON-Schema engine (no new dep) — returns the first violation message, or None
-    if valid. Unknown/absent constraints are permissive (never a false reject)."""
+    Recurses into array items + nested objects. Returns the first violation message, or None if
+    valid. Not a full JSON-Schema engine (no new dep); unknown/absent constraints are permissive."""
     if not isinstance(schema, dict):
         return None
-    props = schema.get("properties") or {}
-    for key in schema.get("required") or []:
-        if key not in args:
-            return f"missing required arg {key!r}"
-    if schema.get("additionalProperties") is False:
-        extra = [k for k in args if k not in props]
-        if extra:
-            return f"unexpected arg(s) {extra}"
-    for key, spec in props.items():
-        if key not in args or not isinstance(spec, dict):
-            continue
-        val = args[key]
-        t = spec.get("type")
-        if isinstance(t, str) and t in _JSON_TYPES:
-            # bool is a subclass of int — don't let True satisfy integer/number.
-            if t in ("integer", "number") and isinstance(val, bool):
-                return f"arg {key!r} must be {t}"
-            if not isinstance(val, _JSON_TYPES[t]):
-                return f"arg {key!r} must be {t}"
-        if "enum" in spec and val not in spec["enum"]:
-            return f"arg {key!r} not in enum {spec['enum']}"
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
-            if "minimum" in spec and val < spec["minimum"]:
-                return f"arg {key!r} below minimum {spec['minimum']}"
-            if "maximum" in spec and val > spec["maximum"]:
-                return f"arg {key!r} above maximum {spec['maximum']}"
-        if isinstance(val, str):
-            if "minLength" in spec and len(val) < spec["minLength"]:
-                return f"arg {key!r} shorter than minLength {spec['minLength']}"
-            if "maxLength" in spec and len(val) > spec["maxLength"]:
-                return f"arg {key!r} longer than maxLength {spec['maxLength']}"
-    return None
+    return _check_value(args, schema, "")
 
 
 def validate_plan(steps: list[dict], by_name: dict[str, dict]) -> tuple[list[dict] | None, str]:

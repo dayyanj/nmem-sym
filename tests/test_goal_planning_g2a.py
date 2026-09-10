@@ -91,6 +91,32 @@ def test_validate_rejects_wrong_type_enum_and_extra_args():
     assert r == "" and v is not None
 
 
+def test_validate_recurses_into_array_items_and_nested_objects():
+    # codex §26 P1 follow-up: a non-recursive check accepted [1] for items:string and skipped nested
+    # required. The recursive validator must catch both.
+    sch = {"properties": {
+        "tags": {"type": "array", "items": {"type": "string"}},
+        "cfg": {"type": "object", "properties": {"k": {"type": "integer"}}, "required": ["k"]},
+    }}
+    by_name = {"act": {"id": 1, "name": "act", "descriptor_hash": "h", "action_schema": sch}}
+    # array item wrong type
+    v, r = validate_plan([{"step_index": 0, "actuator": "act",
+                           "args": {"tags": [1]}, "depends_on": []}], by_name)
+    assert v is None and "must be string" in r
+    # nested required missing
+    v, r = validate_plan([{"step_index": 0, "actuator": "act",
+                           "args": {"cfg": {}}, "depends_on": []}], by_name)
+    assert v is None and "missing required arg" in r
+    # nested type wrong
+    v, r = validate_plan([{"step_index": 0, "actuator": "act",
+                           "args": {"cfg": {"k": "x"}}, "depends_on": []}], by_name)
+    assert v is None and "must be integer" in r
+    # all valid
+    v, r = validate_plan([{"step_index": 0, "actuator": "act",
+                           "args": {"tags": ["a"], "cfg": {"k": 2}}, "depends_on": []}], by_name)
+    assert r == "" and v is not None
+
+
 def test_validate_accepts_and_binds():
     by_name = _by_name(_desc("web_search", required=["query"], id=7),
                        _desc("write_doc", id=8))

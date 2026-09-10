@@ -740,7 +740,8 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None, graph=
     #     The current fingerprint is per-owner (self_capability evidence), so compute it once.
     current_fp = await _feasibility_fingerprint(pool, owner_agent)
     stale = await pool.fetch("""
-        SELECT g.id, g.objective, g.owner_agent, a.id AS assess_id, a.input_fingerprint AS fp
+        SELECT g.id, g.objective, g.owner_agent, a.id AS assess_id, a.input_fingerprint AS fp,
+               (a.next_assessment_at <= NOW()) AS clock_due
         FROM symbol_goals g
         JOIN LATERAL (
             SELECT id, input_fingerprint, next_assessment_at
@@ -753,8 +754,20 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None, graph=
           AND (a.next_assessment_at <= NOW() OR a.input_fingerprint <> $2)
           AND ($1::text IS NULL OR g.owner_agent = $1)
     """, owner_agent, current_fp)
+    # The SQL pre-filter compares against the LIFECYCLE owner's fingerprint ($2). Under an UNSCOPED
+    # lifecycle (owner_agent=None) that processes OWNED goals, a goal whose owner has a nonzero
+    # registry generation stores a different fingerprint → it matches `<>` every tick. Decide PER
+    # OWNER in Python so such a goal is only re-processed when its clock is due OR its OWN owner's
+    # fingerprint actually changed (codex P1) — else skip (no re-plan, no assessment-row churn). For
+    # the common case (scoped lifecycle, or michelle's all-NULL-owner goals) owner_fp == current_fp,
+    # so nothing is ever spuriously skipped or re-run.
+    fp_cache: dict = {None if owner_agent is None else owner_agent: current_fp}
     for row in stale:
         row_owner = owner_agent if owner_agent is not None else row["owner_agent"]
+        if row_owner not in fp_cache:
+            fp_cache[row_owner] = await _feasibility_fingerprint(pool, row_owner)
+        if not row["clock_due"] and row["fp"] == fp_cache[row_owner]:
+            continue  # spuriously selected by the unscoped pre-filter — nothing changed for its owner
         # G2a: a registry change (fingerprint bump) may mean this deferred goal can now be PLANNED.
         if registry_on:
             ok, reqs = await planning.try_plan_goal(
@@ -763,8 +776,7 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None, graph=
                 gen = await planning.registry_generation(pool, row_owner)
                 await _write_assessment(
                     pool, goal_id=row["id"], agent_id=row_owner, verdict="supported",
-                    requirements=reqs, confidence=0.6,
-                    fingerprint=await _feasibility_fingerprint(pool, row_owner),
+                    requirements=reqs, confidence=0.6, fingerprint=fp_cache[row_owner],
                     supersedes_id=row["assess_id"], reassess_interval_s=interval,
                     assessor_version="g2a", registry_version_snapshot=gen)
                 planned += 1
