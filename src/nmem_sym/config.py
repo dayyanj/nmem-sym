@@ -188,7 +188,7 @@ class SymSettings(BaseSettings):
     guilt_ferment_ceiling: float = Field(default=0.7, description="A7: pressure a single outstanding guilt concern ferments up to — set just ABOVE the guilt drive's firing threshold so one obligation alone eventually triggers a reckoning; multiple accumulate/saturate faster.")
 
     # ── A7b — emotion coupling (make the conscience FELT + self-correcting) ───
-    emotion_valence_weight_epistemic_guilt: float = Field(default=0.35, description="A7b: how much carried epistemic guilt (the papered_over aggregate, normalised) drags VALENCE down, scaled by conscientiousness. Reckoning discharges the guilt → valence recovers (pride's catharsis, automatic). Distinct from the existing obligation-reliability guilt valence term.")
+    emotion_valence_weight_epistemic_guilt: float = Field(default=0.45, description="A7b: how much carried epistemic guilt (the papered_over aggregate, normalised) drags VALENCE down, scaled by conscientiousness. Reckoning discharges the guilt → valence recovers (pride's catharsis, automatic). Distinct from the existing obligation-reliability guilt valence term.")
     emotion_dominance_weight_guilt: float = Field(default=0.3, description="A7b: how much chronic carried guilt drags DOMINANCE down — shame is a loss of agency ('I am the kind of thing that avoids hard truths'), so accumulated guilt pushes the state toward the shame region (low valence + low dominance).")
     shame_conscience_boost: float = Field(default=0.3, description="A7b: how much a felt SHAME/guilt emotion raises EFFECTIVE conscience in the self-deception fork (× emotion intensity, clamped ≤1.0). The homeostatic brake: a shamed agent self-deceives less, so the backlog gets reckoned rather than grown.")
 

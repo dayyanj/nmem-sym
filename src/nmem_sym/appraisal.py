@@ -100,10 +100,14 @@ EMOTION_REGIONS: list[dict] = [
         # Self-focused rather than act-focused: MORE negative valence and MUCH lower dominance than
         # guilt (a loss of agency), with a sunken, low-moderate arousal. Accumulated epistemic guilt
         # drags valence+dominance here; the affective fork reads this state to brake self-deception.
+        # Shame's signature is the loss of AGENCY (very low dominance), so it's dominance-driven:
+        # a settled, mildly-negative, VERY-low-dominance state (below guilt's dominance band). This
+        # is reachable when carried guilt has crushed dominance AND michelle has disengaged (low
+        # arousal), distinct from the agitated 'overwhelm/anxiety' of actively scrambling to fix it.
         "name": "shame",
-        "arousal": (0.2, 0.55),
-        "valence": (-1.0, -0.45),
-        "dominance": (0.0, 0.22),
+        "arousal": (0.15, 0.6),
+        "valence": (-1.0, -0.15),
+        "dominance": (0.0, 0.2),
         "action": "withdraw",
     },
     {
