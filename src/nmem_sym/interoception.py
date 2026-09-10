@@ -172,6 +172,26 @@ class Interoceptor:
             sum(drive_pressures.values()) / max(len(drive_pressures), 1)
         )
 
+        # §6.0: the diffuse scalar above STRUCTURALLY understates concern-backed drives (a drive's
+        # pressure may live entirely in its concern aggregate — e.g. novelty via curiosity mirror —
+        # while drive.pressure reads ~0). Additionally record the TOTAL STORED pressure (diffuse +
+        # saturating concern aggregate, matching _total_pressure) and the concern aggregate alone, so
+        # homeostasis is observable. NB this includes guarded/in-flight concerns — it is NOT the
+        # guard-excluding _fire_pressure the arbiter actually fires on; it is a diagnostic of stored
+        # pressure. Non-mutating: aggregate() WITHOUT exclude_guarded_timeout never touches guards
+        # (unlike _fire_pressure's is_guarded path). NEVER folded into drive_pressure_mean (that mean
+        # feeds arousal). Default on (observability); OFF restores the exact legacy signal set.
+        if config.settings.interoception_rich_signals and getattr(drives, 'concerns', None) is not None:
+            drive_total = {}
+            drive_concern = {}
+            for name, drive in drives.drives.items():
+                maxp = drive.params.max_pressure
+                agg = drives.concerns.aggregate(name, maxp)
+                drive_concern[name] = agg
+                drive_total[name] = min(maxp, drive.pressure + agg)
+            signals['drive_total_pressures'] = drive_total
+            signals['drive_concern_pressures'] = drive_concern
+
         # A7b: carried epistemic guilt lives in the 'papered_over' CONCERN aggregate (not the guilt
         # drive's diffuse scalar, which is ~0), normalised over the guilt drive's max_pressure.
         # Feeds valence (guilt hurts) and dominance (chronic guilt → shame, loss of agency).

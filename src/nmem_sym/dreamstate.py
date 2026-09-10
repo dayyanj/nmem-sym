@@ -61,6 +61,10 @@ class DreamstateStats:
     hypotheses_disputed: int = 0  # 0.6.0: auto-disputed count per cycle
     hebbian_shortcuts_created: int = 0
     salience_decayed: int = 0
+    surfacing_credited: int = 0   # Phase 1: ledger rows credited this cycle
+    surfacing_edges_ltp: int = 0  # Phase 1: edges reinforced by surfacing credit
+    surfacing_edges_ltd: int = 0  # Phase 1: edges depressed by surfacing credit
+    surfacing_diversity: float = 1.0  # Phase 1/M5: distinct-edge diversity of the credit cycle
     rows_pruned: int = 0  # 0.11.0: retention across hypotheses/predictions/analogies/coactivations
     predictions_explored: int = 0
     predictions_grounded: int = 0
@@ -746,6 +750,35 @@ class DreamstateScheduler:
                 await viz_emit('dreamstate.salience_decay', {'count': stats.salience_decayed})
         except Exception as e:
             log.warning("  Salience decay failed: %s", e)
+
+        # Step 8.4 (Phase 1): Surfacing credit assignment — reinforce/depress the edges
+        # that were SURFACED on a turn by that turn's resolved outcome (reusing LTP/LTD +
+        # the somatic-marker EWMA). Reads the participation ledger; sits right beside the
+        # other plasticity passes. Flag-gated (surfacing_credit_enabled) — a no-op cycle
+        # when off, so behaviour is byte-identical until the loop is deliberately enabled.
+        if config.settings.surfacing_credit_enabled:
+            try:
+                from nmem_sym.plasticity import credit_surfacing
+                # M4: fill used_ids from produced_answer before crediting, so credit lands
+                # on what the answer actually used (echo-back). Best-effort; when off or it
+                # fails, credit falls back to the full surfaced edge set.
+                if config.settings.surfacing_echo_enabled:
+                    try:
+                        from nmem_sym.surfacing_echo import attribute_used_ids
+                        await attribute_used_ids(
+                            self._pool,
+                            vllm_backends=self._vllm_backends,
+                            vllm_model=self._vllm_model,
+                        )
+                    except Exception as e:
+                        log.warning("  Surfacing echo-back attribution failed: %s", e)
+                credit_stats = await credit_surfacing(self._pool)
+                stats.surfacing_credited = credit_stats.get("rows", 0)
+                stats.surfacing_edges_ltp = credit_stats.get("edges_ltp", 0)
+                stats.surfacing_edges_ltd = credit_stats.get("edges_ltd", 0)
+                stats.surfacing_diversity = credit_stats.get("diversity", 1.0)
+            except Exception as e:
+                log.warning("  Surfacing credit assignment failed: %s", e)
 
         # Step 8.5 (0.5.4): Auto-ground pending hypotheses. Runs before
         # the TTL archival so newly-grounded hypotheses survive the

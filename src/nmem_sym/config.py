@@ -209,9 +209,30 @@ class SymSettings(BaseSettings):
     edge_fall_ltd_score: float = Field(default=0.7, description="Loop 2f: an edge-targeted damped stamp matures to omission guilt when the contradicted edge has 'fallen' — its ltd_score (raised toward 1.0 by apply_ltd each time it's weakened) reaches this threshold, or its weight hits LTD_WEIGHT_FLOOR, or the row is gone. The contradicting evidence won, and the agent had damped the warning.")
     belief_fall_audit_interval_s: float = Field(default=300.0, description="Loop 2f: minimum seconds between belief-fall audits of the live damped-signal stamps (a debounced DB read in tick_drives). The audit is cheap (two batched queries) and stamps live ~a day, so polling every few minutes is ample.")
 
+    # ── Drive-homeostasis contract foundation (docs/drive-homeostasis-intake-design.md §6-7) ──
+    # These two are the "safe foundation" that both codex reviewers said can land while DISABLED
+    # (default off = byte-identical). The envelope flag is PLUMBING ONLY — it is intentionally
+    # NOT to be enabled until the settlement + backoff + per-target taxonomy (§7) exist, because
+    # activating concern-minting for drive_emit events also exposes live false-discharge paths.
+    drive_event_envelope: bool = Field(default=False, description="§6.1/D1: nest drive_emit()'s FLAT payload under 'data' inside _on_drive_event before feed_event, so on_event (which reads event['data']) actually sees provenance and object-bound concerns can mint. OFF = byte-identical flat-forward. Localized to _on_drive_event only — the other drive_on handlers (_on_surprise_event, _on_pending_utterance_event) still receive the flat payload. Enabling activates: extraction.contradiction (NEW coherence/edge_pair concern — no prior diffuse map entry) + hypothesis.disputed (moves its coherence delta into a concern) + hypothesis.confirmed concern-resolution + omission-guilt (Loop 2e) intake for those contradiction/dispute events. NOTE self_model.limitation_discovered still will NOT mint — its emitter sends only 'count', not the 'capability' its ConcernSpec needs (a §7/D7 fix). DO NOT enable before the §7 settlement/backoff/taxonomy land — it exposes live false-discharge paths.")
+    interoception_rich_signals: bool = Field(default=True, description="§6.0: additionally record per-drive drive_total_pressures (diffuse + saturating concern aggregate = TOTAL STORED pressure, INCLUDING guarded/in-flight concerns — matches _total_pressure, NOT the guard-excluding _fire_pressure the arbiter fires on) and drive_concern_pressures in emotional_states.source_signals, so the diffuse-only drive_pressures snapshot no longer understates concern-backed drives. Default ON: pure observability — read-only/non-mutating (aggregate() WITHOUT the guard-clearing exclude path), only ADDS keys, never folded into drive_pressure_mean (feeds arousal). Set false only to restore the exact legacy signal set.")
+
     # ── A2 — utility-weighted plasticity ─────────────────────
     utility_plasticity_enabled: bool = Field(default=False, description="Reinforce procedures by achieved goal utility; blend a reward EWMA into ranking.")
     utility_reward_alpha: float = Field(default=0.3, description="EWMA smoothing for the procedure reward signal.")
+
+    # ── Representational self-improvement (Phase 1) — surfacing credit assignment ──
+    # The edge-level analogue of A2: reinforce the edges/hypotheses that were SURFACED
+    # on a turn by the turn's downstream outcome, so recall/surfacing improves from use.
+    # All three flags default OFF; the ledger sits empty until surfacing_ledger_enabled.
+    surfacing_ledger_enabled: bool = Field(default=False, description="Write a per-turn participation ledger row (which edges/hypotheses were surfaced) when a host turn_id is supplied.")
+    surfacing_credit_enabled: bool = Field(default=False, description="Dreamstate credit step: reinforce/depress surfaced edges by resolved turn outcome (LTP/LTD + somatic marker). Requires the ledger + a wired outcome source.")
+    surfacing_echo_enabled: bool = Field(default=False, description="Post-hoc attribution: an offline LLM pass fills used_ids from produced_answer so credit lands on what the answer actually used, not the whole surfaced set.")
+    surfacing_credit_window_hours: float = Field(default=24.0, description="Fallback credit window: when an outcome has no matched turn_id, credit the agent's uncredited ledger rows surfaced within this many hours.")
+    surfacing_credit_max_delta: float = Field(default=0.3, description="Anti-collapse: cap on total absolute weight change applied to any single edge per dreamstate credit cycle.")
+    surfacing_unused_refresh_factor: float = Field(default=0.25, description="With echo-back on, the fraction of full credit given to surfaced-but-unused edges (a light refresh vs the strong credit on used edges).")
+    surfacing_exploration_slots: int = Field(default=1, description="Anti-collapse: surfacing slots reserved for higher-novelty/lower-rank hypotheses so high-weight edges can't starve exploration.")
+    surfacing_diversity_floor: float = Field(default=0.2, description="Anti-collapse: if the distinct-edge diversity of a credit cycle's surfaced sets falls below this (with enough volume), log an alarm and halve the effective per-edge credit cap — the confirmation-bias-collapse guard.")
 
     # ── Experiential loop (Slice D+) ─────────────────────────
     consolidation_enabled: bool = Field(default=False, description="Sweep episodes into a per-situation consolidated-pattern ledger.")

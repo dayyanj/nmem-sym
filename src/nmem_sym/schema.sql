@@ -545,3 +545,34 @@ CREATE TABLE IF NOT EXISTS symbol_episodes (
 
 CREATE INDEX IF NOT EXISTS idx_episodes_created ON symbol_episodes (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_episodes_source ON symbol_episodes (source);
+
+-- ============================================================
+-- Representational self-improvement, Phase 1 — the per-turn
+-- participation ledger. Records which surfaced edges/hypotheses
+-- were returned on a turn so a later grounded outcome can be
+-- credited back to them (LTP/LTD + somatic marker) offline in
+-- dreamstate. Written by augment_search when a host-minted
+-- turn_id is supplied; outcome stamped by record_surfacing_outcome;
+-- credited by the dreamstate credit step. Flag-gated (NMEM_SYM_SURFACING_*).
+-- Kept in sync with migrations/019_symbol_surfacing_ledger.sql.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS symbol_surfacing_ledger (
+    id              BIGSERIAL PRIMARY KEY,
+    turn_id         TEXT NOT NULL,                          -- host-minted per-turn correlation id
+    agent_id        TEXT NOT NULL DEFAULT '',
+    surfaced_at     TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    surface_kind    TEXT NOT NULL,                          -- 'hypothesis' | 'schema' | 'analogy' | ...
+    hypothesis_ids  JSONB NOT NULL DEFAULT '[]'::jsonb,     -- surfaced symbol_hypotheses ids
+    edge_ids        JSONB NOT NULL DEFAULT '[]'::jsonb,     -- concrete edges implicated (path_edges)
+    node_ids        JSONB NOT NULL DEFAULT '[]'::jsonb,
+    rank_scores     JSONB NOT NULL DEFAULT '{}'::jsonb,     -- id -> confidence*overlap, for rank-weighted credit
+    used_ids        JSONB NOT NULL DEFAULT '[]'::jsonb,     -- subset actually used (echo-back); empty until attributed
+    produced_answer TEXT NOT NULL DEFAULT '',               -- for offline post-hoc attribution
+    outcome         FLOAT,                                  -- NULL until credited; +1 good / -1 bad / graded
+    outcome_source  TEXT,                                   -- 'goal' | 'affect' | 'confirm' | 'prediction'
+    credited_at     TIMESTAMP WITH TIME ZONE,
+    metadata        JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+CREATE INDEX IF NOT EXISTS ix_surf_ledger_turn ON symbol_surfacing_ledger (turn_id);
+CREATE INDEX IF NOT EXISTS ix_surf_ledger_uncred ON symbol_surfacing_ledger (credited_at) WHERE credited_at IS NULL;
+CREATE INDEX IF NOT EXISTS ix_surf_ledger_agent_time ON symbol_surfacing_ledger (agent_id, surfaced_at DESC);

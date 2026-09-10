@@ -1,0 +1,654 @@
+# Drive Homeostasis & Intake-Wiring — design + fix plan
+
+Status: **DESIGN-ONLY** (nothing built). For codex four-eyes review, then founder go.
+Author context: investigation of michelle-ai drive imbalance (dj-ai-03, `michelle_ai` DB).
+Constraints: nmem-sym `main` has concurrent committers; **DJ-AI is FROZEN on this shared
+source** → every change MUST be default-off / additive / byte-identical when the flag is off,
+and codex-reviewed before landing. Validate on michelle (editable install) only.
+
+---
+
+## 1. Problem, re-diagnosed against live data
+
+The reported symptom was "the novelty drive dominates; it accumulates but never discharges;
+the other four drives (coherence/competence/uncertainty/integration) sit at exactly 0." The
+live data refines this materially:
+
+- **Discharge is not broken.** `agent_core/actuation.py:61-63` calls
+  `bridge.discharge_drive('<drive>', 1.0)` on every **verified** `drive:*` pursuit. Live
+  novelty diffuse pressure = 0.0 (fully discharged), so the pursuit→verify→discharge path
+  works. Non-findings (`verified=False`) discharge nothing *by design* (honest-discharge).
+  Abandoned goals never reach the sink, so they never discharge — that is the real
+  "pressure that doesn't clear," and today it is **recall**, not novelty (see §2.5).
+
+- **The imbalance is INTAKE, not discharge.** Only drives with an *always-on intake
+  producer* ever fire and generate goals. Goal generation by drive (`symbol_goals`,
+  `source_type='drive_intent'`, lifetime / last-24h):
+  novelty 439 / 18a+49ab · **recall 147 / 42a+358ab** · uncertainty 13 / 6 ·
+  coherence 3 / 3 · **competence 0** · **integration 0**.
+  novelty's cumulative dominance is from an earlier window; in the last 24h **recall**
+  dominates and abandons ~88% of its goals.
+
+### Rejected hypotheses (ruled out during investigation — do not re-chase)
+- **"goal.achieved relief deltas suppress competence/uncertainty cross-stream."** FALSE.
+  `goal.created/achieved/abandoned/impasse` are emitted via **`viz_emit`** (goals.py:238/508/526/896).
+  `viz_emit` is a **purely observational** channel (it drives the brain-visualizer and nothing
+  else — founder-confirmed); it does NOT route into the `drive_emit` bus that feeds
+  `DriveAccumulator.on_event`. So their EVENT_PRESSURE_MAP entries (drives.py:361-374) are
+  **designed-but-never-wired** — the intended homeostatic coupling (achievement relieves
+  competence, impasse raises it) was authored in the map but never connected to the
+  accumulator, so it has never once fired. (Candidate: either wire goal.* into the drive bus
+  deliberately — a real behavioral lever for competence — or delete the dead map entries. See §2.6.)
+- **"Passive drift will eventually lift the starved drives."** FALSE. `PASSIVE_PRESSURES`
+  (drives.py:394) is net-negative for every drive: `pressure_now` (drives.py:97) drifts at
+  `passive_rate − decay_rate`, and decay_rate > passive_rate for all five
+  (e.g. uncertainty 0.001 − 0.003 = −0.002/s). Idle drift only *slows decay*; it can never
+  build a starved drive. A drive rises only if events push it faster than decay.
+- **"It's just a flag that's off."** FALSE. Concerns/curiosity/prediction/self-model flags
+  are all ON in `michelle.env`. The gaps are missing emitters and a ref-key mismatch in code.
+
+### The mechanical root cause
+The only concern producer that runs **every cognitive tick** is curiosity mirroring
+(`bridge._sync_curiosity_concerns`, bridge.py:1333). It maps signals to drives via
+`_CURIOSITY_TRIGGER_DRIVE` (bridge.py:1325): `contradiction/conflict→coherence`,
+`missing_information/gap→novelty`, `unusual_pattern→uncertainty`, **default→novelty**.
+michelle's curiosity signals are almost all `gap`/`missing_information`, so the one
+always-on producer feeds **novelty** (and recall has its own always-on seeding loop). Every
+other drive depends on a periodic audit or an event that rarely/never fires:
+
+| drive | concern intake event | emitter | fires for michelle? |
+|---|---|---|---|
+| coherence | `extraction.contradiction` | extract.py:1026 | rarely (in-mem concern, honest-accept reconcile) |
+| coherence | `hypothesis.disputed` | hypothesis.py:1018 | **never — 0 disputed hypotheses ever** |
+| uncertainty | `temporal.prediction_overdue` | temporal.py:198 (runs in tick) | **never — 0 overdue-pending now** |
+| competence | `self_model.limitation_discovered` | self_model.py:1903 | rarely; **and the concern can't mint — see §2.2** |
+| competence | `self_model.capability_degraded` | **none** | never |
+| novelty | `self_model.coverage_gap` | **none** | never |
+| novelty | `procedure.coverage_gap` | procedural.py:1238 | occasionally |
+| integration | `bridge.grounding_revoked` | **none** | never |
+| integration | `sensory.promoted` | **none** | never |
+
+Meanwhile uncertainty's *substrate* is enormous: **6,272 speculative (ungrounded)
+hypotheses** vs 27 grounded — exactly what the uncertainty drive is defined to represent —
+with no intake path converting that reservoir into pressure.
+
+---
+
+## 2. The fixes
+
+Every fix is gated behind its own default-OFF flag; OFF ⇒ byte-identical to today. Each
+lists a validation on michelle + a unit test. "Producer pattern" = the existing
+`TemporalMonitor._check_staleness` / `_check_backlog` shape (temporal.py:220/268): count a
+standing quantity in the drive tick, emit a synthetic event carrying a computed pressure.
+
+### Fix #0 — Instrumentation: expose per-drive TOTAL pressure (PREREQUISITE)
+**Problem.** `interoception._collect_signals` (interoception.py:166) records
+`drive_pressures[name] = drive.pressure` — the **diffuse scalar only**. It excludes the
+concern aggregate (`DriveAccumulator._total_pressure`, drives.py:974), which is where
+concern-backed drives (novelty via curiosity mirror) actually carry pressure. So the metric
+everyone reads structurally understates every concern-backed drive and cannot show whether
+any fix worked.
+**Change.** Add a parallel `drive_total_pressures[name] = acc._total_pressure(name, drive)`
+to the snapshot (keep `drive_pressures` for continuity). Optionally also record concern
+count per drive. No behavioral change — pure observability.
+**Flag.** None needed (additive read-only field), or `NMEM_SYM_INTEROCEPTION_TOTAL_PRESSURE`
+if we want it opt-in. Recommend: unconditional (it's a diagnostic field, no behavior).
+**Validate.** After deploy, `emotional_states.source_signals.drive_total_pressures` shows
+novelty ≫ its diffuse 0 (proving curiosity concerns carry it). **Test:** unit test that a
+drive with a live concern reports total > diffuse.
+**Effort:** S. **Priority:** 1 (nothing else is measurable without it).
+
+### Fix #2 — Competence concern never mints (ref-key mismatch bug)
+**Problem.** `self_model.limitation_discovered` is emitted with payload `{'count': N}`
+(self_model.py:1903), but its `ConcernSpec` requires ref key `('capability',)`
+(drives.py:450). `_extract_ref` returns None → **the competence concern is never minted**;
+competence can only ever get a transient diffuse delta that decays. Same for
+`capability_degraded` (no emitter at all).
+**Change (two parts).**
+(a) Emit real target identity: change self_model.py to emit one event **per newly-derived
+limitation** carrying `{'capability': <name>}` (batched already exists as `count`; keep a
+diffuse summary event too if desired). This makes the object-bound concern mint with a real
+target so `verify`/`extract` can act on the *specific* capability.
+(b) Add the missing `capability_degraded` emitter in the self-model cycle when a
+capability's success-rate trend crosses down (self_model already computes trends —
+`result.trends_detected`).
+**Flag.** `NMEM_SYM_SELF_MODEL_LIMITATION_CONCERNS` (default off).
+**Risk.** Emitting per-limitation could storm if a cycle derives many; cap per-cycle (mirror
+the dreamstate.hypothesis batching rationale) — e.g. top-K by severity, one event each.
+**Validate.** Force a self-model cycle (`POST /admin/nightly`), confirm a `capability`
+concern appears in the live concern store and competence `_total_pressure` > 0.
+**Test:** limitation event with `{'capability': x}` mints a competence concern keyed on x.
+**Effort:** S–M. **Priority:** 2 (clear correctness bug; unlocks a whole drive's concern path).
+
+### Fix #1 — Uncertainty substrate producer (highest behavioral leverage)
+**Problem.** uncertainty has a 6,272-hypothesis latent substrate and no intake path. Its
+only live event (`prediction_overdue`) is dormant because predictions resolve
+confirmed/refuted before they go overdue (187 confirmed / 63 refuted / 173 pending /
+4 expired; 0 overdue-pending).
+**Change.** Add `TemporalMonitor._check_speculation_backlog(pool, drives)` following the
+`_check_backlog` pattern: query the ratio/count of `status='speculative'` hypotheses (or
+speculative-older-than-N or with low groundedness), and emit
+`temporal.speculation_backlog` with a saturating pressure
+(`min(cap, count * per_hypothesis)` or a ratio-based curve). Add the EVENT_PRESSURE_MAP
+entry `temporal.speculation_backlog → [('uncertainty', +x)]`. The uncertainty drive's action
+is already `verify` (drives.py:410), which grounds speculative hypotheses — so relief is
+already wired and this *closes a real loop* (more speculation → uncertainty pressure →
+verify pursuits → grounded/refuted → speculation falls → pressure drops).
+**Design choices for codex (§4 Q1).** ratio vs absolute count vs age-weighted; whether to
+route to an object-bound concern (target = a hypothesis cluster/region) so `verify` acts on
+the *right* speculation instead of diffuse; interval (staleness runs each tick — is that too
+hot for a 6k-row scan? add rate-limit + index check).
+**Flag.** `NMEM_SYM_TEMPORAL_SPECULATION_BACKLOG` (default off).
+**Risk.** Runaway: if verify can't keep up with generation, uncertainty pins high. Mitigate:
+saturating curve + the drive's own cooldown; measure verify throughput before/after.
+**Validate.** With flag on, uncertainty `_total_pressure` rises, `verify` intents fire,
+speculative count trends down over a day. **Test:** synthetic 200 speculative rows → producer
+emits proportional uncertainty pressure; 0 rows → no event.
+**Effort:** M. **Priority:** 3.
+
+### Fix #4 — Curiosity trigger-type diversity (feed uncertainty & coherence from the live producer)
+**Problem.** The one always-on producer (curiosity mirror) defaults to novelty and michelle's
+signals are ~all `gap`/`missing_information`. So even the working producer can't feed
+uncertainty/coherence. Root is upstream in nmem's curiosity signal generation (trigger_type
+assignment), not in nmem-sym's mapping.
+**Change.** In nmem's curiosity signal producer, emit `unusual_pattern` (→uncertainty) and
+`contradiction`/`conflict` (→coherence) trigger types where the graph supports them
+(e.g. low-groundedness clusters → unusual_pattern; competing edges → contradiction). This is
+a nmem-side change (`nmem/src/nmem/cognitive/…`), coordinated with the frozen-DJ-AI rule
+(default off / additive).
+**Flag.** `NMEM_CURIOSITY_DIVERSE_TRIGGERS` (default off).
+**Risk.** Overlaps Fix #1 for uncertainty (two producers) — decide whether they double-count
+(likely fine: different targets) or gate one. Codex §4 Q2.
+**Validate.** curiosity signals show a mix of trigger types; coherence/uncertainty concerns
+appear from the mirror. **Test:** signal with trigger_type='unusual_pattern' mirrors to an
+uncertainty concern.
+**Effort:** M. **Priority:** 4 (complements #1; needs a cross-repo nmem change).
+
+### Fix #5 — Recall abandonment churn (the current live "domination")
+**Problem.** recall generated 406 goals in 24h and abandoned ~358 (88%). recall seeds a goal,
+nothing surfaces, the goal ages out to `abandoned`, recall re-fires without discharging —
+a churn loop. This, not novelty, is today's actual runaway. **Needs a focused root-cause dig
+before a fix is specified** (why do recall pursuits find nothing — empty query targets? a
+surfacing threshold? the `_do_recall`/`seed_recall` no-op path from
+[[recall-drive-host-seam]]?).
+**Change (provisional, pending the dig).** Candidates: (a) gate recall goal creation on a
+minimum expected-yield / require a concrete target (don't seed recall for empty/degenerate
+queries); (b) treat a no-surface recall as *honest deferral that decays the drive slightly*
+rather than leaving a goal to abandon (align with the "deferred relief" path already in
+`_do_recall`); (c) rate-limit recall goal creation.
+**Flag.** `NMEM_SYM_RECALL_YIELD_GATE` (default off).
+**Validate.** recall abandonment rate drops sharply; recall goal creation rate falls;
+verified-yield holds. **Test:** TBD after the dig.
+**Effort:** M–L (dig first). **Priority:** 5 (biggest *live* churn, but needs investigation;
+could be promoted if the dig shows a one-line gate).
+
+### Fix #3 — Integration: decide wire-vs-retire
+**Problem.** integration's *both* intake events (`bridge.grounding_revoked`,
+`sensory.promoted`) and *both* resolve events (`bridge.grounding_confirmed`,
+`sensory.grounded`) have **no emitter anywhere**. integration is 0 by construction. michelle
+has no sensory stream (that's the twin's TABULA2), so for her role integration may be
+legitimately N/A.
+**Change (decision).** Option A (recommended for michelle): **document integration as N/A
+for a non-sensory agent** and leave the dead references, OR gate the integration drive out of
+the accumulator when no sensory/grounding source is present (so it isn't a permanently-0
+noise drive). Option B (real fix, agent-general): wire `bridge.grounding_revoked` where the
+graph actually revokes a cluster grounding (cluster.py / bridge grounding path) — a genuine
+integration signal that any agent with clusters can exercise, independent of sensory.
+**Flag.** `NMEM_SYM_INTEGRATION_GROUNDING_EVENTS` (default off) if Option B.
+**Validate.** Option B: force a grounding revoke → integration concern mints.
+**Effort:** S (A) / M (B). **Priority:** 6 (lowest value for michelle specifically).
+
+### §2.6 — Cleanup (not a homeostasis fix, but adjacent): dead goal.* pressure map
+`goal.created/achieved/abandoned/impasse` EVENT_PRESSURE_MAP entries are dead (viz-only
+emit). Either (a) delete them to remove the misleading dead code, or (b) deliberately route
+goal.* into the drive bus if the *intended* homeostatic coupling (achievement relieves
+competence, impasse raises it) is actually wanted — that would be a real behavioral change
+and its own design. Flag `NMEM_SYM_GOAL_EVENTS_TO_DRIVES` if (b). Recommend (a) unless the
+coupling is desired, in which case it's arguably a strong lever for competence and should
+graduate to a numbered fix.
+
+---
+
+## 3. Priority order & rationale
+
+1. **Fix #0 (instrument total pressure)** — prerequisite; nothing else is verifiable without it. S.
+2. **Fix #2 (competence ref-key bug)** — clear correctness bug, small, unlocks competence concerns. S–M.
+3. **Fix #1 (uncertainty substrate producer)** — highest behavioral leverage, idiomatic, closes a real loop. M.
+4. **Fix #4 (curiosity trigger diversity)** — feeds uncertainty+coherence from the always-on producer; cross-repo. M.
+5. **Fix #5 (recall churn)** — biggest *live* runaway; needs a root-cause dig first (may promote). M–L.
+6. **Fix #3 (integration)** — lowest value for michelle; a decision (retire/gate) more than a build. S/M.
+
+Dependency notes: #0 gates validation of all. #1 and #4 both target uncertainty — sequence
+#1 first (self-contained in nmem-sym), then #4 (cross-repo) once #1's curve is calibrated.
+Decide the §2.6 goal.* question before #2, because routing goal.achieved→competence relief
+would interact with #2's competence concerns.
+
+---
+
+## 4. Open questions for codex (four-eyes)
+- **Q1 (Fix #1):** ratio vs absolute-count vs age-weighted pressure for speculation backlog?
+  Object-bound concern (which target?) vs diffuse? Is a per-tick 6k-row scan acceptable, and
+  is there a `status`/`groundedness` index to support it? Runaway risk if verify < generation?
+- **Q2 (Fix #4 vs #1):** do the two uncertainty producers double-count? Gate one when the
+  other is on, or let them co-exist (different targets)?
+- **Q3 (§2.6):** is the goal.* → drive coupling *intended* (achievement should relieve
+  competence, impasse should raise it)? If yes, that's a bigger competence lever than Fix #2
+  and reorders priorities. If no, delete the dead map entries.
+- **Q4 (Fix #2):** per-limitation events (object-bound, may storm) vs one batched event with a
+  representative capability — which better serves the `extract`/`verify` action that will act
+  on the concern?
+- **Q5 (measurement):** is `drive_total_pressures` the right success metric, or should we
+  track goal-generation share per drive over a window (the behavioral signal) instead of /
+  in addition to pressure?
+- **Q6 (homeostasis philosophy):** should the system *balance* drives (a starved drive gets a
+  floor / the dominant one a soft cap), or is per-drive intake correctness enough? i.e. is
+  there a missing arbiter-level fairness mechanism, or is intake-parity the whole fix?
+
+---
+
+## 5. Codex four-eyes review — reconciled findings & revised plan (v2)
+
+Two independent adversarial passes: **gpt-5.6-terra** (verdict: *redesign*) and **gpt-6-astra**
+(verdict: *build-with-changes — redesign the pressure→action→completion contract before
+building intake producers*). They **converge**: the v1 plan mostly adds pressure, but in this
+codebase "pressure arrives" ≠ "the correct work can relieve it." Building the intake
+producers first would manufacture capped pressure, no-op/generative actions, false discharge,
+and more churn. Do the controller contract first. Full transcripts:
+`scratchpad/codex_astra.md`, `scratchpad/codex_terra.md`.
+
+### 5.1 Confirmed structural defects (root causes; both reviewers unless noted)
+
+- **D1 — Event-envelope bug (drive_emit flat vs on_event nested). [astra P1; re-verified by me.]**
+  `drive_emit(type, data)` builds a **flat** payload `{**data, 'type': type}`
+  (drive_events.py:77); `_on_drive_event` forwards it flat (bridge.py:791-793); `feed_event`
+  passes it straight through (bridge.py:779) to `on_event`, which reads provenance from
+  `event.get('data', {})` (drives.py:674) → **always `{}`** → `_extract_ref` → None → **the
+  concern never mints.** So `extraction.contradiction`, `hypothesis.disputed`,
+  `self_model.limitation_discovered` (every `drive_emit`-sourced event) can NEVER mint an
+  object-bound concern. This — not per-drive intake — is the deepest reason `symbol_concerns`
+  is empty and coherence/competence never form concerns. The paths that *do* work nest
+  correctly: `temporal` calls `on_event({'type','data'})` directly; `procedural` calls
+  `feed_event({'type','data'})` (procedural.py:1251); curiosity bypasses `on_event` via
+  `store.mirror`. **Fixing the envelope activates previously-dead provenance handling → needs
+  its own compat gate + e2e tests through the real emitter (not hand-built nested data).**
+  → This subsumes v1 Fix #2's ref-key change, which would not have worked on its own.
+
+- **D2 — Completion attribution: discharge settles the wrong concern. [astra P1.]**
+  `actuation.py:63` calls `discharge_drive(name, 1.0)` with **no `concern_key`** →
+  `discharge()` picks whichever concern is highest *now* and does not clear its acting guard
+  (drives.py:934-950). An action dispatched for concern A can complete after B became highest
+  and relieve/resolve **B**. The target key exists at `goals.py:283` (`source_ref.target_key`)
+  — thread it through proposal→outcome→discharge with an attempt id + exactly-once settlement.
+  Corollary: **"discharge is not broken" was not established** — novelty diffuse = 0 is also
+  consistent with net decay + negative deltas, and excludes the concerns alleged to carry the
+  pressure.
+
+- **D3 — Pressure→action taxonomy mismatch (the action doesn't reduce the source). [both P1.]**
+  (a) uncertainty `verify` fallback returns `0.0` without acting under the relief engine
+  (bridge.py:3535) and re-fires unchanged; the hypothesis-targeted path runs *abductive
+  generation for a disputed hypothesis* (bridge.py:3478) — it can create **more** hypotheses.
+  (b) Every mirrored curiosity concern keeps kind `curiosity_signal`, which the relief engine
+  **always routes to `explore`** regardless of drive (relief.py:72) + is `resolve_on_action`
+  (concerns.py:251) — so an "uncertainty"/"coherence" curiosity concern explores and
+  self-resolves, never verifies/reconciles. (c) competence `capability` concern → `extract`,
+  which only handles `ltm_entry` and otherwise batch-extracts (bridge.py:3556), reports
+  success, and **falsely discharges** with no evidence the capability improved.
+
+- **D4 — Diffuse pressure cannot create host pursuits. [astra P1.]**
+  `_maybe_create_goal_from_intent` returns unless the intent carries a **target key**
+  (bridge.py:2544). A concern-less (diffuse) drive firing runs the internal no-op handler and
+  never creates a pursuable goal. So a producer that raises only *diffuse* pressure (v1 Fix #1
+  as written) yields **no pursuits** — it just re-fires the no-op. (Explains why uncertainty,
+  fed only diffusely, produced ~13 goals ever.)
+
+- **D5 — on_event ignores computed payload pressure. [both P1.]**
+  `on_event` applies **fixed EVENT_PRESSURE_MAP constants**, not `data['pressure']`
+  (drives.py:705). `_check_backlog`/prediction-deadline already compute a `pressure` value that
+  is *already ignored* today. A proportional "curve" needs a real standing-pressure mechanism
+  (`mirror`/`reinforce` to a computed level), not a map entry + payload field.
+
+- **D6 — Honest-discharge + abandonment = retry imbalance. [astra P1.]**
+  Verified success removes pressure; **failure/abandonment removes the goal's admission
+  barrier without reducing the source or recording durable target-level futility** → unmet
+  needs stay repeatedly eligible → effort is preferentially spent on what the agent *can't* do.
+  The recall 88%-abandon churn is the visible symptom. Need a target/query-fingerprint-keyed
+  **negative-result/backoff** policy that separates "need still unresolved" from "another
+  attempt is worth making." (recall pressure is a `recall_query` concern, not diffuse — so
+  "decay the drive a little" acts on the wrong state.)
+
+- **D7 — Competence's direct-injection path is inert. [astra P1; corrects my v1 claim.]**
+  A per-new-limitation `+0.2` competence injection *exists* (self_model.py:1843), but
+  `SelfAssessment.is_new` defaults False and is never assigned (self_model.py:74/802) → it
+  never fires. So competence is starved for a *different* reason than v1 said; a real fix needs
+  `is_new` transitions + capability-specific action + a recovery/resolve event (none exists in
+  `EVENT_CONCERN_RESOLVE`).
+
+- **D8 — Arbiter is winner-take-all, no fairness/aging. [both, Q6.]**
+  Highest-actionable-pressure wins with cooldowns; totals saturate; ties inherit stable
+  ordering (drives.py:1055); no bounded-wait/aging. A persistently high producer starves ready
+  drives. **Intake parity is NOT the goal** — zero pressure can correctly mean "no unmet
+  need." Add aging/service guarantees only *after* attribution + retry are correct; never a
+  pressure floor (it manufactures work for inapplicable drives).
+
+### 5.2 Corrections to the v1 diagnosis (both reviewers)
+- "Nothing measurable without Fix #0" — **false**: `DriveAccumulator.state()` already exposes
+  `total`/`concern_pressure` via `bridge.drive_state()` (drives.py:1438). Fix #0 → **P2**, and
+  the new persisted field is **not byte-identical** (changes `source_signals`) → flag-gate it;
+  don't fold totals into `drive_pressure_mean` (feeds arousal, interoception.py:326).
+- "Zero by construction" (integration) — too strong; external `feed_event`/`inject_pressure`
+  are valid inputs. Also the doc omitted the unproduced `bridge.sensory_grounded` relief entry.
+- Intake isn't only *missing* — it's also *cancelled*: `dreamstate.hypothesis (+0.08)` is
+  followed by `dreamstate.complete (−0.15)` (dreamstate.py:808).
+- "Always-on recall seeder" — **unproven in nmem-sym**; `seed_recall` is a host seam with no
+  internal caller. Must be demonstrated in `agent_core`/nmem before diagnosing the loop.
+- temporal/curiosity producers are **30s-throttled**, not every-tick.
+- **Measurement rigor:** the DB counts were taken across inconsistent windows (recall
+  "147 lifetime" < last-day figures; 42+358=400 vs the 406 quoted). Re-run with explicit
+  timestamps, owner-scope, and creation-vs-status-vs-window semantics before asserting rates.
+
+### 5.3 Revised build order (reconciled)
+0. **Baseline measurement using the EXISTING `state()` API** — diffuse / concern-agg / total /
+   actionable (guard-excluded) / cooldown / in-flight / firing-share / handler-outcome /
+   concern-resolution / no-result rate. Re-do the DB counts rigorously. (Optional flag-gated
+   persisted `drive_total_pressures` is a P2 add, not a blocker.)
+1. **Contract fixes first (D1 + D2):** envelope/provenance normalization + threaded
+   concern/target key through discharge with exactly-once settlement. Gated + e2e tested
+   through real emitters. *Nothing concern-based works until this lands.*
+2. **Recall/abandonment diagnosis (D6):** promote ahead of any new producer — recall churn can
+   consume the sole arbiter slot and invalidate every intake experiment. Design a target-keyed
+   negative-result/backoff policy.
+3. **Pressure→action→completion taxonomy (D3 + D4 + D5):** per drive/target-kind, define the
+   actionable target, an action that actually reduces the generating state, an outcome
+   predicate that changes source state, and a standing-pressure representation. This is the
+   controller contract everything else depends on.
+4. **Target-specific competence (D7 + D3):** `is_new` transitions + capability-specific
+   action + recovery/resolve event + stable assessment identity. After 1 + 3.
+5. **Calibrated uncertainty producer (old Fix #1):** bounded, mirrored, aggregate/cluster-
+   targeted standing signal with generator backpressure — built ONLY after 3 gives it a real
+   verifier. Model *eligible, actionable* hypotheses (age/priority-weighted, throughput-
+   normalized), not a raw 6k count (which rewards hypothesis overproduction).
+6. **Curiosity overlap (old Fix #4):** preserve trigger semantics in the concern-kind→action
+   contract (not just the drive label); dedup against #5 (carry hypothesis/cluster identity);
+   enable one uncertainty source at a time.
+7. **Integration:** role decision — document N/A for a non-sensory agent (only truly
+   behaviour-identical option), or wire a real grounding-revoke lifecycle with a working
+   `ground_sensory` (currently a no-op, bridge.py:3574). Lowest.
+8. **Goal-event map:** leave inert + documented; do NOT route (`resolve_impasse` already
+   injects novelty+competence directly, goals.py:887 → double-count; `goal.created` fires
+   before the handler). Delete only behind an API-compat decision.
+
+**Central reframe (both):** *homeostasis currently measures pressure, not verified reduction
+of the state that generates it.* Repair the pressure→action→verified-completion controller
+before adding intake — otherwise every new producer becomes a permanent high-pressure source
+feeding no-op or generative work.
+
+---
+
+## 6. Contract design-of-record (steps 0-3) — DESIGN-ONLY, for codex round 2
+
+Founder decision (2026-09-10): design the controller contract (steps 0-3) and codex-review the
+design before any code. This section is that design. **Guiding invariant:** a drive discharges
+only when the *state that generated its pressure* verifiably changed — never on "the handler
+returned success." Everything below is default-OFF / additive; michelle is the proving ground;
+DJ-AI stays frozen until a coordinated lib update.
+
+### 6.0 — Step 0: Baseline measurement (no behavior change)
+- **Use the EXISTING API, don't build first.** `DriveAccumulator.state()` (drives.py:1438)
+  already returns per-drive `diffuse`, `concern_pressure`, `total`, cooldown, and concern
+  snapshots, reachable via `bridge.drive_state()`. Capture a live baseline through it NOW.
+- **Record the full vector per drive**, because a single "total" hides the failure modes the
+  reviewers named: `diffuse` · `concern_aggregate` · `total` (saturating) · **`actionable`**
+  (guard-excluded, `_fire_pressure`, drives.py:1000 — high total with zero actionable is
+  legitimate and must be visible) · `over_threshold?` · `on_cooldown?` · `in_flight_count` ·
+  **unclipped concern count** (totals saturate at `max_pressure`) · firing-share over a window
+  · handler-outcome (verified/non-finding/no-op) · concern-resolution vs decay-eviction.
+- **Re-run the DB counts rigorously** (the v1 numbers used inconsistent windows — 147 lifetime
+  vs 400/406 last-day). Every query states: absolute time window, owner-scope, and whether it
+  measures creation / current-status / in-window resolution. Deliverable: a `baseline.sql` +
+  a captured snapshot committed alongside this doc.
+- **Optional persisted field (P2, flag-gated):** add `drive_total_pressures` +
+  `drive_actionable_pressures` to `emotional_states.source_signals` behind
+  `NMEM_SYM_INTEROCEPTION_RICH_SIGNALS` (default off → byte-identical; the field changes
+  serialized `source_signals`). **Do NOT** fold totals into `drive_pressure_mean` (feeds
+  arousal, interoception.py:326). Success metrics (per Q5) are behavioral — firing-share,
+  admitted-goals, verified source-state change, no-result/backoff rate, retry counts — not
+  pressure or goal-share alone.
+
+### 6.1 — Step 1a: Event-envelope contract (fixes D1)
+- **Defect:** `drive_emit` emits flat (`{**data, 'type'}`, drive_events.py:77);
+  `_on_drive_event` forwards flat (bridge.py:791); `on_event` reads `event['data']`
+  (drives.py:674) → concern provenance is always empty → no `drive_emit` event mints a concern.
+- **Fix (localized, at the adapter):** `_on_drive_event(type, payload)` reconstructs the nested
+  envelope `{'type': type, 'data': {k:v for k,v in payload.items() if k!='type'}}` before
+  `feed_event`. Preferred over touching `on_event` (which also serves correctly-nested direct
+  callers). Gate: **`NMEM_SYM_DRIVE_EVENT_ENVELOPE=1`** (default off → byte-identical).
+- **What turning it ON activates** (the only `drive_emit` events with a ConcernSpec):
+  `extraction.contradiction` → coherence/edge_pair, `hypothesis.disputed` → coherence/hypothesis,
+  `self_model.limitation_discovered` → competence/capability. Other `drive_emit` events
+  (`extraction.triple`, `plasticity.*`, `dreamstate.*`, `analogy.found`, `schema.*`,
+  `prediction.failed`, `outcome.surprising`) have no ConcernSpec — unaffected except where they
+  also carry data-dependent branches.
+- **Subtle behavior change to call out for codex:** once a concern mints, `on_event` **withholds
+  the positive diffuse delta** for that drive (drives.py:707). So any event that has BOTH a
+  ConcernSpec AND a positive same-drive delta in EVENT_PRESSURE_MAP will move pressure from
+  diffuse→concern (not net-new). Enumerate that intersection in the PR.
+- **Tests:** e2e **through the real emitter** — `extract.py` calls `drive_emit` → bridge adapter
+  → `on_event` → assert a coherence `edge_pair` concern exists (NOT a unit test that hand-builds
+  nested data, which is exactly what masked the bug). Flag-off path asserts byte-identical.
+- ⚠️ This is a genuine shared-lib bug: DJ-AI has never seen these concerns mint. Keep OFF for
+  DJ-AI; enable on michelle only.
+
+### 6.2 — Step 1b: Completion-attribution contract (fixes D2)
+- **Defect:** `actuation.py:63` calls `discharge_drive(name, 1.0)` with **no `concern_key`** →
+  `discharge()` settles whichever concern is highest *now* (drives.py:950), possibly one
+  dispatched for a different target; can resolve unrelated concerns and double-relieve.
+- **The seam already exists** — no nmem-sym change needed: `discharge_drive(..., *, concern_key)`
+  (bridge.py:1084) forwards to `discharge(concern_key=)`, and the goal already persists the key
+  at `source_ref.target_key` (goals.py:283). The gap is entirely the caller.
+- **Fix (agent_core + nmem-act plumbing):** carry `target_key` from the goal → into nmem-act
+  `GoalPursuit` observations → into `build_experiential_sink` (actuation.py) → pass as
+  `concern_key` to `discharge_drive`. Add **exactly-once settlement**: idempotent per
+  `(proposal attempt id, concern_key)` so a late/duplicate completion can't relieve twice.
+- **Non-verified outcomes:** a non-finding must NOT discharge (unchanged) but MUST feed the D6
+  backoff (record target-level futility) rather than silently dropping the goal.
+- **Tests:** dispatch for concern A, make B highest, complete A → assert A settled, B untouched;
+  duplicate completion → single settlement; flag-off → legacy top() behavior.
+- Open: whether the key should be the concern key or the richer `context['target']` — codex Q7.
+
+### 6.3 — Step 2: Recall/abandonment backoff contract (fixes D6, generalized)
+- **Defect (general, not recall-specific):** verified success removes pressure; failure/abandon
+  removes the goal's admission barrier **without reducing the source or recording futility** →
+  unmet needs stay repeatedly eligible → effort concentrates on what the agent can't do. recall
+  (88% abandon) is the visible case: a no-surface `_do_recall` reports 0.0, the mirrored
+  `recall_query` concern persists/restores, the drive re-fires; the drive_intent goal abandons.
+  recall IS driven (agent_core/recall.py + `seed_recall` + proactive-retrieve) — not a mystery.
+- **Fix — a target-keyed negative-result ledger.** On a non-finding outcome, record
+  `(target_key | query_fingerprint, source_version, no_result_count, first_seen, next_retry_at)`.
+  The **producer** (curiosity mirror, recall seeding, and any future producer) consults it and
+  **suppresses re-minting/re-seeding** a concern/goal for a target under active backoff until
+  `next_retry_at` (exponential) OR an external state-change bumps `source_version` (new evidence
+  reopens it). This **separates two things the current code conflates**: "need still unresolved"
+  (the concern may persist at reduced firing eligibility) vs "another attempt is worth making"
+  (gated by backoff). Abandonment is NOT evidence the need vanished.
+- **Where it lives:** a small ledger keyed by target; consulted at mint/seed time. Recall's
+  query fingerprint is the natural key; drive concerns use `target_key`.
+- **Tests:** repeated no-surface for the same query → backoff grows, re-mint suppressed;
+  `source_version` bump → reopened; a different query unaffected; verified success clears it.
+- Open: ledger as a new table vs reuse of concern metadata; per-target vs per-(target,action);
+  interaction with `resolve_on_action` mirrored concerns — codex Q8.
+
+### 6.4 — Step 3: Pressure→action→completion taxonomy (fixes D3/D4/D5) — the core contract
+For every `(drive, target_kind)` the system must define a **4-tuple** and refuse to mint
+pressure that lacks one:
+1. **Eligible target** — a concrete, actionable object (a specific hypothesis/cluster/capability/
+   query), never a raw scalar count. (Ungrounded-hypothesis *count* is a symptom, not a target.)
+2. **Action that reduces the source** — repair today's mismatches:
+   - **uncertainty/verify:** the fired handler must actually ground the *named* speculative
+     hypothesis, not return 0.0 (bridge.py:3535) and not run abductive generation for a
+     *disputed* one (bridge.py:3478, which creates more hypotheses). Define a real
+     "ground this hypothesis" verify action with a status-changing outcome.
+   - **curiosity_signal routing (D3b):** a mirrored curiosity concern currently ALWAYS routes to
+     `explore` (CONCERN_KIND_RELIEF['curiosity_signal']=explore, relief.py) regardless of the
+     underlying need. Fix by **carrying the trigger's semantics into the concern's `target_kind`**
+     at mirror time (contradiction→`edge_pair`/`hypothesis`→reconcile; unusual_pattern→a verify-
+     eligible kind; gap→`region`→explore) — so the *action* matches the *need*, not the label.
+   - **competence/extract:** `_do_extraction` only handles `ltm_entry` and otherwise batch-
+     extracts + falsely reports success (bridge.py:3556). Either make extraction
+     capability-scoped or route capability concerns to an action that can actually move the
+     capability's success-rate; add a **capability recovery/resolve event** (absent from
+     `EVENT_CONCERN_RESOLVE`).
+3. **Outcome predicate** — relief counts only on an **observable source-state change**
+   (hypothesis status→grounded/refuted; prediction resolved; capability success-rate up; query
+   surfaced N results) — never "handler returned success." This is the invariant that kills
+   false discharge.
+4. **Standing-pressure representation (fixes D5):** `on_event` currently applies **fixed map
+   constants and ignores `data['pressure']`** (drives.py:705). A producer that needs a magnitude
+   must set a standing level via `mirror`/`reinforce` to a computed value, and `on_event` must be
+   taught to honor a computed pressure for those producer events. Additive constants can't
+   represent "current backlog = X" and leave residual pressure when the backlog empties.
+- **D4 corollary (targeted intents only):** a producer that should create a *pursuit* must emit a
+  **targeted** intent carrying `context['target']['key']` — `_maybe_create_goal_from_intent`
+  returns without a target key (bridge.py:2544), so diffuse-only producers never create goals
+  (why uncertainty made ~13 goals ever). "Raise a drive's diffuse pressure" is NOT a way to
+  create work.
+
+### 6.5 — Flags, invariants, sequencing, test matrix
+- **Flags (all default-off, additive, dep-mapped in capabilities.py):**
+  `NMEM_SYM_DRIVE_EVENT_ENVELOPE` (6.1) · completion-key threading is agent_core/nmem-act plumbing
+  gated by a runtime flag `NMEM_DISCHARGE_CONCERN_KEY` (6.2) · `NMEM_SYM_NEGATIVE_RESULT_BACKOFF`
+  (6.3) · the taxonomy repairs are per-fix flags (6.4) · `NMEM_SYM_INTEROCEPTION_RICH_SIGNALS`
+  (6.0). OFF ⇒ byte-identical, verified by a flag-off e2e.
+- **Hard invariants:** (I1) a drive discharges only on a verified source-state change;
+  (I2) no double relief (exactly-once settlement); (I3) no pressure without a 4-tuple;
+  (I4) OFF = byte-identical; (I5) never manufacture a `self_limitation`/futility from *absence*
+  of evidence (mirror the A7 honesty invariant — a backoff is "not now," not "impossible").
+- **Sequencing:** 6.0 (measure) → 6.1+6.2 (contract) → 6.3 (backoff, before producers) →
+  6.4 (taxonomy). Steps 4-8 (§5.3) come after and are out of scope here.
+- **Rollout discipline:** codex diff review each stage (astra + terra), michelle-only enable,
+  re-measure vs the 6.0 baseline, DJ-AI stays frozen.
+
+### 6.6 — Open questions for codex round 2
+- **Q7 (D2):** thread the concern `key` alone, or the full `context['target']`? Is exactly-once
+  best keyed on proposal-attempt-id, and where does that id live across the nmem-act seam?
+- **Q8 (D6):** ledger as a new table vs concern metadata? per-target vs per-(target,action)?
+  What exactly bumps `source_version` to reopen (new edge/evidence touching the target)?
+- **Q9 (D5):** teach `on_event` to honor `data['pressure']` for a whitelisted set of producer
+  events, or introduce a distinct `set_standing_pressure` path separate from event intake?
+  Which avoids destabilizing the existing fixed-constant events?
+- **Q10 (D3 curiosity):** is re-typing the mirrored concern's `target_kind` (so action matches
+  need) safe given dedup keys on kind, or does it need a separate action-override field on the
+  concern?
+- **Q11 (scope):** is 6.1's envelope fix better done narrowly (adapter re-nest, per above) or as
+  a repo-wide envelope contract with a normalization helper used by every emitter — and does the
+  wider version risk activating latent behavior in events beyond the three ConcernSpec ones?
+- **Q12 (ordering):** should 6.3 (backoff) precede 6.1/6.2? If envelope+attribution land first
+  without backoff, does activating coherence/competence concern minting worsen churn before the
+  backoff exists to contain it?
+
+---
+
+## 7. Codex round-2 reconciliation — must-change-before-coding (v3)
+
+Both reviewers on §6: **build-with-changes** (up from R1's redesign — the contract addressed the
+structural objections). astra reviewed all four repos in-workspace (nmem-sym `e71f98a`, nmem
+`e5654e4`, nmem-act `6508cbc`, michelle `97f27f4`); terra saw nmem-sym only. They converge on the
+same must-changes. Transcripts: `scratchpad/codex2_astra.md`, `codex2_terra.md`. The §6 direction
+holds; it is **not yet a safe build spec**. Do NOT code until the following are specified.
+
+### 7.1 New/sharpened P1s (beyond §6 as written)
+- **Attribution loses the DRIVE, not just the target (§6.2 "gap is entirely the caller" is false).**
+  `SymbolGoalStore.actionable()` drops `source_ref` (goal_store.py:68); `PursuitGoal` has no
+  source field (pursuit.py:48); michelle labels **every** drive-intent proposal `drive:novelty`
+  (cognition.py:215). So `discharge_drive` is always called with `drive_name='novelty'` — threading
+  only `target_key` would hand a e.g. recall concern to the novelty drive, and `discharge()` uses
+  the *named* drive's satisfaction constant without validating the concern's drive (drives.py:945/954).
+  **Implication for the whole investigation:** the discharge/attribution layer collapses all drives
+  to novelty — part of the "novelty domination" appearance is this artifact, not only intake. Fix:
+  carry+validate {owner, drive, action, target, source-version} end-to-end; the accumulator must
+  reject mismatched attribution.
+- **`verified` is not source-state verification.** michelle derives it from sandbox status +
+  absence of negative phrases (cognition.py:157) — "done"→achieved, never reading the generating
+  hypothesis/capability/recall state. I1 needs a **typed, per-target source-transition predicate**,
+  not the boolean-with-a-key.
+- **Idempotency doesn't cover the lifecycle.** `id=f"pursue:{gid}"` is a goal id, not an attempt
+  id (cognition.py:217); the goal is created *before* the internal handler runs (bridge.py:2679);
+  internal settlement, host discharge, and resolve events are **separate payment paths** a sink
+  can't coordinate; the sink runs before GoalPursuit resolves + before salvage (a sink-recorded
+  non-finding can later be salvaged to achievement, runner.py:139). Needs one durable,
+  transactionally-unique attempt-settlement record + dedup of **source-transition credit**, not
+  callback delivery.
+- **Backoff must gate eligibility everywhere, not just minting (§6.3).** A live recall/mirrored
+  concern keeps firing after cooldown (drives.py:1301); durable goals stay actionable
+  independent of minting (goal_store.py:60). Backoff must participate in actionable aggregation,
+  target selection, `peek_ready`/`next_deadline`, goal admission + existing-goal claim, AND
+  reseeding — plus a retry wake-deadline. Trap: skipping a backed-off signal without adding its key
+  to `seen` makes reconciliation *remove* it and write "addressed" back to nmem with no source
+  change (bridge.py:1385/1401).
+- **Backoff conflates outcomes.** `_do_recall` returns false for missing wiring AND empty query;
+  nmem returns false when autonomy disabled or search throws (autonomy.py:164/203); abandonment can
+  happen with no pursuit/sink call (goals.py:590). Define distinct outcomes — searched/no-match,
+  unsupported-action, infra-failure, cancellation, timeout, abandonment, verified — and increment
+  `no_result_count` **only** on a real no-result (preserves I5: never assert futility from absence).
+- **§6.4 still has live false-discharge paths.** verify runs abductive-gen then returns `None`→
+  coerced to `1.0` under honest discharge (bridge.py:3478/2824); prediction-verify returns `None`
+  on missing plugin/caught failure (bridge.py:3494); extract batch-runs + reports success
+  (bridge.py:3556); explore returns success on activation (bridge.py:2879); curiosity
+  `resolve_on_action` settles on one handler result (drives.py:1284). Also: the hypothesis negative
+  transition is `disputed`, not `refuted` — define which transition retires uncertainty.
+- **Re-typing curiosity concerns breaks identity/cleanup/routing/write-back (Q10).** mirror+cleanup
+  enumerate `curiosity_signal`; the resolve callback rejects other kinds; retyping strands guards,
+  drops it from the goal-dedup allowlist (goals.py:258), and a contradiction trigger carries **no
+  edge/hypothesis id** to route to reconcile/verify. Keep provenance stable; add a *separate*
+  validated action-target/need field, and only after nmem supplies a concrete typed target.
+- **Standing pressure is incompatible with mirror settlement (§6.4/Q9).** `reinforce` adds;
+  `mirror` sets a level but marks new concerns `resolve_on_action`, so downstream relief writes
+  "addressed" upstream → circular (the relief mechanism's own label mistaken for source evidence).
+  Needs a **distinct typed standing-pressure API** — source-derived projection, versioned,
+  idempotent, explicit zero/removal/stale-read/wake, independent of `resolve_on_action`; do NOT make
+  `on_event` honor `data['pressure']`.
+- **I1/I3 cannot be unconditional while I4 preserves legacy paths.** Start-credit (drives.py:1157),
+  reconciliation acceptance strength 0.6 (bridge.py:3301), self-deception concern removal
+  (bridge.py:3070), no-handler full relief (drives.py:1237), generic negative deltas
+  (dreamstate.complete), and keyless `record_comms_response` discharge (bridge.py:891) all relieve
+  without a source transition. Scope I1/I3 to **contract-enabled needs** and forbid legacy
+  settlement from mutating them. Note: concern decay + cap eviction also fade pressure without a
+  source change — report separately, never count as success.
+
+### 7.2 Factual corrections to §6 (fix in the spec)
+- **6.0:** `state()` does NOT expose actionable/cooldown/in-flight/uncapped counts; its `ready`
+  ignores concern pressure (drives.py:153); and an actionable read via `_fire_pressure`→`is_guarded`
+  **mutates** state (clears expired guards). Need a non-mutating, settled-tick snapshot; label each
+  metric available-now / derivable / needs-new-instrumentation.
+- **6.1:** `extraction.contradiction` has **no** EVENT_PRESSURE_MAP entry → minting it is *new*
+  coherence pressure, not a diffuse transfer; `self_model.limitation_discovered` **still won't mint**
+  (no `capability` in payload); enabling also activates `hypothesis.confirmed` resolution + omission-
+  guilt damping for the two contradiction events. `concern_key()` concatenates unescaped values →
+  collision-prone as a cross-repo id.
+
+### 7.3 Required changes before coding (merged astra + terra)
+1. **Define contract-mode scope**; isolate contract needs from legacy acceptance/suppression/
+   start-credit/generic-relief; scope I1/I3 there; separate verified-reduction from affect
+   regulation, decay, admission-deferral, and administrative retirement.
+2. **Full cross-repo attribution schema + durable settlement** — {owner, drive, action/contract-
+   version, canonical source id, concern generation, source version, target} + attempt UUID at
+   claim; transactionally-unique settlement; dedup source-transition credit. Fix `actionable()`/
+   `PursuitGoal` dropping source_ref and michelle's hardcoded `drive:novelty`.
+3. **Replace the `verified` boolean** as discharge authority with per-target source-transition
+   evidence; repair the false-success handlers (verify/prediction/extract/explore/resolve_on_action).
+4. **Extend backoff to eligibility everywhere** (aggregation/selection/peek/deadline/admission/claim/
+   reseed) + typed outcome taxonomy; durable owner-scoped ledger table (not concern metadata) keyed
+   by (owner, canonical target, action/contract-version) + source version; reopen only on registered
+   state revisions.
+5. **Preserve curiosity provenance separately from action target**, incl. dedup aliases + verified
+   upstream write-back; gate on a nmem typed-target contract.
+6. **Separate standing-pressure lifecycle** (decay/eviction/stale/version-ordering/removal).
+7. **Correct 6.0/6.1 claims + the enablement dependency + test matrix** (existing-ON × new-OFF,
+   mixed, timer/event, old goals, restart/replay, concurrent completion, host-version support).
+
+### 7.4 Revised enablement order (both reviewers)
+baseline → define attribution + typed outcomes + invariant scope → implement settlement + dispatch/
+claim **backoff** → validate each per-target contract → **then** enable envelope intake *selectively*
+(per qualified event with a valid 4-tuple) → later producers (uncertainty backlog, curiosity
+diversity). **Q12 resolved:** plumbing (envelope adapter, key threading) may LAND early but stay
+DISABLED; backoff + valid taxonomy/settlement must exist **before enabling** the new concern types —
+and backoff alone is insufficient because false-positive discharges never enter backoff.

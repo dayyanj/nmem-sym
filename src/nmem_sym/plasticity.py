@@ -134,6 +134,176 @@ async def apply_ltd(pool: asyncpg.Pool, edge_ids: list[int], strength: float | N
         log.warning(f"Failed to apply LTD: {e}")
 
 
+async def _edges_for_hypotheses(pool: asyncpg.Pool, hyp_ids: list[int]) -> list[int]:
+    """Resolve a set of hypothesis ids to the concrete edges on their paths.
+
+    Used by the surfacing credit step to aim reinforcement at the edges of the
+    hypotheses the answer actually used (echo-back), rather than the whole surfaced
+    union. Reads live path_edges; best-effort ([] on error)."""
+    import json
+    if not hyp_ids:
+        return []
+    try:
+        rows = await pool.fetch(
+            "SELECT path_edges FROM symbol_hypotheses WHERE id = ANY($1)", hyp_ids)
+    except Exception:
+        return []
+    edges: list[int] = []
+    for r in rows:
+        raw = r["path_edges"]
+        if not raw:
+            continue
+        seq = raw if isinstance(raw, list) else json.loads(raw)
+        for v in seq:
+            try:
+                edges.append(int(v))
+            except (TypeError, ValueError):
+                continue
+    return sorted(set(edges))
+
+
+async def credit_surfacing(pool: asyncpg.Pool, *, max_rows: int = 500) -> dict:
+    """Phase 1 credit assignment: reinforce/depress the edges that were SURFACED on a
+    turn by the turn's resolved outcome, reusing LTP/LTD + the somatic-marker EWMA.
+
+    Offline (dreamstate) counterpart of the per-turn participation ledger. For each
+    uncredited ledger row with a resolved outcome, the credited edge set is the
+    echo-back subset (``used_ids`` hypotheses → their path_edges) when present, else the
+    full surfaced ``edge_ids``; surfaced-but-unused edges get a light refresh. Positive
+    outcomes LTP, negative LTD; the somatic marker records the outcome sign.
+
+    Anti-collapse (M5): per-edge total change this cycle is capped at
+    ``surfacing_credit_max_delta``. Returns counts for DreamstateStats. Caller gates on
+    ``surfacing_credit_enabled``; fully fail-open (per-row + overall)."""
+    import json
+    from collections import defaultdict
+
+    stats = {"rows": 0, "edges_ltp": 0, "edges_ltd": 0, "skipped": 0, "diversity": 1.0}
+    try:
+        rows = await pool.fetch(
+            """
+            SELECT id, hypothesis_ids, edge_ids, used_ids, outcome
+            FROM symbol_surfacing_ledger
+            WHERE outcome IS NOT NULL AND credited_at IS NULL
+            ORDER BY surfaced_at
+            LIMIT $1
+            """,
+            max_rows,
+        )
+    except Exception:
+        log.warning("credit_surfacing: ledger read failed", exc_info=True)
+        return stats
+    if not rows:
+        return stats
+
+    def _as_int_list(raw) -> list[int]:
+        if not raw:
+            return []
+        seq = raw if isinstance(raw, list) else json.loads(raw)
+        out: list[int] = []
+        for v in seq:
+            try:
+                out.append(int(v))
+            except (TypeError, ValueError):
+                continue
+        return out
+
+    pos: dict[int, float] = defaultdict(float)   # edge -> accumulated LTP strength
+    neg: dict[int, float] = defaultdict(float)   # edge -> accumulated LTD strength
+    som_pos: set[int] = set()
+    som_neg: set[int] = set()
+    credited_ids: list[int] = []
+    unused_factor = float(config.settings.surfacing_unused_refresh_factor)
+    total_slots = 0   # sum of credited-edge occurrences across rows (for the diversity guard)
+
+    for r in rows:
+        try:
+            outcome = float(r["outcome"])
+            edge_ids = _as_int_list(r["edge_ids"])
+            used_hyps = _as_int_list(r["used_ids"])
+            if used_hyps:
+                used_edges = await _edges_for_hypotheses(pool, used_hyps)
+                used_set = set(used_edges)
+                unused_edges = [e for e in edge_ids if e not in used_set]
+                targets = [(used_edges, 1.0), (unused_edges, unused_factor)]
+            else:
+                targets = [(edge_ids, 1.0)]
+            base = (config.LTP_INCREMENT if outcome >= 0 else config.LTD_INCREMENT) * min(abs(outcome), 1.0)
+            for edges, wfactor in targets:
+                incr = base * wfactor
+                if incr <= 0:
+                    continue
+                for e in edges:
+                    total_slots += 1
+                    if outcome >= 0:
+                        pos[e] += incr
+                        som_pos.add(e)
+                    else:
+                        neg[e] += incr
+                        som_neg.add(e)
+            credited_ids.append(r["id"])
+        except Exception:
+            stats["skipped"] += 1
+            log.warning("credit_surfacing: row %s failed", r.get("id"), exc_info=True)
+
+    cap = float(config.settings.surfacing_credit_max_delta)
+
+    # Anti-collapse diversity guard (M5): if the credit cycle is pounding the same few
+    # edges over and over (distinct-edge diversity below the floor) with enough volume to
+    # be meaningful, the loop is starting to collapse into confirmation bias — alarm and
+    # halve the effective per-edge cap so a correlated burst can't lurch the graph.
+    distinct_edges = len(set(pos) | set(neg))
+    diversity = (distinct_edges / total_slots) if total_slots else 1.0
+    stats["diversity"] = round(diversity, 4)
+    floor = float(config.settings.surfacing_diversity_floor)
+    if total_slots >= 10 and diversity < floor:
+        log.warning("credit_surfacing: LOW surfaced-edge diversity %.3f < floor %.3f "
+                    "(%d distinct / %d slots) — backing off credit rate",
+                    diversity, floor, distinct_edges, total_slots)
+        cap *= 0.5
+
+    async def _apply(bucket: dict[int, float], fn) -> int:
+        # Bucket edges by capped strength so a burst of correlated outcomes can't lurch
+        # any single edge, and to keep the query count small.
+        by_strength: dict[float, list[int]] = defaultdict(list)
+        for e, s in bucket.items():
+            by_strength[round(min(s, cap), 4)].append(e)
+        n = 0
+        for s, es in by_strength.items():
+            if s > 0 and es:
+                await fn(pool, es, strength=s)
+                n += len(es)
+        return n
+
+    stats["edges_ltp"] = await _apply(pos, apply_ltp)
+    stats["edges_ltd"] = await _apply(neg, apply_ltd)
+
+    # Somatic-marker EWMA — the outcome tag on the credited edges (reuses prediction.py).
+    try:
+        from nmem_sym.prediction import _update_somatic_markers
+        if som_pos:
+            await _update_somatic_markers(pool, list(som_pos), 1.0)
+        if som_neg:
+            await _update_somatic_markers(pool, list(som_neg), -1.0)
+    except Exception:
+        log.warning("credit_surfacing: somatic-marker update failed", exc_info=True)
+
+    if credited_ids:
+        try:
+            await pool.execute(
+                "UPDATE symbol_surfacing_ledger SET credited_at = NOW() WHERE id = ANY($1)",
+                credited_ids,
+            )
+            stats["rows"] = len(credited_ids)
+        except Exception:
+            log.warning("credit_surfacing: mark-credited failed", exc_info=True)
+
+    if stats["rows"]:
+        log.info("credit_surfacing: %d rows, +%d LTP / -%d LTD edges (%d skipped)",
+                 stats["rows"], stats["edges_ltp"], stats["edges_ltd"], stats["skipped"])
+    return stats
+
+
 async def record_coactivations(pool: asyncpg.Pool, node_ids: list[int]):
     """Record co-activation for all pairs of activated nodes.
 

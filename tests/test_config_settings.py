@@ -66,11 +66,13 @@ _DEFAULT_ON = {
     "prediction_confounder_detection", "prediction_dreamstate_enabled",
     "prediction_novelty_gate_enabled", "retention_enabled", "search_augmentation",
     "self_model_concept_clusters", "trace_persist_enabled",
+    # §6.0 drive-homeostasis: pure-observability rich signals, intentionally default ON.
+    "interoception_rich_signals",
 }
 
 
 def test_default_on_booleans_stay_on(monkeypatch):
-    """The 24 default-ON flags are exactly these — a guard against accidental flips."""
+    """The 25 default-ON flags are exactly these — a guard against accidental flips."""
     for name in list(SymSettings.model_fields):
         monkeypatch.delenv(PREFIX + name.upper(), raising=False)
     s = SymSettings()

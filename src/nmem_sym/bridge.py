@@ -789,6 +789,16 @@ class SymbolBridge:
         and the bridge routes it into the DriveAccumulator.
         """
         # data already has 'type' set by drive_emit, but be defensive
+        if config.settings.drive_event_envelope:
+            # §6.1/D1: drive_emit builds a FLAT payload ({**data, 'type'}), but on_event reads
+            # provenance from event['data'] — so today no drive_emit-sourced event can mint an
+            # object-bound concern. Re-nest here so provenance reaches on_event. The callback's
+            # event_type is authoritative (a stray 'type' inside data is dropped). Localized to
+            # this adapter: the other drive_on handlers (surprise / pending-utterance) still see
+            # the original flat payload, so their contract is unchanged.
+            payload = {k: v for k, v in (data or {}).items() if k != 'type'}
+            self.feed_event({'type': event_type, 'data': payload})
+            return
         event = dict(data) if data else {}
         event.setdefault('type', event_type)
         self.feed_event(event)
@@ -2377,6 +2387,93 @@ class SymbolBridge:
         if config.settings.world_model_enabled and status:
             await self._record_transition_from_outcome(kwargs, status)
         return episode_id
+
+    async def record_surfacing_outcome(
+        self,
+        *,
+        turn_id: str | None = None,
+        goal_id: int | None = None,
+        outcome: float,
+        source: str = "goal",
+        produced_answer: str = "",
+        agent_id: str | None = None,
+    ) -> int:
+        """Stamp a grounded outcome onto the surfacing-ledger row(s) for a turn, so the
+        offline dreamstate credit step (``surfacing_credit_enabled``) can reinforce or
+        depress the edges/hypotheses that were surfaced (Phase 1 credit assignment).
+
+        Exact match on ``turn_id`` (the precise, one-turn link — mirrors the
+        ``confirm_hypothesis`` contract shape); when no ``turn_id`` is available it
+        falls back to the agent's uncredited rows surfaced within
+        ``surfacing_credit_window_hours``. This ONLY updates ledger columns —
+        reinforcement is offline. Returns the number of rows stamped. Fail-open: a
+        malformed outcome from an external sink must never propagate out of the bridge.
+        """
+        if self._graph is None or not config.settings.surfacing_ledger_enabled:
+            return 0
+        try:
+            answer = produced_answer or ""
+            if turn_id:
+                res = await self._graph.pool.execute(
+                    """
+                    UPDATE symbol_surfacing_ledger
+                    SET outcome = $2,
+                        outcome_source = $3,
+                        produced_answer = CASE WHEN $4 <> '' THEN $4 ELSE produced_answer END,
+                        metadata = jsonb_set(metadata, '{goal_id}', to_jsonb($5::bigint), true)
+                    WHERE turn_id = $1 AND outcome IS NULL
+                    """,
+                    turn_id, float(outcome), source, answer, goal_id,
+                )
+            else:
+                aid = agent_id if agent_id is not None else (self._agent_id or "")
+                res = await self._graph.pool.execute(
+                    """
+                    UPDATE symbol_surfacing_ledger
+                    SET outcome = $2,
+                        outcome_source = $3,
+                        produced_answer = CASE WHEN $4 <> '' THEN $4 ELSE produced_answer END
+                    WHERE agent_id = $1 AND outcome IS NULL AND credited_at IS NULL
+                      AND surfaced_at > now() - make_interval(hours => $5::int)
+                    """,
+                    aid, float(outcome), source, answer,
+                    int(config.settings.surfacing_credit_window_hours),
+                )
+            try:
+                return int(res.split()[-1])
+            except (ValueError, IndexError, AttributeError):
+                return 0
+        except Exception:
+            log.warning("record_surfacing_outcome failed", exc_info=True)
+            return 0
+
+    async def record_surfacing_answer(
+        self, turn_id: str, produced_answer: str, agent_id: str | None = None
+    ) -> int:
+        """Attach the produced answer to a surfacing-ledger row after generation, so the
+        offline echo-back pass (``surfacing_echo_enabled``) can attribute which surfaced
+        items the answer actually used. Leaves ``outcome`` untouched (converse/soft turns
+        are graded later by affect/feedback). No-op unless the ledger is enabled. Fail-open."""
+        if self._graph is None or not config.settings.surfacing_ledger_enabled:
+            return 0
+        if not turn_id or not produced_answer:
+            return 0
+        try:
+            res = await self._graph.pool.execute(
+                """
+                UPDATE symbol_surfacing_ledger
+                SET produced_answer = $2
+                WHERE turn_id = $1 AND produced_answer = ''
+                """,
+                turn_id, produced_answer,
+            )
+            try:
+                return int(res.split()[-1])
+            except (ValueError, IndexError, AttributeError):
+                return 0
+        except Exception:
+            log.warning("record_surfacing_answer failed", exc_info=True)
+            return 0
 
     async def _record_transition_from_outcome(self, kwargs: dict, status: str) -> None:
         """Accumulate one S→A→S′ world-model transition from an outcome. Best-effort;
@@ -4087,7 +4184,9 @@ class SymbolBridge:
 
     # ── Search augmentation (manual, not automatic) ─────────
 
-    async def augment_search(self, query: str) -> str:
+    async def augment_search(
+        self, query: str, turn_id: str | None = None, agent_id: str | None = None
+    ) -> str:
         """Activate the symbol graph and return context string.
 
         Callers append this to their prompt alongside nmem results.
@@ -4097,10 +4196,17 @@ class SymbolBridge:
         subgraph, the most plausible ones are appended. This surfaces
         speculative graph inferences (e.g. "X may relate to Y via ...")
         alongside the activated factual context.
+
+        ``turn_id`` is an opaque, host-minted per-turn correlation id (NOT an LLM
+        concept). When supplied and ``surfacing_ledger_enabled`` is set, one cheap
+        ledger row records which hypotheses/edges were surfaced this turn, so a
+        later grounded outcome can be credited back to them (Phase 1 credit
+        assignment). ``agent_id`` overrides the bridge's own scope for the row.
         """
         if not self._config.search_augmentation:
             return ""
 
+        surfacing_meta: dict = {}
         try:
             result = await self._graph.activate(query)
             if not result.activated_nodes:
@@ -4114,9 +4220,11 @@ class SymbolBridge:
 
             # ── C1: surface hypotheses overlapping activated nodes ──
             if config.settings.hypotheses_enabled:
-                hypothesis_context = await self._surface_hypotheses(result.activated_nodes)
+                hypothesis_context, hyp_meta = await self._surface_hypotheses(result.activated_nodes)
                 if hypothesis_context:
                     context = f"{context}\n\n{hypothesis_context}" if context else hypothesis_context
+                if hyp_meta:
+                    surfacing_meta = hyp_meta
 
             # ── C2: surface structural patterns (schemas) ──
             if config.settings.schemas_enabled:
@@ -4166,12 +4274,43 @@ class SymbolBridge:
                 if strat_context:
                     context = f"{context}\n\n{strat_context}" if context else strat_context
 
+            # Phase 1 — participation ledger. One cheap INSERT of already-in-hand
+            # data (no extra jsonb scan); the surfaced set is what a later outcome
+            # gets credited against. Flag-gated + fail-open, so it ships dark and a
+            # ledger failure never affects the returned context.
+            if turn_id and surfacing_meta and config.settings.surfacing_ledger_enabled:
+                await self._write_surfacing_ledger(turn_id, agent_id, "hypothesis", surfacing_meta)
+
             self._stats.search_augmentations += 1
             self._stats.last_search_augment_at = datetime.now(timezone.utc)
             return context
         except Exception:
             log.warning("Bridge: search augmentation failed", exc_info=True)
             return ""
+
+    async def _write_surfacing_ledger(
+        self, turn_id: str, agent_id: str | None, surface_kind: str, meta: dict
+    ) -> None:
+        """Record which surfaced edges/hypotheses were returned this turn so a later
+        outcome can be credited back to them (Phase 1). Fully fail-open — a ledger
+        write must never disturb a live turn."""
+        try:
+            import json
+            aid = agent_id if agent_id is not None else (self._agent_id or "")
+            await self._graph.pool.execute(
+                """
+                INSERT INTO symbol_surfacing_ledger
+                    (turn_id, agent_id, surface_kind, hypothesis_ids, edge_ids, node_ids, rank_scores)
+                VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6::jsonb, $7::jsonb)
+                """,
+                turn_id, aid, surface_kind,
+                json.dumps(meta.get("hypothesis_ids", [])),
+                json.dumps(meta.get("edge_ids", [])),
+                json.dumps(meta.get("node_ids", [])),
+                json.dumps(meta.get("rank_scores", {})),
+            )
+        except Exception:
+            log.warning("Bridge: surfacing-ledger write failed", exc_info=True)
 
     async def _surface_capability_assessment(self) -> str:
         """Metacognitive self-assessment block (Slice D+): known strengths/weaknesses +
@@ -4332,17 +4471,19 @@ class SymbolBridge:
             log.warning("Analogy surfacing failed: %s", e)
             return ""
 
-    async def _surface_hypotheses(self, activated_nodes) -> str:
+    async def _surface_hypotheses(self, activated_nodes) -> tuple[str, dict]:
         """Return top hypotheses whose path_nodes overlap activated subgraph.
 
         Picks up to 5 hypotheses ranked by confidence × path-overlap ratio.
-        Returns empty string if nothing relevant.
+        Returns ``(context_text, meta)`` where ``meta`` carries the surfaced ids
+        (hypothesis_ids / edge_ids / node_ids / rank_scores) for the participation
+        ledger (Phase 1 credit assignment). Returns ``("", {})`` if nothing relevant.
         """
         if not activated_nodes:
-            return ""
+            return "", {}
         node_ids = [n.id for n in activated_nodes]
         if not node_ids:
-            return ""
+            return "", {}
 
         pool = self._graph.pool
         # jsonb ?| takes a text[]; the activated node ids are bigints.
@@ -4359,7 +4500,10 @@ class SymbolBridge:
                     -- — the dominant per-turn cost (~750ms-1s). The ?| operator
                     -- is satisfiable from the partial GIN index, so this scans
                     -- only the handful of genuinely overlapping rows.
-                    SELECT id, description, plausibility, confidence, status, path_nodes
+                    -- path_edges/path_nodes are carried through for the surfacing
+                    -- ledger (the concrete edges credit assignment reinforces).
+                    SELECT id, description, plausibility, confidence, status,
+                           novelty_score, path_nodes, path_edges
                     FROM symbol_hypotheses
                     WHERE status IN ('speculative', 'grounded')
                       AND jsonb_array_length(path_nodes) > 0
@@ -4368,6 +4512,7 @@ class SymbolBridge:
                 scored AS (
                     SELECT
                         id, description, plausibility, confidence, status,
+                        novelty_score, path_nodes, path_edges,
                         (
                             SELECT COUNT(*)::float / GREATEST(jsonb_array_length(path_nodes), 1)
                             FROM jsonb_array_elements_text(path_nodes) elem
@@ -4375,30 +4520,76 @@ class SymbolBridge:
                         ) AS overlap_ratio
                     FROM candidates
                 )
-                SELECT id, description, plausibility, confidence, status, overlap_ratio
+                SELECT id, description, plausibility, confidence, status,
+                       novelty_score, path_nodes, path_edges, overlap_ratio
                 FROM scored
                 WHERE overlap_ratio > 0
                 ORDER BY confidence * overlap_ratio DESC, plausibility DESC
-                LIMIT 5
+                LIMIT 8
                 """,
                 node_ids,
                 node_ids_text,
             )
         except Exception as e:
             log.debug("Hypothesis surfacing failed: %s", e)
-            return ""
+            return "", {}
 
         if not rows:
-            return ""
+            return "", {}
+
+        rows = list(rows)
+        # Anti-collapse exploration floor (Phase 1, M5): once the self-improvement loop is
+        # active, reserve a slot or two for higher-novelty / lower-ranked hypotheses so
+        # credit-reinforced high-weight edges can't fully starve exploration. When off, this
+        # is the original top-5-by-(confidence×overlap) selection — byte-identical.
+        slots = int(config.settings.surfacing_exploration_slots)
+        if config.settings.surfacing_ledger_enabled and slots > 0 and len(rows) > 5:
+            primary = rows[: max(0, 5 - slots)]
+            chosen = {r["id"] for r in primary}
+            rest = [r for r in rows if r["id"] not in chosen]
+            rest.sort(key=lambda r: (r["novelty_score"] or 0.0), reverse=True)
+            rows = primary + rest[:slots]
+        else:
+            rows = rows[:5]
+
+        import json
+
+        def _as_int_list(raw) -> list[int]:
+            if not raw:
+                return []
+            seq = raw if isinstance(raw, list) else json.loads(raw)
+            out: list[int] = []
+            for v in seq:
+                try:
+                    out.append(int(v))
+                except (TypeError, ValueError):
+                    continue
+            return out
 
         lines = ["=== Graph Hypotheses (speculative) ==="]
+        hyp_ids: list[int] = []
+        edge_ids: list[int] = []
+        node_id_acc: list[int] = []
+        rank_scores: dict[str, float] = {}
         for r in rows:
             tag = "grounded" if r["status"] == "grounded" else "speculative"
             plaus = f"{r['plausibility']:.2f}" if r["plausibility"] else "—"
             lines.append(
                 f"• [{tag}, plausibility={plaus}] {r['description']}"
             )
-        return "\n".join(lines)
+            hid = int(r["id"])
+            hyp_ids.append(hid)
+            edge_ids.extend(_as_int_list(r["path_edges"]))
+            node_id_acc.extend(_as_int_list(r["path_nodes"]))
+            rank_scores[str(hid)] = float((r["confidence"] or 0.0) * (r["overlap_ratio"] or 0.0))
+
+        meta = {
+            "hypothesis_ids": hyp_ids,
+            "edge_ids": sorted(set(edge_ids)),
+            "node_ids": sorted(set(node_id_acc)),
+            "rank_scores": rank_scores,
+        }
+        return "\n".join(lines), meta
 
 
 # ── Emotion facade ────────────────────────────────────────
