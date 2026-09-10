@@ -675,3 +675,85 @@ per-turn vs drive-tick cadence unification; `defer` vs critical-obligation winne
 - L7 operational criterion.
 - Interaction with the obligation meta-arbiter (a `defer` directive vs a critical
   obligation — who wins?).
+
+---
+
+## 12. Step 2c design — competence-outcome provenance (the writer wiring)
+
+**Status:** design-only. Step 1.5 built the scoped store + read path
+(`self_capability_scoped`, `record_scoped_capability_outcome`,
+`assess_scoped_capability`) and step 2 reads it via `gather_signals`. 2c is the
+missing WRITE: fold real outcomes into the scoped table so competence actually
+accrues per `(agent, venture, domain, capability)`. The hard part is not the write
+— it's getting `(venture, domain)` *to* the write site.
+
+### 12.1 The provenance chain (what exists today)
+
+```
+host decision point ──(ControlContext: venture, domain)──> action
+        │                                                     │
+        │ nmem-act ActionProposal (types.py:99)               │ executes
+        │   — carries confidence/est_cost/est_risk,            │
+        │     but NO venture/domain today                      ▼
+        └───────────────────────────────────> bridge.record_action_outcome(**kwargs)
+                                                   (bridge.py:2215)
+                                                       │  reads action_type / status / utility
+                                                       ▼
+                              _record_capability_from_outcome(kwargs)  (bridge.py:2278)
+                                   → record_capability_outcome(capability=action_type, …)   [COARSE, exists]
+                                   ✗ no scoped write, because kwargs has no venture/domain
+```
+
+`kwargs` also feed the `(source, action_type)` episode (`episodes.record_action_outcome`,
+episodes.py:48) and the coarse capability stats. **None of these carry venture/domain.**
+
+### 12.2 The tension: host-initiated vs autonomous actions
+
+- **Host-initiated** (a converse turn, a delegated task): the host built a
+  `ControlContext(venture, domain)` at the decision point, so it *knows* the scope —
+  it just needs a channel to carry it to `record_action_outcome`.
+- **Autonomous** (drive-triggered pursuit/exploration): the action arose from
+  internal pressure, not a venture-scoped task. There is no natural venture/domain.
+  Goals are owner-scoped (`owner_agent`) but **not** venture/domain-tagged.
+
+So a single "thread the context through" solution does not cover autonomous actions
+— and autonomous actions are most of michelle's activity. Forcing a venture/domain
+onto them would fabricate scope (the exact "attribute pooled evidence as if ownership
+were known" trap codex B2 warned against for legacy rows).
+
+### 12.3 Recommended approach (two lanes, honest about coverage)
+
+1. **Carry scope where it is known (host-initiated).** Add optional
+   `venture: str | None` / `domain: str | None` to the nmem-act `ActionProposal`
+   (types.py) — additive, default None, ignored by existing actuators. The host
+   populates them from the same `ControlContext` it used for `bind_directive`. The
+   OutcomeSink threads them into `record_action_outcome(**kwargs)`.
+2. **Add the scoped writer alongside the coarse one.** New
+   `_record_scoped_capability_from_outcome(kwargs)` in the bridge, called right after
+   `_record_capability_from_outcome` (bridge.py:2252) — reads `kwargs.get("venture")`
+   / `kwargs.get("domain")`; if BOTH present, calls `record_scoped_capability_outcome`
+   (already flag-gated on `metacog_scoped_competence_enabled`, already fail-open). If
+   either is absent → **no scoped write** (coarse still records, as today). This is
+   the honest coverage boundary: scoped competence accrues only where scope is known.
+3. **Autonomous actions stay coarse-only until domain classification exists.** The
+   task→domain-centroid classifier (§4-bis, deferred) is what would let an autonomous
+   action infer a domain from its goal/activation text. Until then, autonomous
+   actions record coarse competence only, and `self_capability_scoped` populates from
+   host-initiated actions. `log()` the drop rate so sparse scoped data is not mistaken
+   for "the agent is uniformly competent."
+
+### 12.4 Reuse vs greenfield
+
+- **Reuse:** `record_scoped_capability_outcome` (step 1.5), the existing
+  `record_action_outcome` → `_record_*_from_outcome` dispatch (bridge.py:2215–2252),
+  the coarse writer as the pattern to mirror.
+- **Greenfield:** optional venture/domain on `ActionProposal` (nmem-act) + OutcomeSink
+  threading; `_record_scoped_capability_from_outcome`; the domain classifier (for the
+  autonomous lane) is a separate, later piece.
+
+### 12.5 Sequencing note
+
+2c should land **after** the michelle canary run confirms the read/directive path
+behaves (the pressure→directive distribution is sane and the seam fires), so we wire
+the writer knowing the consumer works. Until then the scoped table stays empty and
+`gather_signals` competence is simply `None` (neutral) — no harm.
