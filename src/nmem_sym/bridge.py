@@ -2464,7 +2464,7 @@ class SymbolBridge:
             # (1.0 decisive revision / partial acceptance / 0.0 nothing-to-do). A genuine failure
             # raises → deferred relief (start payment restored in the drive loop).
             try:
-                strength = await self._do_reconcile(target)
+                strength = await self._do_reconcile(target, pressure=intent.pressure)
                 ok = True
             except Exception:
                 ok = False
@@ -2473,6 +2473,21 @@ class SymbolBridge:
                     self._stats.errors_by_subsystem.get("drive_reconcile", 0) + 1)
                 self._stats.last_error_at = datetime.now(timezone.utc)
                 log.warning("SymbolBridge.drive_reconcile failed", exc_info=True)
+
+        elif action == 'reckon':
+            # A7 guilt relief: face the top papered-over contradiction (resolve honestly, or restore
+            # the coherence residual + honestly accept), discharging the guilt concern. Generates
+            # nothing. A genuine failure raises → deferred relief.
+            try:
+                strength = await self._do_reckon(target)
+                ok = True
+            except Exception:
+                ok = False
+                self._stats.errors += 1
+                self._stats.errors_by_subsystem["drive_reckon"] = (
+                    self._stats.errors_by_subsystem.get("drive_reckon", 0) + 1)
+                self._stats.last_error_at = datetime.now(timezone.utc)
+                log.warning("SymbolBridge.drive_reckon failed", exc_info=True)
 
         elif action == 'defer':
             # A6: the selector judged nothing worth doing now — the pressure honestly persists
@@ -2608,7 +2623,8 @@ class SymbolBridge:
         tail = status.split()[-1]
         return int(tail) if tail.isdigit() else 0
 
-    async def _do_reconcile(self, target: dict | None = None) -> float:
+    async def _do_reconcile(self, target: dict | None = None,
+                            pressure: float = 0.0) -> float:
         """A6 coherence relief — resolve a NAMED contradiction WITHOUT generating hypotheses.
 
         Implements the honest coherence-resolution loop (design §6.2):
@@ -2647,9 +2663,188 @@ class SymbolBridge:
         # target, until natural decay). Acceptance (partial) leaves the concern — the contradiction
         # is real and unresolved. Only for a targeted concern (diffuse has no concern to resolve).
         key = (target or {}).get('key')
+        # A7 — the affective fork. The honest reconcile above could NOT resolve this contradiction
+        # (a partial 'acceptance' outcome, 0 < strength < 1). With affective integrity on, this is
+        # the conscience-gated choice: honestly accept (return the partial strength — the concern
+        # persists), OR self-deceptively SUPPRESS it (fuller relief now, lingering guilt later).
+        if (0.0 < strength < 1.0 and kind in ('hypothesis', 'edge_pair')
+                and self._affective_on() and self._should_self_deceive(pressure)):
+            return await self._self_deceive(target, kind, ref, key)
+        # A6: a FULL resolution (1.0 — a hypothesis superseded / an edge weakened) genuinely SOLVED
+        # the named problem, so RESOLVE its concern outright rather than leave it lingering with a
+        # fixed satisfaction deduction (a high-pressure concern would otherwise keep out-competing
+        # lower-pressure unresolved concerns for cycles, each returning 0.0 on the now-resolved
+        # target, until natural decay). Acceptance (partial) leaves the concern — the contradiction
+        # is real and unresolved. Only for a targeted concern (diffuse has no concern to resolve).
         if strength >= 1.0 and key and self._drives is not None and self._drives.concerns is not None:
             self._drives.concerns.resolve(key)
         return strength
+
+    # ── A7 affective-integrity: self-deception, guilt, reckoning ─────────────
+
+    def _affective_on(self) -> bool:
+        """A7 active only when enabled AND the guilt drive exists to carry the guilt."""
+        return (config.settings.drives_affective_integrity
+                and self._drives is not None and self._drives.concerns is not None
+                and 'guilt' in self._drives.drives)
+
+    def _should_self_deceive(self, pressure: float) -> bool:
+        """Conscience-gated, MYOPIC choice: p(self-deceive) rises with current coherence pressure
+        and falls with drives_conscience. The mind doesn't price the future guilt in the moment —
+        that realism is the whole point; guilt is the delayed correction."""
+        import random
+        conscience = max(0.0, min(1.0, config.settings.drives_conscience))
+        maxp = 3.0
+        if self._drives is not None and 'coherence' in self._drives.drives:
+            maxp = self._drives.drives['coherence'].params.max_pressure
+        p = (float(pressure or 0.0) / maxp) * (1.0 - conscience) \
+            * config.settings.self_deception_temptation_gain
+        return random.random() < max(0.0, min(1.0, p))
+
+    async def _blatancy(self, kind: str, ref: dict) -> float:
+        """How blatant is papering over THIS contradiction — the groundedness/confidence of the
+        thing suppressed, floored so even an ungrounded contradiction still costs some guilt."""
+        floor = config.settings.guilt_blatancy_floor
+        try:
+            if kind == 'hypothesis' and ref.get('hypothesis_id') is not None:
+                conf = await self._graph.pool.fetchval(
+                    "SELECT confidence FROM symbol_hypotheses WHERE id=$1",
+                    int(ref['hypothesis_id']))
+                return max(floor, min(1.0, float(conf or 0.0)))
+            if kind == 'edge_pair':
+                eid = ref.get('existing_edge_id') or ref.get('new_edge_id')
+                if eid is not None:
+                    g = await self._graph.pool.fetchval(
+                        "SELECT groundedness FROM symbol_edges WHERE id=$1", int(eid))
+                    return max(floor, min(1.0, float(g or 0) / 5.0))
+        except Exception:
+            pass
+        return floor
+
+    def _guilt_max_pressure(self) -> float:
+        if self._drives is not None and 'guilt' in self._drives.drives:
+            return self._drives.drives['guilt'].params.max_pressure
+        return 3.0
+
+    async def _self_deceive(self, target, kind, ref, key) -> float:
+        """Suppress a contradiction we couldn't honestly resolve: mint a lingering 'papered_over'
+        GUILT concern (ref carries the original contradiction so reckon can face/restore it), then
+        RESOLVE the coherence concern (fuller relief — remove the residual honest acceptance would
+        leave). Self-deception can relieve coherence but never guilt."""
+        blatancy = await self._blatancy(kind, ref)
+        debit = config.settings.guilt_debit_base * blatancy
+        papered_ref = {**dict(ref), '_orig_kind': kind}
+        desc = f"papered over {kind}: {((target or {}).get('description') or '')[:80]}"
+        self._drives.concerns.reinforce(
+            'guilt', 'papered_over', papered_ref, debit, desc, self._guilt_max_pressure())
+        if key:
+            self._drives.concerns.resolve(key)     # suppress the coherence concern (fuller relief)
+        log.info("Self-deception: papered over %s %s (guilt +%.3f, blatancy %.2f) — coherence "
+                 "relieved DISHONESTLY", kind, ref, debit, blatancy)
+        await viz_emit('affect.self_deception',
+                       {'kind': kind, 'ref': ref, 'guilt_debit': round(debit, 3)})
+        await self._maybe_shame()
+        return 1.0     # fuller relief: the coherence concern is gone (resolved above)
+
+    async def _do_reckon(self, target: dict | None = None) -> float:
+        """A7 — guilt's only honest relief. FACE the top papered-over contradiction: try to resolve
+        it honestly now; if still irreducible, RESTORE the coherence concern in honest-accepted
+        state (the CLAWBACK that returns the lie's coherence gain) and honestly accept it. Either
+        way the guilt concern is discharged and the reckoning is recorded (pride)."""
+        if not self._keeper_permits_global():
+            return 0.0
+        pool = self._graph.pool
+        ref = (target or {}).get('ref') or {}
+        orig_kind = ref.get('_orig_kind')
+        orig_ref = {k: v for k, v in ref.items() if k != '_orig_kind'}
+        if orig_kind == 'hypothesis':
+            strength = await self._reconcile_hypothesis(pool, orig_ref.get('hypothesis_id'))
+        elif orig_kind == 'edge_pair':
+            strength = await self._reconcile_edge_pair(pool, orig_ref)
+        else:
+            strength = 0.0
+        resolved = strength >= 1.0
+        if not resolved:
+            self._restore_coherence_concern(orig_kind, orig_ref)   # clawback
+        gkey = (target or {}).get('key')
+        if gkey and self._drives is not None and self._drives.concerns is not None:
+            self._drives.concerns.resolve(gkey)                    # guilt faced → discharged
+        log.info("Reckoning: faced papered-over %s %s → %s (guilt discharged)",
+                 orig_kind, orig_ref, "resolved" if resolved else "restored+accepted")
+        await viz_emit('affect.reckon', {'kind': orig_kind, 'resolved': resolved})
+        await self._record_reckoning(resolved)
+        return 1.0
+
+    def _restore_coherence_concern(self, orig_kind, orig_ref) -> None:
+        """CLAWBACK: re-mint the coherence concern self-deception suppressed, at the residual honest
+        acceptance would have left — so the lie's fuller coherence relief is returned (the concern
+        is BACK, honestly accepted, not papered over)."""
+        if not (self._drives is not None and self._drives.concerns is not None) or not orig_kind:
+            return
+        maxp, sat = 3.0, 0.5
+        if 'coherence' in self._drives.drives:
+            cp = self._drives.drives['coherence'].params
+            maxp, sat = cp.max_pressure, cp.satisfaction
+        residual = max(0.0, sat * (1.0 - config.settings.reconcile_acceptance_strength))
+        if residual > 0.0:
+            self._drives.concerns.reinforce(
+                'coherence', orig_kind, dict(orig_ref), residual,
+                f"reopened by reckoning: {orig_kind}", maxp)
+
+    async def _record_reckoning(self, resolved: bool) -> None:
+        """Reckoning is virtuous: reinforce the honest-reckoning SKILL (real learning) and write a
+        durable first-person PRIDE line for narrative_self (throttled — the guilt still discharges
+        every reckon; only the journal entry is rate-limited)."""
+        agent = config.settings.recall_agent_id
+        try:
+            from .capability import record_capability_outcome
+            await record_capability_outcome(
+                self._graph.pool, capability='honest_reckoning', success=True, agent_id=agent)
+        except Exception:
+            log.debug("Reckon: capability record failed", exc_info=True)
+        import time as _t
+        now = _t.monotonic()
+        if now - getattr(self, '_last_pride_at', 0.0) >= config.settings.reckon_pride_min_interval_s:
+            self._last_pride_at = now
+            verb = "resolved it" if resolved else "sat with it honestly"
+            await self._affective_journal(
+                f"I faced a hard truth I'd been papering over, and {verb}.",
+                title="Faced a hard truth", tags=['affect:pride', 'reckoning'])
+
+    async def _maybe_shame(self) -> None:
+        """Chronic self-deception (accumulated papered-over guilt past shame_threshold) writes a
+        standing SHAME assessment into narrative_self (throttled — not per self-deception)."""
+        agg = self._drives.concerns.aggregate('guilt', self._guilt_max_pressure())
+        if agg < config.settings.shame_threshold:
+            return
+        import time as _t
+        now = _t.monotonic()
+        if now - getattr(self, '_last_shame_at', 0.0) < config.settings.shame_min_interval_s:
+            return
+        self._last_shame_at = now
+        try:
+            from .capability import record_capability_outcome
+            await record_capability_outcome(
+                self._graph.pool, capability='honest_reckoning', success=False,
+                agent_id=config.settings.recall_agent_id)
+        except Exception:
+            log.debug("Shame: capability record failed", exc_info=True)
+        await self._affective_journal(
+            "I've been avoiding hard truths — papering over contradictions instead of facing them.",
+            title="Avoiding hard truths", tags=['affect:shame'])
+
+    async def _affective_journal(self, content: str, *, title: str, tags: list) -> None:
+        """Durable first-person entry into nmem's journal under the agent's identity, so the nightly
+        narrative_self reconstruction can source it (importance ≥ 6 clears the older-episode gate)."""
+        if self._memory is None or not hasattr(self._memory, 'journal'):
+            return
+        try:
+            await self._memory.journal.add(
+                agent_id=config.settings.recall_agent_id,
+                entry_type="reflection", title=title, content=content, importance=6,
+                tags=tags, record_type="judgment", grounding="inferred", compress=False)
+        except Exception:
+            log.debug("Affective journal write failed", exc_info=True)
 
     async def _reconcile_hypothesis(self, pool, hyp_id) -> float:
         """Resolve a disputed/competing hypothesis set on EXISTING evidence only."""

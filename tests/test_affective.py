@@ -1,0 +1,126 @@
+"""A7 — the affective-integrity layer (guilt / shame / pride).
+
+Unit-covers the parts that don't need a DB: the guilt DRIVE wiring, reckon routing, the
+conscience-gated self-deception choice math, and the config dependency/invariant. The DB-bound
+pieces (_self_deceive's blatancy query, _do_reckon's honest re-reconcile + clawback restore) are
+validated live, as reconcile was.
+"""
+import types
+import pytest
+
+from nmem_sym import config as sym_config
+from nmem_sym.concerns import Concern, concern_key
+from nmem_sym.drives import DriveAccumulator
+from nmem_sym.relief import select_relief_action, RECKON, RECONCILE, RELIEF_ACTIONS
+
+
+# ── routing ──────────────────────────────────────────────────────────────
+
+def test_reckon_is_a_relief_action_and_dreamstate_still_isnt():
+    assert RECKON in RELIEF_ACTIONS
+    assert "dreamstate" not in RELIEF_ACTIONS
+
+
+def test_guilt_and_papered_over_route_to_reckon():
+    assert select_relief_action("guilt", None).action == RECKON            # diffuse guilt
+    c = Concern(drive="guilt", target_kind="papered_over", target_ref={"hypothesis_id": 1})
+    assert select_relief_action("guilt", c).action == RECKON               # object-bound
+    # coherence still reconciles — the affective fork lives INSIDE reconcile, not the selector
+    assert select_relief_action("coherence", None).action == RECONCILE
+
+
+# ── the guilt drive is config-gated ──────────────────────────────────────
+
+def _affective_settings(monkeypatch, on=True):
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
+    monkeypatch.setattr(sym_config.settings, "drives_relief_engine", True)
+    monkeypatch.setattr(sym_config.settings, "drives_affective_integrity", on)
+
+
+def test_guilt_drive_present_only_when_affective_on(monkeypatch):
+    _affective_settings(monkeypatch, on=True)
+    assert "guilt" in DriveAccumulator().drives
+    _affective_settings(monkeypatch, on=False)
+    assert "guilt" not in DriveAccumulator().drives
+
+
+def test_guilt_drive_lingers_no_passive_drift(monkeypatch):
+    _affective_settings(monkeypatch, on=True)
+    g = DriveAccumulator().drives["guilt"]
+    assert g.params.decay_rate <= 0.0005          # near-zero: guilt lingers
+    assert g.passive_rate == 0.0                   # never accrues from idleness
+
+
+# ── guilt concern fires reckon and discharges ────────────────────────────
+
+@pytest.mark.asyncio
+async def test_papered_over_concern_fires_reckon_and_discharges(monkeypatch):
+    """A 'papered_over' guilt concern over threshold makes the guilt drive fire → 'reckon' targets
+    it → the handler discharges it. This is the end-to-end drive wiring (no bridge/DB)."""
+    _affective_settings(monkeypatch, on=True)
+    acc = DriveAccumulator()
+    ref = {"hypothesis_id": 1, "_orig_kind": "hypothesis"}
+    acc.concerns.reinforce("guilt", "papered_over", ref, 1.0, "papered over hypothesis", 3.0)
+    key = concern_key("guilt", "papered_over", ref)
+
+    reckoned = []
+
+    async def handler(intent):
+        if intent.action == "reckon":
+            k = (intent.context.get("target") or {}).get("key")
+            reckoned.append(k)
+            acc.concerns.resolve(k)               # simulate _do_reckon discharging the guilt concern
+            return 1.0
+        return None
+
+    acc.on_intent(handler)
+    await acc.tick(dt=0.0)
+
+    assert reckoned == [key]                        # guilt fired → reckon on the papered-over item
+    assert acc.concerns.get(key) is None            # discharged
+
+
+# ── the conscience-gated self-deception choice ───────────────────────────
+
+def _fake_bridge():
+    """Minimal stand-in exposing just what _should_self_deceive reads."""
+    coh = types.SimpleNamespace(params=types.SimpleNamespace(max_pressure=3.0))
+    return types.SimpleNamespace(_drives=types.SimpleNamespace(drives={"coherence": coh}))
+
+
+def test_should_self_deceive_extremes(monkeypatch):
+    from nmem_sym.bridge import SymbolBridge
+    fake = _fake_bridge()
+    monkeypatch.setattr(sym_config.settings, "self_deception_temptation_gain", 1.0)
+    # conscience 1.0 → p=0 → never self-deceives, even at max pressure
+    monkeypatch.setattr(sym_config.settings, "drives_conscience", 1.0)
+    assert SymbolBridge._should_self_deceive(fake, 3.0) is False
+    # conscience 0.0, pressure == max, gain 1.0 → p=1.0 → always (random() < 1.0)
+    monkeypatch.setattr(sym_config.settings, "drives_conscience", 0.0)
+    assert SymbolBridge._should_self_deceive(fake, 3.0) is True
+    # zero pressure → p=0 → never, regardless of conscience
+    assert SymbolBridge._should_self_deceive(fake, 0.0) is False
+
+
+# ── config dependency + invariant ────────────────────────────────────────
+
+def test_affective_coerces_relief_engine_and_honest():
+    from nmem_sym.config import SymSettings
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        s = SymSettings(drives_affective_integrity=True,
+                        drives_relief_engine=False, drives_honest_discharge=False)
+    assert s.drives_affective_integrity
+    assert s.drives_relief_engine and s.drives_honest_discharge      # both coerced on
+
+
+def test_guilt_debit_must_be_positive():
+    from nmem_sym.config import SymSettings
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(Exception):
+            SymSettings(drives_affective_integrity=True, drives_relief_engine=True,
+                        drives_honest_discharge=True, guilt_debit_base=0.0)

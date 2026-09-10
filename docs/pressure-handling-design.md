@@ -277,3 +277,74 @@ michelle's config** (concerns are ENABLED, so every `extraction.contradiction` b
 concerns-disabled consumer. The fix is to add an edge-contradiction selection path to
 `_reconcile_diffuse` (find an opposing-polarity edge pair on the same node pair via
 `CONTRADICTING_EDGE_PAIRS`, with the same keyset rotation) when the hypothesis query is empty.
+
+---
+
+## 10. Loop 2c — the affective-integrity layer (guilt / shame / pride)
+
+**Thesis (§4a made concrete).** Coherence pressure produces *coherence, not truth* — rationalisation
+relieves it as effectively as resolution. So when `reconcile` can't honestly resolve a contradiction
+(no discriminating evidence — michelle's dominant case), the system may take a **self-deceptive**
+relief that makes the problem *disappear* for fuller immediate relief, at the cost of a slow **guilt**
+that only honest **reckoning** can clear. Guilt biases the mind toward truth *over time* without
+forbidding the short-term lie; the bias is recorded in `narrative_self` (shame/pride) so it *learns*.
+
+### 10.1 The fork (inside `reconcile`, where evidence is known)
+`reconcile`'s honest paths are unchanged: decisive evidence → supersede (1.0); otherwise the
+**acceptance** branch now becomes a *conscience-gated choice*:
+- **Honest — accept uncertainty:** partial relief (`reconcile_acceptance_strength`), residual persists,
+  **no guilt**. (Default; the only option at high conscience.)
+- **Self-deceptive — `rationalize`/suppress:** *resolve the coherence concern outright* (fuller relief —
+  the temptation; removes the residual) and mint a **`papered_over` guilt concern** whose ref stores the
+  suppressed contradiction's identity (so it can be restored). Debit scales with **blatancy**
+  (groundedness of the papered-over contradiction). The deliberate pick *is* "the knowing."
+- **Choice rule:** self-deceive with probability rising in current coherence pressure and falling in a
+  `drives_conscience` parameter (temperament-linked). Myopic — the mind doesn't price the future guilt
+  in the moment (that's the realism); guilt is the *delayed* correction.
+
+### 10.2 Guilt as a drive, built from concerns
+A new **config-gated `guilt` drive** (low threshold so it can seize the wheel; **near-zero decay** so it
+*lingers*; **no passive drift** — rises only on self-deception). Its pressure = the aggregate of
+`papered_over` concerns; those are **native → persist to `symbol_concerns`**, so guilt survives restart
+for free. It routes to a new relief action **`reckon`** (`DRIVE_DEFAULT_RELIEF['guilt']` +
+`CONCERN_KIND_RELIEF['papered_over']`). Accumulating guilt eventually out-competes the intrinsic drives
+(winner-take-all) and *forces* a reckoning.
+
+### 10.3 Reckoning (guilt's only honest relief) — and the clawback
+`reckon` targets the top `papered_over` concern and *faces it*:
+- **Resolvable now** (evidence appeared) → resolve the contradiction honestly → discharge the guilt
+  concern → pride.
+- **Still irreducible** → honest **acceptance of the irreducible**: **RESTORE** the coherence concern in
+  its honest-accepted state (residual present — un-suppressing what self-deception falsely removed) →
+  discharge the guilt concern (self-forgiveness valve) → pride. Self-deception can relieve coherence but
+  **never** guilt.
+
+**Reward-hacking invariant — structural, not tuned.** The *clawback* guarantees it: reckon-via-acceptance
+restores the coherence residual, so the lie's coherence "gain" is returned; you end where honest-accept
+would have — minus the guilt carried and a reckon cycle spent → **strictly worse than being honest once**.
+And **pride is a narrative/self-model effect, not a pressure discharge**, so the arbiter gets no incentive
+to manufacture guilt for forgiveness ("sin to be forgiven" can't pay). No `pride < debit` tuning needed;
+the mechanism enforces it. (A config sanity check still asserts the guilt debit is meaningfully positive
+and pride writes are occasional, not per-tick.)
+
+### 10.4 Pride / shame → narrative_self (the learning half)
+`narrative_self` is reconstructed nightly *from journal entries* (no incremental API), and the bridge
+already writes durable nmem journals via `self._memory.journal.add(...)`. So:
+- **Pride:** on a reckon, write a first-person journal entry under `agent_id` = the recall agent
+  (michelle), `importance ≥ 6` (so nightly reconstruction picks it up): *"I faced a hard truth I'd been
+  avoiding."* + reinforce a `honest_reckoning` capability via `record_capability_outcome(success=True)`.
+- **Shame:** when papered-over concerns accumulate past a threshold (chronic self-deception), write
+  *"I've been avoiding hard truths"* (throttled — a standing assessment, not per-event) +
+  `record_capability_outcome('honest_reckoning', success=False)`.
+
+### 10.5 Deferred to later loops (extensions, not stubs)
+The wider self-deceptive **repertoire** (external attribution, compartmentalisation, confabulated
+narrative) beyond the one `rationalize` action; **omission-guilt** (naivety vs willful blindness — the
+"I didn't know" alibi trap); coupling drive-guilt into the existing **emotion** valence/shame; and
+**cross-restart** persistence of the guilt *drive scalar* (the `papered_over` concerns already persist).
+
+### 10.6 Edit sites (from the code map)
+config.py (guilt DriveParams + `drives_conscience` + `self_deception_*` + `guilt_*` + flag/validator);
+drives.py (guilt drive @519-565 gated; `DRIVE_ACTIONS['guilt']='reckon'`); relief.py (`RECKON` +
+`DRIVE_DEFAULT_RELIEF`/`CONCERN_KIND_RELIEF`); bridge.py (`reconcile` self-deception fork; `_do_reckon`;
+pride/shame journal via `self._memory.journal.add`; capability via `record_capability_outcome`).

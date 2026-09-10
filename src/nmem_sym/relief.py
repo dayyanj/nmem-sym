@@ -42,9 +42,10 @@ GROUND_SENSORY = "ground_sensory"  # (re)ground a link / sensory cluster (existi
 COMMUNICATE = "communicate"      # produce speech / reach a peer (existing, host-actuated)
 RECALL = "recall"               # ask nmem to surface memory/skills for a query (existing)
 DEFER = "defer"                 # NEW — no good action now; the pressure honestly persists
+RECKON = "reckon"               # A7 — face a papered-over contradiction (guilt's only honest relief)
 
 RELIEF_ACTIONS: frozenset[str] = frozenset({
-    RECONCILE, SEEK_EXPLORE, VERIFY, EXTRACT, GROUND_SENSORY, COMMUNICATE, RECALL, DEFER,
+    RECONCILE, SEEK_EXPLORE, VERIFY, EXTRACT, GROUND_SENSORY, COMMUNICATE, RECALL, DEFER, RECKON,
 })
 
 
@@ -69,6 +70,7 @@ CONCERN_KIND_RELIEF: dict[str, str] = {
     "sensory_cluster": GROUND_SENSORY,
     "recall_query": RECALL,
     "curiosity_signal": SEEK_EXPLORE,
+    "papered_over": RECKON,      # A7: a self-deceptively-suppressed contradiction → face it
 }
 
 # Drive → relief action for the DIFFUSE case (the drive fired with no object-bound concern).
@@ -83,6 +85,7 @@ DRIVE_DEFAULT_RELIEF: dict[str, str] = {
     "integration": GROUND_SENSORY,
     "communication": COMMUNICATE,
     "recall": RECALL,
+    "guilt": RECKON,             # A7: diffuse guilt → reckon (finds a papered-over item to face)
 }
 
 

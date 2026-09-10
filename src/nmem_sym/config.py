@@ -168,6 +168,23 @@ class SymSettings(BaseSettings):
     reconcile_edge_conf_margin: float = Field(default=0.2, description="A6 reconcile: confidence gap between two contradicting edges (absent a groundedness/source-count difference) required to weaken the least-supported one via LTD.")
     reconcile_acceptance_strength: float = Field(default=0.6, description="A6 reconcile: honest outcome_strength when a contradiction can't be discriminated on current evidence and the alternatives are preserved — a real (partial) coherence discharge for the honest acceptance of irreducible uncertainty, leaving residual pressure that decays.")
 
+    # ── A7 — affective-integrity layer (guilt / shame / pride) ───────────
+    # When reconcile CAN'T honestly resolve a contradiction, the acceptance branch becomes a
+    # conscience-gated CHOICE: honestly accept (residual persists, no guilt) OR self-deceptively
+    # 'rationalize' (fuller relief now, but mints a lingering 'papered_over' guilt concern under a
+    # new GUILT drive). Guilt clears only by honest 'reckon' — which, on an irreducible item,
+    # RESTORES the coherence residual self-deception removed (the clawback that makes
+    # deceive→reckon strictly worse than honest-once). Pride/shame from reckoning feed narrative_self.
+    # Requires the relief engine (which requires honest discharge). Off = pure honest reconcile (A6).
+    drives_affective_integrity: bool = Field(default=False, description="A7: enable the guilt drive + self-deception fork + reckoning. Coherence that can't be honestly resolved may be self-deceptively suppressed at the cost of lingering guilt that only honest reckoning clears. Requires drives_relief_engine.")
+    drives_conscience: float = Field(default=0.7, description="A7: resistance to self-deception in [0,1]. On a can't-resolve coherence firing, p(self-deceive) rises with current coherence pressure and falls with conscience; 1.0 ≈ never self-deceives (always honest acceptance), 0.0 ≈ always takes the shortcut under pressure. The conscience-tuning dial.")
+    self_deception_temptation_gain: float = Field(default=1.0, description="A7: multiplier on the self-deception probability (pressure/max × (1-conscience) × gain), clamped to [0,1]. Lets michelle be tuned to self-deceive more/less often for observing the guilt→reckon→pride/shame loop.")
+    guilt_debit_base: float = Field(default=0.4, description="A7: base guilt pressure minted per self-deception, scaled by blatancy (groundedness of the papered-over contradiction). Must be > 0 so guilt genuinely accumulates and lingers.")
+    guilt_blatancy_floor: float = Field(default=0.2, description="A7: minimum blatancy multiplier so even papering over an UNGROUNDED contradiction (michelle's common case) still incurs some guilt — otherwise ungrounded self-deception would be free and never accumulate.")
+    shame_threshold: float = Field(default=1.5, description="A7: aggregate 'papered_over' guilt pressure above which chronic self-deception is recorded as SHAME in narrative_self ('I've been avoiding hard truths'). A standing assessment, throttled by shame_min_interval_s.")
+    shame_min_interval_s: float = Field(default=3600.0, description="A7: minimum seconds between shame narrative writes so it's a standing assessment, not per-event journal spam.")
+    reckon_pride_min_interval_s: float = Field(default=300.0, description="A7: minimum seconds between pride narrative writes on reckoning (the reckon still discharges guilt every time; only the durable first-person 'I faced a hard truth' journal entry is throttled).")
+
     # ── A2 — utility-weighted plasticity ─────────────────────
     utility_plasticity_enabled: bool = Field(default=False, description="Reinforce procedures by achieved goal utility; blend a reward EWMA into ranking.")
     utility_reward_alpha: float = Field(default=0.3, description="EWMA smoothing for the procedure reward signal.")
@@ -414,6 +431,28 @@ class SymSettings(BaseSettings):
                 "is outcome-gated; enabling drives_honest_discharge automatically.",
                 stacklevel=2)
             self.drives_honest_discharge = True
+        return self
+
+    @model_validator(mode="after")
+    def _affective_integrity_requires_relief_engine(self) -> "SymSettings":
+        """A7: the guilt drive + self-deception fork + reckoning live inside the relief engine's
+        reconcile path, so they need it on (which in turn coerces honest discharge). Also guard the
+        one hard invariant the mechanism relies on: guilt must be genuinely positive so it
+        accumulates and lingers (the clawback handles the reward-hacking guarantee structurally)."""
+        if self.drives_affective_integrity:
+            if not self.drives_relief_engine:
+                import warnings
+                warnings.warn(
+                    "drives_affective_integrity requires drives_relief_engine — the guilt/reckon "
+                    "machinery lives in the reconcile path; enabling drives_relief_engine.",
+                    stacklevel=2)
+                self.drives_relief_engine = True
+                if not self.drives_honest_discharge:
+                    self.drives_honest_discharge = True
+            if self.guilt_debit_base <= 0.0:
+                raise ValueError(
+                    "guilt_debit_base must be > 0 so self-deception genuinely accrues lingering "
+                    "guilt (a zero debit makes self-deception free and defeats the whole layer).")
         return self
 
 

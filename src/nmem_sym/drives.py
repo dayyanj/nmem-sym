@@ -411,6 +411,7 @@ DRIVE_ACTIONS: dict[str, str] = {
     'integration': 'ground_sensory', # ground sensory clusters to symbol nodes
     'communication': 'communicate',  # produce speech about known concepts
     'recall': 'recall',              # ask nmem to proactively surface memory/skills
+    'guilt': 'reckon',               # A7: face a papered-over contradiction (honest reckoning)
 }
 
 # A6: actions whose REAL work is done asynchronously by the host (the bridge's built-in handler is
@@ -561,6 +562,18 @@ class DriveAccumulator:
             self.drives['recall'] = Drive('recall', params=defaults.get(
                 'recall', DriveParams(
                     threshold=0.9, decay_rate=0.004, satisfaction=0.3, cooldown=60,
+                ),
+            ))
+
+        # A7 guilt drive: the affective-integrity conscience. Accrues ONLY from self-deception
+        # (no passive drift), decays VERY slowly so it lingers, and has a low threshold so
+        # accumulated guilt eventually out-competes the intrinsic drives and seizes the wheel to
+        # force a reckoning. Its pressure = the aggregate of 'papered_over' concerns (native → they
+        # persist to symbol_concerns, so guilt survives restart). Its action is 'reckon'.
+        if _sym_cfg.settings.drives_affective_integrity:
+            self.drives['guilt'] = Drive('guilt', params=defaults.get(
+                'guilt', DriveParams(
+                    threshold=0.6, decay_rate=0.0002, satisfaction=0.5, cooldown=90,
                 ),
             ))
 
