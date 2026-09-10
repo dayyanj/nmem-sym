@@ -1176,3 +1176,54 @@ curiosity-mirror/away-decay paths that currently rely on prune-on-absence.)
   non-destructive-flush change (guilt+coherence only, vs all concerns — recommended all, it's the root-cause fix).
 
 **Status:** design-only; option C chosen; pending codex pass-4 then founder approval-to-build.
+
+### 18.10 Codex pass-4 outcome — option C's TRUE scope (the build contracts)
+Pass-4 (10 P1 + 2 P2) confirmed option C is the right direction — it genuinely removes guilt's exposure to
+concern eviction + persistence round-trips — but **retracts §18's "dissolved/closed" claims**: the refactor must
+*re-provide everything ConcernStore silently gave guilt*. This is a substantial multi-part build, not "guilt gets
+a table." The honest work-breakdown (codex findings → contracts that must each be designed before build):
+
+- **C1 · Concernless drive-execution contract** (p4 #1,#2). A guilt drive whose pressure is external needs: a
+  source for BOTH total and actionable pressure (the relief engine fires on `_actionable_pressure`, not
+  `_total_pressure`); a target/snapshot identity for `_do_reckon` (today it reads a concern); an in-flight guard
+  (today `mark_acting` on the concern — cooldown alone isn't a guard for long actions); and exclusion from the
+  accumulator's generic `winner_drive.relieve()` post-handler path.
+- **C2 · Rewire ALL guilt consumers** (p4 #6). Not just the arbiter: `_maybe_shame` and
+  `Interoceptor._collect_signals` (A7b valence/dominance + the conscience brake) read `concerns.aggregate('guilt')`
+  directly. All must read the projection's FULL outstanding pressure (incl. in-flight), or affect silently zeroes.
+- **C3 · Fermentation law** (p4 #7,#11). Per-occurrence-ferment-then-sum is NOT equal to shipped
+  per-target-reinforce-then-ferment-once (0.7 vs 1.4 at 1200 s → fires sooner). Either APPROVE the behaviour change
+  explicitly or make the projection reproduce target-level history. Wall-clock ferment (D-C1) also changes
+  restart behaviour; add clock-controlled tests; handle backwards clock.
+- **C4 · Durable omission intake** (p4 #5). The recurrence residual is computed at the EVENT boundary (current
+  coherence + incoming signal, pre-reinforcement) — capture-at-drain is too late. Durable stamps need
+  occurrence/version + expiry; atomic competition between recurrence / vindication / belief-fall; preserve
+  recurrence's residual vs belief-fall's zero, and the ~day naivety window (durable ≠ immortal). D-C2 is NOT
+  optional.
+- **C5 · Idempotent creation** (p4 #8). A ledger-generated PK is not an idempotency key — a retry after an
+  ambiguous commit allocates a NEW occurrence → double obligation. Needs a replayable operation identity
+  established BEFORE the write + a retry-vs-fresh-suppression rule (today dedup is by problem identity).
+- **C6 · Durable restoration + versioned persistence** (p4 #3,#4,#12). The flush also OVERWRITES present rows
+  (0.2 over a committed 0.8); "higher pressure wins" is not an authority signal; `relieve`/`decay_all`/`scale_all`/
+  `_enforce_cap` `pop()` without `resolve()`, so resolve-tracking leaks rows; `_restore_coherence_concern`
+  resolve→reinforce collides with a resolved-key set; `_maybe_load_concerns` marks loaded before the read; and
+  resolved/moot reckon must still durably delete the recreated coherence concern. Needs tombstones with generation
+  semantics + a versioned install/merge + a recovery barrier — a real ConcernStore lifecycle redesign.
+- **C7 · Credit delivery** (p4 #9). The `credited` flip is internally contradictory (commit-true-before-deliver
+  loses on crash; deliver-before-true duplicates). Capability has no idempotency key + is a running mean. Needs
+  transactional-where-possible + durable delivery records with sink-side dedup, and credit-per-reckoning-action
+  (settling N rows ≠ N capability successes).
+- **C8 · Cutover** (p4 #10). Excluding guilt from `serialize_native` does NOT exclude it from LOAD; legacy rows
+  persist (worse with prune removed). The legacy concern is an aggregate, not an occurrence log — a synthetic
+  base_debit/created_at rule is needed; plus `_damped` stamp migration, startup gating until recovery succeeds,
+  and preserving the config coercions (concerns still back coherence restoration after guilt leaves them).
+
+**Scope reality + recommendation.** Option C is correct but it is a deliberate refactor of the guilt *substrate*
+(execution contract + every consumer + fermentation law + a persistence-lifecycle redesign), across ~8 contracts —
+each warranting its own build+codex+test. Crucially: **this is a prerequisite for the FUTURE repertoire (2g), not
+a fix the live system needs — the shipped loops (−1…2f) are already hardened by §15 and running clean on
+michelle.** So there is no urgency forcing a rushed build. Recommendation: treat §18 + this contract list as the
+**design-of-record** (the design space is now thoroughly mapped — further codex passes have diminishing returns),
+and **build it as a deliberate, sequenced effort when the repertoire is actually pursued**, contract by contract,
+rather than now. Status: option C approved as direction + scoped; **not scheduled for build** pending founder
+appetite to pursue the repertoire.
