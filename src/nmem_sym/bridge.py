@@ -1166,6 +1166,16 @@ class SymbolBridge:
         # rate-limited so we don't poll nmem's DB every tick.
         await self._safe("curiosity_concern_sync", self._sync_curiosity_concerns())
 
+        # Loop 2e: if an omission guilt matured in on_event (sync — can't await there), run the same
+        # thresholded SHAME assessment commission guilt gets via _self_deceive → _maybe_shame. This
+        # MUST run BEFORE the arbiter below: if guilt wins this tick, _do_reckon would discharge the
+        # concern first and _maybe_shame would then see sub-threshold guilt and lose the assessment
+        # (commission assesses immediately after minting, pre-arbitration — match that) (codex).
+        if (self._affective_on()
+                and getattr(self._drives, "_omission_matured_pending", False)):
+            self._drives._omission_matured_pending = False
+            await self._safe("omission_shame", self._maybe_shame())
+
         # ── Meta-arbiter (0.9.0): intrinsic drives vs extrinsic obligations ──
         # An obligation can win the single action slot this cycle; if it does,
         # the intrinsic drives still advance (accumulate/decay) but don't fire.
@@ -1180,13 +1190,6 @@ class SymbolBridge:
 
         # Persist native concerns on a debounced cadence (Phase 3 #3).
         await self._safe("concern_flush", self._maybe_flush_concerns())
-
-        # Loop 2e: if an omission guilt matured in on_event (sync — can't await there), run the same
-        # thresholded SHAME assessment commission guilt gets via _self_deceive → _maybe_shame.
-        if (self._affective_on()
-                and getattr(self._drives, "_omission_matured_pending", False)):
-            self._drives._omission_matured_pending = False
-            await self._safe("omission_shame", self._maybe_shame())
 
         # Emotional processing (if enabled)
         if self._emotion:
