@@ -10,3 +10,4 @@ build/
 .deploy-key.pub
 .dev-notes/
 .claude/
+/_design/
