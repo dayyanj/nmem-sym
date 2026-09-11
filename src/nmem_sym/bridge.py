@@ -4282,12 +4282,34 @@ class SymbolBridge:
                 if strat_context:
                     context = f"{context}\n\n{strat_context}" if context else strat_context
 
-            # Phase 1 — participation ledger. One cheap INSERT of already-in-hand
-            # data (no extra jsonb scan); the surfaced set is what a later outcome
-            # gets credited against. Flag-gated + fail-open, so it ships dark and a
-            # ledger failure never affects the returned context.
-            if turn_id and surfacing_meta and config.settings.surfacing_ledger_enabled:
-                await self._write_surfacing_ledger(turn_id, agent_id, "hypothesis", surfacing_meta)
+            # Phase 1 — participation ledger. The per-turn surfaced set a later outcome is
+            # credited against. Two kinds, both keyed to turn_id: 'activation' = the edges the
+            # spreading activation actually traversed this turn (works on any populated graph —
+            # no dreamstate/hypotheses needed, so the self-improvement loop runs on a young
+            # agent), and 'hypothesis' = the C1 surfaced hypotheses when they exist. Cheap
+            # INSERTs of already-in-hand data; flag-gated + fail-open.
+            if turn_id and config.settings.surfacing_ledger_enabled:
+                act_node_ids = sorted({int(n.id) for n in result.activated_nodes})
+                # traversed_edge_ids only captures edges that crossed a node's activation
+                # threshold — thin on a young/sparse graph (and seeds have none). Also credit the
+                # INDUCED SUBGRAPH: edges among the activated nodes — the structural neighborhood
+                # that fired this turn — so the loop has real edges to reinforce as the graph grows.
+                act_edges = {int(e) for e in (result.traversed_edge_ids or [])}
+                if len(act_node_ids) >= 2:
+                    try:
+                        erows = await self._graph.pool.fetch(
+                            "SELECT id FROM symbol_edges "
+                            "WHERE source_id = ANY($1::bigint[]) AND target_id = ANY($1::bigint[])",
+                            act_node_ids)
+                        act_edges.update(int(r["id"]) for r in erows)
+                    except Exception:
+                        log.debug("activation induced-edge query failed", exc_info=True)
+                if act_edges:
+                    await self._write_surfacing_ledger(
+                        turn_id, agent_id, "activation",
+                        {"edge_ids": sorted(act_edges), "node_ids": act_node_ids})
+                if surfacing_meta:
+                    await self._write_surfacing_ledger(turn_id, agent_id, "hypothesis", surfacing_meta)
 
             self._stats.search_augmentations += 1
             self._stats.last_search_augment_at = datetime.now(timezone.utc)

@@ -1799,7 +1799,7 @@ async def _update_somatic_markers(
         """
         UPDATE symbol_edges
         SET somatic_marker = LEAST(1.0, GREATEST(-1.0,
-            $2 * $3 + (1.0 - $2) * somatic_marker
+            $2::float * $3::float + (1.0 - $2::float) * somatic_marker
         ))
         WHERE id = ANY($1::bigint[])
         """,
