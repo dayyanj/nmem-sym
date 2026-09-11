@@ -643,3 +643,23 @@ CREATE TABLE IF NOT EXISTS symbol_relational_edges (
 CREATE UNIQUE INDEX IF NOT EXISTS ux_relational_edges_identity ON symbol_relational_edges (owner_agent, counterpart_ref, relation, domain);
 CREATE INDEX IF NOT EXISTS ix_relational_edges_owner ON symbol_relational_edges (owner_agent, status, evidence_mass DESC);
 CREATE INDEX IF NOT EXISTS ix_relational_edges_node ON symbol_relational_edges (counterpart_node_id) WHERE counterpart_node_id IS NOT NULL;
+
+-- Drive backoff ledger (migration 023; design §8.4/§10.2-R4). Recall-drive negative-result ledger:
+-- a no_match recall suspends re-seeding/eligibility for that query fingerprint (exponential),
+-- reopening on a corpus_revision bump or a surfaced retrieval. Gated by NMEM_SYM_DRIVES_CONTRACT_RECALL.
+CREATE TABLE IF NOT EXISTS drive_backoff (
+    id                 BIGSERIAL   PRIMARY KEY,
+    owner              TEXT        NOT NULL,
+    drive              TEXT        NOT NULL,
+    action             TEXT        NOT NULL,
+    target_kind        TEXT        NOT NULL,
+    target_fingerprint TEXT        NOT NULL,
+    corpus_revision    BIGINT      NOT NULL DEFAULT 0,
+    no_result_count    INTEGER     NOT NULL DEFAULT 0,
+    first_seen         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_outcome       TEXT,
+    next_retry_at      TIMESTAMPTZ,
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (owner, drive, action, target_kind, target_fingerprint)
+);
+CREATE INDEX IF NOT EXISTS idx_drive_backoff_retry ON drive_backoff (owner, drive, next_retry_at) WHERE next_retry_at IS NOT NULL;
