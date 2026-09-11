@@ -1370,8 +1370,15 @@ class SymbolBridge:
                 return
             self._last_relational_canary_ts = now
 
+            # Owner resolution: relational beliefs are written under the recall/ledger
+            # agent id, which on some hosts (e.g. michelle) is set via recall_agent_id
+            # while the bridge's own self._agent_id is '' — the systemic attribution
+            # inconsistency codex has flagged. Read under the SAME owner the producer
+            # wrote, else the stance is silently empty. (The narrative/active paths must
+            # use this same resolution.)
+            owner = self._agent_id or getattr(config.settings, "recall_agent_id", "") or ""
             directive = await asyncio.wait_for(
-                rs.directive_for(self._graph.pool, owner_agent=self._agent_id or ""),
+                rs.directive_for(self._graph.pool, owner_agent=owner),
                 timeout=3.0)
 
             # Canonical state key: mode + input_state + boost shape. Logging every
