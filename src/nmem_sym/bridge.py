@@ -2155,6 +2155,89 @@ class SymbolBridge:
         d = self._drives
         return d.concerns if (d is not None and getattr(d, "concerns", None) is not None) else None
 
+    # Deadline on the ambient self-state read (codex §19.1 build-1 P2-1): a stalled read
+    # must not block the drive loop's exploration. Small — the read is one indexed fetch
+    # (or an in-memory concern scan); anything slower than this is a fault, fall to None.
+    _AMBIENT_DIRECTIVE_DEADLINE_S = 0.25
+
+    async def _ambient_directive(self):
+        """Compute the AMBIENT self-state ControlDirective for the exploration/retrieval
+        activation gate (design §19). Returns None — skipping the self-state read entirely
+        — when the activation actuator is ``off``, so an off (or master-off) gate is
+        byte-identical AND costs nothing.
+
+        The off-check keys on ``activation_mode()`` rather than the master switch that
+        ``directive_for`` guards on (codex §19.1 P2-8): the master switch may be on for a
+        *different* actuator (e.g. reasoning_effort), so gating the gather on the master
+        alone would do a self-state read on every targeted exploration while the activation
+        gate itself is off.
+
+        Fail-open to None on ANY error OR a stalled read (a bounded deadline, codex build-1
+        P2-1) — exploration must never break or hang on this instrumentation read. External
+        cancellation still propagates (CancelledError is not an ``Exception``)."""
+        try:
+            import asyncio
+            from nmem_sym import metacog
+            if metacog.activation_mode() == "off":
+                return None
+            ctx = metacog.ControlContext(agent_id=self._agent_id or "")
+            return await asyncio.wait_for(
+                metacog.directive_for(self._graph.pool, ctx,
+                                      live_concerns=self._live_concerns()),
+                timeout=self._AMBIENT_DIRECTIVE_DEADLINE_S)
+        except Exception as e:  # noqa: BLE001 (incl. TimeoutError; not CancelledError)
+            log.debug("_ambient_directive failed/timed out (fail-open to None): %s", e)
+            return None
+
+    def _record_activation_decision(self, site: str, query: str, directive) -> None:
+        """Emit a structured, site-attributed decision record for the ambient activation
+        gate (design §19.1 P2-9: the generic api.py canary log is not enough to drive the
+        step-2 REPLAY eval — it lacks the site, the query, and the ambient inputs).
+
+        Records the decision-time tuple — the FULL query, the ambient directive, and the
+        params the gate WOULD apply — WITHOUT applying anything: OBSERVATION ONLY (build
+        step 1, canary). ``applied`` is always False here; the application path (passing
+        ``directive=`` into ``activate()``) lands with the active cohort (step 4), so
+        behaviour is byte-identical to today.
+
+        Emits ONE record per call — NO dedup and NO count compression (codex build-1 P2-2):
+        the replay eval and budget calibration need the full decision *distribution* incl.
+        multiplicity, so a bounded canary window records every targeted-explore decision.
+        Records non-OK input states too (a MISSING/ERROR directive is itself a datum: the
+        gate had no signal). Only a ``None`` directive (gate off) records nothing. The full
+        activation params (both base and would) and the exact query are serialized so a
+        decision can be faithfully replayed on a frozen graph (codex build-1 P2-3). Fully
+        fail-open — all fallible work is inside the try (codex build-1 P3-5)."""
+        if directive is None:
+            return
+        try:
+            import json
+            from dataclasses import asdict
+            from nmem_sym import metacog
+            base_d = asdict(metacog.QUERY_PARAMS)
+            would_d = asdict(metacog.activation_params_for(directive))
+            live = bool(getattr(config.settings, "metacog_live_concern_signals", False)
+                        and self._live_concerns() is not None)
+            record = {
+                "ts": datetime.now(timezone.utc).isoformat(),
+                "site": site,
+                "mode": metacog.activation_mode(),
+                "applied": False,                # canary observation ONLY (build step 1)
+                "agent": self._agent_id or "",
+                "query": query or "",
+                "signal_source": "live" if live else "persisted",
+                "input_state": directive.input_state.value,
+                "deliberation": directive.deliberation,           # full precision
+                "decision_confidence": directive.decision_confidence,
+                "base_params": base_d,
+                "would_params": would_d,
+                "would_change_params": base_d != would_d,          # a PARAM delta, not an output delta
+                "provenance": directive.provenance,
+            }
+            log.info("[metacog decision] %s", json.dumps(record, default=str))
+        except Exception as e:  # noqa: BLE001
+            log.debug("_record_activation_decision failed (fail-open): %s", e)
+
     async def control_recommendations(self, context: dict) -> dict:
         """Metacognitive-control seam (Level 4): given a decision-point context (a plain
         dict, so nmem-sym stays decoupled from nmem), read self-state, compute the
@@ -3019,6 +3102,17 @@ class SymbolBridge:
             label = label or target.get('activation')
             if label:
                 log.info("Drive explore (targeted): activating '%s'", str(label)[:80])
+                # Ambient activation-gate CANARY (design §19, build step 1): observe the
+                # directive this decision point WOULD produce, but do NOT apply it — the
+                # activate() call below is unchanged (application is the step-4 active
+                # cohort). Off-gated (no self-state read) unless the activation actuator is
+                # canary/active. Wrapped so instrumentation NEVER breaks exploration, even
+                # on an unexpected error inside the (already fail-open) helpers (codex P3-5).
+                try:
+                    directive = await self._ambient_directive()
+                    self._record_activation_decision("targeted_explore", str(label), directive)
+                except Exception as e:  # noqa: BLE001
+                    log.debug("metacog canary instrumentation failed (ignored): %s", e)
                 await self._graph.activate(str(label))
                 self._stats.explorations_run += 1
                 self._stats.last_exploration_at = datetime.now(timezone.utc)

@@ -990,3 +990,179 @@ class TestBridgeStats:
         assert s.clusters_run == 1
         assert s.dreamstate_runs == 1
         assert s.errors == 0
+
+
+# ── Ambient activation-gate CANARY instrumentation (design §19, build step 1) ──
+# Observation-only: the targeted-explore activate() call stays byte-identical; the gate
+# records the directive it WOULD apply without applying it.
+
+import logging
+from nmem_sym import metacog as _metacog
+
+
+def _ok_directive(delib=0.6):
+    return _metacog.ControlDirective(
+        deliberation=delib, decision_confidence=0.4,
+        input_state=_metacog.InputState.OK, provenance={"uncertainty_pressure": delib})
+
+
+def _canary_on(monkeypatch):
+    monkeypatch.setattr(sym_config.settings, "metacog_enabled", True, raising=False)
+    monkeypatch.setattr(sym_config.settings, "metacog_activation_mode", "canary", raising=False)
+
+
+def _decision_records(caplog):
+    return [r for r in caplog.records if "[metacog decision]" in r.getMessage()]
+
+
+class TestAmbientActivationCanary:
+    @pytest.mark.asyncio
+    async def test_ambient_directive_master_off_skips_self_state_read(self, monkeypatch):
+        """Master switch off → activation_mode 'off' → None with NO directive_for/DB read."""
+        monkeypatch.setattr(sym_config.settings, "metacog_enabled", False, raising=False)
+        spy = AsyncMock()
+        monkeypatch.setattr(_metacog, "directive_for", spy)
+        graph = make_mock_graph()
+        bridge = SymbolBridge(graph)
+        assert await bridge._ambient_directive() is None
+        spy.assert_not_awaited()
+        graph.pool.fetch.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_ambient_directive_master_on_actuator_off_skips_read(self, monkeypatch):
+        """THE P2-8 regression: master ON (e.g. for reasoning_effort) but the activation
+        actuator OFF must still short-circuit — no directive_for, no pool read. A
+        master-switch-only off-check (the bug) would gather here."""
+        monkeypatch.setattr(sym_config.settings, "metacog_enabled", True, raising=False)
+        monkeypatch.setattr(sym_config.settings, "metacog_activation_mode", "off", raising=False)
+        spy = AsyncMock()
+        monkeypatch.setattr(_metacog, "directive_for", spy)
+        graph = make_mock_graph()
+        bridge = SymbolBridge(graph)
+        assert await bridge._ambient_directive() is None
+        spy.assert_not_awaited()
+        graph.pool.fetch.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_ambient_directive_canary_computes_with_real_ctx(self, monkeypatch):
+        """Canary → directive_for is called with the bridge's agent_id ctx + live_concerns."""
+        _canary_on(monkeypatch)
+        d = _ok_directive()
+        spy = AsyncMock(return_value=d)
+        monkeypatch.setattr(_metacog, "directive_for", spy)
+        graph = make_mock_graph()
+        bridge = SymbolBridge(graph)
+        bridge._agent_id = "michelle"
+        assert await bridge._ambient_directive() is d
+        _, kwargs = spy.call_args
+        assert spy.call_args.args[0] is graph.pool
+        assert spy.call_args.args[1].agent_id == "michelle"
+        assert "live_concerns" in kwargs
+
+    @pytest.mark.asyncio
+    async def test_ambient_directive_failopen_on_error(self, monkeypatch):
+        _canary_on(monkeypatch)
+        monkeypatch.setattr(_metacog, "directive_for", AsyncMock(side_effect=RuntimeError("boom")))
+        bridge = SymbolBridge(make_mock_graph())
+        assert await bridge._ambient_directive() is None      # fail-open, no raise
+
+    @pytest.mark.asyncio
+    async def test_ambient_directive_deadline_on_stall(self, monkeypatch):
+        """A stalled self-state read hits the deadline and falls open to None (codex P2-1)."""
+        _canary_on(monkeypatch)
+
+        async def _hang(*a, **k):
+            await asyncio.sleep(5)
+        monkeypatch.setattr(_metacog, "directive_for", _hang)
+        bridge = SymbolBridge(make_mock_graph())
+        monkeypatch.setattr(bridge, "_AMBIENT_DIRECTIVE_DEADLINE_S", 0.02)
+        assert await bridge._ambient_directive() is None
+
+    def test_record_decision_emits_every_call_no_dedup(self, monkeypatch, caplog):
+        """No dedup: the replay eval needs multiplicity (codex P2-2)."""
+        _canary_on(monkeypatch)
+        bridge = SymbolBridge(make_mock_graph())
+        d = _ok_directive()
+        with caplog.at_level(logging.INFO, logger="nmem_sym.bridge"):
+            bridge._record_activation_decision("targeted_explore", "widget", d)
+            bridge._record_activation_decision("targeted_explore", "widget", d)
+        assert len(_decision_records(caplog)) == 2
+
+    def test_record_decision_is_faithful_json(self, monkeypatch, caplog):
+        """Record parses as JSON and carries full params + applied:false + query (codex P2-3/P3-6)."""
+        _canary_on(monkeypatch)
+        bridge = SymbolBridge(make_mock_graph())
+        with caplog.at_level(logging.INFO, logger="nmem_sym.bridge"):
+            bridge._record_activation_decision("targeted_explore", "a-long-query", _ok_directive(0.6))
+        import json
+        recs = _decision_records(caplog)
+        assert len(recs) == 1
+        payload = json.loads(recs[0].getMessage().split("[metacog decision] ", 1)[1])
+        assert payload["applied"] is False
+        assert payload["site"] == "targeted_explore"
+        assert payload["query"] == "a-long-query"
+        assert payload["input_state"] == "ok"
+        assert set(("max_hops", "threshold_scale", "timeout_ms")).issubset(payload["would_params"])
+        # deliberation 0.6 lowers threshold_scale but adds no hop (round(2*0.6)=1 → +1 hop here)
+        assert payload["would_change_params"] is True
+
+    def test_record_decision_records_non_ok_but_not_none(self, monkeypatch, caplog):
+        """None (gate off) → nothing; a MISSING/ERROR directive IS a datum → recorded."""
+        _canary_on(monkeypatch)
+        bridge = SymbolBridge(make_mock_graph())
+        with caplog.at_level(logging.INFO, logger="nmem_sym.bridge"):
+            bridge._record_activation_decision("targeted_explore", "q", None)
+            bridge._record_activation_decision(
+                "targeted_explore", "q",
+                _metacog.ControlDirective.neutral(_metacog.InputState.MISSING))
+        recs = _decision_records(caplog)
+        assert len(recs) == 1
+        assert '"input_state": "missing"' in recs[0].getMessage()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("enabled,mode", [(False, "off"), (True, "off"),
+                                              (True, "canary"), (True, "active")])
+    async def test_targeted_exploration_activate_is_byte_identical(self, monkeypatch, enabled, mode):
+        """Across EVERY mode incl. active, the targeted-explore activate() call is
+        unchanged — only the label, no directive kwarg (application is step 4)."""
+        monkeypatch.setattr(sym_config.settings, "metacog_enabled", enabled, raising=False)
+        monkeypatch.setattr(sym_config.settings, "metacog_activation_mode", mode, raising=False)
+        graph = make_mock_graph()
+        bridge = SymbolBridge(graph)
+        monkeypatch.setattr(bridge, "_ambient_directive", AsyncMock(return_value=_ok_directive()))
+        await bridge._do_exploration({"kind": "node", "ref": {"node_label": "widget"}})
+        graph.activate.assert_awaited_once_with("widget")   # no directive= in any mode
+        assert bridge.stats.explorations_run == 1
+
+    @pytest.mark.asyncio
+    async def test_targeted_exploration_records_in_canary(self, monkeypatch, caplog):
+        _canary_on(monkeypatch)
+        graph = make_mock_graph()
+        bridge = SymbolBridge(graph)
+        monkeypatch.setattr(bridge, "_ambient_directive", AsyncMock(return_value=_ok_directive()))
+        with caplog.at_level(logging.INFO, logger="nmem_sym.bridge"):
+            await bridge._do_exploration({"kind": "node", "ref": {"node_label": "widget"}})
+        assert _decision_records(caplog)
+
+    @pytest.mark.asyncio
+    async def test_targeted_exploration_off_records_nothing(self, monkeypatch, caplog):
+        monkeypatch.setattr(sym_config.settings, "metacog_enabled", False, raising=False)
+        graph = make_mock_graph()
+        bridge = SymbolBridge(graph)
+        with caplog.at_level(logging.INFO, logger="nmem_sym.bridge"):
+            await bridge._do_exploration({"kind": "node", "ref": {"node_label": "widget"}})
+        graph.activate.assert_awaited_once_with("widget")
+        assert not _decision_records(caplog)
+
+    @pytest.mark.asyncio
+    async def test_targeted_exploration_survives_instrumentation_error(self, monkeypatch, caplog):
+        """Even if the (already fail-open) helpers raise, exploration still activates +
+        increments stats (codex P3-5 wrapper)."""
+        _canary_on(monkeypatch)
+        graph = make_mock_graph()
+        bridge = SymbolBridge(graph)
+        monkeypatch.setattr(bridge, "_ambient_directive",
+                            AsyncMock(side_effect=RuntimeError("unexpected")))
+        await bridge._do_exploration({"kind": "node", "ref": {"node_label": "widget"}})
+        graph.activate.assert_awaited_once_with("widget")
+        assert bridge.stats.explorations_run == 1
