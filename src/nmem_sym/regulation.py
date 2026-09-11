@@ -257,8 +257,18 @@ class Regulator:
                 'from': round(old_scale, 3),
                 'to': round(activation_params['threshold_scale'], 3),
             }
-            drives.inject_pressure("novelty", 0.1, "emotion: approach mode")
-            modified['novelty_injection'] = 0.1
+            # Raise novelty TOWARD a bounded setpoint, not unconditionally. A flat +0.1/tick
+            # outpaces decay AND the learning-discharge events (new info / journal → −novelty), so
+            # novelty pinned at max_pressure (~4× threshold) and dominated arbitration while the
+            # graph was too young to explore — it never relaxed. Injecting only the headroom up to
+            # the setpoint keeps novelty dominant early (setpoint > threshold, the newborn prior)
+            # yet lets real learning pull it back down. setpoint ≥ max_pressure ⇒ legacy pump.
+            nov = drives.drives.get("novelty")
+            headroom = (config.settings.approach_novelty_setpoint - nov.pressure) if nov else 0.1
+            inject = max(0.0, min(0.1, headroom))
+            if inject > 0.0:
+                drives.inject_pressure("novelty", inject, "emotion: approach mode")
+            modified['novelty_injection'] = round(inject, 3)
 
         elif strategy == "avoid":
             # Raise thresholds → be more selective, prefer known paths
