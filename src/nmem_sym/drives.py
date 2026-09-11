@@ -977,25 +977,46 @@ class DriveAccumulator:
         With no concern store this returns the diffuse scalar unchanged, so the
         arbiter behaves exactly as in 0.7.0.
         """
+        cap = self._arbitration_cap(name, drive)
         if self.concerns is None:
-            return drive.pressure
-        return min(
-            drive.params.max_pressure,
-            drive.pressure + self.concerns.aggregate(name, drive.params.max_pressure),
-        )
+            return min(cap, drive.pressure)      # cap the diffuse-only path too (consistency)
+        return min(cap, drive.pressure + self.concerns.aggregate(name, cap))
+
+    def _arbitration_cap(self, name: str, drive: "Drive") -> float:
+        """The ceiling on a drive's TOTAL (diffuse + concern-aggregate) pressure for ARBITRATION.
+
+        Defaults to the drive's ``max_pressure`` — 0.7.0 behaviour, byte-identical. When
+        ``novelty_concern_cap`` is on, novelty is capped at ``approach_novelty_setpoint`` instead:
+        the always-on curiosity-mirror concern channel otherwise re-pins novelty's aggregate at
+        ``max_pressure`` (bypassing the emotion-pump setpoint), and the winner-take-all arbiter then
+        lets novelty starve every other drive's discharge action. Capping the arbitration total at
+        the setpoint keeps novelty DOMINANT (setpoint > threshold) yet OVERTAKEABLE by a drive that
+        accrues real pressure above the setpoint.
+
+        The cap bites ONLY when the setpoint is a sane arbitration ceiling — strictly ABOVE
+        novelty's own firing threshold and BELOW max_pressure. A setpoint <= threshold would cap
+        the total below what novelty needs to fire, silently disabling the drive entirely (it could
+        never fire even with a saturated concern channel — the setpoint design's own invariant is
+        setpoint > threshold, the newborn prior); a setpoint >= max_pressure is the documented
+        legacy 'unbounded pump'. In either degenerate/misconfigured case DON'T cap (fall back to
+        max_pressure): the cap must never starve the very drive it is meant to bound.
+        """
+        if name == "novelty" and config.settings.novelty_concern_cap:
+            sp = config.settings.approach_novelty_setpoint
+            if drive.params.threshold < sp < drive.params.max_pressure:
+                return sp
+        return drive.params.max_pressure
 
     def _actionable_pressure(self, name: str, drive: "Drive",
                              guard_timeout: float | None) -> float:
         """A6: diffuse pressure plus the drive's concern aggregate EXCLUDING guarded (in-flight)
         concerns — the pressure that can still be ACTED on this tick (used for firing eligibility
         so a drive doesn't re-fire on work already dispatched). guard_timeout None → full total."""
+        cap = self._arbitration_cap(name, drive)
         if self.concerns is None:
-            return drive.pressure
-        return min(
-            drive.params.max_pressure,
-            drive.pressure + self.concerns.aggregate(
-                name, drive.params.max_pressure, exclude_guarded_timeout=guard_timeout),
-        )
+            return min(cap, drive.pressure)      # cap the diffuse-only path too (consistency)
+        return min(cap, drive.pressure + self.concerns.aggregate(
+            name, cap, exclude_guarded_timeout=guard_timeout))
 
     def _fire_pressure(self, name: str, drive: "Drive") -> float:
         """The pressure that governs FIRING decisions — actionable (guard-excluding) when the

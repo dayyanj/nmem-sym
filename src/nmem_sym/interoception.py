@@ -175,12 +175,16 @@ class Interoceptor:
         # §6.0: the diffuse scalar above STRUCTURALLY understates concern-backed drives (a drive's
         # pressure may live entirely in its concern aggregate — e.g. novelty via curiosity mirror —
         # while drive.pressure reads ~0). Additionally record the TOTAL STORED pressure (diffuse +
-        # saturating concern aggregate, matching _total_pressure) and the concern aggregate alone, so
-        # homeostasis is observable. NB this includes guarded/in-flight concerns — it is NOT the
-        # guard-excluding _fire_pressure the arbiter actually fires on; it is a diagnostic of stored
-        # pressure. Non-mutating: aggregate() WITHOUT exclude_guarded_timeout never touches guards
-        # (unlike _fire_pressure's is_guarded path). NEVER folded into drive_pressure_mean (that mean
-        # feeds arousal). Default on (observability); OFF restores the exact legacy signal set.
+        # saturating concern aggregate, saturated at max_pressure) and the concern aggregate alone,
+        # so homeostasis is observable. This is the STORED total: deliberately the RAW (uncapped)
+        # value — under novelty_concern_cap it will read ABOVE the capped arbitration pressure the
+        # arbiter fires on (e.g. novelty stored 3.0 vs arbitration 1.2), which is the point — the
+        # gauge must reveal the saturated channel the cap is bounding, not hide it (drive_state's
+        # `total` exposes the capped arbitration figure alongside for the stored-vs-arbitration view).
+        # NB it also includes guarded/in-flight concerns — it is NOT the guard-excluding
+        # _fire_pressure. Non-mutating: aggregate() WITHOUT exclude_guarded_timeout never touches
+        # guards (unlike _fire_pressure's is_guarded path). NEVER folded into drive_pressure_mean
+        # (that mean feeds arousal). Default on (observability); OFF restores the legacy signal set.
         if config.settings.interoception_rich_signals and getattr(drives, 'concerns', None) is not None:
             drive_total = {}
             drive_concern = {}
