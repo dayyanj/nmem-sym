@@ -14,6 +14,12 @@ and a clean outcome, which episodes structurally lack. See
 """
 from __future__ import annotations
 
+import json
+import logging
+import math
+
+log = logging.getLogger(__name__)
+
 # Signed affective weight per obligation transition. Feeds the somatic marker on
 # the derived relationship edge downstream (a fulfilled commitment warms the
 # relationship; a breach cools it). Late fulfilment is a muted positive.
@@ -95,3 +101,180 @@ def obligation_event_kwargs(
             "late": bool(late),
         },
     }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Ecological engagement producer (Step 1b, design §12) — agent-agnostic.
+#
+# Counterpart = any world-ENTITY the agent's cognition engaged (not a person/agent):
+# derived from the surfacing ledger, the one generic signal that already carries a
+# graph-node counterpart + a graded outcome + an owner. This is the ecological self
+# ("what my world is made of, and whether leaning on it pays off") — DISTINCT from
+# the competence self-model ("can I succeed at action X"). One row is only evidence;
+# the future consolidator requires repeated, consistent engagement before it asserts
+# a self_engages/self_relies_on edge.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Which node types are genuine ECOLOGICAL counterparts. 'agent' is deliberately
+# excluded — a peer/agent counterpart is *social*, a separate producer's concern.
+ENGAGEMENT_ELIGIBLE_TYPES = frozenset({"entity", "concept"})
+# Ignore near-zero outcomes — engaging a node on a turn that barely moved the needle
+# is not relationship evidence.
+ENGAGEMENT_OUTCOME_FLOOR = 0.15
+
+
+def surfacing_engagement_kwargs(
+    *,
+    owner_agent: str,
+    turn_id: str,
+    node_id: int,
+    node_label: str,
+    node_type: str,
+    outcome: float,
+    weight: float = 1.0,
+    surfaced_at: object | None = None,
+    surface_kind: str = "",
+) -> dict | None:
+    """Map one (credited turn × engaged node) to interaction-event kwargs, or
+    ``None`` to skip (ineligible node type, or non-finite / below-floor outcome).
+
+    Honest framing (codex step-1b #3): the ledger's ``node_ids`` are *all* nodes
+    activated in service of a turn, not proof any one caused the outcome. So this
+    records **attention coloured by the turn outcome** — ``outcome='engaged'`` with a
+    signed ``valence`` — never a causal "helped". ``weight`` is a diffusion factor
+    (1/eligible-nodes) so a broad activation row does not credit every node at full
+    strength. The consolidator turns *repeated* engagement into a belief.
+
+    ``event_id = engage:{owner}:{turn_id}:{node_id}`` keys by TURN (not ledger row),
+    so activation + hypothesis rows for the same turn that both touch a node collapse
+    to one event (#2). ``counterpart_ref = symbol_node:{id}`` is a stable graph
+    identity — the ``(normalized_label, node_type)`` label is not unique enough (#5)
+    — with the label kept as display metadata.
+    """
+    if node_type not in ENGAGEMENT_ELIGIBLE_TYPES:
+        return None
+    try:
+        o = float(outcome)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(o) or abs(o) < ENGAGEMENT_OUTCOME_FLOOR:  # #7: reject NaN/inf
+        return None
+    valence = max(-1.0, min(1.0, o))       # clamp ONLY valence; keep true value below
+    return {
+        "event_id": f"engage:{owner_agent or ''}:{turn_id}:{node_id}",
+        "owner_agent": owner_agent or "",
+        "counterpart_ref": f"symbol_node:{node_id}",
+        "counterpart_type": node_type,
+        "counterpart_node_id": node_id,
+        "role": "engager",
+        "outcome": "engaged",
+        "domain": "",
+        "valence": valence,
+        "weight": float(weight),
+        "source_kind": "surfacing",
+        "occurred_at": surfaced_at,
+        "source_ref": {"turn_id": turn_id, "node_id": node_id,
+                       "raw_outcome": o, "surface_kind": surface_kind},
+        "metadata": {"label": node_label or ""},
+    }
+
+
+async def record_engagement_from_ledger(pool, *, max_rows: int = 200) -> dict:
+    """Turn credited surfacing-ledger rows into ecological engagement events.
+
+    Runs AFTER ``credit_surfacing`` (design §12.6 Q1) — reads only ``credited_at``
+    rows, so it never races crediting. Consumes **credited-but-unprocessed rows
+    oldest-first** and stamps ``relational_processed_at`` only after a row's writes
+    succeed, so every row is covered exactly once and a failed insert leaves the row
+    for retry (codex step-1b #1). Idempotent per (owner, turn_id, node_id). Includes
+    archived nodes — they were valid counterparts at surfacing time (#6). Flag-gated
+    + best-effort. Returns a stats dict.
+    """
+    from nmem_sym.interaction_events import _enabled, _ensure_table, insert_event
+    stats = {"rows": 0, "events": 0, "skipped": 0, "ineligible_nodes": 0,
+             "marked": 0, "deferred": 0}
+    if not _enabled() or not await _ensure_table(pool):
+        return stats
+    try:
+        rows = await pool.fetch(
+            """
+            SELECT id, agent_id, turn_id, surface_kind, node_ids, outcome, surfaced_at
+            FROM symbol_surfacing_ledger
+            WHERE credited_at IS NOT NULL AND relational_processed_at IS NULL
+              AND node_ids <> '[]'::jsonb
+            ORDER BY credited_at ASC
+            LIMIT $1
+            """,
+            int(max_rows),
+        )
+    except Exception:  # noqa: BLE001
+        log.warning("record_engagement_from_ledger: ledger read failed", exc_info=True)
+        return stats
+    stats["rows"] = len(rows)
+
+    parsed: list[tuple] = []
+    all_ids: set[int] = set()
+    for r in rows:
+        v = r["node_ids"]
+        try:
+            nids = [int(n) for n in (json.loads(v) if isinstance(v, str) else (v or []))]
+        except (TypeError, ValueError):
+            nids = []
+        parsed.append((r, nids))
+        all_ids.update(nids)
+
+    meta: dict[int, tuple] = {}
+    if all_ids:
+        try:
+            nrows = await pool.fetch(
+                """
+                SELECT id, normalized_label, node_type
+                FROM symbol_nodes
+                WHERE id = ANY($1::bigint[]) AND node_type = ANY($2::text[])
+                """,
+                list(all_ids), list(ENGAGEMENT_ELIGIBLE_TYPES),
+            )
+        except Exception:  # noqa: BLE001
+            log.warning("record_engagement_from_ledger: node resolve failed", exc_info=True)
+            return stats
+        meta = {n["id"]: (n["normalized_label"], n["node_type"]) for n in nrows}
+
+    for r, nids in parsed:
+        eligible = [nid for nid in dict.fromkeys(nids) if nid in meta]  # de-dupe within row
+        stats["ineligible_nodes"] += len(set(nids)) - len(eligible)
+        diffuse_w = (1.0 / len(eligible)) if eligible else 0.0
+        row_ok = True
+        for nid in eligible:
+            label, ntype = meta[nid]
+            kw = surfacing_engagement_kwargs(
+                owner_agent=r["agent_id"], turn_id=r["turn_id"], node_id=nid,
+                node_label=label, node_type=ntype, outcome=r["outcome"],
+                weight=diffuse_w, surfaced_at=r["surfaced_at"],
+                surface_kind=r["surface_kind"],
+            )
+            if kw is None:
+                stats["skipped"] += 1
+                continue
+            try:
+                if await insert_event(pool, **kw):
+                    stats["events"] += 1
+            except Exception:  # noqa: BLE001 — a real DB error: don't mark, retry next cycle
+                log.warning("record_engagement_from_ledger: insert failed (ledger %s node %s)",
+                            r["id"], nid, exc_info=True)
+                row_ok = False
+                break
+        # Mark processed only if nothing errored (idempotent dups are fine). Rows with
+        # no eligible nodes are also marked — nothing to write, don't re-scan forever.
+        if row_ok:
+            try:
+                await pool.execute(
+                    "UPDATE symbol_surfacing_ledger SET relational_processed_at = NOW() "
+                    "WHERE id = $1 AND relational_processed_at IS NULL", r["id"])
+                stats["marked"] += 1
+            except Exception:  # noqa: BLE001
+                log.warning("record_engagement_from_ledger: mark failed (ledger %s)",
+                            r["id"], exc_info=True)
+                stats["deferred"] += 1
+        else:
+            stats["deferred"] += 1
+    return stats

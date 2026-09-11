@@ -74,7 +74,7 @@ COUNTERPART_TYPES = frozenset({
 })
 ROLES = frozenset({
     "actor", "beneficiary", "approver_of_self", "requestor",
-    "peer", "steward", "operator", "observer", "obligor",
+    "peer", "steward", "operator", "observer", "obligor", "engager",
 })
 
 
@@ -173,19 +173,52 @@ async def record_interaction_event(
     if not await _ensure_table(pool):
         return False
     try:
-        # ON CONFLICT DO NOTHING + RETURNING id → id is NULL when the row already
-        # existed, so the boolean tells the caller whether this was a fresh outcome.
-        inserted = await pool.fetchval(
-            _INSERT_SQL,
-            event_id, owner_agent, counterpart_ref, counterpart_type,
-            counterpart_node_id, role, outcome, domain, float(valence), float(weight),
-            source_kind, json.dumps(source_ref or {}), json.dumps(metadata or {}),
-            occurred_at,
+        return await insert_event(
+            pool, event_id=event_id, owner_agent=owner_agent,
+            counterpart_ref=counterpart_ref, counterpart_type=counterpart_type,
+            counterpart_node_id=counterpart_node_id, role=role, outcome=outcome,
+            domain=domain, valence=valence, weight=weight, source_kind=source_kind,
+            source_ref=source_ref, metadata=metadata, occurred_at=occurred_at,
         )
-        return inserted is not None
     except Exception as e:  # noqa: BLE001
         log.debug("record_interaction_event failed (non-fatal): %s", e)
         return False
+
+
+async def insert_event(
+    pool,
+    *,
+    event_id: str,
+    owner_agent: str,
+    counterpart_ref: str,
+    counterpart_type: str = "entity",
+    counterpart_node_id: int | None = None,
+    role: str = "",
+    outcome: str = "",
+    domain: str = "",
+    valence: float = 0.0,
+    weight: float = 1.0,
+    source_kind: str = "",
+    source_ref: dict | None = None,
+    metadata: dict | None = None,
+    occurred_at: object | None = None,
+) -> bool:
+    """Core insert — the tri-state variant for batch producers that must decide
+    whether to advance a completion marker. Returns True (fresh row inserted) or
+    False (idempotent duplicate — the event already existed), and **RAISES** on a
+    real DB error so the caller can leave its cursor un-advanced and retry. The
+    caller is responsible for the flag/ensure-table checks. ``record_interaction_event``
+    is the best-effort wrapper around this for fire-and-forget callers."""
+    # ON CONFLICT DO NOTHING + RETURNING id → id is NULL when the row already
+    # existed, so the boolean tells the caller whether this was a fresh outcome.
+    inserted = await pool.fetchval(
+        _INSERT_SQL,
+        event_id, owner_agent, counterpart_ref, counterpart_type,
+        counterpart_node_id, role, outcome, domain, float(valence), float(weight),
+        source_kind, json.dumps(source_ref or {}), json.dumps(metadata or {}),
+        occurred_at,
+    )
+    return inserted is not None
 
 
 def _row_to_event(row) -> InteractionEvent:

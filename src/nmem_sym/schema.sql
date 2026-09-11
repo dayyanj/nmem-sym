@@ -571,9 +571,11 @@ CREATE TABLE IF NOT EXISTS symbol_surfacing_ledger (
     outcome         FLOAT,                                  -- NULL until credited; +1 good / -1 bad / graded
     outcome_source  TEXT,                                   -- 'goal' | 'affect' | 'confirm' | 'prediction'
     credited_at     TIMESTAMP WITH TIME ZONE,
+    relational_processed_at TIMESTAMP WITH TIME ZONE,        -- Step 1b: ecological engagement producer marker (migration 021)
     metadata        JSONB NOT NULL DEFAULT '{}'::jsonb
 );
 CREATE INDEX IF NOT EXISTS ix_surf_ledger_turn ON symbol_surfacing_ledger (turn_id);
+CREATE INDEX IF NOT EXISTS ix_surf_ledger_rel_unprocessed ON symbol_surfacing_ledger (credited_at) WHERE relational_processed_at IS NULL AND credited_at IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ix_surf_ledger_uncred ON symbol_surfacing_ledger (credited_at) WHERE credited_at IS NULL;
 CREATE INDEX IF NOT EXISTS ix_surf_ledger_agent_time ON symbol_surfacing_ledger (agent_id, surfaced_at DESC);
 
