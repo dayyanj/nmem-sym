@@ -71,6 +71,8 @@ class BridgeConfig:
     cluster_on_full_cycle: bool = config.settings.cluster_on_full_cycle
     dreamstate_on_nightly: bool = config.settings.dreamstate_on_nightly
     emit_curiosity_for_hypotheses: bool = config.settings.emit_curiosity_for_hypotheses
+    dream_node_backlog: int = config.settings.dream_node_backlog
+    dream_node_backlog_fraction: float = config.settings.dream_node_backlog_fraction
     curiosity_min_confidence: float = 0.3
     search_augmentation: bool = config.settings.search_augmentation
     search_max_symbols: int = 8
@@ -275,6 +277,10 @@ class SymbolBridge:
             _config_module, self._config,
         )
         self._stats = BridgeStats()
+        # Backlog-triggered dreamstate (young-agent self-sustain): node count at the last dreamstate.
+        # 0 at boot so an accreted graph triggers one dreamstate soon after start (processing the
+        # backlog), then tracks growth since. ANY dreamstate resets it (see _do_dreamstate).
+        self._last_dream_node_count = 0
         self._post_dreamstate_hooks: list[tuple[str, Any, str | None]] = []
         self._prediction_plugin: Any = None  # set by PredictionPlugin.register_dreamstate
         self._drives: DriveAccumulator | None = None
@@ -1216,6 +1222,12 @@ class SymbolBridge:
         # Metacognitive canary (Level 4): sample the directive against live self-state
         # and LOG it — applies nothing. Collects the real pressure→directive distribution.
         await self._safe("metacog_canary", self._metacog_canary_sample())
+
+        # Young-agent self-sustain: if enough NEW nodes accreted since the last dreamstate, run one
+        # (self-organizes + emits curiosity). Placed AFTER the meta-arbiter so a long dreamstate can't
+        # delay obligation arbitration this tick — matching the coherence-drive dreamstate, which also
+        # runs post-arbitration. No-op when dream_node_backlog == 0 or growth is below threshold.
+        await self._safe("dreamstate_backlog", self._maybe_dreamstate_on_growth())
 
         return intents
 
@@ -3844,6 +3856,37 @@ class SymbolBridge:
         emitted = await self._do_dreamstate()
         return {"ran": emitted is not None, "curiosity_signals_emitted": emitted or 0}
 
+    async def _count_symbol_nodes(self) -> int:
+        """Current graph node count. Fail-safe to the last known value so a transient count error
+        neither triggers nor blocks the backlog dreamstate."""
+        try:
+            return int(await self._graph.pool.fetchval(
+                "SELECT count(*) FROM symbol_nodes WHERE NOT archived") or 0)
+        except Exception:  # noqa: BLE001
+            return self._last_dream_node_count
+
+    async def _maybe_dreamstate_on_growth(self) -> None:
+        """Young-agent self-sustain: run a full dreamstate cycle once ``dream_node_backlog`` NEW nodes
+        have accreted since the last one. Off when the knob is 0. This is the trigger that lets an
+        agent which never builds coherence pressure still dream (and get curious) as it grows —
+        graph→hypotheses→curiosity→new-goal — without the coherence gate or a fixed clock."""
+        base = self._config.dream_node_backlog
+        if base <= 0:
+            return   # master switch off
+        current = await self._count_symbol_nodes()
+        # The active-node count is NOT monotonic — full-cycle clustering merges/archives nodes and
+        # pruning removes them, so `current` can DROP below the baseline. Rebaseline on a drop so the
+        # backlog delta can't go negative and silently suppress dreaming; genuinely new growth from
+        # the reduced baseline still triggers (merged nodes are consolidated, not new material).
+        if current < self._last_dream_node_count:
+            self._last_dream_node_count = current
+        # Maturity-scale: a LARGER graph dreams only after proportionally more growth, so the
+        # dreamstate cost-rate (cost grows with graph size) stays ~constant instead of churning at a
+        # fixed small threshold. `base` is the young-agent floor.
+        threshold = max(base, int(current * self._config.dream_node_backlog_fraction))
+        if current - self._last_dream_node_count >= threshold:
+            await self._do_dreamstate()   # resets _last_dream_node_count on completion
+
     async def _do_dreamstate(self, target: dict | None = None) -> int | None:
         # B-ii: a contributor never runs dreamstate on the shared graph — this also catches the
         # DRIVE-triggered paths (_handle_drive_intent / verify) that call here directly, past the
@@ -3907,6 +3950,8 @@ class SymbolBridge:
                     await self._safe(f"post_dreamstate_{name}", hook())
                 break
             remaining = still_waiting
+        # ANY dreamstate resets the backlog tracker → the next backlog trigger counts only NEW growth.
+        self._last_dream_node_count = await self._count_symbol_nodes()
         return emitted
 
     async def _emit_hypothesis_curiosity(self) -> int:
