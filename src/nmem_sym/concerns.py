@@ -317,7 +317,7 @@ class ConcernStore:
         """Live ``(uncertainty, coherence, named_contradiction)`` summarised from the CURRENT
         store — the in-memory twin of ``metacog._read_concern_signals``, but reading the
         agent's ACTUAL live pressure (INCLUDING mirrored concerns) instead of the persisted
-        native-only slice that source reads (§18.8: michelle's real pressure never reaches
+        native-only slice that source reads (§18.8: an agent's real pressure never reaches
         ``symbol_concerns``). uncertainty/coherence = max pressure over concerns of that
         drive; named = any coherence concern bound to a named contradiction. No owner scoping
         — the store is already this agent's own. Returns raw pressures (the caller clamps)."""

@@ -7,7 +7,7 @@
 -- **ADDITIVE + default-off.** `owner_agent` is nullable; NULL = shared/legacy = today's
 -- unscoped behavior. Nothing reads or writes it until the `SymbolBridge(agent_id=…)` seam
 -- (nmem-sym) and the `SymbolGoalStore(owner_agent=…)` filter (agent_core) start passing it.
--- So this migration is byte-identical for the refinery, DJ-AI (frozen), and michelle until
+-- So this migration is byte-identical for any existing deployment (host application, frozen agents, and live agents) until
 -- a process opts into a shared-world HiveConfig.
 --
 -- Design: nmem/docs/path-b-hive-scoping-design.md §3. Pairs 1:1 with the agent_core
@@ -15,7 +15,7 @@
 --
 -- DEFENSIVE: agency tables are feature-gated, so a given DB may not have all of them.
 -- `ALTER TABLE IF EXISTS … ADD COLUMN IF NOT EXISTS` makes this idempotent and a no-op on
--- any absent table (e.g. spwig_refinery today has no symbol_pending_utterances).
+-- any absent table (e.g. some deployments today have no symbol_pending_utterances).
 
 ALTER TABLE IF EXISTS symbol_goals              ADD COLUMN IF NOT EXISTS owner_agent TEXT;
 ALTER TABLE IF EXISTS symbol_concerns           ADD COLUMN IF NOT EXISTS owner_agent TEXT;

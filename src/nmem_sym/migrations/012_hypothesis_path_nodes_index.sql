@@ -5,9 +5,9 @@
 --   for each speculative/grounded hypothesis, expanded path_nodes via
 --   jsonb_array_elements to test overlap with the activated subgraph. With no
 --   index on path_nodes that meant a full scan of every such hypothesis
---   (250k+ rows on the shared spwig_refinery DB) per turn — ~750ms-1s, the
+--   (250k+ rows on a shared multi-agent DB) per turn — ~750ms-1s, the
 --   dominant per-turn nmem-sym cost, multiplied by services that activate
---   several times per turn (DJ-AI).
+--   several times per turn.
 --
 --   The query now prefilters with `path_nodes ?| $activated_ids` before scoring;
 --   the ?| (jsonb key-exists-any) operator is satisfiable from a GIN index, so

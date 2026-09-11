@@ -218,7 +218,7 @@ async def format_capability_context(pool, *, agent_id: str = "", max_items: int 
 
 
 # ── Scoped competence (metacog step 1.5) ─────────────────────
-# A venture+domain-scoped self-model: "strong on Spwig architecture, barely touched
+# A venture+domain-scoped self-model: "strong on product-A architecture, barely touched
 # client-X's codebase". Keyed (agent_id, venture, domain, capability) so a multi-venture
 # agent tells its domains apart instead of averaging them into one useless global rate.
 # A NEW table (a coarse (agent, capability) UNIQUE can't be widened in place — codex B2),
@@ -233,7 +233,7 @@ SELF_CAPABILITY_SCOPED_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS self_capability_scoped (
     id                BIGSERIAL PRIMARY KEY,
     agent_id          TEXT NOT NULL DEFAULT '',
-    venture           TEXT NOT NULL DEFAULT '',    -- tenant partition: Cocos | Spwig | client-X
+    venture           TEXT NOT NULL DEFAULT '',    -- tenant partition: tenant-A | tenant-B | client-X
     domain            TEXT NOT NULL DEFAULT '',    -- area within the venture: architecture | outreach | ...
     capability        TEXT NOT NULL DEFAULT '',    -- action_type; '' = domain-level aggregate
     success_count     INT NOT NULL DEFAULT 0,

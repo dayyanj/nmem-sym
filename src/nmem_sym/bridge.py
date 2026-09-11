@@ -1094,7 +1094,7 @@ class SymbolBridge:
     async def discharge_drive(self, drive_name: str, outcome_strength: float = 1.0,
                               *, concern_key: str | None = None) -> bool:
         """Host-facing A1 honest discharge: report that the host performed the REAL
-        outward work a drive was pressing for (e.g. DJ-AI ran a real web_research for the
+        outward work a drive was pressing for (e.g. the host ran a real web_research for the
         integration/ground_sensory drive) so the drive discharges proportionally to what
         was achieved. With NMEM_SYM_DRIVES_HONEST_DISCHARGE on, the bridge's built-in
         outward-intent handlers retain the pressure (report strength 0.0), so this host
@@ -2301,7 +2301,7 @@ class SymbolBridge:
         and the feasibility fingerprint resolve it. Omit to default to this bridge's agent_id; or pass
         an EXPLICIT value — INCLUDING `None` for an unscoped/isolated agent whose goals are
         owner_agent=NULL (an explicit None is honored, NOT coerced to the bridge default — that
-        coercion was the michelle scope-mismatch bug). Returns {registered, updated, unchanged}; {} if
+        coercion was the scope-mismatch bug). Returns {registered, updated, unchanged}; {} if
         the graph is unavailable. nmem-sym STORES + binds — it never invents actuators."""
         if self._graph is None:
             return {}
@@ -2506,7 +2506,7 @@ class SymbolBridge:
         # G1 (§23.6 wiring fix): scope the coarse write to THIS agent. It was writing agent_id=''
         # while assess_capability reads scoped ([capability.py]) → the CAN-I feasibility check
         # (G2) would inherit invisible rows. On isolated/legacy agents self._agent_id is '' → the
-        # write is unchanged (byte-identical); on a scoped agent (michelle) it lands correctly.
+        # write is unchanged (byte-identical); on a scoped agent it lands correctly.
         await record_capability_outcome(
             self._graph.pool, capability=capability,
             success=(kwargs.get("status") == "success"), task_success=ts,

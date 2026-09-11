@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS capability_registry (
     superseded_at     TIMESTAMP WITH TIME ZONE,
     created_at        TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
 );
--- G2-integration (§30.2): catch_all marks a host-declared GENERIC actuator (e.g. michelle's
+-- G2-integration (§30.2): catch_all marks a host-declared GENERIC actuator (e.g. a host's
 -- knowledge sandbox) that a goal may be bound to as a single-step plan when the goal's source_type
 -- is in parameters.accepts_source_types. Backfill for a pre-§30 table.
 ALTER TABLE capability_registry ADD COLUMN IF NOT EXISTS catch_all BOOLEAN NOT NULL DEFAULT FALSE;
@@ -409,7 +409,7 @@ async def plan_goal_llm(backends: list[str], model: str, objective: str,
 def _catch_all_plan(objective: str, source_type: str | None,
                     descriptors: list[dict]) -> list[dict] | None:
     """G2-integration (§30.3): deterministic single-step plan for a host-declared CATCH-ALL actuator
-    (e.g. michelle's knowledge sandbox). Binds the goal as one step ONLY when the goal's `source_type`
+    (e.g. a host's knowledge sandbox). Binds the goal as one step ONLY when the goal's `source_type`
     is in the descriptor's `parameters.accepts_source_types` — a host-declared ELIGIBILITY contract, so
     a knowledge sandbox is never bound to a dispositional goal it can't honestly achieve (codex P1-4).
     No LLM. Returns raw steps or None (→ fall through to the LLM planner / defer)."""

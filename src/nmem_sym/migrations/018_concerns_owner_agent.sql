@@ -14,7 +14,7 @@
 --   IF NOT EXISTS cannot repair a table that already exists without the column. This
 --   forward migration does — it runs on every DB that hasn't recorded 018, idempotently.
 --
--- ADDITIVE + idempotent + a no-op where 017 already added the column (michelle) or the
+-- ADDITIVE + idempotent + a no-op where 017 already added the column (an existing deployment) or the
 -- table is still absent (fresh DB — the lazy DDL will create it with the column later).
 
 ALTER TABLE IF EXISTS symbol_concerns ADD COLUMN IF NOT EXISTS owner_agent TEXT;

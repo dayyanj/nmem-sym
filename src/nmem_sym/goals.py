@@ -670,7 +670,7 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None, graph=
     abandon pass. For each, try to PLAN it against the live capability registry (G2a, if
     goal_registry_enabled) → plan_state='planned'; otherwise it's UNKNOWN → plan_state='deferred'
     (G1). Either way it's parked (excluded from impasse-aging + abandon, §23.1) instead of aged-then-
-    abandoned (the churn at the heart of michelle's no_procedure goals). Unbounded over ALL eligible
+    abandoned (the churn at the heart of an agent's no_procedure goals). Unbounded over ALL eligible
     rows (NOT detect_impasses' LIMIT 20, §23.2).
 
     Two cohorts:
@@ -778,7 +778,7 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None, graph=
             WHERE g.plan_state = 'deferred'
         """)
     # Per-owner decision (the authority): re-process only when the clock is due OR the goal's OWN
-    # owner's fingerprint changed. No-op churn-free for unchanged owners (scoped, or michelle's
+    # owner's fingerprint changed. No-op churn-free for unchanged owners (scoped, or an agent's
     # all-NULL-owner goals). fp_cache avoids recomputing a fingerprint per row.
     fp_cache: dict = {owner_agent: current_fp} if owner_agent is not None else {}
     for row in stale:
@@ -1331,7 +1331,7 @@ class GoalPlugin:
         B-ii D2: when an EXTERNAL per-agent driver owns goal-lifecycle (agent_core `_lifecycle_loop`
         → `bridge.run_goal_lifecycle`, owner-scoped), the dreamstate-embedded copy MUST NOT also run
         — the impasse-tick is a monotonic counter, so double-running double-increments it. Default
-        (goal_lifecycle_external=False) keeps today's behavior; a non-agent_core consumer (e.g. DJ-AI)
+        (goal_lifecycle_external=False) keeps today's behavior; a non-agent_core consumer (e.g. a bespoke host)
         or a loop-off process never sets the flag and is unchanged.
         """
         if config.settings.goal_lifecycle_external:

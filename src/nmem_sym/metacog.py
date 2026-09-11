@@ -249,7 +249,7 @@ async def _read_concern_signals(pool, agent_id: str):
 
     Owner scoping: an empty ``agent_id`` reads all rows; otherwise rows owned by the
     agent OR unowned (``owner_agent IS NULL`` — the isolated-agent convention, e.g.
-    michelle). NOTE: the concern-persist path writes ``owner_agent`` as NULL today, so
+    an isolated agent). NOTE: the concern-persist path writes ``owner_agent`` as NULL today, so
     on a SHARED multi-agent DB this can read cross-agent pressure until owner_agent is
     populated — enable the activation gate only on an isolated agent until then.
 
@@ -414,7 +414,7 @@ async def directive_for(pool, ctx: ControlContext, *, live_concerns=None) -> Con
 
     Honours the master switch: with ``NMEM_SYM_METACOG_ENABLED`` off this returns a
     neutral DISABLED directive WITHOUT reading self-state — otherwise a host with live
-    concern producers (e.g. michelle's affective-integrity drives) would get
+    concern producers (e.g. a host's affective-integrity drives) would get
     recommendations while metacog is nominally off, violating the config guarantee that
     off means no directive is applied. `bind_directive` then returns ``{}`` for it."""
     if not getattr(config.settings, "metacog_enabled", False):

@@ -337,7 +337,7 @@ class Interoceptor:
 
         Every term is a [0,1] rate weighted into a bounded sum — EXCEPT dead_end_rate, which is an
         UNBOUNDED ratio (dead-ends per hop reached; easily ≫1 on a fragmented/sparse graph, e.g. ~5.9
-        observed on michelle). Fed raw it single-handedly pinned arousal near max whenever traversal
+        observed on one deployment). Fed raw it single-handedly pinned arousal near max whenever traversal
         dead-ended, producing a chronic spurious 'overwhelm'. Saturate it to [0,1] here so it behaves
         like the other rates; the raw value stays in source_signals for diagnosis (it's a real graph-
         fragmentation signal, just not a [0,1] arousal input)."""

@@ -634,7 +634,7 @@ class DriveAccumulator:
         self._tick_handlers: list[Callable[[dict[str, dict]], None]] = []
         self._concern_resolved_handlers: list[Callable[[dict], Awaitable[None]]] = []
         # Loop 2e: the bridge injects its emotion-adjusted conscience here so the damping gate and
-        # the commission self-deception gate share ONE brake (A7b: a shamed/guilty michelle damps
+        # the commission self-deception gate share ONE brake (A7b: a shamed/guilty agent damps
         # less). None → fall back to the raw config conscience (behaviour-preserving).
         self._conscience_hook: Optional[Callable[[], float]] = None
         # Loop 2e: set when an omission guilt matures (sync on_event), drained by the bridge's async
@@ -907,7 +907,7 @@ class DriveAccumulator:
     async def discharge(self, drive_name: str, outcome_strength: float = 1.0,
                         amount: float | None = None, *, concern_key: str | None = None) -> bool:
         """Host-facing A1 honest discharge: report that the host performed the REAL
-        outward work a drive was pressing for (e.g. DJ-AI actually ran a web_research
+        outward work a drive was pressing for (e.g. the host actually ran a web_research
         for the integration/ground_sensory drive), so the drive drops proportionally to
         what was achieved.
 

@@ -102,7 +102,7 @@ EMOTION_REGIONS: list[dict] = [
         # drags valence+dominance here; the affective fork reads this state to brake self-deception.
         # Shame's signature is the loss of AGENCY (very low dominance), so it's dominance-driven:
         # a settled, mildly-negative, VERY-low-dominance state (below guilt's dominance band). This
-        # is reachable when carried guilt has crushed dominance AND michelle has disengaged (low
+        # is reachable when carried guilt has crushed dominance AND the agent has disengaged (low
         # arousal), distinct from the agitated 'overwhelm/anxiety' of actively scrambling to fix it.
         "name": "shame",
         "arousal": (0.15, 0.6),

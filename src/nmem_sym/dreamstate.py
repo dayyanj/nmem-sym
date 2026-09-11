@@ -280,7 +280,7 @@ async def run_retention(pool) -> dict:
     """Prune unbounded generative-cycle output (nightly TTL cleanup).
 
     The graph's generative subsystems — hypotheses, causal predictions,
-    analogies, coactivations — grow without bound; on the shared refinery/DJ-AI
+    analogies, coactivations — grow without bound; on a shared multi-agent
     DB this reached 250k-780k rows/table and dominated per-turn surfacing cost.
     Retention is status/deadline-aware: grounded knowledge and confirmed rows
     survive far longer than raw speculative/candidate output. Thresholds come

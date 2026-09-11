@@ -5,8 +5,8 @@
 --   migration runner was introduced. But migrate_bootstrap.bootstrap_existing()
 --   marks 001 as "applied" for any pre-migration-runner database using a single
 --   sentinel check (`symbol_nodes` exists) — it never checks activation_traces.
---   So every database that predates the runner (e.g. the shared spwig_refinery
---   DB used by DJ-AI + the refinery) has 001 marked applied but is MISSING
+--   So every database that predates the runner (e.g. a shared multi-agent
+--   DB used by several agents) has 001 marked applied but is MISSING
 --   activation_traces, and the nightly dreamstate procedure-compile
 --   (_scan_activation_traces) fails with UndefinedTableError on every cycle.
 --

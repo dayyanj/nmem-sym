@@ -683,7 +683,7 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
         memory entries. Returns "confirmed" / "refuted" / "unknown", or None on
         failure (caller falls back to embedding-only grounding).
         """
-        # Prefer the backends the graph was actually constructed with — DJ-AI
+        # Prefer the backends the graph was actually constructed with — a host
         # configures them via SymbolGraph(vllm_backends=...), which does NOT
         # populate the env-derived config.settings.vllm_backends global.
         backends = self._graph.vllm_backends or config.settings.vllm_backends
@@ -837,7 +837,7 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
             except Exception as e:
                 log.warning("Failed to fetch edge metadata for causal reasoning: %s", e)
 
-        # Call LLM. Prefer the graph's configured backends — DJ-AI sets them via
+        # Call LLM. Prefer the graph's configured backends — a host sets them via
         # SymbolGraph(vllm_backends=...), which does NOT populate the env-derived
         # config.settings.vllm_backends global, so relying on that silently disables
         # causal reasoning.
