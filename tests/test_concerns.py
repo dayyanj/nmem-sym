@@ -384,3 +384,21 @@ def test_concern_signals_coherence_on_plain_node_not_named():
     s.reinforce("coherence", "node", {"n": 1}, 0.5, "", 3.0)
     unc, coh, named = s.concern_signals()
     assert unc is None and coh == pytest.approx(0.5) and named is False
+
+
+# ── multi-axis in-flight guard: sibling axis-concerns share the guard (codex P2) ──
+def test_mark_acting_guards_signal_siblings():
+    from nmem_sym.concerns import ConcernStore
+    s = ConcernStore(floor=0.05, max_per_drive=50, decay_rate=0.1)
+    # two axis-concerns mirrored from the SAME curiosity signal (id 42), different drives
+    nov = s.mirror("novelty", "curiosity_signal", {"curiosity_signal_id": 42, "axis": "novelty"},
+                   0.8, "n", 3.0)
+    unc = s.mirror("uncertainty", "curiosity_signal", {"curiosity_signal_id": 42, "axis": "uncertainty"},
+                   0.3, "u", 3.0)
+    other = s.mirror("novelty", "curiosity_signal", {"curiosity_signal_id": 99, "axis": "novelty"},
+                     0.5, "x", 3.0)
+    s.mark_acting(nov.key)
+    assert nov.acting is True and unc.acting is True          # sibling guarded too
+    assert other.acting is False                              # unrelated signal untouched
+    s.clear_acting(nov.key)
+    assert nov.acting is False and unc.acting is False        # released together

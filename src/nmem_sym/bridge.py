@@ -1386,16 +1386,40 @@ class SymbolBridge:
 
         store = drives.concerns
         seen: set[str] = set()
+        scale = config.settings.curiosity_concern_scale
         for sig in signals:
+            summary = sig.summary or ""
+            if config.settings.curiosity_multiaxis_mirror:
+                # Multi-axis: mirror EACH scored axis to its own drive, pressure ∝ that axis's
+                # score — so a novelty-dominant signal that ALSO carries uncertainty/conflict
+                # surfaces that sub-dominant pressure instead of discarding it (winner-take-all
+                # on trigger_type below). Keyed per (signal, axis) so axes reconcile
+                # independently. A near-zero axis is skipped (curiosity_axis_min_score) so it
+                # doesn't spawn a zero-pressure noise concern.
+                floor = config.settings.curiosity_axis_min_score
+                for drive_name, score in (("novelty", sig.novelty_score),
+                                          ("uncertainty", sig.uncertainty_score),
+                                          ("coherence", sig.conflict_score)):
+                    if score is None or score < floor:
+                        continue
+                    drive = drives.drives.get(drive_name)
+                    if drive is None:
+                        continue
+                    pressure = min(drive.params.max_pressure, score * scale)
+                    c = store.mirror(
+                        drive_name, "curiosity_signal",
+                        {"curiosity_signal_id": sig.id, "axis": drive_name},
+                        pressure, f"curiosity[{drive_name}:{sig.trigger_type}]: {summary[:80]}",
+                        drive.params.max_pressure, activation_hint=summary,
+                    )
+                    seen.add(c.key)
+                continue
+            # Winner-take-all (prior behaviour): one concern on the trigger_type drive.
             drive_name = self._CURIOSITY_TRIGGER_DRIVE.get(sig.trigger_type, "novelty")
             drive = drives.drives.get(drive_name)
             if drive is None:
                 continue
-            pressure = min(
-                drive.params.max_pressure,
-                sig.composite_score * config.settings.curiosity_concern_scale,
-            )
-            summary = sig.summary or ""
+            pressure = min(drive.params.max_pressure, sig.composite_score * scale)
             desc = f"curiosity[{sig.trigger_type}]: {summary[:80]}"
             c = store.mirror(
                 drive_name, "curiosity_signal", {"curiosity_signal_id": sig.id},

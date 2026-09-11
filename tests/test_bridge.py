@@ -325,6 +325,13 @@ class TestBridgeSearch:
 class TestCuriosityConcernSync:
     """Phase 2: nmem curiosity signals ↔ nmem-sym concerns."""
 
+    @pytest.fixture(autouse=True)
+    def _legacy_winner_take_all(self, monkeypatch):
+        # These tests assert the winner-take-all mapping (one concern per signal on the
+        # trigger_type drive). Multi-axis mirroring is now the DEFAULT, so pin it off here;
+        # test_sync_multiaxis_mirrors_each_axis below re-enables it explicitly.
+        monkeypatch.setattr(sym_config.settings, "curiosity_multiaxis_mirror", False)
+
     @pytest.mark.asyncio
     async def test_sync_mirrors_signal_then_action_writes_back(self, monkeypatch):
         monkeypatch.setattr(sym_config.settings, "drives_enabled", True)
@@ -399,6 +406,39 @@ class TestCuriosityConcernSync:
         await bridge._sync_curiosity_concerns()
         assert bridge._drives.concerns.count() == 0
 
+    @pytest.mark.asyncio
+    async def test_sync_multiaxis_mirrors_each_axis(self, monkeypatch):
+        # DEFAULT behaviour: a novelty-dominant signal that ALSO carries uncertainty surfaces
+        # BOTH — a novelty concern AND an uncertainty concern — instead of only novelty
+        # (winner-take-all discarded the sub-dominant axis). This is the flat-uncertainty fix.
+        monkeypatch.setattr(sym_config.settings, "drives_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "curiosity_concerns_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "curiosity_sync_interval", 0.0)
+        monkeypatch.setattr(sym_config.settings, "curiosity_multiaxis_mirror", True)
+        monkeypatch.setattr(sym_config.settings, "curiosity_axis_min_score", 0.15)
+        monkeypatch.setattr(sym_config.settings, "curiosity_concern_scale", 1.0)
+
+        graph = make_mock_graph()
+        mem = MockMemory()
+        mem.cognitive.pending = [SimpleNamespace(
+            id=42, trigger_type="missing_information", summary="explore chemistry",
+            composite_score=0.8, novelty_score=0.75, uncertainty_score=0.30,
+            conflict_score=0.0)]                       # conflict below the floor → no coherence concern
+
+        bridge = SymbolBridge(graph)
+        bridge.connect(mem)
+        await bridge._sync_curiosity_concerns()
+
+        nov = bridge._drives.concerns.top("novelty")
+        unc = bridge._drives.concerns.top("uncertainty")
+        assert nov is not None and nov.pressure == pytest.approx(0.75)   # from novelty_score
+        assert unc is not None and unc.pressure == pytest.approx(0.30)   # the previously-discarded axis
+        assert bridge._drives.concerns.top("coherence") is None          # conflict 0.0 < 0.15 floor
+        # distinct per-axis keys off the one signal
+        assert nov.target_ref == {"curiosity_signal_id": 42, "axis": "novelty"}
+        assert unc.target_ref == {"curiosity_signal_id": 42, "axis": "uncertainty"}
+
 
 class TestConcernPersistence:
     """Phase 3 #3: persist native concerns, reload with validate-on-load."""
@@ -462,6 +502,7 @@ class TestConcernPersistence:
         self._enable(monkeypatch)
         monkeypatch.setattr(sym_config.settings, "curiosity_concerns_enabled", True)
         monkeypatch.setattr(sym_config.settings, "curiosity_sync_interval", 0.0)
+        monkeypatch.setattr(sym_config.settings, "curiosity_multiaxis_mirror", False)  # legacy signal shape
 
         mem = MockMemory()
         mem.cognitive.pending = [SimpleNamespace(

@@ -391,18 +391,36 @@ class ConcernStore:
         """Fetch a concern by key (None if resolved/evicted)."""
         return self._concerns.get(key)
 
+    def _signal_siblings(self, c: Concern) -> list[Concern]:
+        """Other concerns mirrored from the SAME curiosity signal. Multi-axis mirroring
+        (bridge._sync_curiosity_concerns) creates one concern per scored axis, all keyed by
+        the same ``curiosity_signal_id``; they must SHARE the in-flight guard so the signal's
+        action dispatches ONCE, not once per axis (codex P2). Empty for any concern without a
+        ``curiosity_signal_id`` (native concerns, winner-take-all) → byte-identical there."""
+        sid = (c.target_ref or {}).get("curiosity_signal_id")
+        if sid is None:
+            return []
+        return [o for o in self._concerns.values()
+                if o is not c and (o.target_ref or {}).get("curiosity_signal_id") == sid]
+
     def mark_acting(self, key: str) -> Concern | None:
-        """A6: mark a concern's action in flight (in-flight guard). No-op if gone."""
+        """A6: mark a concern's action in flight (in-flight guard). No-op if gone. Also guards
+        sibling axis-concerns of the same curiosity signal so top() won't re-dispatch them."""
         c = self._concerns.get(key)
         if c is not None:
             c.mark_acting()
+            for o in self._signal_siblings(c):
+                o.mark_acting()
         return c
 
     def clear_acting(self, key: str) -> Concern | None:
-        """A6: release the in-flight guard once the action completed/failed. No-op if gone."""
+        """A6: release the in-flight guard once the action completed/failed. No-op if gone.
+        Releases sibling axis-concerns of the same curiosity signal together."""
         c = self._concerns.get(key)
         if c is not None:
             c.clear_acting()
+            for o in self._signal_siblings(c):
+                o.clear_acting()
         return c
 
     def decay_all(self, dt: float) -> None:
