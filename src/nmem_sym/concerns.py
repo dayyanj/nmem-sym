@@ -97,10 +97,19 @@ class Concern:
     # action can fail silently; the concern must not stay guarded forever).
     acting: bool = False
     acting_since: float = 0.0
+    # §10/R4 recall backoff: a wall-clock epoch until which this concern is SUSPENDED from firing
+    # eligibility (excluded from aggregate/top, never decay-evicted) WITHOUT being resolved — so a
+    # backed-off recall query stops re-firing every cooldown but the pending need is preserved and
+    # becomes eligible again at expiry. 0.0 = not suspended (default → byte-identical when unused).
+    suspended_until: float = 0.0
 
     @property
     def key(self) -> str:
         return concern_key(self.drive, self.target_kind, self.target_ref)
+
+    def is_suspended(self, now: float) -> bool:
+        """True while this concern is under a backoff suspension (wall-clock ``now`` epoch)."""
+        return self.suspended_until > now
 
     def mark_acting(self) -> None:
         self.acting = True
@@ -293,7 +302,13 @@ class ConcernStore:
         pushed to/below the floor are evicted.
         """
         drained: list[str] = []
+        now = time.time()
         for key, c in self._concerns.items():
+            # §10/R4: a SUSPENDED (backed-off) concern is parked — exempt from suppression AND
+            # eviction so its pending need survives the backoff window at full pressure and retries
+            # at expiry (codex: decaying/evicting it means a once-seeded query never retries).
+            if c.is_suspended(now):
+                continue
             # A7: concerns of a decay-override drive (guilt) are DURABLE obligations — exempt from
             # emotional suppression. You can't feel-good your way out of a conscience: emotion's
             # 'suppress' strategy (scale_all) must not erase a guilt concern (and its stored
@@ -304,7 +319,7 @@ class ConcernStore:
             if c.drive in self._drive_decay_overrides or c.drive in self._slow_decay_overrides:
                 continue
             c.pressure = max(0.0, c.pressure * factor)
-            if c.pressure <= self._floor and not c.acting:   # never evict an in-flight concern
+            if c.pressure <= self._floor and not c.acting:
                 drained.append(key)
         for key in drained:
             self._concerns.pop(key, None)
@@ -434,7 +449,18 @@ class ConcernStore:
         once the guard is released (settlement / discharge / acting-timeout) on a later pass.
         """
         drained: list[str] = []
+        now = time.time()
         for key, c in self._concerns.items():
+            # §10/R4: a SUSPENDED (backed-off) recall concern is parked — skip decay AND eviction
+            # entirely so its pending need survives the backoff window at FULL pressure and fires
+            # at expiry (codex: decaying it to the floor means a once-seeded query never retries).
+            # KNOWN EDGE (codex, event-wake hosts only): the FIRST decay_all AFTER expiry applies the
+            # full elapsed interval (incl. suspended time) in one shot, so a long backoff + high
+            # decay can still over-decay a once-seeded query before it retries. Does NOT affect a
+            # TIMER-wake host (e.g. michelle, 5s ticks → tiny per-tick dt); a full fix needs
+            # suspended-interval accounting in settle_all. Safe direction (under-retry, never churn).
+            if c.is_suspended(now):
+                continue
             if c.drive in self._drive_decay_overrides:
                 # A7: a DURABLE obligation (guilt) — never decay-evicted (that would delete the
                 # guilt AND its stored clawback residual without a reckoning). It does not decay
@@ -464,9 +490,10 @@ class ConcernStore:
         (`is_guarded`) are omitted — used for FIRING eligibility so a drive doesn't re-fire on
         pressure that is only from already-dispatched (guarded) work. None → full sum (for viz).
         """
+        now = time.time()
         total = sum(
             c.pressure for c in self._concerns.values()
-            if c.drive == drive and not (
+            if c.drive == drive and not c.is_suspended(now) and not (
                 exclude_guarded_timeout is not None and c.is_guarded(exclude_guarded_timeout)))
         return min(max_pressure, total)
 
@@ -479,8 +506,11 @@ class ConcernStore:
         (engine off) preserves the legacy behaviour byte-identically.
         """
         best: Concern | None = None
+        now = time.time()
         for c in self._concerns.values():
             if c.drive != drive:
+                continue
+            if c.is_suspended(now):          # §10/R4: backed-off → not selectable (but preserved)
                 continue
             if (exclude_guarded_timeout is not None
                     and c.is_guarded(exclude_guarded_timeout)):

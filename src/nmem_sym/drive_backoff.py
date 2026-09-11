@@ -138,24 +138,24 @@ async def is_suspended(
     return retry > t
 
 
-async def load_suspended_fingerprints(
+async def load_suspensions(
     pool, *, owner: str | None, drive: str, corpus_revision: int | None = None,
     now: datetime | None = None,
-) -> set[str]:
-    """The eligibility PROJECTION: target_fingerprints currently suspended for this owner+drive.
-    Loaded out-of-band (design §8.4/§9.1 — the synchronous drive accumulator must NOT query the
-    async ledger inside every ``aggregate()``/``top()``); the caller refreshes this into memory and
-    consults the set in the hot path.
+) -> dict:
+    """The eligibility PROJECTION: ``{target_fingerprint: next_retry_at}`` for every target currently
+    suspended for this owner+drive. Loaded out-of-band (design §8.4/§9.1 — the synchronous drive
+    accumulator must NOT query the async ledger inside every ``aggregate()``/``top()``); the caller
+    refreshes this into memory, gates the pump on the keys, and stamps each concern's
+    ``suspended_until`` from the value so it is preserved-but-excluded until exactly that instant.
 
-    Applies the SAME corpus-revision reopen predicate as ``is_suspended`` (codex astra P2): pass the
+    Applies the SAME corpus-revision reopen predicate as ``is_suspended`` (codex astra): pass the
     live ``corpus_revision`` and a row whose stored revision is older is EXCLUDED (new evidence
-    reopened it), so a cache built from this set can't keep a reopened query suspended until its old
-    deadline. Omit ``corpus_revision`` for the retry-clock-only view (back-compat)."""
+    reopened it). Omit ``corpus_revision`` for the retry-clock-only view."""
     t = _now(now)
     if corpus_revision is None:
         rows = await pool.fetch(
             """
-            SELECT target_fingerprint FROM drive_backoff
+            SELECT target_fingerprint, next_retry_at FROM drive_backoff
             WHERE owner = $1 AND drive = $2
               AND next_retry_at IS NOT NULL AND next_retry_at > $3::timestamptz
             """,
@@ -164,11 +164,11 @@ async def load_suspended_fingerprints(
     else:
         rows = await pool.fetch(
             """
-            SELECT target_fingerprint FROM drive_backoff
+            SELECT target_fingerprint, next_retry_at FROM drive_backoff
             WHERE owner = $1 AND drive = $2
               AND next_retry_at IS NOT NULL AND next_retry_at > $3::timestamptz
               AND corpus_revision >= $4
             """,
             _norm_owner(owner), drive, t, int(corpus_revision),
         )
-    return {r["target_fingerprint"] for r in rows}
+    return {r["target_fingerprint"]: r["next_retry_at"] for r in rows}

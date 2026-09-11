@@ -266,10 +266,11 @@ class SymbolBridge:
         self._is_keeper = is_keeper
         self._memory: Any = None
         self._connected = False
-        # §10/R4 recall backoff: in-memory eligibility projection (suspended query fingerprints),
+        # §10/R4 recall backoff: in-memory eligibility projection {query_fingerprint: next_retry_at},
         # refreshed out-of-band in tick_drives so the SYNCHRONOUS seed_recall pump can consult it
-        # without awaiting the async ledger (design §8.4/§9.1). Empty + unused unless the flag is on.
-        self._recall_backoff_suspended: set[str] = set()
+        # without awaiting the async ledger (design §8.4/§9.1). The refresh also stamps each backed-off
+        # recall concern's suspended_until from the value. Empty + unused unless the flag is on.
+        self._recall_backoff_suspended: dict = {}
         # A5 DRIVES_GOAL_LLM_ENRICH: host-registered grounding (objectives + world
         # entities) for goal-objective enrichment. Set via set_goal_enrichment_context.
         self._goal_enrich_ctx: dict | None = None
@@ -1191,9 +1192,36 @@ class SymbolBridge:
     async def _refresh_recall_backoff(self) -> None:
         """Reload the in-memory suspended-fingerprint projection out-of-band (design §8.4/§9.1 — the
         synchronous seed_recall must not await the ledger). Drops entries whose next_retry_at has
-        passed. Fail-open: a refresh failure leaves the last projection in place, never blocks a tick."""
-        self._recall_backoff_suspended = await drive_backoff.load_suspended_fingerprints(
+        passed. Runs in tick_drives BEFORE the drive tick, so suppression below is in effect for the
+        firing decision. Fail-open: a refresh failure leaves the last projection in place.
+
+        FIRING-ELIGIBILITY (§8.4 "gate eligibility everywhere", codex 2b): a no_match does NOT clear
+        a mirrored recall concern (resolve_on_action only clears on a SUCCESSFUL surface,
+        drives.py:959/1305), so a backed-off query's concern would re-fire every cooldown and the
+        pump-gate alone wouldn't stop it. Here we SUSPEND such concerns by zeroing their pressure —
+        excluded from actionable/fire — WITHOUT resolving them (no upstream write-back, no lost
+        guards). The pump re-seeds (restoring pressure) once the backoff expires and the fingerprint
+        leaves the set. NOTE: corpus-revision reopen is NOT passed (no live ingest-revision source
+        wired yet) — a query reopens on the exponential retry clock, which early on (5m→10m→20m…,
+        cap 6h) retries fast while the corpus churns and only saturates after ~8 consecutive
+        no_matches = genuinely dead. Wiring a corpus-revision source is a follow-up."""
+        self._recall_backoff_suspended = await drive_backoff.load_suspensions(
             self._graph.pool, owner=self._recall_backoff_owner(), drive='recall')
+        drives = self._drives
+        if drives is None or getattr(drives, "concerns", None) is None:
+            return
+        susp = self._recall_backoff_suspended
+        for c in drives.concerns.all():
+            if c.drive != 'recall' or c.target_kind != 'recall_query':
+                continue
+            retry = susp.get(self._recall_fingerprint(c.description))
+            if retry is not None:
+                # Stamp suspended_until (wall-clock epoch) — the concern is preserved, excluded from
+                # aggregate/top, and never decay-evicted until this instant; then it becomes eligible
+                # again WITHOUT a re-seed (codex: a once-seeded query must still retry at expiry).
+                c.suspended_until = retry.timestamp() if hasattr(retry, "timestamp") else float(retry)
+            elif c.suspended_until:
+                c.suspended_until = 0.0   # expired / reopened → firing-eligible again
 
     async def tick_drives(self, dt: float) -> list:
         """Advance drives by dt seconds. Returns any intents that fired.
@@ -3262,12 +3290,17 @@ class SymbolBridge:
         if outcome == "surfaced":
             await self._safe("recall_backoff_clear",
                              drive_backoff.clear(self._graph.pool, **key))
-            self._recall_backoff_suspended.discard(fp)
+            self._recall_backoff_suspended.pop(fp, None)
             return True
         if outcome == "no_match":
-            await self._safe("recall_backoff_record", drive_backoff.record_no_match(
-                self._graph.pool, **key, corpus_revision=cr, base_seconds=base, cap_seconds=cap))
-            self._recall_backoff_suspended.add(fp)   # gate the pump before the next refresh
+            try:                                     # capture next_retry_at to gate the pump NOW
+                row = await drive_backoff.record_no_match(
+                    self._graph.pool, **key, corpus_revision=cr, base_seconds=base, cap_seconds=cap)
+                retry = row.get("next_retry_at") if isinstance(row, dict) else None
+                if retry is not None:
+                    self._recall_backoff_suspended[fp] = retry
+            except Exception:                        # fail-open — a ledger write must not break recall
+                log.debug("recall backoff record failed for %r", fp, exc_info=True)
             return False
         await self._safe("recall_backoff_nonattempt", drive_backoff.record_non_attempt(
             self._graph.pool, **key, outcome=(outcome or "unavailable"), base_seconds=base))

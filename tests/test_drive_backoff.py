@@ -93,9 +93,10 @@ async def test_non_attempt_never_increments_and_is_noop_on_unknown(conn):
 async def test_projection_and_clear(conn):
     await bo.record_no_match(conn, **_K, target_fingerprint=_FP, corpus_revision=0,
                              base_seconds=_BASE, cap_seconds=_CAP, now=_T0)
-    fps = await bo.load_suspended_fingerprints(conn, owner="michelle", drive="recall",
-                                               now=_T0 + timedelta(seconds=10))
+    fps = await bo.load_suspensions(conn, owner="michelle", drive="recall",
+                                    now=_T0 + timedelta(seconds=10))
     assert _FP in fps
+    assert abs((fps[_FP] - (_T0 + timedelta(seconds=_BASE))).total_seconds()) < 1   # value = next_retry_at
     await bo.clear(conn, **_K, target_fingerprint=_FP)
     assert await conn.fetchval("SELECT count(*) FROM drive_backoff") == 0
 
@@ -106,9 +107,9 @@ async def test_projection_applies_corpus_reopen(conn):
     await bo.record_no_match(conn, **_K, target_fingerprint=_FP, corpus_revision=0,
                              base_seconds=_BASE, cap_seconds=_CAP, now=_T0)
     t = _T0 + timedelta(seconds=10)
-    assert _FP in await bo.load_suspended_fingerprints(conn, owner="michelle", drive="recall",
+    assert _FP in await bo.load_suspensions(conn, owner="michelle", drive="recall",
                                                        corpus_revision=0, now=t)
-    assert _FP not in await bo.load_suspended_fingerprints(conn, owner="michelle", drive="recall",
+    assert _FP not in await bo.load_suspensions(conn, owner="michelle", drive="recall",
                                                            corpus_revision=1, now=t)
 
 

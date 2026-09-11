@@ -227,7 +227,7 @@ def _recall_bridge(monkeypatch):
 @pytest.mark.asyncio
 async def test_seed_recall_pump_gate_suppresses_backed_off(monkeypatch):
     b = _recall_bridge(monkeypatch)
-    b._recall_backoff_suspended = {b._recall_fingerprint("find the widget")}
+    b._recall_backoff_suspended = {b._recall_fingerprint("find the widget"): 9e12}
     assert b.seed_recall("find the widget") is False       # suppressed
     b._drives.concerns.mirror.assert_not_called()          # pump gated — no re-seed
 
@@ -235,7 +235,7 @@ async def test_seed_recall_pump_gate_suppresses_backed_off(monkeypatch):
 @pytest.mark.asyncio
 async def test_seed_recall_seeds_when_not_backed_off(monkeypatch):
     b = _recall_bridge(monkeypatch)
-    b._recall_backoff_suspended = set()
+    b._recall_backoff_suspended = {}
     assert b.seed_recall("a different query") is True
     b._drives.concerns.mirror.assert_called_once()
 
@@ -246,7 +246,7 @@ async def test_do_recall_no_match_records_and_suspends(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "drives_contract_recall", True)
     b._memory = MagicMock()
     b._memory.request_surface_receipt = AsyncMock(return_value=MagicMock(outcome="no_match", corpus_revision=None))
-    rec = AsyncMock(return_value={})
+    rec = AsyncMock(return_value={"next_retry_at": 9e12})
     monkeypatch.setattr(_bo, "record_no_match", rec)
     out = await b._do_recall({"description": "empty query"})
     assert out is False
@@ -259,7 +259,7 @@ async def test_do_recall_surfaced_clears_backoff(monkeypatch):
     b = SymbolBridge(make_mock_graph())
     monkeypatch.setattr(sym_config.settings, "drives_contract_recall", True)
     fp = b._recall_fingerprint("hit query")
-    b._recall_backoff_suspended = {fp}
+    b._recall_backoff_suspended = {fp: 9e12}
     b._memory = MagicMock()
     b._memory.request_surface_receipt = AsyncMock(return_value=MagicMock(outcome="surfaced", corpus_revision=None))
     clr = AsyncMock()
@@ -283,7 +283,30 @@ async def test_do_recall_unavailable_is_nonattempt_no_futility(monkeypatch):
     assert out is False
     rec.assert_not_awaited()                               # I5: non-attempt never accrues futility
     na.assert_awaited_once()
-    assert b._recall_backoff_suspended == set()            # not suspended
+    assert b._recall_backoff_suspended == {}               # not suspended
+
+
+@pytest.mark.asyncio
+async def test_refresh_suspends_backed_off_concern_from_firing(monkeypatch):
+    """2b firing-eligibility (codex): the out-of-band refresh STAMPS suspended_until on a backed-off
+    recall concern (excluded from aggregate/top, never decay-evicted) but PRESERVES its pressure (not
+    zeroed → not evicted), and clears suspension on concerns no longer backed off."""
+    from nmem_sym.concerns import Concern
+    b = _recall_bridge(monkeypatch)
+    backed = Concern(drive="recall", target_kind="recall_query",
+                     target_ref={"query": "dead"}, description="dead query", resolve_on_action=True)
+    backed.pressure = 0.72
+    live = Concern(drive="recall", target_kind="recall_query",
+                   target_ref={"query": "live"}, description="live query", resolve_on_action=True)
+    live.pressure = 0.72
+    live.suspended_until = 123.0           # previously suspended, now reopened → must be cleared
+    b._drives.concerns.all = MagicMock(return_value=[backed, live])
+    monkeypatch.setattr(_bo, "load_suspensions",
+                        AsyncMock(return_value={b._recall_fingerprint("dead query"): 9e12}))
+    await b._refresh_recall_backoff()
+    assert backed.suspended_until == 9e12  # suspended from firing (preserved, not resolved)
+    assert backed.pressure == 0.72         # pressure PRESERVED — not zeroed (codex: avoid eviction)
+    assert live.suspended_until == 0.0     # reopened → firing-eligible again
 
 
 @pytest.mark.asyncio

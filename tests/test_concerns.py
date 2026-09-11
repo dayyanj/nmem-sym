@@ -70,6 +70,25 @@ def test_decay_all_evicts_drained():
     assert s.count() == 0
 
 
+def test_suspended_concern_excluded_from_firing_but_preserved():
+    """§10/R4: a concern with suspended_until in the future is excluded from top()/aggregate() and
+    is NOT decay-evicted (codex: zeroing pressure evicts it), then becomes selectable again once
+    suspension clears — WITHOUT a re-seed."""
+    import time
+    s = _store(floor=0.05, decay=0.1)
+    c = s.reinforce("recall", "recall_query", {"q": "x"}, 0.72, "x", 3.0)
+    c.suspended_until = time.time() + 9999
+    assert s.top("recall") is None                 # excluded from selection
+    assert s.aggregate("recall", 3.0) == 0.0       # excluded from firing aggregate
+    for _ in range(30):                            # decay FAR past the floor (0.72 @ rate 0.1 → ~7s)
+        s.decay_all(dt=1.0)
+        s.scale_all(0.1)                           # and emotional suppression
+    assert s.get(c.key) is not None                # preserved (not evicted)...
+    assert c.pressure == 0.72                      # ...at FULL pressure — suspension skips decay
+    c.suspended_until = 0.0                         # backoff expired
+    assert s.top("recall") is c                     # eligible again at full pressure, no re-seed
+
+
 def test_cap_evicts_lowest_pressure():
     s = _store(cap=2)
     s.reinforce("coherence", "node", {"n": "low"}, 0.1, "", 3.0)
