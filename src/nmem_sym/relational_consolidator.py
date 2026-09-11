@@ -304,12 +304,14 @@ async def _emit_belief_updates(pool, keys: list[tuple]) -> None:
         """
         SELECT re.owner_agent, re.counterpart_ref, re.counterpart_node_id,
                re.counterpart_type, re.relation, re.domain, re.episode_count,
-               re.evidence_mass, re.sum_weighted_valence, re.status, re.last_reinforced
+               re.evidence_mass, re.sum_weighted_valence, re.status, re.last_reinforced,
+               n.normalized_label AS label
         FROM symbol_relational_edges re
         JOIN unnest($1::text[], $2::text[], $3::text[], $4::text[])
              AS k(owner, ref, rel, dom)
           ON re.owner_agent = k.owner AND re.counterpart_ref = k.ref
          AND re.relation = k.rel AND re.domain = k.dom
+        LEFT JOIN symbol_nodes n ON n.id = re.counterpart_node_id
         """,
         owners, refs, rels, doms,
     )
@@ -318,6 +320,7 @@ async def _emit_belief_updates(pool, keys: list[tuple]) -> None:
             "owner_agent": r["owner_agent"], "counterpart_ref": r["counterpart_ref"],
             "counterpart_node_id": r["counterpart_node_id"],
             "counterpart_type": r["counterpart_type"], "relation": r["relation"],
+            "label": r["label"] or r["counterpart_ref"],
             "domain": r["domain"], "episode_count": r["episode_count"],
             "strength": strength_of(r["evidence_mass"]),
             "valence": valence_of(r["sum_weighted_valence"], r["evidence_mass"]),

@@ -226,6 +226,7 @@ async def insert_event(
         await viz_emit("relational.event", {
             "owner_agent": owner_agent, "counterpart_ref": counterpart_ref,
             "counterpart_node_id": counterpart_node_id, "counterpart_type": counterpart_type,
+            "label": (metadata or {}).get("label") or counterpart_ref,
             "role": role, "outcome": outcome, "valence": float(valence),
             "weight": float(weight), "source_kind": source_kind, "domain": domain,
         })

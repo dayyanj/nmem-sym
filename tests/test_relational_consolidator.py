@@ -246,7 +246,7 @@ async def test_belief_viz_event_shape(monkeypatch):
                      "counterpart_node_id": 10, "counterpart_type": "entity",
                      "relation": "self_engages", "domain": "", "episode_count": 3,
                      "evidence_mass": 1.0, "sum_weighted_valence": 0.6,
-                     "status": "grounded", "last_reinforced": None}]
+                     "status": "grounded", "last_reinforced": None, "label": "loyalty"}]
     try:
         await _emit_belief_updates(_P(), [("m", "symbol_node:10", "self_engages", "")])
     finally:
@@ -257,3 +257,4 @@ async def test_belief_viz_event_shape(monkeypatch):
     d = captured[0][1]
     assert d["strength"] == 0.5 and d["valence"] == pytest.approx(0.6)
     assert d["status"] == "grounded" and d["counterpart_node_id"] == 10
+    assert d["label"] == "loyalty"
