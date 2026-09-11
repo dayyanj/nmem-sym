@@ -3833,12 +3833,25 @@ class SymbolBridge:
             return
         await self._safe("dreamstate", self._do_dreamstate())
 
-    async def _do_dreamstate(self, target: dict | None = None) -> None:
+    async def run_dreamstate_cycle(self) -> dict:
+        """Run one FULL dreamstate cycle and report what it did. This is the PUBLIC entry for an
+        operator/ops trigger: unlike a raw ``DreamstateScheduler.run_once()`` on the graph (which
+        self-organizes but stops there), this runs the bridge wrapper (:meth:`_do_dreamstate`) so new
+        hypotheses ALSO emit curiosity signals back to nmem — the full act->learn->get-curious loop.
+        Returns ``{ran, curiosity_signals_emitted}`` for THIS cycle — ``ran`` is False when the
+        keeper gate skips it (a shared-graph contributor), and ``curiosity_signals_emitted`` is the
+        per-cycle delta."""
+        emitted = await self._do_dreamstate()
+        return {"ran": emitted is not None, "curiosity_signals_emitted": emitted or 0}
+
+    async def _do_dreamstate(self, target: dict | None = None) -> int | None:
         # B-ii: a contributor never runs dreamstate on the shared graph — this also catches the
         # DRIVE-triggered paths (_handle_drive_intent / verify) that call here directly, past the
         # _handle_nightly hook gate. is_keeper=None → proceeds (isolated/legacy).
+        # Returns the INVOCATION-LOCAL curiosity-emit count (None when the keeper gate skips the run),
+        # so a caller reports a correct per-cycle count even if another cycle overlaps.
         if not self._keeper_permits_global():
-            return
+            return None
         if target:
             # 0.8.0: coherence concern targeting a specific contradiction. The
             # dreamstate cycle already reconciles the graph; we log the specific
@@ -3854,8 +3867,9 @@ class SymbolBridge:
             stats.hebbian_shortcuts_created, stats.duration_seconds,
         )
 
+        emitted = 0
         if stats.hypotheses_stored > 0 and self._config.emit_curiosity_for_hypotheses:
-            await self._emit_hypothesis_curiosity()
+            emitted = await self._emit_hypothesis_curiosity()
         # NB: episode consolidation (Slice D) runs inside the dreamstate scheduler cycle
         # (dreamstate.py), which self._graph.dreamstate_once() above already invokes — so
         # the coherence→dreamstate drive path is the pressure-driven trigger without a
@@ -3893,12 +3907,15 @@ class SymbolBridge:
                     await self._safe(f"post_dreamstate_{name}", hook())
                 break
             remaining = still_waiting
+        return emitted
 
-    async def _emit_hypothesis_curiosity(self) -> None:
-        """Read recent hypotheses and emit curiosity signals back to nmem."""
+    async def _emit_hypothesis_curiosity(self) -> int:
+        """Read recent hypotheses and emit curiosity signals back to nmem. Returns the number emitted
+        THIS call (invocation-local — so a caller reports a correct per-cycle count)."""
         if not self._memory or not hasattr(self._memory, 'cognitive'):
-            return
+            return 0
 
+        emitted = 0
         pool = self._graph.pool
         rows = await pool.fetch(
             """
@@ -3925,6 +3942,7 @@ class SymbolBridge:
                     business_impact=0.5,
                 )
                 self._stats.curiosity_signals_emitted += 1
+                emitted += 1
                 self._stats.last_curiosity_emit_at = datetime.now(timezone.utc)
                 await viz_emit('bridge.curiosity', {
                     'hypothesis_id': row['id'],
@@ -3935,6 +3953,7 @@ class SymbolBridge:
             except Exception:
                 log.warning("Bridge: failed to emit curiosity for hypothesis #%d",
                             row["id"], exc_info=True)
+        return emitted
 
     # ── 0.6.0 Stage A: Journal dual-write + tier refresh ────
 
