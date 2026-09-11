@@ -125,7 +125,7 @@ async def test_consolidate_claims_atomically_and_upserts(monkeypatch):
     rows = [_ep(1, "search", "success", goal_id=7), _ep(2, "search", "failure", goal_id=7),
             _ep(3, "search", "failure", goal_id=7), _ep(4, "post", "success")]
     pool = _Pool(rows)
-    out = await consolidate_episodes(pool, agent_id="djai")
+    out = await consolidate_episodes(pool, agent_id="agent-b")
     assert out["episodes"] == 4
     assert out["patterns"] == 2                        # search|7 (failure) + post| (strategy)
     assert out["failures"] == 1 and out["strategies"] == 1

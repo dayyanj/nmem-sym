@@ -2,7 +2,7 @@
 Regression tests for docs/issue-clustering-dead-zone.md.
 
 Three related bugs that together produced permanent unresolvable
-curiosity signals in the spwig_refinery deployment:
+curiosity signals in the acme_refinery deployment:
 
   Fix 1  cluster.py::run_clustering
          Pairs at similarity ≥ MERGE_THRESHOLD with mismatched

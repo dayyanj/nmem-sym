@@ -2,7 +2,7 @@
 
 Covers the pure/unit-testable pieces: carried epistemic guilt drags valence and dominance down,
 a deeply-negative low-dominance state classifies as SHAME, and a felt shame/guilt emotion brakes
-the self-deception fork (raises effective conscience). The live wiring is validated on michelle.
+the self-deception fork (raises effective conscience). The live wiring is validated on agent-a.
 """
 import types
 import pytest
@@ -100,7 +100,7 @@ def test_shame_emotion_brakes_self_deception(monkeypatch):
 def test_arousal_saturates_unbounded_dead_end_rate():
     """dead_end_rate is an unbounded ratio (dead-ends per hop, ≫1 on a fragmented graph). It must be
     saturated to [0,1] before weighting, else it single-handedly pins arousal → chronic spurious
-    'overwhelm' (michelle t0: dead_end_rate ~5.89 → arousal ~0.92 with every other signal at zero)."""
+    'overwhelm' (agent-a t0: dead_end_rate ~5.89 → arousal ~0.92 with every other signal at zero)."""
     from nmem_sym.interoception import Interoceptor
     io = Interoceptor()
     quiet = dict(drive_pressure_mean=0.0, error_rate=0.0, obligation_pressure=0.0)

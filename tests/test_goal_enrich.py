@@ -17,7 +17,7 @@ def _intent():
         drive_name="novelty", action="explore", pressure=1.2,
         context={"reason": "unexplored area",
                  "target": {"key": "novelty:node:1",
-                            "description": "[Spwig] and [research Spwig] similar but unconnected"}},
+                            "description": "[Acme] and [research Acme] similar but unconnected"}},
     )
 
 
@@ -28,8 +28,8 @@ async def test_objective_override_is_used(monkeypatch):
     cg = AsyncMock(return_value=7)
     monkeypatch.setattr(goals, "create_goal", cg)
     await goals.create_goal_from_intent(MagicMock(), MagicMock(), _intent(),
-                                        objective="What components does Spwig offer?")
-    assert cg.await_args.kwargs["objective"] == "What components does Spwig offer?"
+                                        objective="What components does Acme offer?")
+    assert cg.await_args.kwargs["objective"] == "What components does Acme offer?"
     assert cg.await_args.kwargs["source_type"] == "drive_intent"   # unchanged
 
 
@@ -76,21 +76,21 @@ async def test_enrich_returns_none_without_backend(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_enrich_parses_objective_and_grounds_prompt(monkeypatch):
-    content = json.dumps({"objective": "What product categories does Spwig's marketplace offer?"})
+    content = json.dumps({"objective": "What product categories does Acme's marketplace offer?"})
     monkeypatch.setattr("httpx.AsyncClient", lambda *a, **k: _Client(content))
     b = _bridge()
 
     async def _findings():
-        return "Spwig is an AGPL e-commerce platform."
+        return "Acme is an AGPL e-commerce platform."
     b.set_goal_enrichment_context(objectives="learn your world",
-                                  world_entities="Spwig, CocosBotanica",
+                                  world_entities="Acme, Botanica",
                                   findings_provider=_findings)
 
     out = await b._enrich_goal_objective(_intent())
-    assert out == "What product categories does Spwig's marketplace offer?"
+    assert out == "What product categories does Acme's marketplace offer?"
     # richer grounding actually reached the prompt
     user_msg = _Client.last_payload["messages"][-1]["content"]
-    assert "Spwig, CocosBotanica" in user_msg
+    assert "Acme, Botanica" in user_msg
     assert "AGPL e-commerce" in user_msg
     assert "similar but unconnected" in user_msg   # the concern (trigger)
 

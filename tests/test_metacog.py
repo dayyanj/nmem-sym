@@ -191,7 +191,7 @@ def _concerns_producer_on(monkeypatch):
         monkeypatch.setattr(ccfg.settings, flag, True, raising=False)
 
 
-def _scoped_row(venture="spwig", domain="architecture", capability="",
+def _scoped_row(venture="acme", domain="architecture", capability="",
                 succ=8, fail=2, samples=10, mts=0.8):
     return {"venture": venture, "domain": domain, "capability": capability,
             "success_count": succ, "failure_count": fail, "sample_size": samples,
@@ -203,7 +203,7 @@ async def test_gather_signals_reads_scoped_competence(monkeypatch):
     monkeypatch.setattr(ccfg.settings, "metacog_scoped_competence_enabled", True, raising=False)
     sig = await gather_signals(
         _Pool(row=_scoped_row()),
-        ControlContext(venture="spwig", domain="architecture"))
+        ControlContext(venture="acme", domain="architecture"))
     assert sig.stance == "strong"
     assert sig.known is True
     assert sig.evidence == pytest.approx(0.5)     # 10 / CONFIDENT_N(20)
@@ -640,7 +640,7 @@ async def test_bridge_arm_path_returns_sentinel_under_eval(_eval_on, monkeypatch
     _inject_signals(monkeypatch, SelfSignals(uncertainty_pressure=1.0))
     bridge = SymbolBridge(make_mock_graph())
     out = await bridge.control_recommendations(
-        {"agent_id": "michelle", "task": "x", "actuators": ["reasoning_effort"], "arm": "on"})
+        {"agent_id": "agent-a", "task": "x", "actuators": ["reasoning_effort"], "arm": "on"})
     assert out["__metacog_arm__"] is True
     assert out["recs"].get("reasoning_effort") == "medium"
     assert out["audit"]["arm"] == "on"
@@ -654,7 +654,7 @@ async def test_bridge_arm_ignored_when_eval_off(_metacog_master_on, monkeypatch)
     monkeypatch.setattr(ccfg.settings, "metacog_recommend_mode", "off", raising=False)
     bridge = SymbolBridge(make_mock_graph())
     out = await bridge.control_recommendations(
-        {"agent_id": "michelle", "task": "x", "actuators": ["reasoning_effort"], "arm": "on"})
+        {"agent_id": "agent-a", "task": "x", "actuators": ["reasoning_effort"], "arm": "on"})
     assert out == {}                    # not a sentinel dict — arm silently ignored
 
 
@@ -691,17 +691,17 @@ async def test_scoped_writer_pops_scope_and_writes_readers_key(_scoped_writer_on
     ep, sc = _patch_outcome_sinks(monkeypatch)
     graph = make_mock_graph()
     bridge = SymbolBridge(graph)
-    bridge._agent_id = "michelle"
+    bridge._agent_id = "agent-a"
     await bridge.record_action_outcome(
-        venture="spwig", domain="architecture", action_type="answer",
+        venture="acme", domain="architecture", action_type="answer",
         status="success", utility={"task_success": 0.9})
     # §12.1 #1: venture/domain must be POPPED before the episode forward (else TypeError).
     assert "venture" not in ep[0] and "domain" not in ep[0]
     assert ep[0]["action_type"] == "answer"
     # §12.3 #2: scoped write uses the reader's exact key — capability='' + explicit agent_id.
     assert len(sc) == 1
-    assert sc[0]["venture"] == "spwig" and sc[0]["domain"] == "architecture"
-    assert sc[0]["capability"] == "" and sc[0]["agent_id"] == "michelle"
+    assert sc[0]["venture"] == "acme" and sc[0]["domain"] == "architecture"
+    assert sc[0]["capability"] == "" and sc[0]["agent_id"] == "agent-a"
     assert sc[0]["success"] is True and sc[0]["task_success"] == 0.9
 
 
@@ -719,7 +719,7 @@ async def test_scoped_writer_skipped_when_flag_off(monkeypatch):
     ep, sc = _patch_outcome_sinks(monkeypatch)
     bridge = SymbolBridge(make_mock_graph())
     await bridge.record_action_outcome(
-        venture="spwig", domain="architecture", action_type="answer", status="success")
+        venture="acme", domain="architecture", action_type="answer", status="success")
     assert ep and not sc            # flag off → byte-identical to before (no scoped write)
 
 
@@ -728,7 +728,7 @@ async def test_scoped_writer_skips_blocked_status(_scoped_writer_on, monkeypatch
     ep, sc = _patch_outcome_sinks(monkeypatch)
     bridge = SymbolBridge(make_mock_graph())
     await bridge.record_action_outcome(
-        venture="spwig", domain="architecture", action_type="answer", status="blocked")
+        venture="acme", domain="architecture", action_type="answer", status="blocked")
     assert not sc                   # 'blocked' is not an attempt — excluded (§12.3 #4)
 
 

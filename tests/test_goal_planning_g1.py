@@ -157,7 +157,7 @@ async def test_impasse_tick_is_aging_gated(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "goal_planning_enabled", False)
     pool = _Pool()
     # graph unused on this path (no pending rows) — pass a stub.
-    await run_goal_lifecycle(pool, graph=object(), owner_agent="michelle")
+    await run_goal_lifecycle(pool, graph=object(), owner_agent="agent-a")
     sql, _ = _last(pool.execute_calls, "impasse_cycles = impasse_cycles + 1")
     assert sql is not None and PLAN_IMPASSE_AGING in sql
 
@@ -166,7 +166,7 @@ async def test_impasse_tick_is_aging_gated(monkeypatch):
 async def test_flag_off_skips_assess_pass(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "goal_planning_enabled", False)
     pool = _Pool()
-    res = await run_goal_lifecycle(pool, graph=object(), owner_agent="michelle")
+    res = await run_goal_lifecycle(pool, graph=object(), owner_agent="agent-a")
     assert res["deferred"] == 0 and res["reassessed"] == 0
     # No feasibility INSERT happened.
     assert not any("goal_feasibility_assessments" in s for s, _ in pool.execute_calls)
@@ -182,10 +182,10 @@ async def test_assess_defers_all_impassed_goals_unknown_unbounded():
         "AND impasse_cycles >= $1": new_rows,   # the NEW-deferral SELECT
         "plan_state = 'deferred'": [],           # the RE-ASSESS SELECT (none yet)
     })
-    res = await assess_and_defer_goals(pool, owner_agent="michelle")
+    res = await assess_and_defer_goals(pool, owner_agent="agent-a")
 
     assert res["deferred"] == 3
-    # The NEW-deferral SELECT must be UNBOUNDED (no LIMIT 20) — else only the top 20 of michelle's
+    # The NEW-deferral SELECT must be UNBOUNDED (no LIMIT 20) — else only the top 20 of agent-a's
     # 112 defer before abandon reaps the rest (§23.2).
     sel_sql, _ = _last(pool.fetch_calls, "AND impasse_cycles >= $1")
     assert "LIMIT" not in sel_sql

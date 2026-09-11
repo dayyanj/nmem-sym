@@ -300,7 +300,7 @@ async def test_register_actuators_unchanged_is_noop():
     desc = {"name": "web", "action_schema": {"required": ["q"]}, "authority": "read"}
     live = {"id": 1, "descriptor_hash": descriptor_hash(desc), "registry_version": 1}
     pool = _Pool(live_row=live)
-    stats = await register_actuators(pool, "michelle", [desc])
+    stats = await register_actuators(pool, "agent-a", [desc])
     assert stats == {"registered": 0, "updated": 0, "unchanged": 1}
     assert not any("INSERT INTO capability_registry" in s for s, _ in pool.execute_calls)
 
@@ -310,7 +310,7 @@ async def test_register_actuators_supersedes_on_change():
     desc = {"name": "web", "action_schema": {"required": ["q"]}, "authority": "write"}
     live = {"id": 1, "descriptor_hash": "STALE_DIFFERENT", "registry_version": 1}
     pool = _Pool(live_row=live)
-    stats = await register_actuators(pool, "michelle", [desc])
+    stats = await register_actuators(pool, "agent-a", [desc])
     assert stats == {"registered": 0, "updated": 1, "unchanged": 0}
     sqls = [s for s, _ in pool.execute_calls]
     assert any("superseded_at = NOW()" in s for s in sqls)           # old row retired
@@ -337,7 +337,7 @@ async def test_catch_all_plans_only_eligible_source_type(monkeypatch):
 
     # Ineligible: a DISPOSITIONAL external goal is NOT bound to the knowledge sandbox (codex P1-4).
     pool2 = _Pool(descriptors=[_catch_all_desc(["decomposition"])])
-    ok2, _ = await try_plan_goal(pool2, None, 6, "Challenge DJ-AI's reasoning", None,
+    ok2, _ = await try_plan_goal(pool2, None, 6, "Challenge agent-b's reasoning", None,
                                  source_type="external")
     assert ok2 is False
     assert not any("INSERT INTO goal_plan" in s for s, _ in pool2.execute_calls)
@@ -354,7 +354,7 @@ async def test_catch_all_eligibility_enforced_even_on_planner_path(monkeypatch):
                  "args": {"objective": objective}, "depends_on": []}]
 
     pool = _Pool(descriptors=[_catch_all_desc(["decomposition"])])
-    ok, _ = await try_plan_goal(pool, None, 8, "Challenge DJ-AI's reasoning", None,
+    ok, _ = await try_plan_goal(pool, None, 8, "Challenge agent-b's reasoning", None,
                                 source_type="external", planner=_sneaky)
     assert ok is False
     assert not any("INSERT INTO goal_plan" in s for s, _ in pool.execute_calls)
@@ -389,6 +389,6 @@ async def test_resolve_goal_terminalizes_plan_state_conditionally():
 @pytest.mark.asyncio
 async def test_register_actuators_new_is_registered():
     pool = _Pool(live_row=None)                                      # no existing row
-    stats = await register_actuators(pool, "michelle",
+    stats = await register_actuators(pool, "agent-a",
                                      [{"name": "web", "action_schema": {}}])
     assert stats == {"registered": 1, "updated": 0, "unchanged": 0}
