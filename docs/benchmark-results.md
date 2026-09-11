@@ -89,7 +89,7 @@ Deployed to two production systems:
 
 | System | Domain | Nodes | Edges | Status |
 |--------|--------|-------|-------|--------|
-| DJ-AI | Executive cognition | 581 | 1,851 | Live |
-| Spwig Refinery | AI marketing ops | 1,015 | 2,881 | Live |
+| Agent A | Executive cognition | 581 | 1,851 | Live |
+| Agent B | Marketing operations | 1,015 | 2,881 | Live |
 
 Both use the SymbolBridge adapter for crash-safe integration with nmem's consolidation lifecycle.

@@ -191,9 +191,9 @@ default**. Bring it up in dependency order:
 
 | Step | Flag(s) | Notes |
 |---|---|---|
-| 1 · Generate surprise | `NMEM_SYM_OUTCOME_SURPRISE=1` | Requires the host to call `record_action_outcome` (DJ-AI dual-writes it). Baselines need ≥`OUTCOME_SURPRISE_MIN_SAMPLES` per `(source, action_type)` before anything fires. |
+| 1 · Generate surprise | `NMEM_SYM_OUTCOME_SURPRISE=1` | Requires the host to call `record_action_outcome` (the host dual-writes it). Baselines need ≥`OUTCOME_SURPRISE_MIN_SAMPLES` per `(source, action_type)` before anything fires. |
 | 2 · Store utterances | `NMEM_SYM_PENDING_UTTERANCES=1` | Wires the `outcome.surprising` consumer. Register a recipient from the host (`recipients.register_recipient`) or seed one via `NMEM_SYM_RECIPIENT_ID` / `_NAME` / `_INTERESTS` / `_INTERRUPT_COST`. |
-| 3 · Deliver | host-side (DJ-AI `proactive_comms.enabled: true`) + a live channel | The host calls `dispatch_pending_utterances` on presence; delivery gate is `worth = magnitude·relevance·(1 + BOOST·ctx_sim) − interrupt_cost ≥ PENDING_UTTERANCE_WORTH_THRESHOLD`. |
+| 3 · Deliver | host-side (the host's `proactive_comms.enabled: true`) + a live channel | The host calls `dispatch_pending_utterances` on presence; delivery gate is `worth = magnitude·relevance·(1 + BOOST·ctx_sim) − interrupt_cost ≥ PENDING_UTTERANCE_WORTH_THRESHOLD`. |
 
 **Optional refinements** (each additive; off by default, fall back to the base behaviour):
 
