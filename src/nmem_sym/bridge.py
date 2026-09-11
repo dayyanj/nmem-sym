@@ -1722,6 +1722,59 @@ class SymbolBridge:
         await self._relay_to_memory(
             "obligation_reverse_channel", ev.kind, ev.obligation.id,
             {"description": ev.obligation.description})
+        # Relational self (Step 1 producer): a fulfilled/missed/breached obligation
+        # is a durable interaction with a real counterpart (the requestor). Record
+        # it as relationship evidence. Flag-gated + best-effort; a no-op until
+        # NMEM_SYM_RELATIONAL_SELF_ENABLED. NOTE: confirm_obligation() (external
+        # ack) bypasses this handler, so those fulfilments are not captured yet —
+        # tracked as a follow-up (rerouting it would re-fire the reverse channel).
+        await self._safe("relational_interaction_event",
+                         self._record_obligation_interaction(ev))
+
+    async def _record_obligation_interaction(self, ev) -> None:
+        """Thin adapter: obligation transition → interaction-event. All attribution
+        logic lives in the pure mapper (relational_producers) so it stays testable.
+
+        Owner attribution uses this bridge's ``_agent_id``. That is correct only
+        when obligations in this database belong to a single owner: the ledger
+        currently loads every persisted obligation without owner scope
+        (``_maybe_load_obligations``), so on a SHARED obligation DB a peer's
+        transition could be recorded under this owner (codex step-1 review #4).
+        Restrict this producer to one-obligation-owner-per-DB deployments until
+        obligation persistence is owner-scoped. michelle (isolated DB) qualifies."""
+        if not config.settings.relational_self_enabled:
+            return
+        ledger = self._obligations
+        if ledger is None:
+            return
+        from nmem_sym.interaction_events import record_interaction_event
+        from nmem_sym.relational_producers import obligation_event_kwargs
+        obl = ev.obligation
+        req = ledger.get_requestor(obl.requester_id)
+
+        def _epoch(dt) -> int:
+            try:
+                return int(dt.timestamp()) if dt is not None else 0
+            except Exception:  # noqa: BLE001
+                return 0
+
+        # The transition timestamp when the ledger recorded one, else None → the
+        # row stamps insertion time (emit is synchronous with the transition).
+        occurred_at = obl.fulfilled_at if ev.kind == "fulfilled" else obl.missed_at
+        kwargs = obligation_event_kwargs(
+            obligation_id=obl.id,
+            requester_id=obl.requester_id,
+            requestor_name=req.name if req is not None else "",
+            kind=ev.kind,
+            late=bool(ev.meta.get("late")),
+            owner_agent=self._agent_id or "",
+            created_epoch=_epoch(obl.created_at),
+            deadline_epoch=_epoch(obl.deadline),
+            occurred_at=occurred_at,
+        )
+        if kwargs is None:
+            return
+        await record_interaction_event(self._graph.pool, **kwargs)
 
     async def _handle_obligation_intent(self, obl_top, now) -> None:
         """Act on the winning obligation. Marks its action-cooldown, then hands
@@ -1792,6 +1845,13 @@ class SymbolBridge:
             return None
         await self._maybe_load_obligations()
         result = self._obligations.fulfill(obligation_id)
+        # Capture the fulfilment as relationship evidence. This path bypasses
+        # _emit_obligation_event by design (nmem already knows — re-firing the
+        # reverse channel would echo back at the confirmer), so we record the
+        # interaction directly. Best-effort + flag-gated (codex step-1 review #1).
+        if result is not None:
+            await self._safe("relational_interaction_event",
+                             self._record_obligation_interaction(result))
         self._wake_drives()
         return result
 

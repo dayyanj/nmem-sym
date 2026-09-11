@@ -576,3 +576,35 @@ CREATE TABLE IF NOT EXISTS symbol_surfacing_ledger (
 CREATE INDEX IF NOT EXISTS ix_surf_ledger_turn ON symbol_surfacing_ledger (turn_id);
 CREATE INDEX IF NOT EXISTS ix_surf_ledger_uncred ON symbol_surfacing_ledger (credited_at) WHERE credited_at IS NULL;
 CREATE INDEX IF NOT EXISTS ix_surf_ledger_agent_time ON symbol_surfacing_ledger (agent_id, surfaced_at DESC);
+
+-- ============================================================
+-- Relational self, Step 0 — the interaction-event contract.
+-- The durable, append-only source of *relationship* evidence: the self engaging
+-- ANY world-entity (agent | person | object | tool | domain | artifact | place |
+-- concept — the ecological self, not just the social self) with an outcome.
+-- event_id is unique (idempotent); consumed_at is the consolidator's exactly-once
+-- checkpoint; counterpart_node_id links to the graph node once resolved.
+-- Flag-gated (NMEM_SYM_RELATIONAL_SELF_ENABLED); sits empty until a producer writes.
+-- Kept in sync with migrations/020_interaction_events.sql.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS symbol_interaction_events (
+    id                  BIGSERIAL PRIMARY KEY,
+    event_id            TEXT NOT NULL,                          -- unique per DISTINCT outcome (idempotency key)
+    owner_agent         TEXT NOT NULL DEFAULT '',               -- whose relational self this feeds
+    counterpart_ref     TEXT NOT NULL,                          -- stable external identity of the OTHER
+    counterpart_type    TEXT NOT NULL DEFAULT 'entity',         -- agent|person|object|tool|system|domain|artifact|place|concept|entity
+    counterpart_node_id BIGINT,                                 -- soft link to symbol_nodes.id when resolved (NULL until linked)
+    role                TEXT NOT NULL DEFAULT '',               -- self's role: actor|beneficiary|approver_of_self|requestor|peer|steward|operator …
+    outcome             TEXT NOT NULL DEFAULT '',               -- fulfilled|approved|corrected|rejected|relied_on|succeeded|failed|advanced|resolved …
+    domain              TEXT NOT NULL DEFAULT '',               -- scopes the relationship (outreach|engineering|content …)
+    valence             FLOAT NOT NULL DEFAULT 0.0,             -- signed [-1,1]; feeds the somatic marker downstream
+    weight              FLOAT NOT NULL DEFAULT 1.0,             -- salience/importance of this event
+    occurred_at         TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    source_kind         TEXT NOT NULL DEFAULT '',               -- producer: 'episode'|'ledger'|'requestor'|'host:approval' …
+    source_ref          JSONB NOT NULL DEFAULT '{}'::jsonb,     -- provenance back to the producing row/signal
+    consumed_at         TIMESTAMP WITH TIME ZONE,               -- set exactly-once when the consolidator folds it in
+    metadata            JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_interaction_events_event_id ON symbol_interaction_events (event_id);
+CREATE INDEX IF NOT EXISTS ix_interaction_events_unconsumed ON symbol_interaction_events (owner_agent, occurred_at) WHERE consumed_at IS NULL;
+CREATE INDEX IF NOT EXISTS ix_interaction_events_pair ON symbol_interaction_events (owner_agent, counterpart_ref, domain);

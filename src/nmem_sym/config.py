@@ -369,6 +369,13 @@ class SymSettings(BaseSettings):
     self_model_counterfactual: bool = Field(default=False, description="Deep metacognition: counterfactual self.")
     self_model_causal_self: bool = Field(default=False, description="Deep metacognition: causal self.")
 
+    # ── Relational self (ecological self — who I am to the things I interact with) ──
+    # See _design/relational-self-design.md. Step 0 = the interaction-event contract:
+    # a durable, append-only, idempotent log of the self engaging any world-entity
+    # (agent | person | object | tool | domain | artifact | place | concept) with an
+    # outcome. Default OFF; the table sits empty until a producer writes.
+    relational_self_enabled: bool = Field(default=False, description="Master flag for the relational self. Step 0: record interaction-events (the durable relationship-evidence log).")
+
     # ── Procedural memory ────────────────────────────────────
     procedures_enabled: bool = Field(default=False, description="Compile successful multi-step reasoning patterns into reusable procedures.")
     procedure_min_instances: int = Field(default=3, description="Minimum instances before a procedure is compiled.")

@@ -235,6 +235,11 @@ class ObligationLedger:
         r = self._requestors.get(requester_id)
         return r.reliability if r is not None else 1.0
 
+    def get_requestor(self, requester_id: int) -> Requestor | None:
+        """The requestor behind an obligation — used to resolve a stable
+        counterpart identity (their name) for relational interaction-events."""
+        return self._requestors.get(requester_id)
+
     # ── obligations ───────────────────────────────────────────
 
     def impose(
