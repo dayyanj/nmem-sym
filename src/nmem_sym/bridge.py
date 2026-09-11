@@ -1223,6 +1223,13 @@ class SymbolBridge:
         # and LOG it — applies nothing. Collects the real pressure→directive distribution.
         await self._safe("metacog_canary", self._metacog_canary_sample())
 
+        # Relational surface canary (Step 3): sample the RelationalDirective from the
+        # grounded relational stance and LOG the would-boost — applies nothing. NOT via
+        # _safe: a canary failure must not increment stats.errors (interoception consumes
+        # that → arousal/valence), else "inert on behaviour" would be false on the error
+        # path (codex surface #2). The method is fully self-contained + never raises.
+        await self._relational_canary_sample()
+
         # Young-agent self-sustain: if enough NEW nodes accreted since the last dreamstate, run one
         # (self-organizes + emits curiosity). Placed AFTER the meta-arbiter so a long dreamstate can't
         # delay obligation arbitration this tick — matching the coherence-drive dreamstate, which also
@@ -1340,6 +1347,51 @@ class SymbolBridge:
             directive.seek_corroboration, directive.invoke_specialist,
             directive.action.value, directive.provenance, recs,
         )
+
+    async def _relational_canary_sample(self) -> None:
+        """Relational surface canary (Step 3): compute the RelationalDirective from the
+        grounded relational stance and LOG it — applies NOTHING. Self-contained and
+        NEVER raises (must not perturb the drive loop or its error signals). Bounds the
+        DB read with a short deadline (a stalled query can't delay ticks — codex surface
+        #1), throttles the read (the stance moves slowly — no per-tick scan, codex #6),
+        and logs on state CHANGE incl. transitions to empty/error/recovery so the canary
+        distribution is auditable (codex #4). Calibration before any 'active' promotion."""
+        import asyncio
+        import time
+        try:
+            from nmem_sym import relational_surface as rs
+            m = rs.mode()
+            if m == "off":
+                return
+            # Throttle: only re-read every ~interval s (stance is slow-moving).
+            now = time.monotonic()
+            last_ts = getattr(self, "_last_relational_canary_ts", 0.0)
+            if now - last_ts < 45.0:
+                return
+            self._last_relational_canary_ts = now
+
+            directive = await asyncio.wait_for(
+                rs.directive_for(self._graph.pool, owner_agent=self._agent_id or ""),
+                timeout=3.0)
+
+            # Canonical state key: mode + input_state + boost shape. Logging every
+            # transition (incl. → empty/error and recovery) keeps the calibration honest.
+            boost_shape = tuple(sorted((nid, round(b, 2))
+                                       for nid, b in directive.attention_boost.items()))
+            key = (m, directive.input_state, boost_shape)
+            if key == getattr(self, "_last_relational_canary_key", None):
+                return
+            self._last_relational_canary_key = key
+            log.info(
+                "[relational canary] mode=%s input=%s oriented_around=%s | would_boost=%s | provenance=%s",
+                m, directive.input_state,
+                [(it.label or it.counterpart_ref, round(rs._clamp01(it.strength), 2))
+                 for it in directive.oriented_around[:5]],
+                {nid: b for nid, b in list(directive.attention_boost.items())[:8]},
+                directive.provenance,
+            )
+        except Exception:  # noqa: BLE001 — canary is diagnostics only; never surface into cognition
+            log.debug("relational canary sample failed (non-fatal)", exc_info=True)
 
     # ── Curiosity ↔ concern bridge (Phase 2) ──────────────────
 

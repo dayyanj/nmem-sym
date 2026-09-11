@@ -1,0 +1,174 @@
+"""The relational surface layer (Step 3, design §14) — making the relational self
+causal.
+
+The consolidator (Step 2) writes durable relationship *beliefs* to
+``symbol_relational_edges`` but they are quarantined — they do not touch cognition.
+This module reads the grounded beliefs into a **stance** ("what my cognition is
+organised around") and turns it into a structured **RelationalDirective** — a
+bounded attention/orientation nudge — that an actuator can consume.
+
+Discipline (mirrors the metacog controller, §8):
+- The directive is **structured, consumed by an actuator, NEVER narrated** (a signal
+  that is both narrated and gated is uninterpretable in eval — the info-gain
+  confound). The prose/narrative path is separate (slice 2).
+- **Canary → active.** ``relational_surfacing_mode`` = off | canary | active. Canary
+  computes + logs the would-boost and applies NOTHING; active is promoted only on
+  eval evidence.
+- **Circularity guard baked in (§14.4).** Engagement→attention is self-reinforcing,
+  so the boost is weighted by *outcome valence* (only relationships that PAY OFF
+  boost attention — a fraught one does not) and hard-bounded. The novelty budget is
+  preserved by the actuator, not overridden here.
+"""
+from __future__ import annotations
+
+import logging
+import math
+from dataclasses import dataclass, field
+
+from nmem_sym import config
+
+log = logging.getLogger(__name__)
+
+
+def mode() -> str:
+    """'off' | 'canary' | 'active' — off unless the surface layer is enabled."""
+    if not getattr(config.settings, "relational_surfacing_enabled", False):
+        return "off"
+    m = str(getattr(config.settings, "relational_surfacing_mode", "canary")).strip().lower()
+    return m if m in ("off", "canary", "active") else "canary"
+
+
+@dataclass(frozen=True)
+class StanceItem:
+    counterpart_ref: str
+    node_id: int | None
+    label: str
+    relation: str
+    strength: float
+    valence: float
+
+
+@dataclass(frozen=True)
+class RelationalDirective:
+    """What the relational self would have cognition attend to — structured, audited,
+    NEVER rendered to prose. ``attention_boost`` maps a counterpart node id to a
+    bounded, valence-weighted priority boost; ``oriented_around`` is the stance for
+    provenance/eval."""
+    oriented_around: tuple[StanceItem, ...] = ()
+    attention_boost: dict = field(default_factory=dict)   # node_id -> boost in [0, max_boost]
+    input_state: str = "ok"                               # ok | missing | disabled | error
+    provenance: dict = field(default_factory=dict)        # eval/audit only
+
+
+def _clamp01(x: float) -> float:
+    """Finite-safe clamp to [0,1]; NaN/inf → 0 (fails closed — codex surface #3)."""
+    if not math.isfinite(x):
+        return 0.0
+    return 0.0 if x < 0.0 else (1.0 if x > 1.0 else x)
+
+
+def _boost_for(strength: float, valence: float, max_boost: float) -> float:
+    """Bounded, valence-weighted attention boost (§14.4 circularity guard):
+    boost ∝ strength × max(0, valence) — only relationships that pay off pull
+    attention; a fraught (negative-valence) relationship gets no boost. Nonfinite or
+    negative inputs (incl. a bad cap) fail closed to 0."""
+    mb = max_boost if (math.isfinite(max_boost) and max_boost > 0.0) else 0.0
+    return _clamp01(strength) * _clamp01(valence) * mb
+
+
+def compute_directive(stance: list[StanceItem], *, max_boost: float | None = None) -> RelationalDirective:
+    """Pure: stance → directive. Empty stance → a neutral directive (no boosts)."""
+    mb = config.settings.relational_surface_max_boost if max_boost is None else max_boost
+    mb = mb if (math.isfinite(mb) and mb > 0.0) else 0.0
+    boosts: dict = {}
+    for it in stance:
+        if it.node_id is None:
+            continue
+        b = _boost_for(it.strength, it.valence, mb)
+        if b <= 0.0:
+            continue
+        b = min(mb, round(b, 4))                        # clamp AFTER rounding (codex #3)
+        if b <= 0.0:
+            continue
+        # Deterministic dedup: strongest boost wins for a repeated node id (codex #7).
+        prev = boosts.get(it.node_id)
+        if prev is None or b > prev:
+            boosts[it.node_id] = b
+    prov = {
+        "n_grounded": len(stance),
+        "top": [(it.label or it.counterpart_ref, round(_clamp01(it.strength), 3),
+                 round(max(-1.0, min(1.0, it.valence)) if math.isfinite(it.valence) else 0.0, 3))
+                for it in stance[:5]],
+    }
+    return RelationalDirective(
+        oriented_around=tuple(stance), attention_boost=boosts,
+        input_state="ok" if stance else "missing", provenance=prov,
+    )
+
+
+async def _read_stance_or_raise(pool, owner_agent: str, lim: int) -> list[StanceItem]:
+    """Fetch the grounded stance; RAISES on a real read error so callers can tell an
+    error apart from genuinely-no-relationships (codex surface #5)."""
+    from nmem_sym.relational_consolidator import _ensure_table, strength_of, valence_of
+    if not await _ensure_table(pool):
+        raise RuntimeError("relational edges table not ready")
+    rows = await pool.fetch(
+        """
+        SELECT re.counterpart_ref, re.counterpart_node_id, re.counterpart_type,
+               re.relation, re.evidence_mass, re.sum_weighted_valence,
+               n.normalized_label AS label
+        FROM symbol_relational_edges re
+        LEFT JOIN symbol_nodes n ON n.id = re.counterpart_node_id
+        WHERE re.owner_agent = $1 AND re.status = 'grounded' AND re.valid_until IS NULL
+        ORDER BY re.evidence_mass DESC, re.counterpart_ref
+        LIMIT $2
+        """,
+        owner_agent, lim,
+    )
+    return [
+        StanceItem(
+            counterpart_ref=r["counterpart_ref"], node_id=r["counterpart_node_id"],
+            label=r["label"] or r["counterpart_ref"], relation=r["relation"],
+            strength=strength_of(r["evidence_mass"]),
+            valence=valence_of(r["sum_weighted_valence"], r["evidence_mass"]),
+        )
+        for r in rows
+    ]
+
+
+async def read_stance(pool, *, owner_agent: str, limit: int | None = None) -> list[StanceItem]:
+    """The grounded relational stance for an owner — top relationships by strength,
+    strongest first (deterministic tie-break on ref). Grounded-only. Fail-open → []."""
+    if mode() == "off":
+        return []
+    lim = int(limit if limit is not None else config.settings.relational_surface_top_n)
+    try:
+        return await _read_stance_or_raise(pool, owner_agent, lim)
+    except Exception:  # noqa: BLE001
+        log.debug("read_stance failed (non-fatal)", exc_info=True)
+        return []
+
+
+async def directive_for(pool, *, owner_agent: str) -> RelationalDirective:
+    """Read the stance and compute the directive. A read ERROR → input_state='error';
+    a successful read of nothing → 'missing' (kept distinct — codex surface #5)."""
+    if mode() == "off":
+        return RelationalDirective(input_state="disabled")
+    lim = int(config.settings.relational_surface_top_n)
+    try:
+        stance = await _read_stance_or_raise(pool, owner_agent, lim)
+    except Exception:  # noqa: BLE001
+        log.debug("directive_for read failed (non-fatal)", exc_info=True)
+        return RelationalDirective(input_state="error")
+    return compute_directive(stance)
+
+
+def stance_prose(stance: list[StanceItem], *, limit: int = 4) -> str | None:
+    """A grounded one-liner for the NARRATIVE path (slice 2) — 'oriented around X, Y,
+    Z'. Kept here so prose and control read the SAME stance, but the two are wired
+    through separate seams (never fused). Returns None for an empty stance."""
+    top = [it for it in stance if (it.label or it.counterpart_ref)][:limit]
+    if not top:
+        return None
+    parts = [(it.label or it.counterpart_ref) for it in top]
+    return "You are oriented around " + ", ".join(parts) + "."

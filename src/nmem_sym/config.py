@@ -381,6 +381,12 @@ class SymSettings(BaseSettings):
     relational_ground_episodes: int = Field(default=3, description="Relational consolidator: distinct turns required before a belief is 'grounded'.")
     relational_ground_mass: float = Field(default=0.5, description="Relational consolidator: evidence-mass (Σ event weight) required before a belief is 'grounded'.")
     relational_strength_k_mass: float = Field(default=2.0, description="Relational consolidator: strength = min(1, evidence_mass / this).")
+    # Surface layer (Step 3) — make the relational self causal. Canary logs the would-boost
+    # and applies NOTHING; 'active' lets it actually nudge attention (only on evidence).
+    relational_surfacing_enabled: bool = Field(default=False, description="Master flag for the relational surface layer (narrative + control-path).")
+    relational_surfacing_mode: str = Field(default="canary", description="Relational control path: 'off' | 'canary' (log only) | 'active' (apply the attention nudge).")
+    relational_surface_top_n: int = Field(default=8, description="Relational surface: how many top grounded relationships form the stance.")
+    relational_surface_max_boost: float = Field(default=0.5, description="Relational surface: upper bound on the per-counterpart attention boost.")
 
     # ── Procedural memory ────────────────────────────────────
     procedures_enabled: bool = Field(default=False, description="Compile successful multi-step reasoning patterns into reusable procedures.")
