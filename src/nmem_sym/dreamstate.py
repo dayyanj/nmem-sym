@@ -541,6 +541,30 @@ class DreamstateScheduler:
             except Exception as e:  # noqa: BLE001
                 log.warning("  Edge-type auto-promotion failed: %s", e)
 
+        # Relational self (design §12/§13) — the ecological engagement producer +
+        # RelationalConsolidator. Runs HERE, graph-independent and BEFORE the budget==0 /
+        # no-targets early returns (codex code-review #2), so relationship evidence is
+        # produced and folded into beliefs on every cycle even when the graph is quiet;
+        # both read persisted rows (credited ledger / unconsumed events), not this
+        # cycle's exploration. Self-gating (relational_self_enabled); best-effort.
+        if config.settings.relational_self_enabled:
+            try:
+                from nmem_sym.relational_producers import record_engagement_from_ledger
+                eng = await record_engagement_from_ledger(self._pool)
+                if eng.get("events"):
+                    log.info("  Relational engagement: %s events from %s credited rows",
+                             eng["events"], eng.get("rows", 0))
+            except Exception as e:  # noqa: BLE001
+                log.warning("  Relational engagement producer failed: %s", e)
+            try:
+                from nmem_sym.relational_consolidator import consolidate
+                con = await consolidate(self._pool)
+                if con.get("beliefs"):
+                    log.info("  Relational consolidation: %s beliefs from %s events",
+                             con["beliefs"], con.get("consumed", 0))
+            except Exception as e:  # noqa: BLE001
+                log.warning("  Relational consolidator failed: %s", e)
+
         # Step 1: Compute budget
         budget = await compute_budget(self._pool)
         stats.targets_budget = budget
@@ -783,20 +807,6 @@ class DreamstateScheduler:
                 stats.surfacing_diversity = credit_stats.get("diversity", 1.0)
             except Exception as e:
                 log.warning("  Surfacing credit assignment failed: %s", e)
-
-        # Step 8.4b: Relational self (ecological engagement, design §12) — record which
-        # entity/concept nodes the agent engaged in reasoning + whether it paid off,
-        # from the just-credited ledger rows, into the interaction-event log. Runs
-        # AFTER crediting so it never races it. Flag-gated (relational_self_enabled);
-        # a no-op when off. Best-effort — never breaks the dreamstate cycle.
-        if config.settings.relational_self_enabled:
-            try:
-                from nmem_sym.relational_producers import record_engagement_from_ledger
-                eng = await record_engagement_from_ledger(self._pool)
-                log.info("  Relational engagement: %s events from %s credited rows",
-                         eng.get("events", 0), eng.get("rows", 0))
-            except Exception as e:
-                log.warning("  Relational engagement producer failed: %s", e)
 
         # Step 8.5 (0.5.4): Auto-ground pending hypotheses. Runs before
         # the TTL archival so newly-grounded hypotheses survive the

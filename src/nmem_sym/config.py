@@ -375,6 +375,10 @@ class SymSettings(BaseSettings):
     # (agent | person | object | tool | domain | artifact | place | concept) with an
     # outcome. Default OFF; the table sits empty until a producer writes.
     relational_self_enabled: bool = Field(default=False, description="Master flag for the relational self. Step 0: record interaction-events (the durable relationship-evidence log).")
+    relational_consolidate_batch: int = Field(default=200, description="Relational consolidator: max interaction-events claimed per run (SELECT … FOR UPDATE SKIP LOCKED).")
+    relational_ground_episodes: int = Field(default=3, description="Relational consolidator: distinct turns required before a belief is 'grounded'.")
+    relational_ground_mass: float = Field(default=0.5, description="Relational consolidator: evidence-mass (Σ event weight) required before a belief is 'grounded'.")
+    relational_strength_k_mass: float = Field(default=2.0, description="Relational consolidator: strength = min(1, evidence_mass / this).")
 
     # ── Procedural memory ────────────────────────────────────
     procedures_enabled: bool = Field(default=False, description="Compile successful multi-step reasoning patterns into reusable procedures.")

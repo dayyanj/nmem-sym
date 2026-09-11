@@ -1,0 +1,359 @@
+"""The RelationalConsolidator (relational self, Step 2 — design §13).
+
+Turns granular interaction-events (evidence) into durable relationship beliefs in
+``symbol_relational_edges`` (the belief layer). Producers say "the self engaged X
+on a turn that went well/badly"; the consolidator says "the self has a relationship
+with X" — but only after **repeated, consistent** evidence (one event is never a
+relationship).
+
+Design decisions folded from two codex rounds:
+- **Additive sufficient statistics**, not EWMA: a belief accumulates
+  ``evidence_mass = Σ weight`` and ``sum_weighted_valence = Σ weight·valence``, so
+  strength/valence are derived (mass, and Σwv/mass) and are independent of how
+  events happened to be batched or ordered.
+- **Strength from evidence MASS, not raw count** — the producer deliberately dilutes
+  weight by ``1/eligible_nodes``, so a diffuse activation of 100 nodes cannot ground
+  100 relationships.
+- **Grounding needs BOTH** ``episode_count >= E`` (distinct turns — repetition) AND
+  ``evidence_mass >= M`` (focus).
+- **Exactly-once**: claim events ``FOR UPDATE SKIP LOCKED``, upsert beliefs, and
+  mark the events consumed — all in ONE transaction on ONE connection.
+- **Quarantined by construction**: the belief table is not in the symbol graph, so
+  nothing surfaces it into activation/prompts until a deliberate later step.
+
+v1 consolidates the **engagement** relation only (``source_kind='surfacing'`` →
+``self_engages``). Obligation consolidation is deferred (its lifecycle events are
+not independent commitments — design §13.5).
+"""
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass, field
+
+from nmem_sym import config
+from nmem_sym.viz_events import viz_emit, viz_is_enabled
+
+log = logging.getLogger(__name__)
+
+_table_ready = False
+
+RELATIONAL_EDGES_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS symbol_relational_edges (
+    id                   BIGSERIAL PRIMARY KEY,
+    owner_agent          TEXT NOT NULL,
+    counterpart_ref      TEXT NOT NULL,
+    relation             TEXT NOT NULL,
+    domain               TEXT NOT NULL DEFAULT '',
+    counterpart_node_id  BIGINT,
+    counterpart_type     TEXT NOT NULL DEFAULT 'entity',
+    event_count          INTEGER NOT NULL DEFAULT 0,
+    episode_count        INTEGER NOT NULL DEFAULT 0,
+    evidence_mass        DOUBLE PRECISION NOT NULL DEFAULT 0,
+    sum_weighted_valence DOUBLE PRECISION NOT NULL DEFAULT 0,
+    status               TEXT NOT NULL DEFAULT 'speculative',
+    first_seen           TIMESTAMPTZ,
+    last_reinforced      TIMESTAMPTZ,
+    valid_until          TIMESTAMPTZ,
+    derivation_version   INTEGER NOT NULL DEFAULT 1,
+    source_kinds         JSONB NOT NULL DEFAULT '[]'::jsonb,
+    metadata             JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_relational_edges_identity
+    ON symbol_relational_edges (owner_agent, counterpart_ref, relation, domain);
+CREATE INDEX IF NOT EXISTS ix_relational_edges_owner
+    ON symbol_relational_edges (owner_agent, status, evidence_mass DESC);
+CREATE INDEX IF NOT EXISTS ix_relational_edges_node
+    ON symbol_relational_edges (counterpart_node_id) WHERE counterpart_node_id IS NOT NULL;
+"""
+
+# Only these interaction-event source_kinds are consumed by v1. Filtering BEFORE the
+# claim means unsupported events (obligation, future producers) are never consumed
+# without a derivation, nor left blocking the queue (codex #5).
+SUPPORTED_SOURCE_KINDS = ("surfacing",)
+
+# source_kind -> relation. Engagement is attention coloured by outcome, never promoted
+# to reliance/trust (codex #11).
+_RELATION_BY_SOURCE = {"surfacing": "self_engages"}
+
+
+def relation_for_source(source_kind: str) -> str | None:
+    return _RELATION_BY_SOURCE.get(source_kind)
+
+
+def strength_of(evidence_mass: float, k_mass: float | None = None) -> float:
+    """Derived relationship strength: saturating in evidence mass."""
+    k = config.settings.relational_strength_k_mass if k_mass is None else k_mass
+    if k <= 0:
+        return 1.0
+    return min(1.0, max(0.0, evidence_mass) / k)
+
+
+def valence_of(sum_weighted_valence: float, evidence_mass: float) -> float:
+    """Derived affective tone: the evidence-weighted mean valence."""
+    if evidence_mass <= 0:
+        return 0.0
+    return max(-1.0, min(1.0, sum_weighted_valence / evidence_mass))
+
+
+@dataclass
+class _Belief:
+    """Per-key additive accumulation from one batch (before it is folded into the row)."""
+    owner_agent: str
+    counterpart_ref: str
+    relation: str
+    domain: str
+    counterpart_node_id: int | None = None
+    counterpart_type: str = "entity"
+    event_count: int = 0
+    evidence_mass: float = 0.0
+    sum_weighted_valence: float = 0.0
+    first_seen: object | None = None
+    last_reinforced: object | None = None
+    source_kinds: set = field(default_factory=set)
+    _turns: set = field(default_factory=set)
+
+    @property
+    def episode_count(self) -> int:
+        return len(self._turns)
+
+
+def aggregate_events(events) -> dict:
+    """Pure: fold a batch of interaction-event rows into per-key ``_Belief`` groups,
+    keyed by the persisted identity (owner, counterpart_ref, relation, domain) —
+    EXACTLY the unique key (codex #6). ``events`` are mapping-like rows with
+    owner_agent, counterpart_ref, source_kind, counterpart_node_id, counterpart_type,
+    valence, weight, occurred_at, and source_ref (holding turn_id). Rows whose
+    source_kind has no relation mapping are skipped. Returns {key: _Belief}."""
+    import math
+    groups: dict[tuple, _Belief] = {}
+    for e in events:
+        relation = relation_for_source(e.get("source_kind"))
+        if relation is None:
+            continue  # unsupported source (shouldn't be claimed, but be robust)
+        # Validate BEFORE creating the group (codex #3): a fully-invalid event must
+        # contribute nothing and never leave an empty belief. Weight must be finite
+        # and non-negative; valence finite.
+        try:
+            w = float(e["weight"])
+            v = float(e["valence"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        if not (math.isfinite(w) and math.isfinite(v)) or w < 0:
+            continue
+        # Guard malformed source_ref / turn_id shapes so one bad row can't roll back
+        # (and thus block) the whole batch forever (codex #4).
+        src = e.get("source_ref")
+        if isinstance(src, str):
+            try:
+                src = json.loads(src)
+            except (TypeError, ValueError):
+                src = None
+        turn = src.get("turn_id") if isinstance(src, dict) else None
+        if isinstance(turn, (list, dict, set)):
+            turn = None  # non-scalar turn id is unusable
+
+        owner = e.get("owner_agent") or ""
+        ref = e["counterpart_ref"]
+        domain = e.get("domain") or ""
+        key = (owner, ref, relation, domain)
+        b = groups.get(key)
+        if b is None:
+            b = _Belief(owner_agent=owner, counterpart_ref=ref, relation=relation, domain=domain)
+            groups[key] = b
+        b.event_count += 1
+        b.evidence_mass += w
+        b.sum_weighted_valence += w * v
+        if e.get("counterpart_node_id") is not None:
+            b.counterpart_node_id = e["counterpart_node_id"]
+        if e.get("counterpart_type"):
+            b.counterpart_type = e["counterpart_type"]
+        b.source_kinds.add(e["source_kind"])
+        if turn is not None:
+            b._turns.add(turn)
+        occ = e.get("occurred_at")
+        if occ is not None:
+            b.first_seen = occ if b.first_seen is None else min(b.first_seen, occ)
+            b.last_reinforced = occ if b.last_reinforced is None else max(b.last_reinforced, occ)
+    return groups
+
+
+async def _ensure_table(pool_or_conn) -> bool:
+    global _table_ready
+    if _table_ready:
+        return True
+    try:
+        await pool_or_conn.execute(RELATIONAL_EDGES_TABLE_SQL)
+        _table_ready = True
+    except Exception as e:  # noqa: BLE001
+        log.warning("symbol_relational_edges table ensure failed: %s", e)
+        return False
+    return True
+
+
+_UPSERT_SQL = """
+INSERT INTO symbol_relational_edges
+    (owner_agent, counterpart_ref, relation, domain, counterpart_node_id,
+     counterpart_type, event_count, episode_count, evidence_mass,
+     sum_weighted_valence, status, first_seen, last_reinforced, source_kinds)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,
+        CASE WHEN $8::integer >= $14::integer
+              AND $9::double precision >= $15::double precision
+             THEN 'grounded' ELSE 'speculative' END,
+        $11,$12,$13::jsonb)
+ON CONFLICT (owner_agent, counterpart_ref, relation, domain) DO UPDATE SET
+    event_count          = symbol_relational_edges.event_count + EXCLUDED.event_count,
+    episode_count        = symbol_relational_edges.episode_count + EXCLUDED.episode_count,
+    evidence_mass        = symbol_relational_edges.evidence_mass + EXCLUDED.evidence_mass,
+    sum_weighted_valence = symbol_relational_edges.sum_weighted_valence + EXCLUDED.sum_weighted_valence,
+    counterpart_node_id  = COALESCE(EXCLUDED.counterpart_node_id, symbol_relational_edges.counterpart_node_id),
+    counterpart_type     = COALESCE(EXCLUDED.counterpart_type, symbol_relational_edges.counterpart_type),
+    first_seen           = LEAST(symbol_relational_edges.first_seen, EXCLUDED.first_seen),
+    last_reinforced      = GREATEST(symbol_relational_edges.last_reinforced, EXCLUDED.last_reinforced),
+    source_kinds         = COALESCE((
+        SELECT jsonb_agg(DISTINCT v) FROM jsonb_array_elements(
+            symbol_relational_edges.source_kinds || EXCLUDED.source_kinds) AS v),
+        '[]'::jsonb),
+    status = CASE
+        WHEN symbol_relational_edges.episode_count + EXCLUDED.episode_count >= $14::integer
+         AND symbol_relational_edges.evidence_mass + EXCLUDED.evidence_mass >= $15::double precision
+        THEN 'grounded' ELSE 'speculative' END
+"""
+
+
+async def consolidate(pool, *, batch: int | None = None) -> dict:
+    """Fold a batch of unconsumed engagement events into relationship beliefs, then
+    mark them consumed — atomically. Flag-gated + best-effort. Returns a stats dict.
+
+    One acquired connection, one transaction: claim events FOR UPDATE SKIP LOCKED,
+    upsert beliefs (grouped by exact identity key, applied in sorted key order to
+    avoid deadlocks, with atomic increments), mark those events consumed. A crash
+    rolls back → events stay unconsumed → reprocessed (idempotent).
+    """
+    stats = {"claimed": 0, "beliefs": 0, "consumed": 0}
+    if not getattr(config.settings, "relational_self_enabled", False):
+        return stats
+    # Ensure BOTH tables OUTSIDE the transaction (DDL before tx — codex #9).
+    from nmem_sym.interaction_events import _ensure_table as _ensure_events
+    if not await _ensure_events(pool) or not await _ensure_table(pool):
+        return stats
+
+    lim = int(batch if batch is not None else config.settings.relational_consolidate_batch)
+    E = int(config.settings.relational_ground_episodes)
+    M = float(config.settings.relational_ground_mass)
+    kinds = list(SUPPORTED_SOURCE_KINDS)
+    try:
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                rows = await conn.fetch(
+                    """
+                    SELECT id, owner_agent, counterpart_ref, counterpart_node_id,
+                           counterpart_type, source_kind, domain, valence, weight,
+                           occurred_at, source_ref
+                    FROM symbol_interaction_events
+                    WHERE consumed_at IS NULL AND source_kind = ANY($1::text[])
+                    ORDER BY id
+                    LIMIT $2
+                    FOR UPDATE SKIP LOCKED
+                    """,
+                    kinds, lim,
+                )
+                stats["claimed"] = len(rows)
+                if not rows:
+                    return stats
+                groups = aggregate_events(rows)
+                # Deterministic key order → no A→B/B→A deadlocks under concurrency.
+                for key in sorted(groups):
+                    b = groups[key]
+                    await conn.execute(
+                        _UPSERT_SQL,
+                        b.owner_agent, b.counterpart_ref, b.relation, b.domain,
+                        b.counterpart_node_id, b.counterpart_type, b.event_count,
+                        b.episode_count, b.evidence_mass, b.sum_weighted_valence,
+                        b.first_seen, b.last_reinforced,
+                        json.dumps(sorted(b.source_kinds)), E, M,
+                    )
+                    stats["beliefs"] += 1
+                ids = [r["id"] for r in rows]
+                await conn.execute(
+                    "UPDATE symbol_interaction_events SET consumed_at = NOW() "
+                    "WHERE id = ANY($1::bigint[])", ids)
+                stats["consumed"] = len(ids)
+    except Exception:  # noqa: BLE001
+        log.warning("relational consolidate failed (non-fatal)", exc_info=True)
+        return {"claimed": 0, "beliefs": 0, "consumed": 0}
+
+    # nmem-viz: emit the CURRENT state of the beliefs this run touched (read back
+    # outside the transaction). Guarded so it costs nothing when viz is disabled.
+    if stats["beliefs"] and viz_is_enabled():
+        try:
+            await _emit_belief_updates(pool, list(groups.keys()))
+        except Exception:  # noqa: BLE001
+            log.debug("relational belief viz emit failed (non-fatal)", exc_info=True)
+    return stats
+
+
+async def _emit_belief_updates(pool, keys: list[tuple]) -> None:
+    """Emit `relational.belief` viz events for the given identity keys, with current
+    derived strength/valence/status. One targeted read via a VALUES join."""
+    if not keys:
+        return
+    owners = [k[0] for k in keys]; refs = [k[1] for k in keys]
+    rels = [k[2] for k in keys]; doms = [k[3] for k in keys]
+    rows = await pool.fetch(
+        """
+        SELECT re.owner_agent, re.counterpart_ref, re.counterpart_node_id,
+               re.counterpart_type, re.relation, re.domain, re.episode_count,
+               re.evidence_mass, re.sum_weighted_valence, re.status, re.last_reinforced
+        FROM symbol_relational_edges re
+        JOIN unnest($1::text[], $2::text[], $3::text[], $4::text[])
+             AS k(owner, ref, rel, dom)
+          ON re.owner_agent = k.owner AND re.counterpart_ref = k.ref
+         AND re.relation = k.rel AND re.domain = k.dom
+        """,
+        owners, refs, rels, doms,
+    )
+    for r in rows:
+        await viz_emit("relational.belief", {
+            "owner_agent": r["owner_agent"], "counterpart_ref": r["counterpart_ref"],
+            "counterpart_node_id": r["counterpart_node_id"],
+            "counterpart_type": r["counterpart_type"], "relation": r["relation"],
+            "domain": r["domain"], "episode_count": r["episode_count"],
+            "strength": strength_of(r["evidence_mass"]),
+            "valence": valence_of(r["sum_weighted_valence"], r["evidence_mass"]),
+            "status": r["status"],
+        })
+
+
+async def relational_edges_for_owner(pool, *, owner_agent: str, grounded_only: bool = False,
+                                     limit: int = 100) -> list[dict]:
+    """Read an owner's current relational self, strongest first — with derived
+    strength/valence. For future consumers (narrative/control) and validation."""
+    if not getattr(config.settings, "relational_self_enabled", False):
+        return []
+    if not await _ensure_table(pool):
+        return []
+    try:
+        clause = "AND status = 'grounded'" if grounded_only else ""
+        rows = await pool.fetch(
+            f"""
+            SELECT owner_agent, counterpart_ref, counterpart_node_id, counterpart_type,
+                   relation, domain, event_count, episode_count, evidence_mass,
+                   sum_weighted_valence, status, first_seen, last_reinforced
+            FROM symbol_relational_edges
+            WHERE owner_agent = $1 AND valid_until IS NULL {clause}
+            ORDER BY evidence_mass DESC
+            LIMIT $2
+            """,
+            owner_agent, int(limit),
+        )
+    except Exception:  # noqa: BLE001
+        log.warning("relational_edges_for_owner failed", exc_info=True)
+        return []
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["strength"] = strength_of(r["evidence_mass"])
+        d["valence"] = valence_of(r["sum_weighted_valence"], r["evidence_mass"])
+        out.append(d)
+    return out

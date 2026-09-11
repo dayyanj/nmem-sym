@@ -1,0 +1,259 @@
+"""RelationalConsolidator (relational self, Step 2) — evidence → belief.
+
+Pure-aggregation tests + a transactional consolidate test over an in-memory fake
+that models the additive ON CONFLICT upsert, so the order/batch-insensitivity and
+grounding thresholds are actually exercised. No real database.
+"""
+import json
+
+import pytest
+
+from nmem_sym import config as cfg
+from nmem_sym import interaction_events as ie
+from nmem_sym import relational_consolidator as rc
+from nmem_sym.relational_consolidator import (
+    aggregate_events, consolidate, relation_for_source, strength_of, valence_of,
+)
+
+
+def _ev(owner="michelle", ref="symbol_node:10", node_id=10, ntype="entity",
+        source_kind="surfacing", turn="t1", valence=0.6, weight=0.5, occ=1, eid=None):
+    return {"id": eid if eid is not None else abs(hash((ref, turn))) % 100000,
+            "owner_agent": owner, "counterpart_ref": ref, "counterpart_node_id": node_id,
+            "counterpart_type": ntype, "source_kind": source_kind, "domain": "",
+            "valence": valence, "weight": weight, "occurred_at": occ,
+            "source_ref": {"turn_id": turn}}
+
+
+# ── derived quantities ────────────────────────────────────────────────────
+
+def test_relation_mapping():
+    assert relation_for_source("surfacing") == "self_engages"
+    assert relation_for_source("obligation") is None      # deferred
+    assert relation_for_source("nope") is None
+
+
+def test_strength_saturates_on_mass():
+    assert strength_of(0.0, k_mass=2.0) == 0.0
+    assert strength_of(1.0, k_mass=2.0) == 0.5
+    assert strength_of(2.0, k_mass=2.0) == 1.0
+    assert strength_of(9.9, k_mass=2.0) == 1.0            # capped
+
+
+def test_valence_is_evidence_weighted_mean():
+    assert valence_of(0.0, 0.0) == 0.0                    # no evidence
+    assert valence_of(0.9, 1.5) == pytest.approx(0.6)
+
+
+# ── pure aggregation ──────────────────────────────────────────────────────
+
+def test_aggregate_groups_by_identity_key():
+    evs = [_ev(ref="symbol_node:10", turn="t1", weight=0.5, valence=0.8),
+           _ev(ref="symbol_node:10", turn="t2", weight=0.5, valence=0.4),
+           _ev(ref="symbol_node:11", turn="t1", weight=1.0, valence=-0.5)]
+    g = aggregate_events(evs)
+    assert set(g) == {("michelle", "symbol_node:10", "self_engages", ""),
+                      ("michelle", "symbol_node:11", "self_engages", "")}
+    b10 = g[("michelle", "symbol_node:10", "self_engages", "")]
+    assert b10.event_count == 2 and b10.episode_count == 2      # two distinct turns
+    assert b10.evidence_mass == pytest.approx(1.0)              # 0.5 + 0.5
+    assert b10.sum_weighted_valence == pytest.approx(0.6)       # .5*.8 + .5*.4
+    assert valence_of(b10.sum_weighted_valence, b10.evidence_mass) == pytest.approx(0.6)
+
+
+def test_aggregate_distinct_turns_not_event_count():
+    # same node, same turn twice (shouldn't happen post-dedup, but be robust):
+    evs = [_ev(turn="t1"), _ev(turn="t1"), _ev(turn="t2")]
+    b = aggregate_events(evs)[("michelle", "symbol_node:10", "self_engages", "")]
+    assert b.event_count == 3 and b.episode_count == 2         # 2 distinct turns
+
+
+def test_aggregate_rejects_bad_values_without_empty_groups():
+    # unsupported source, NaN/inf/negative weight, NaN valence → no group at all
+    evs = [_ev(source_kind="obligation"),
+           _ev(ref="symbol_node:12", weight=float("nan")),
+           _ev(ref="symbol_node:13", weight=float("inf")),
+           _ev(ref="symbol_node:14", weight=-0.5),
+           _ev(ref="symbol_node:15", valence=float("nan"))]
+    g = aggregate_events(evs)
+    assert g == {}                                             # no poisoned/empty beliefs
+
+
+def test_aggregate_survives_malformed_source_ref():
+    # valid JSON that isn't an object, and a non-scalar turn_id, must not crash
+    evs = [dict(_ev(ref="symbol_node:20"), source_ref="just text"),
+           dict(_ev(ref="symbol_node:20", turn="t2"), source_ref="[1,2]"),
+           dict(_ev(ref="symbol_node:21"), source_ref={"turn_id": []})]
+    g = aggregate_events(evs)                                  # no exception
+    b20 = g[("michelle", "symbol_node:20", "self_engages", "")]
+    assert b20.event_count == 2 and b20.episode_count == 0     # unusable turn ids → 0 episodes
+
+
+def test_aggregate_tracks_event_times():
+    evs = [_ev(turn="t1", occ=5), _ev(turn="t2", occ=2), _ev(turn="t3", occ=9)]
+    b = aggregate_events(evs)[("michelle", "symbol_node:10", "self_engages", "")]
+    assert b.first_seen == 2 and b.last_reinforced == 9        # min/max event time
+
+
+# ── the transactional consolidate (fake pool modelling the additive upsert) ──
+
+class _Tx:
+    async def __aenter__(self): return self
+    async def __aexit__(self, *a): return False
+
+
+class _FakeStore:
+    """Shared belief + event state; both pool and conn operate on it."""
+    def __init__(self, events):
+        self.events = events                    # list of event dicts (+ 'consumed' flag)
+        self.beliefs: dict[tuple, dict] = {}
+
+    async def execute(self, sql, *a):
+        if "INSERT INTO symbol_relational_edges" in sql:
+            key = (a[0], a[1], a[2], a[3])
+            ec, epc, mass, swv = a[6], a[7], a[8], a[9]
+            E, M = a[13], a[14]
+            row = self.beliefs.get(key)
+            if row is None:
+                row = {"event_count": 0, "episode_count": 0, "evidence_mass": 0.0,
+                       "sum_weighted_valence": 0.0, "node_id": None, "type": None}
+                self.beliefs[key] = row
+            row["event_count"] += ec
+            row["episode_count"] += epc
+            row["evidence_mass"] += mass
+            row["sum_weighted_valence"] += swv
+            row["node_id"] = a[4] if a[4] is not None else row["node_id"]
+            row["type"] = a[5] or row["type"]
+            row["status"] = ("grounded" if row["episode_count"] >= E
+                             and row["evidence_mass"] >= M else "speculative")
+            return None
+        if "UPDATE symbol_interaction_events SET consumed_at" in sql:
+            ids = set(a[0])
+            for e in self.events:
+                if e["id"] in ids:
+                    e["consumed"] = True
+            return None
+        return None  # DDL
+
+    async def fetch(self, sql, *a):
+        if "FROM symbol_interaction_events" in sql:
+            kinds = set(a[0])
+            avail = [e for e in self.events
+                     if not e.get("consumed") and e["source_kind"] in kinds]
+            avail.sort(key=lambda e: e["id"])
+            return avail[:a[1]]
+        raise AssertionError(sql[:50])
+
+
+class _FakePool(_FakeStore):
+    def acquire(self):
+        store = self
+        class _Acq:
+            async def __aenter__(self): return store
+            async def __aexit__(self, *a): return False
+        return _Acq()
+
+    def transaction(self):     # conn.transaction()
+        return _Tx()
+
+
+@pytest.fixture
+def _con_on(monkeypatch):
+    monkeypatch.setattr(cfg.settings, "relational_self_enabled", True)
+    monkeypatch.setattr(rc, "_table_ready", False)
+    monkeypatch.setattr(ie, "_table_ready", False)   # consolidate ensures both tables
+    monkeypatch.setattr(cfg.settings, "relational_ground_episodes", 3, raising=False)
+    monkeypatch.setattr(cfg.settings, "relational_ground_mass", 0.5, raising=False)
+
+
+@pytest.mark.asyncio
+async def test_consolidate_folds_and_consumes(_con_on):
+    events = [_ev(ref="symbol_node:10", turn=f"t{i}", weight=0.5, valence=0.6, eid=i)
+              for i in range(3)]                       # 3 distinct turns, mass 1.5
+    pool = _FakePool(events)
+    stats = await consolidate(pool)
+    assert stats["claimed"] == 3 and stats["beliefs"] == 1 and stats["consumed"] == 3
+    b = pool.beliefs[("michelle", "symbol_node:10", "self_engages", "")]
+    assert b["episode_count"] == 3 and b["evidence_mass"] == pytest.approx(1.5)
+    assert b["status"] == "grounded"                   # 3 turns AND mass 1.5 >= 0.5
+    assert all(e["consumed"] for e in events)
+
+
+@pytest.mark.asyncio
+async def test_consolidate_is_batch_insensitive(_con_on):
+    # Same evidence, but consumed in two runs, must yield the same belief (additive).
+    events = [_ev(ref="symbol_node:9", turn=f"t{i}", weight=0.5, valence=(0.8 if i % 2 else 0.4), eid=i)
+              for i in range(4)]
+    pool = _FakePool(events)
+    await consolidate(pool, batch=2)                   # first half
+    await consolidate(pool, batch=2)                   # second half
+    b = pool.beliefs[("michelle", "symbol_node:9", "self_engages", "")]
+    assert b["event_count"] == 4 and b["episode_count"] == 4
+    assert b["evidence_mass"] == pytest.approx(2.0)
+    # weighted-mean valence identical regardless of batching:
+    assert valence_of(b["sum_weighted_valence"], b["evidence_mass"]) == pytest.approx(0.6)
+
+
+@pytest.mark.asyncio
+async def test_consolidate_rerun_after_consume_is_noop(_con_on):
+    events = [_ev(turn=f"t{i}", eid=i) for i in range(3)]
+    pool = _FakePool(events)
+    first = await consolidate(pool)
+    second = await consolidate(pool)
+    assert first["consumed"] == 3
+    assert second["claimed"] == 0 and second["beliefs"] == 0   # nothing left
+
+
+@pytest.mark.asyncio
+async def test_consolidate_below_threshold_is_speculative(_con_on):
+    events = [_ev(ref="symbol_node:7", turn="t1", weight=0.2, valence=0.5, eid=1)]  # 1 turn, mass .2
+    pool = _FakePool(events)
+    await consolidate(pool)
+    b = pool.beliefs[("michelle", "symbol_node:7", "self_engages", "")]
+    assert b["status"] == "speculative"                # < 3 turns AND < 0.5 mass
+
+
+@pytest.mark.asyncio
+async def test_consolidate_ignores_unsupported_events(_con_on):
+    events = [_ev(source_kind="obligation", eid=1)]     # not claimed (filtered by source_kind)
+    pool = _FakePool(events)
+    stats = await consolidate(pool)
+    assert stats["claimed"] == 0 and events[0].get("consumed") is None  # left for a future consumer
+
+
+@pytest.mark.asyncio
+async def test_consolidate_noop_when_disabled(monkeypatch):
+    monkeypatch.setattr(cfg.settings, "relational_self_enabled", False)
+    pool = _FakePool([_ev(eid=1)])
+    stats = await consolidate(pool)
+    assert stats == {"claimed": 0, "beliefs": 0, "consumed": 0}
+
+
+@pytest.mark.asyncio
+async def test_belief_viz_event_shape(monkeypatch):
+    # nmem-viz: _emit_belief_updates emits relational.belief with derived state.
+    from nmem_sym import viz_events
+    from nmem_sym.relational_consolidator import _emit_belief_updates
+    captured = []
+    viz_events.viz_enable()
+    handler = lambda et, d: captured.append((et, d))  # noqa: E731
+    viz_events.viz_on(handler)
+
+    class _P:
+        async def fetch(self, sql, *a):
+            assert "FROM symbol_relational_edges" in sql
+            return [{"owner_agent": "m", "counterpart_ref": "symbol_node:10",
+                     "counterpart_node_id": 10, "counterpart_type": "entity",
+                     "relation": "self_engages", "domain": "", "episode_count": 3,
+                     "evidence_mass": 1.0, "sum_weighted_valence": 0.6,
+                     "status": "grounded", "last_reinforced": None}]
+    try:
+        await _emit_belief_updates(_P(), [("m", "symbol_node:10", "self_engages", "")])
+    finally:
+        viz_events.viz_off(handler)
+        viz_events.viz_disable()
+
+    assert captured and captured[0][0] == "relational.belief"
+    d = captured[0][1]
+    assert d["strength"] == 0.5 and d["valence"] == pytest.approx(0.6)
+    assert d["status"] == "grounded" and d["counterpart_node_id"] == 10

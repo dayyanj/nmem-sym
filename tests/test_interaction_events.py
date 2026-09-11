@@ -235,3 +235,35 @@ def test_insert_uses_on_conflict_do_nothing():
     # either must fail a test rather than pass silently.
     assert "ON CONFLICT (event_id) DO NOTHING" in ie._INSERT_SQL
     assert "ux_interaction_events_event_id" in ie.INTERACTION_EVENTS_TABLE_SQL
+
+
+@pytest.mark.asyncio
+async def test_fresh_event_emits_viz(monkeypatch):
+    # nmem-viz: a fresh interaction-event emits relational.event; a duplicate does not.
+    from nmem_sym import viz_events
+    monkeypatch.setattr(ie, "_table_ready", True)   # skip DDL on the tiny fake
+    captured = []
+    viz_events.viz_enable()
+    handler = lambda et, d: captured.append((et, d))  # noqa: E731
+    viz_events.viz_on(handler)
+
+    class _P:
+        def __init__(self): self.seen = set()
+        async def fetchval(self, sql, *a):
+            eid = a[0]
+            if eid in self.seen:
+                return None
+            self.seen.add(eid)
+            return 1
+    try:
+        await ie.insert_event(_P(), event_id="e:1", owner_agent="m",
+                              counterpart_ref="symbol_node:10", counterpart_node_id=10,
+                              role="engager", outcome="engaged", valence=0.7, weight=0.5,
+                              source_kind="surfacing")
+    finally:
+        viz_events.viz_off(handler)
+        viz_events.viz_disable()
+
+    assert captured and captured[0][0] == "relational.event"
+    assert captured[0][1]["counterpart_ref"] == "symbol_node:10"
+    assert captured[0][1]["valence"] == 0.7

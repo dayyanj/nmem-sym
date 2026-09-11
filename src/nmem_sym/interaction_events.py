@@ -31,6 +31,7 @@ import logging
 from dataclasses import dataclass
 
 from nmem_sym import config
+from nmem_sym.viz_events import viz_emit
 
 log = logging.getLogger(__name__)
 
@@ -218,7 +219,17 @@ async def insert_event(
         source_kind, json.dumps(source_ref or {}), json.dumps(metadata or {}),
         occurred_at,
     )
-    return inserted is not None
+    fresh = inserted is not None
+    if fresh:
+        # Live evidence stream for nmem-viz — one edge from the self toward a
+        # counterpart, coloured by valence. No-op unless NMEM_SYM_VIZ_ENABLED.
+        await viz_emit("relational.event", {
+            "owner_agent": owner_agent, "counterpart_ref": counterpart_ref,
+            "counterpart_node_id": counterpart_node_id, "counterpart_type": counterpart_type,
+            "role": role, "outcome": outcome, "valence": float(valence),
+            "weight": float(weight), "source_kind": source_kind, "domain": domain,
+        })
+    return fresh
 
 
 def _row_to_event(row) -> InteractionEvent:

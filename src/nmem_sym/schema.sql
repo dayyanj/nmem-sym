@@ -610,3 +610,36 @@ CREATE TABLE IF NOT EXISTS symbol_interaction_events (
 CREATE UNIQUE INDEX IF NOT EXISTS ux_interaction_events_event_id ON symbol_interaction_events (event_id);
 CREATE INDEX IF NOT EXISTS ix_interaction_events_unconsumed ON symbol_interaction_events (owner_agent, occurred_at) WHERE consumed_at IS NULL;
 CREATE INDEX IF NOT EXISTS ix_interaction_events_pair ON symbol_interaction_events (owner_agent, counterpart_ref, domain);
+
+-- ============================================================
+-- Relational self, Step 2 — the belief store (design §13). The RelationalConsolidator
+-- folds granular interaction-events into durable relationship beliefs. DEDICATED table
+-- (not symbol_edges): quarantined by construction + carries the (owner,counterpart,
+-- relation,domain) identity symbol_edges can't. Strength/valence DERIVED on read from
+-- additive sufficient statistics (evidence_mass, sum_weighted_valence) → batch/order
+-- insensitive. Current-state materialization; history stays in interaction_events.
+-- Written ONLY by the consolidator. Kept in sync with migration 022.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS symbol_relational_edges (
+    id                   BIGSERIAL PRIMARY KEY,
+    owner_agent          TEXT NOT NULL,
+    counterpart_ref      TEXT NOT NULL,
+    relation             TEXT NOT NULL,
+    domain               TEXT NOT NULL DEFAULT '',
+    counterpart_node_id  BIGINT,
+    counterpart_type     TEXT NOT NULL DEFAULT 'entity',
+    event_count          INTEGER NOT NULL DEFAULT 0,
+    episode_count        INTEGER NOT NULL DEFAULT 0,
+    evidence_mass        DOUBLE PRECISION NOT NULL DEFAULT 0,
+    sum_weighted_valence DOUBLE PRECISION NOT NULL DEFAULT 0,
+    status               TEXT NOT NULL DEFAULT 'speculative',
+    first_seen           TIMESTAMP WITH TIME ZONE,
+    last_reinforced      TIMESTAMP WITH TIME ZONE,
+    valid_until          TIMESTAMP WITH TIME ZONE,
+    derivation_version   INTEGER NOT NULL DEFAULT 1,
+    source_kinds         JSONB NOT NULL DEFAULT '[]'::jsonb,
+    metadata             JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_relational_edges_identity ON symbol_relational_edges (owner_agent, counterpart_ref, relation, domain);
+CREATE INDEX IF NOT EXISTS ix_relational_edges_owner ON symbol_relational_edges (owner_agent, status, evidence_mass DESC);
+CREATE INDEX IF NOT EXISTS ix_relational_edges_node ON symbol_relational_edges (counterpart_node_id) WHERE counterpart_node_id IS NOT NULL;
