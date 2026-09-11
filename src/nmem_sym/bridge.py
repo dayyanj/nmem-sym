@@ -26,6 +26,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone
 from nmem_sym import config
+from nmem_sym import drive_backoff
 from nmem_sym.viz_events import viz_emit
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable
@@ -265,6 +266,10 @@ class SymbolBridge:
         self._is_keeper = is_keeper
         self._memory: Any = None
         self._connected = False
+        # §10/R4 recall backoff: in-memory eligibility projection (suspended query fingerprints),
+        # refreshed out-of-band in tick_drives so the SYNCHRONOUS seed_recall pump can consult it
+        # without awaiting the async ledger (design §8.4/§9.1). Empty + unused unless the flag is on.
+        self._recall_backoff_suspended: set[str] = set()
         # A5 DRIVES_GOAL_LLM_ENRICH: host-registered grounding (objectives + world
         # entities) for goal-objective enrichment. Set via set_goal_enrichment_context.
         self._goal_enrich_ctx: dict | None = None
@@ -1150,6 +1155,14 @@ class SymbolBridge:
         q = (query or "").strip()
         if not q:
             return False
+        # §10/R4 PUMP GATE: skip re-seeding a query under active no_match backoff (consulted from
+        # the in-memory projection so this sync path never awaits the ledger). Kills the recall
+        # overproduction — a dead query stops re-firing every pursuit until its retry expires or new
+        # memory reopens it. OFF = byte-identical (the set is always empty).
+        if config.settings.drives_contract_recall and \
+                self._recall_fingerprint(q) in self._recall_backoff_suspended:
+            log.info("Recall suppressed (backoff): '%s'", q[:80])
+            return False
         target_ref = dict(ref) if ref else {'query': q[:200]}
         p = pressure if pressure is not None else drive.params.threshold + 0.02
         self._drives.concerns.mirror(
@@ -1160,6 +1173,27 @@ class SymbolBridge:
         log.info("Recall seeded: '%s' (pressure=%.2f / thr=%.2f)",
                  q[:80], p, drive.params.threshold)
         return True
+
+    # ── Recall backoff contract (design §8.4 / §10.2-R4) ─────────────────────
+    def _recall_backoff_owner(self) -> str:
+        """Owner key for the recall backoff ledger — the bridge's agency owner, else the
+        configured recall agent id (drive_backoff normalizes an empty owner to a sentinel)."""
+        return self._agent_id or getattr(config.settings, "recall_agent_id", "") or ""
+
+    @staticmethod
+    def _recall_fingerprint(query: str) -> str:
+        """Stable ledger key for a recall query — the normalized FULL query text (not the 200-char
+        truncation seed_recall stores in target_ref). seed_recall (the `query` arg) and _do_recall
+        (the concern's `description`) both pass the full query, so the key matches across the pump
+        and the handler."""
+        return " ".join((query or "").split()).lower()[:500]
+
+    async def _refresh_recall_backoff(self) -> None:
+        """Reload the in-memory suspended-fingerprint projection out-of-band (design §8.4/§9.1 — the
+        synchronous seed_recall must not await the ledger). Drops entries whose next_retry_at has
+        passed. Fail-open: a refresh failure leaves the last projection in place, never blocks a tick."""
+        self._recall_backoff_suspended = await drive_backoff.load_suspended_fingerprints(
+            self._graph.pool, owner=self._recall_backoff_owner(), drive='recall')
 
     async def tick_drives(self, dt: float) -> list:
         """Advance drives by dt seconds. Returns any intents that fired.
@@ -1173,6 +1207,12 @@ class SymbolBridge:
         # Rehydrate persisted native concerns once (Phase 3 #3), before the
         # first tick can act on them.
         await self._safe("concern_load", self._maybe_load_concerns())
+
+        # §10/R4: refresh the recall-backoff eligibility projection out-of-band (here, async), so
+        # the synchronous seed_recall pump can consult it without touching the DB. One indexed query
+        # per tick; fail-open. Inert unless the contract flag is on.
+        if config.settings.drives_contract_recall:
+            await self._safe("recall_backoff_refresh", self._refresh_recall_backoff())
 
         # Temporal awareness: check for silence, overdue predictions, staleness
         if self._temporal:
@@ -2878,14 +2918,12 @@ class SymbolBridge:
         symbol_goals table may be absent, so it would be an orphan row."""
         if not config.settings.drives_create_goals or not config.settings.goals_enabled:
             return
-        # R1 (recall contract, design §10): recall's real action is the internal
-        # _do_recall/request_surface handler, which runs regardless in _execute_intent.
-        # Spawning a durable goal for it hands a memory-retrieval need to the host's
-        # computer-use sandbox pursuit, which cannot surface nmem memory → it flails and
-        # abandons (the observed ~65% recall churn). Gate recall goal-creation off; the
-        # internal handler is recall's complete path. Default off = byte-identical.
-        if config.settings.drives_contract_recall and intent.action == 'recall':
-            return
+        # NOTE: the original §10/R1 recall goal-creation gate is OVERTURNED. Verify-first showed
+        # recall goals are PRODUCTIVE (~80% verified yield — the sandbox can do the research
+        # objectives), so gating them discards findings; the real pathology is OVERPRODUCTION via
+        # the seed_recall pump, fixed by the R4 backoff PUMP-GATE (seed_recall), not by suppressing
+        # goals. So drives_contract_recall no longer gates goal creation — recall goals are created
+        # normally; the flag now governs the R4 backoff contract (see seed_recall / _do_recall).
         target = (intent.context or {}).get("target")
         key = target.get("key") if target else None
         if not key:
@@ -3198,8 +3236,42 @@ class SymbolBridge:
         query = (query or "").strip()
         if not query:
             return False   # target-less recall pressure — nothing to surface for
-        return bool(await mem.request_surface(
-            query, config.settings.recall_agent_id, reason="recall_drive"))
+
+        # Legacy path (flag off) — byte-identical bare-bool surface.
+        if not config.settings.drives_contract_recall or not hasattr(mem, "request_surface_receipt"):
+            return bool(await mem.request_surface(
+                query, config.settings.recall_agent_id, reason="recall_drive"))
+
+        # §10/R4 recall contract: consume the TYPED receipt and write the backoff ledger.
+        #   surfaced  → clear backoff (a real retrieval transition) → True
+        #   no_match  → accrue futility (searched, empty) → suspends the pump → False
+        #   otherwise → unavailable/suppressed = NON-attempt → admission delay only, never
+        #               futility (I5) → False
+        # A genuine surface error still RAISES (unchanged) so the caller records a real error —
+        # it never becomes a no_match. Ledger writes are fail-open (never break the recall).
+        receipt = await mem.request_surface_receipt(
+            query, config.settings.recall_agent_id, reason="recall_drive")
+        outcome = getattr(receipt, "outcome", None)
+        fp = self._recall_fingerprint(query)
+        owner = self._recall_backoff_owner()
+        cr = getattr(receipt, "corpus_revision", None) or 0
+        base = int(config.settings.recall_backoff_base_seconds)
+        cap = int(config.settings.recall_backoff_cap_seconds)
+        key = dict(owner=owner, drive='recall', action='recall', target_kind='query',
+                   target_fingerprint=fp)
+        if outcome == "surfaced":
+            await self._safe("recall_backoff_clear",
+                             drive_backoff.clear(self._graph.pool, **key))
+            self._recall_backoff_suspended.discard(fp)
+            return True
+        if outcome == "no_match":
+            await self._safe("recall_backoff_record", drive_backoff.record_no_match(
+                self._graph.pool, **key, corpus_revision=cr, base_seconds=base, cap_seconds=cap))
+            self._recall_backoff_suspended.add(fp)   # gate the pump before the next refresh
+            return False
+        await self._safe("recall_backoff_nonattempt", drive_backoff.record_non_attempt(
+            self._graph.pool, **key, outcome=(outcome or "unavailable"), base_seconds=base))
+        return False
 
     async def _do_exploration(self, target: dict | None = None) -> None:
         """Drive-triggered exploration.

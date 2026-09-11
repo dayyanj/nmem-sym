@@ -163,19 +163,19 @@ def _recall_intent():
 
 
 @pytest.mark.asyncio
-async def test_recall_goal_gated_when_contract_on(monkeypatch):
-    """R1: with the recall contract on, a recall intent does NOT spawn a goal (its
-    internal _do_recall handler is its complete path) — and the gate returns before
-    any pool access, so nothing touches the DB."""
+async def test_recall_goal_created_when_contract_on(monkeypatch):
+    """R1 OVERTURNED: the recall contract flag NO LONGER gates goal creation — recall goals are
+    productive (~80% verified yield), so they are created normally even with the contract on; the
+    flag now governs the R4 backoff pump-gate (seed_recall), not goal suppression."""
     monkeypatch.setattr(sym_config.settings, "drives_create_goals", True)
     monkeypatch.setattr(sym_config.settings, "goals_enabled", True)
     monkeypatch.setattr(sym_config.settings, "drives_contract_recall", True)
     cgfi = AsyncMock()
     monkeypatch.setattr(goals, "create_goal_from_intent", cgfi)
     b = SymbolBridge(make_mock_graph())
-    b._graph.pool.fetchval = AsyncMock(side_effect=AssertionError("pool touched before gate"))
+    b._graph.pool.fetchval = AsyncMock(return_value=None)   # no existing goal → create
     await b._maybe_create_goal_from_intent(_recall_intent())
-    cgfi.assert_not_awaited()
+    cgfi.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -205,3 +205,94 @@ async def test_non_recall_goal_still_created_when_contract_on(monkeypatch):
     b._graph.pool.fetchval = AsyncMock(return_value=None)
     await b._maybe_create_goal_from_intent(_targeted_intent())   # coherence/dreamstate
     cgfi.assert_awaited_once()
+
+
+# ── §10/R4 recall backoff wiring (pump-gate + _do_recall ledger routing) ──────
+
+from nmem_sym import drive_backoff as _bo  # noqa: E402
+
+
+def _recall_bridge(monkeypatch):
+    """A bridge with a mock recall drive + concerns, for seed_recall / _do_recall wiring tests."""
+    monkeypatch.setattr(sym_config.settings, "drives_contract_recall", True)
+    b = SymbolBridge(make_mock_graph())
+    drive = MagicMock()
+    drive.params = MagicMock(threshold=0.7, max_pressure=3.0)
+    b._drives = MagicMock()
+    b._drives.concerns = MagicMock()
+    b._drives.drives = {"recall": drive}
+    return b
+
+
+@pytest.mark.asyncio
+async def test_seed_recall_pump_gate_suppresses_backed_off(monkeypatch):
+    b = _recall_bridge(monkeypatch)
+    b._recall_backoff_suspended = {b._recall_fingerprint("find the widget")}
+    assert b.seed_recall("find the widget") is False       # suppressed
+    b._drives.concerns.mirror.assert_not_called()          # pump gated — no re-seed
+
+
+@pytest.mark.asyncio
+async def test_seed_recall_seeds_when_not_backed_off(monkeypatch):
+    b = _recall_bridge(monkeypatch)
+    b._recall_backoff_suspended = set()
+    assert b.seed_recall("a different query") is True
+    b._drives.concerns.mirror.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_do_recall_no_match_records_and_suspends(monkeypatch):
+    b = SymbolBridge(make_mock_graph())
+    monkeypatch.setattr(sym_config.settings, "drives_contract_recall", True)
+    b._memory = MagicMock()
+    b._memory.request_surface_receipt = AsyncMock(return_value=MagicMock(outcome="no_match", corpus_revision=None))
+    rec = AsyncMock(return_value={})
+    monkeypatch.setattr(_bo, "record_no_match", rec)
+    out = await b._do_recall({"description": "empty query"})
+    assert out is False
+    rec.assert_awaited_once()
+    assert b._recall_fingerprint("empty query") in b._recall_backoff_suspended   # pump gated now
+
+
+@pytest.mark.asyncio
+async def test_do_recall_surfaced_clears_backoff(monkeypatch):
+    b = SymbolBridge(make_mock_graph())
+    monkeypatch.setattr(sym_config.settings, "drives_contract_recall", True)
+    fp = b._recall_fingerprint("hit query")
+    b._recall_backoff_suspended = {fp}
+    b._memory = MagicMock()
+    b._memory.request_surface_receipt = AsyncMock(return_value=MagicMock(outcome="surfaced", corpus_revision=None))
+    clr = AsyncMock()
+    monkeypatch.setattr(_bo, "clear", clr)
+    out = await b._do_recall({"description": "hit query"})
+    assert out is True
+    clr.assert_awaited_once()
+    assert fp not in b._recall_backoff_suspended                                   # reopened
+
+
+@pytest.mark.asyncio
+async def test_do_recall_unavailable_is_nonattempt_no_futility(monkeypatch):
+    b = SymbolBridge(make_mock_graph())
+    monkeypatch.setattr(sym_config.settings, "drives_contract_recall", True)
+    b._memory = MagicMock()
+    b._memory.request_surface_receipt = AsyncMock(return_value=MagicMock(outcome="unavailable", corpus_revision=None))
+    rec = AsyncMock(); na = AsyncMock()
+    monkeypatch.setattr(_bo, "record_no_match", rec)
+    monkeypatch.setattr(_bo, "record_non_attempt", na)
+    out = await b._do_recall({"description": "q"})
+    assert out is False
+    rec.assert_not_awaited()                               # I5: non-attempt never accrues futility
+    na.assert_awaited_once()
+    assert b._recall_backoff_suspended == set()            # not suspended
+
+
+@pytest.mark.asyncio
+async def test_do_recall_flag_off_uses_legacy_bool(monkeypatch):
+    b = SymbolBridge(make_mock_graph())
+    monkeypatch.setattr(sym_config.settings, "drives_contract_recall", False)
+    b._memory = MagicMock()
+    b._memory.request_surface = AsyncMock(return_value=True)
+    b._memory.request_surface_receipt = AsyncMock(side_effect=AssertionError("receipt path used with flag OFF"))
+    out = await b._do_recall({"description": "q"})
+    assert out is True
+    b._memory.request_surface.assert_awaited_once()        # byte-identical legacy path
