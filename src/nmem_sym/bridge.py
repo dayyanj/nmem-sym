@@ -2040,6 +2040,44 @@ class SymbolBridge:
             log.debug("record_approval_interaction failed (non-fatal)", exc_info=True)
             return False
 
+    async def record_delegation_outcome(
+        self, *, peer_id, kind: str, peer_name: str = "",
+        task_ref: str = "", counterpart_type: str = "agent", decided_at=None,
+    ) -> bool:
+        """PUBLIC seam (relational self, design §15 #3 — PEER collaboration): record the
+        OUTCOME of a delegation/hand-off as collaboration evidence toward the PEER
+        (self_collaborates_with — who I can count on). The host calls this when a hand-off
+        resolves; nmem-sym has no organic delegation signal, so it stays dormant until wired
+        (hive-relevant — refinery/DJ-AI have real agent_delegations).
+
+        ``kind`` ∈ {completed, partial, declined, failed}. ``peer_id`` is the peer's stable
+        id; ``task_ref`` names the hand-off so distinct ones don't collide. Flag-gated,
+        best-effort: True when recorded (or de-duped), False on skip/disable; never raises."""
+        if not config.settings.relational_self_enabled:
+            return False
+        try:
+            from nmem_sym.interaction_events import insert_event
+            from nmem_sym.relational_producers import delegation_event_kwargs
+
+            def _epoch(dt) -> int:
+                try:
+                    return int(dt.timestamp()) if dt is not None else 0
+                except Exception:  # noqa: BLE001
+                    return 0
+
+            kwargs = delegation_event_kwargs(
+                peer_id=peer_id, peer_name=peer_name, kind=kind, task_ref=task_ref,
+                owner_agent=self.effective_owner(), counterpart_type=counterpart_type,
+                decided_epoch=_epoch(decided_at), occurred_at=decided_at,
+            )
+            if kwargs is None:
+                return False
+            await insert_event(self._graph.pool, **kwargs)
+            return True
+        except Exception:  # noqa: BLE001 — a host-facing seam must never raise into the host
+            log.debug("record_delegation_outcome failed (non-fatal)", exc_info=True)
+            return False
+
     async def _record_conflict_from_edge_pair(self, pool, ref: dict, strength) -> None:
         """Relational self (design §15 #5): record a FRAUGHT interaction toward the subject of
         an UNRESOLVED contradiction. Only 0 < strength < 1.0 (a real contradiction the reconcile

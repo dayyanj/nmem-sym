@@ -451,3 +451,20 @@ async def test_consolidate_conflict_grounds_fraught(_con_on):
     b = pool.beliefs[("michelle", "symbol_node:88", "self_conflicts_with", "")]
     assert b["status"] == "grounded" and b["episode_count"] == 3
     assert valence_of(b["sum_weighted_valence"], b["evidence_mass"]) < 0   # fraught, not warm
+
+
+@pytest.mark.asyncio
+async def test_consolidate_delegation_grounds_collaboration(_con_on):
+    def _dg(task, kind, val, eid):
+        return {"id": eid, "owner_agent": "michelle", "counterpart_ref": "peer:dj-ai",
+                "counterpart_node_id": None, "counterpart_type": "agent",
+                "source_kind": "delegation", "domain": "", "valence": val, "weight": 1.0,
+                "occurred_at": 1, "source_ref": {"turn_id": f"delegation:dj-ai:{task}:{kind}"}}
+    events = [_dg("j1", "completed", 0.5, 1), _dg("j2", "completed", 0.5, 2),
+              _dg("j3", "failed", -0.3, 3)]      # mostly reliable → net-positive collaboration
+    pool = _FakePool(events)
+    await consolidate(pool)
+    from nmem_sym.relational_consolidator import valence_of
+    b = pool.beliefs[("michelle", "peer:dj-ai", "self_collaborates_with", "")]
+    assert b["status"] == "grounded" and b["episode_count"] == 3
+    assert valence_of(b["sum_weighted_valence"], b["evidence_mass"]) > 0

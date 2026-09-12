@@ -192,6 +192,67 @@ def approval_event_kwargs(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Peer-collaboration producer (design §15 #3) — agent-agnostic.
+#
+# Counterpart = a PEER agent the self delegated work to / collaborated with. relation =
+# self_collaborates_with — "who I can count on when I hand off work" (reliability toward a
+# peer), distinct from deference (an authority who judges me) and from the ecological self.
+# Like trust/obligation it has NO organic in-stack signal (delegation lives at the hive/host
+# level); a host wires it via bridge.record_delegation_outcome when a hand-off resolves.
+# Hive-relevant: wheel-based agents (refinery, DJ-AI) have real agent_delegations. Recorded
+# on OUTCOME (a completed hand-off warms the collaboration; a failed/declined one cools it).
+# ─────────────────────────────────────────────────────────────────────────────
+
+_DELEGATION_VALENCE = {
+    "completed": 0.5,      # the peer delivered — a reliable collaborator, warm
+    "partial": 0.15,       # partially delivered — muted positive
+    "declined": -0.2,      # the peer declined the hand-off
+    "failed": -0.3,        # the peer took it and failed — let me down
+}
+
+
+def delegation_event_kwargs(
+    *,
+    peer_id,
+    peer_name: str,
+    kind: str,
+    task_ref: str = "",
+    owner_agent: str = "",
+    counterpart_type: str = "agent",
+    decided_epoch: int = 0,
+    occurred_at: object | None = None,
+) -> dict | None:
+    """Map one delegation OUTCOME to a collaboration interaction-event (relation
+    self_collaborates_with via source_kind 'delegation'), or ``None`` for an unrecognised
+    ``kind`` (completed | partial | declined | failed) or a missing peer id.
+
+    Counterpart keyed by the STABLE peer id ("peer:{id}"), name in metadata (codex: a name
+    key would merge/split peers). ``role='actor'`` — the self delegated; the counterpart is
+    the peer. A per-hand-off ``turn_id`` (task:epoch:kind) makes distinct hand-offs distinct
+    episodes so collaboration grounds on repeated, real hand-offs — not one."""
+    if kind not in _DELEGATION_VALENCE:
+        return None
+    if peer_id in (None, ""):
+        return None
+    ctype = counterpart_type if counterpart_type in ("agent", "person") else "agent"
+    return {
+        "event_id": f"delegation:{owner_agent or ''}:{peer_id}:{task_ref}:{int(decided_epoch)}:{kind}",
+        "owner_agent": owner_agent or "",
+        "counterpart_ref": f"peer:{peer_id}",
+        "counterpart_type": ctype,
+        "role": "actor",
+        "outcome": kind,
+        "domain": "",
+        "valence": _DELEGATION_VALENCE[kind],
+        "source_kind": "delegation",
+        "occurred_at": occurred_at,
+        "source_ref": {"peer_id": peer_id, "task_ref": task_ref,
+                       "turn_id": f"delegation:{peer_id}:{task_ref}:{int(decided_epoch)}:{kind}"},
+        "metadata": {"name": peer_name or ""},
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Conflict producer (design §15 #5) — agent-agnostic. THE NEGATIVE POLE.
 #
 # Counterpart = a world-node the agent has UNRESOLVED contradictions about (the subject of

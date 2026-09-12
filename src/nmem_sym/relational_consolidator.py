@@ -72,14 +72,15 @@ CREATE INDEX IF NOT EXISTS ix_relational_edges_node
 # means unsupported events (obligation, future producers) are never consumed without a
 # derivation, nor left blocking the queue (codex #5). Must stay in sync with the relations
 # in _RELATION_BY_SOURCE (a claimed kind with no relation would be dropped in aggregate).
-SUPPORTED_SOURCE_KINDS = ("surfacing", "approval", "social", "conflict")
+SUPPORTED_SOURCE_KINDS = ("surfacing", "approval", "social", "conflict", "delegation")
 
 # source_kind -> relation. Engagement is attention coloured by outcome, never promoted
 # to reliance/trust (codex #11). Approval/correction is DEFERENCE toward an authority —
 # a distinct axis (design §15 #1), so it maps to its own relation, never conflated with
 # engagement. (Obligations stay DEFERRED from consolidation — §13.5.)
 _RELATION_BY_SOURCE = {"surfacing": "self_engages", "approval": "self_defers_to",
-                       "social": "self_relates_to", "conflict": "self_conflicts_with"}
+                       "social": "self_relates_to", "conflict": "self_conflicts_with",
+                       "delegation": "self_collaborates_with"}
 
 
 def relation_for_source(source_kind: str) -> str | None:

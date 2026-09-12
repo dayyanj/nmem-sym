@@ -654,3 +654,45 @@ async def test_bridge_records_conflict_only_when_unresolved(monkeypatch):
     await SymbolBridge._record_conflict_from_edge_pair(fake, pool, {"existing_edge_id": 5}, 0.6)
     assert len(pool.rows) == 1 and pool.rows[0]["counterpart_ref"] == "symbol_node:88"
     assert pool.rows[0]["valence"] < 0
+
+
+# ── peer-collaboration producer (design §15 #3) → self_collaborates_with ───────
+
+from nmem_sym.relational_producers import delegation_event_kwargs  # noqa: E402
+
+
+def test_delegation_kinds_valence_ordered_and_id_keyed():
+    done = delegation_event_kwargs(peer_id="dj-ai", peer_name="DJ-AI", kind="completed")
+    fail = delegation_event_kwargs(peer_id="dj-ai", peer_name="DJ-AI", kind="failed")
+    assert done["valence"] > 0 > fail["valence"]
+    assert done["counterpart_ref"] == "peer:dj-ai"        # stable id, not name
+    assert done["metadata"]["name"] == "DJ-AI"
+    assert done["source_kind"] == "delegation" and done["role"] == "actor"
+    assert done["outcome"] == "completed"
+
+
+def test_delegation_unknown_kind_and_missing_peer_skipped():
+    assert delegation_event_kwargs(peer_id="x", peer_name="x", kind="queued") is None
+    assert delegation_event_kwargs(peer_id="", peer_name="x", kind="completed") is None
+
+
+def test_delegation_maps_to_collaboration_relation():
+    from nmem_sym.relational_consolidator import relation_for_source, SUPPORTED_SOURCE_KINDS
+    assert relation_for_source("delegation") == "self_collaborates_with"
+    assert "delegation" in SUPPORTED_SOURCE_KINDS
+
+
+@pytest.mark.asyncio
+async def test_bridge_records_delegation(monkeypatch):
+    monkeypatch.setattr(cfg.settings, "relational_self_enabled", True)
+    monkeypatch.setattr(ie, "_table_ready", False)
+    from nmem_sym.bridge import SymbolBridge
+    pool = FakePool()
+    ok = await SymbolBridge.record_delegation_outcome(
+        _fake_self(None, pool), peer_id="dj-ai", peer_name="DJ-AI",
+        kind="completed", task_ref="job7")
+    assert ok is True and len(pool.rows) == 1
+    row = pool.rows[0]
+    assert row["counterpart_ref"] == "peer:dj-ai" and row["outcome"] == "completed"
+    assert row["owner_agent"] == "michelle"
+    assert row["event_id"].startswith("delegation:michelle:dj-ai:job7:")
