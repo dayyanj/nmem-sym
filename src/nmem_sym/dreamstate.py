@@ -35,6 +35,7 @@ from nmem_sym import config
 from nmem_sym.activation import spread_activation, EXPLORATION_PARAMS
 from nmem_sym.hypothesis import generate_hypotheses
 from nmem_sym.plasticity import run_hebbian_pass
+from nmem_sym.self_model import SELF_NODE_TYPES
 from nmem_sym.viz_events import viz_emit, viz_llm, REGION_PARIETAL
 from nmem_sym.drive_events import drive_emit
 
@@ -148,16 +149,25 @@ async def detect_structural_holes(
         else config.DREAMSTATE_HOLE_MAX_SIMILARITY
     )
 
-    # Step 1: Sample under-explored nodes
+    # Step 1: Sample under-explored nodes.
+    # Exclude the agent's OWN self-model nodes (SELF_NODE_TYPES) — mirrors the clustering exclusion
+    # (self_model.cluster_concept_nodes). Self-model nodes ("I have sparse coverage of X", "goal #N")
+    # are META (observations ABOUT the graph), all mutually similar, AND under-explored (low
+    # activation_count) — so this sample-by-activation_count preferentially draws them, then finds
+    # them similar-but-unconnected to each other, manufacturing self-referential holes → curiosity
+    # ("[goal #13] ~ [goal #6]", "[coverage X] ~ [coverage Y]") — the echo chamber's remaining engine.
+    # Genuine inward curiosity is untouched: it flows through the self-model's own coverage-gap path,
+    # not through hole-detection. Byte-identical for agents with no self-model nodes.
     sample = await pool.fetch(
         """
         SELECT id, label, node_type, embedding, groundedness
         FROM symbol_nodes
         WHERE NOT archived AND embedding IS NOT NULL AND groundedness >= 2
+          AND node_type <> ALL($2::text[])
         ORDER BY activation_count ASC, groundedness DESC
         LIMIT $1
         """,
-        sample_size,
+        sample_size, list(SELF_NODE_TYPES),
     )
 
     holes = []
@@ -173,6 +183,7 @@ async def detect_structural_holes(
             FROM symbol_nodes n, symbol_nodes src
             WHERE src.id = $1
               AND n.id != $1 AND NOT n.archived AND n.embedding IS NOT NULL
+              AND n.node_type <> ALL($4::text[])
               AND 1 - (n.embedding <=> src.embedding) > $2
               AND 1 - (n.embedding <=> src.embedding) < $3
               AND NOT EXISTS (
@@ -186,6 +197,7 @@ async def detect_structural_holes(
             node["id"],
             sim_threshold,
             sim_max,
+            list(SELF_NODE_TYPES),
         )
         for nb in neighbors:
             holes.append({
