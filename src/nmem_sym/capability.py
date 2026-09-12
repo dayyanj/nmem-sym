@@ -24,6 +24,7 @@ import logging
 from dataclasses import dataclass
 
 from nmem_sym import config
+from nmem_sym.viz_events import viz_emit
 
 log = logging.getLogger(__name__)
 
@@ -177,7 +178,11 @@ async def assess_capability(pool, capability: str, *, agent_id: str = "") -> Cap
         row = await pool.fetchrow(
             f"SELECT {_FETCH_COLS} FROM self_capability_stats "
             "WHERE agent_id = $1 AND capability = $2", agent_id, capability)
-        return _row_to_stat(row) if row else None
+        stat = _row_to_stat(row) if row else None
+        if stat is not None:
+            await viz_emit("capability.assessed",
+                           {"capability": capability, "verdict": getattr(stat, "stance", None)})
+        return stat
     except Exception as e:  # noqa: BLE001
         log.debug("assess_capability failed (fail-open to None): %s", e)
         return None

@@ -23,6 +23,7 @@ import asyncpg
 import httpx
 
 from nmem_sym import config
+from nmem_sym.viz_events import viz_llm, REGION_HIPPOCAMPAL
 
 log = logging.getLogger(__name__)
 
@@ -53,17 +54,18 @@ async def _attribute_one(
         "Which surfaced hypothesis ids did the answer rely on?"
     )
     try:
-        resp = await client.post(
-            f"{backend}/chat/completions",
-            json={"model": model,
-                  "messages": [{"role": "system", "content": _SYSTEM},
-                               {"role": "user", "content": user}],
-                  "temperature": 0.1, "max_tokens": 200,
-                  "chat_template_kwargs": {"enable_thinking": False},
-                  "response_format": {"type": "json_schema", "json_schema": {
-                      "name": "used_ids", "schema": _SCHEMA}}},
-            timeout=12.0)
-        resp.raise_for_status()
+        async with viz_llm("surfacing_attrib", REGION_HIPPOCAMPAL, model=model):
+            resp = await client.post(
+                f"{backend}/chat/completions",
+                json={"model": model,
+                      "messages": [{"role": "system", "content": _SYSTEM},
+                                   {"role": "user", "content": user}],
+                      "temperature": 0.1, "max_tokens": 200,
+                      "chat_template_kwargs": {"enable_thinking": False},
+                      "response_format": {"type": "json_schema", "json_schema": {
+                          "name": "used_ids", "schema": _SCHEMA}}},
+                timeout=12.0)
+            resp.raise_for_status()
         content = resp.json()["choices"][0]["message"].get("content", "").strip()
         if content.startswith("```"):
             content = content.strip("`")

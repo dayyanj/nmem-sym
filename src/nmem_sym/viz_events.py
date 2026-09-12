@@ -12,9 +12,11 @@ Integration: copy this file to nmem-sym/src/nmem_sym/viz_events.py and add
 See integration points at the bottom of this file.
 """
 import asyncio
+import contextlib
 import os
 import logging
-from typing import Any, Callable
+import time
+from typing import Any, AsyncIterator, Callable
 
 log = logging.getLogger(__name__)
 
@@ -83,6 +85,57 @@ async def viz_emit(event_type: str, data: dict) -> None:
                 asyncio.create_task(result)
         except Exception as e:
             log.debug("viz_emit handler error for '%s': %s", event_type, e)
+
+
+# --- LLM / reasoning instrumentation --------------------------------------
+#
+# Cortical region hints for the viz. The emit side chooses a region per LLM
+# operation; the frontend maps region -> a 3D anchor (prefrontal / parietal
+# association / etc.) and lights that area while the call is in flight.
+
+REGION_PREFRONTAL = "prefrontal"          # planning, prediction, goal enrich, converse
+REGION_PARIETAL = "parietal_association"  # hypothesis, causal, analogy, strategy, hole-judge
+REGION_TEMPORAL = "temporal"              # triple extraction / enrichment (semantic)
+REGION_PREMOTOR = "premotor"              # procedure/skill enrichment
+REGION_LANGUAGE = "language"              # natural-language phrasing (Broca)
+REGION_HIPPOCAMPAL = "hippocampal"        # recall attribution / surfacing
+
+
+@contextlib.asynccontextmanager
+async def viz_llm(
+    op: str,
+    region: str,
+    *,
+    model: str | None = None,
+    agent_id: str | None = None,
+    **extra: Any,
+) -> "AsyncIterator[None]":
+    """Wrap an LLM call so the viz shows the stack "reasoning".
+
+    Emits ``llm.start`` on entry and ``llm.end`` on exit (with ``ok`` +
+    ``latency_ms``). Zero-cost + non-throwing when viz is disabled — it never
+    changes the wrapped call's control flow or result.
+
+    Usage:
+        async with viz_llm("hypothesis", REGION_PARIETAL, model=model):
+            resp = await client.post(...)
+    """
+    if not _enabled or not _handlers:
+        yield
+        return
+    start = time.monotonic()
+    base = {"op": op, "region": region, "model": model, "agent_id": agent_id, **extra}
+    await viz_emit("llm.start", dict(base))
+    ok = True
+    try:
+        yield
+    except Exception:
+        ok = False
+        raise
+    finally:
+        base["ok"] = ok
+        base["latency_ms"] = round((time.monotonic() - start) * 1000, 1)
+        await viz_emit("llm.end", base)
 
 
 # === INTEGRATION POINTS IN NMEM-SYM ===

@@ -15,7 +15,7 @@ import logging
 import time
 import weakref
 
-from nmem_sym.viz_events import viz_emit
+from nmem_sym.viz_events import viz_emit, viz_llm, REGION_TEMPORAL
 from nmem_sym.drive_events import drive_emit
 from dataclasses import dataclass
 
@@ -606,6 +606,21 @@ async def _extract_from_prompt(
         # endpoint reliably returns "All connection attempts failed".
         if semaphore is not None:
             async with semaphore:
+                async with viz_llm("extraction", REGION_TEMPORAL, model=model):
+                    resp = await client.post(
+                        f"{backend_url}/chat/completions",
+                        json={
+                            "model": model or config.settings.vllm_model,
+                            "messages": [{"role": "user", "content": prompt}],
+                            "temperature": 0.3,
+                            "max_tokens": config.settings.extract_max_tokens,
+                            "chat_template_kwargs": {"enable_thinking": False},
+                        },
+                        timeout=120.0,
+                    )
+                    resp.raise_for_status()
+        else:
+            async with viz_llm("extraction", REGION_TEMPORAL, model=model):
                 resp = await client.post(
                     f"{backend_url}/chat/completions",
                     json={
@@ -617,19 +632,7 @@ async def _extract_from_prompt(
                     },
                     timeout=120.0,
                 )
-        else:
-            resp = await client.post(
-                f"{backend_url}/chat/completions",
-                json={
-                    "model": model or config.settings.vllm_model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.3,
-                    "max_tokens": config.settings.extract_max_tokens,
-                    "chat_template_kwargs": {"enable_thinking": False},
-                },
-                timeout=120.0,
-            )
-        resp.raise_for_status()
+                resp.raise_for_status()
     except Exception as e:
         log.error(f"  LLM call failed for {chunk_label}: {e}")
         # Bug fix (caught during 0.5.0 work): the function signature is
@@ -790,6 +793,21 @@ async def pass2_enrich_triples(
         try:
             if semaphore is not None:
                 async with semaphore:
+                    async with viz_llm("pass2_enrich", REGION_TEMPORAL, model=model):
+                        resp = await client.post(
+                            f"{backend_url}/chat/completions",
+                            json={
+                                "model": model or config.settings.vllm_model,
+                                "messages": [{"role": "user", "content": prompt}],
+                                "temperature": 0.2,
+                                "max_tokens": config.settings.extract_enrich_max_tokens,
+                                "chat_template_kwargs": {"enable_thinking": False},
+                            },
+                            timeout=60.0,
+                        )
+                        resp.raise_for_status()
+            else:
+                async with viz_llm("pass2_enrich", REGION_TEMPORAL, model=model):
                     resp = await client.post(
                         f"{backend_url}/chat/completions",
                         json={
@@ -801,19 +819,7 @@ async def pass2_enrich_triples(
                         },
                         timeout=60.0,
                     )
-            else:
-                resp = await client.post(
-                    f"{backend_url}/chat/completions",
-                    json={
-                        "model": model or config.settings.vllm_model,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "temperature": 0.2,
-                        "max_tokens": config.settings.extract_enrich_max_tokens,
-                        "chat_template_kwargs": {"enable_thinking": False},
-                    },
-                    timeout=60.0,
-                )
-            resp.raise_for_status()
+                    resp.raise_for_status()
         except Exception as e:
             log.warning(f"  pass-2 enrichment LLM call failed for entry {ltm_id}: {e}")
             continue

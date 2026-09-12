@@ -239,6 +239,13 @@ async def record_engagement_from_ledger(pool, *, max_rows: int = 200) -> dict:
             return stats
         meta = {n["id"]: (n["normalized_label"], n["node_type"]) for n in nrows}
 
+    # Owner fallback: a ledger row with an empty agent_id (host passed none) must NOT create
+    # a ''-owned event that the effective-owner read then can't see — fall back to the
+    # canonical isolated owner (codex owner-review #5). Hive ledger rows already carry the
+    # agent's id, so this only fills genuine blanks.
+    from nmem_sym import config as _cfg
+    fallback_owner = getattr(_cfg.settings, "recall_agent_id", "") or ""
+
     for r, nids in parsed:
         eligible = [nid for nid in dict.fromkeys(nids) if nid in meta]  # de-dupe within row
         stats["ineligible_nodes"] += len(set(nids)) - len(eligible)
@@ -247,7 +254,7 @@ async def record_engagement_from_ledger(pool, *, max_rows: int = 200) -> dict:
         for nid in eligible:
             label, ntype = meta[nid]
             kw = surfacing_engagement_kwargs(
-                owner_agent=r["agent_id"], turn_id=r["turn_id"], node_id=nid,
+                owner_agent=(r["agent_id"] or fallback_owner), turn_id=r["turn_id"], node_id=nid,
                 node_label=label, node_type=ntype, outcome=r["outcome"],
                 weight=diffuse_w, surfaced_at=r["surfaced_at"],
                 surface_kind=r["surface_kind"],

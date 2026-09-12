@@ -24,6 +24,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+from nmem_sym.viz_events import viz_emit
+
 # A NULL owner reads as "unrestricted" in the agency SQL (design §9.1); the ledger key is NOT
 # NULL, so normalize an isolated/absent owner to a stable sentinel instead.
 _ISOLATED_OWNER = "__isolated__"
@@ -70,6 +72,7 @@ async def record_no_match(
         _norm_owner(owner), drive, action, target_kind, target_fingerprint,
         int(corpus_revision), t, float(base_seconds), float(cap_seconds),
     )
+    await viz_emit("drive.backoff", {"drive": drive, "reason": "no_match"})
     return dict(row) if row else {}
 
 
@@ -94,6 +97,7 @@ async def record_non_attempt(
         _norm_owner(owner), drive, action, target_kind, target_fingerprint,
         outcome, t, float(base_seconds),
     )
+    await viz_emit("drive.backoff", {"drive": drive, "reason": outcome})
 
 
 async def clear(

@@ -21,6 +21,7 @@ import logging
 from typing import Awaitable, Callable
 
 from . import config
+from .viz_events import viz_emit, viz_llm, REGION_PREFRONTAL
 
 log = logging.getLogger(__name__)
 
@@ -387,16 +388,17 @@ async def plan_goal_llm(backends: list[str], model: str, objective: str,
     }
     try:
         async with httpx.AsyncClient() as client:
-            resp = await client.post(
-                f"{backends[0]}/chat/completions",
-                json={"model": model,
-                      "messages": [{"role": "system", "content": system},
-                                   {"role": "user", "content": user}],
-                      "response_format": {"type": "json_schema",
-                                          "json_schema": {"name": "plan", "schema": schema}},
-                      "temperature": 0.2, "max_tokens": 1200},
-                timeout=timeout_s)
-        resp.raise_for_status()
+            async with viz_llm("planning", REGION_PREFRONTAL, model=model):
+                resp = await client.post(
+                    f"{backends[0]}/chat/completions",
+                    json={"model": model,
+                          "messages": [{"role": "system", "content": system},
+                                       {"role": "user", "content": user}],
+                          "response_format": {"type": "json_schema",
+                                              "json_schema": {"name": "plan", "schema": schema}},
+                          "temperature": 0.2, "max_tokens": 1200},
+                    timeout=timeout_s)
+                resp.raise_for_status()
         content = resp.json()["choices"][0]["message"]["content"]
         data = json.loads(content)
         steps = data.get("steps")
@@ -505,6 +507,7 @@ async def try_plan_goal(pool, graph, goal_id: int, objective: str, owner_agent: 
                         json.dumps(s["invocation"]), s["capability_id"], s["expected_hash"],
                         s["depends_on"])
         log.info("Goal #%s PLANNED: %d steps bound to registered actuators", goal_id, len(valid))
+        await viz_emit("planning.goal_planned", {"goal_id": goal_id, "steps": len(valid)})
         return True, requirements
     except Exception as e:  # noqa: BLE001
         log.warning("try_plan_goal failed for #%s (→ defer): %s", goal_id, e, exc_info=True)

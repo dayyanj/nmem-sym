@@ -26,7 +26,7 @@ import logging
 import httpx
 
 from nmem_sym import config, recipients
-from nmem_sym.viz_events import viz_emit
+from nmem_sym.viz_events import viz_emit, viz_llm, REGION_LANGUAGE
 
 log = logging.getLogger(__name__)
 
@@ -124,18 +124,19 @@ def _sanitize_utterance(s: str) -> str:
 async def _llm_post(payload: dict, template: str, backends: list[str], model: str) -> str:
     """The raw vLLM chat call (mirrors the prediction.py grounding-judge call)."""
     async with httpx.AsyncClient() as client:
-        resp = await client.post(
-            f"{backends[0]}/chat/completions",
-            json={
-                "model": model,
-                "messages": [{"role": "user", "content": _phrasing_prompt(payload, template)}],
-                "temperature": 0.7,
-                "max_tokens": 120,
-                "chat_template_kwargs": {"enable_thinking": False},
-            },
-            timeout=config.settings.pending_utterance_llm_timeout_ms / 1000,
-        )
-        resp.raise_for_status()
+        async with viz_llm("phrasing", REGION_LANGUAGE, model=model):
+            resp = await client.post(
+                f"{backends[0]}/chat/completions",
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": _phrasing_prompt(payload, template)}],
+                    "temperature": 0.7,
+                    "max_tokens": 120,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                },
+                timeout=config.settings.pending_utterance_llm_timeout_ms / 1000,
+            )
+            resp.raise_for_status()
     return resp.json()["choices"][0]["message"].get("content", "")
 
 

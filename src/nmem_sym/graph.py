@@ -11,6 +11,7 @@ import re
 import asyncpg
 
 from nmem_sym import config
+from nmem_sym.viz_events import viz_emit
 
 log = logging.getLogger(__name__)
 
@@ -79,7 +80,7 @@ async def upsert_node(
             groundedness = symbol_nodes.groundedness + 1,
             source_ids = symbol_nodes.source_ids || $5::jsonb,
             updated_at = NOW()
-        RETURNING id
+        RETURNING id, (xmax = 0) AS inserted
         """,
         label,
         node_type,
@@ -87,6 +88,8 @@ async def upsert_node(
         json.dumps(embedding),
         json.dumps([source_ref]),
     )
+    if row["inserted"]:
+        await viz_emit("node.added", {"node_id": row["id"], "label": label, "node_type": node_type})
     return row["id"]
 
 
@@ -122,7 +125,7 @@ async def upsert_edge(
             source_ids = symbol_edges.source_ids || $6::jsonb,
             metadata = symbol_edges.metadata || $7::jsonb,
             updated_at = NOW()
-        RETURNING id
+        RETURNING id, (xmax = 0) AS inserted
         """,
         source_id,
         target_id,
@@ -132,6 +135,11 @@ async def upsert_edge(
         json.dumps([source_ref]),
         meta_json,
     )
+    if row["inserted"]:
+        await viz_emit(
+            "edge.added",
+            {"edge_id": row["id"], "source_id": source_id, "target_id": target_id, "edge_type": edge_type},
+        )
     return row["id"]
 
 
@@ -189,7 +197,12 @@ async def update_firing_thresholds(
 
     for attempt in range(1, _THRESHOLD_MAX_RETRIES + 1):
         try:
-            await pool.execute(query, *args)
+            status = await pool.execute(query, *args)
+            try:
+                count = int(status.split()[-1])
+            except (ValueError, AttributeError, IndexError):
+                count = len(ids) if node_ids is not None else 0
+            await viz_emit("edge.retuned", {"count": count})
             return
         except asyncpg.DeadlockDetectedError:
             if attempt == _THRESHOLD_MAX_RETRIES:

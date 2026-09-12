@@ -32,6 +32,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from . import config
+from .viz_events import viz_emit
 
 if TYPE_CHECKING:
     from .drives import DriveAccumulator
@@ -153,6 +154,7 @@ class Interoceptor:
         )
 
         self._history.append(state)
+        await viz_emit("interoception.sensed", {"arousal": state.arousal, "valence": state.valence})
         return state
 
     async def _collect_signals(

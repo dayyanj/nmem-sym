@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING
 import httpx
 
 from . import config
-from .viz_events import viz_emit
+from .viz_events import viz_emit, viz_llm, REGION_PREMOTOR
 
 if TYPE_CHECKING:
     from .api import SymbolGraph
@@ -409,25 +409,26 @@ async def _enrich_via_llm(
 
     try:
         async with httpx.AsyncClient() as client:
-            resp = await client.post(
-                f"{backends[0]}/chat/completions",
-                json={
-                    "model": config.settings.vllm_model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.2,
-                    "max_tokens": config.settings.procedural_enrich_max_tokens,
-                    "chat_template_kwargs": {"enable_thinking": False},
-                    "response_format": {
-                        "type": "json_schema",
-                        "json_schema": {
-                            "name": "procedure_enrichment",
-                            "schema": _ENRICH_SCHEMA,
+            async with viz_llm("procedure_enrich", REGION_PREMOTOR, model=config.settings.vllm_model):
+                resp = await client.post(
+                    f"{backends[0]}/chat/completions",
+                    json={
+                        "model": config.settings.vllm_model,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0.2,
+                        "max_tokens": config.settings.procedural_enrich_max_tokens,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": {
+                                "name": "procedure_enrichment",
+                                "schema": _ENRICH_SCHEMA,
+                            },
                         },
                     },
-                },
-                timeout=config.settings.procedure_llm_timeout_ms / 1000,
-            )
-            resp.raise_for_status()
+                    timeout=config.settings.procedure_llm_timeout_ms / 1000,
+                )
+                resp.raise_for_status()
     except Exception as e:
         log.warning("Procedure LLM enrichment failed: %s", e)
         return {}

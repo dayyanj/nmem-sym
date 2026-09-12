@@ -20,6 +20,7 @@ import asyncpg
 import httpx
 
 from nmem_sym import config
+from nmem_sym.viz_events import viz_emit, viz_llm, REGION_PARIETAL
 
 log = logging.getLogger(__name__)
 
@@ -663,18 +664,19 @@ async def score_plausibility(
         )
 
         try:
-            resp = await client.post(
-                f"{backend_url}/chat/completions",
-                json={
-                    "model": model,
-                    "messages": [{"role": "user", "content": prompt}],
-                    "temperature": 0.2,
-                    "max_tokens": config.settings.hypothesis_plausibility_max_tokens,
-                    "chat_template_kwargs": {"enable_thinking": False},
-                },
-                timeout=60.0,
-            )
-            resp.raise_for_status()
+            async with viz_llm("hypothesis", REGION_PARIETAL, model=model):
+                resp = await client.post(
+                    f"{backend_url}/chat/completions",
+                    json={
+                        "model": model,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0.2,
+                        "max_tokens": config.settings.hypothesis_plausibility_max_tokens,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    },
+                    timeout=60.0,
+                )
+                resp.raise_for_status()
             raw = resp.json()["choices"][0]["message"].get("content", "")
 
             # Parse JSON response
@@ -721,6 +723,14 @@ async def score_plausibility(
 
             if c.plausibility >= threshold:
                 scored.append(c)
+                await viz_emit(
+                    "hypothesis.generated",
+                    {
+                        "kind": c.hypothesis_type,
+                        "description": (c.description or "")[:300],
+                        "novelty": c.novelty_score,
+                    },
+                )
                 log.info(
                     f"  Hypothesis: [{c.path_labels[0]}] ... [{c.path_labels[-1]}] "
                     f"novelty={c.novelty_score:.2f} plausibility={c.plausibility:.2f} "
@@ -1671,18 +1681,19 @@ async def generate_abductive_hypotheses(
     )
 
     try:
-        resp = await client.post(
-            f"{backend_url}/chat/completions",
-            json={
-                "model": model,
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.3,
-                "max_tokens": config.settings.hypothesis_abductive_max_tokens,
-                "chat_template_kwargs": {"enable_thinking": False},
-            },
-            timeout=90.0,
-        )
-        resp.raise_for_status()
+        async with viz_llm("hypothesis", REGION_PARIETAL, model=model):
+            resp = await client.post(
+                f"{backend_url}/chat/completions",
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.3,
+                    "max_tokens": config.settings.hypothesis_abductive_max_tokens,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                },
+                timeout=90.0,
+            )
+            resp.raise_for_status()
         raw = resp.json()["choices"][0]["message"].get("content", "")
     except Exception as e:
         log.warning("Abductive: LLM call failed: %s", e)
@@ -1770,6 +1781,10 @@ async def generate_abductive_hypotheses(
             seed_query=obs_desc[:200],
         )
         scored.append(c)
+        await viz_emit(
+            "hypothesis.generated",
+            {"kind": c.hypothesis_type, "description": (c.description or "")[:300], "novelty": c.novelty_score},
+        )
 
     if scored and store:
         await store_hypotheses(pool, scored)
@@ -1998,18 +2013,19 @@ async def _call_shape_llm(
     or None on any failure. Mirrors the abductive generator's pattern
     so future shape additions stay terse."""
     try:
-        resp = await client.post(
-            f"{backend_url}/chat/completions",
-            json={
-                "model": model,
-                "messages": [{"role": "user", "content": prompt}],
-                "temperature": 0.3,
-                "max_tokens": config.settings.hypothesis_shape_max_tokens,
-                "chat_template_kwargs": {"enable_thinking": False},
-            },
-            timeout=60.0,
-        )
-        resp.raise_for_status()
+        async with viz_llm("hypothesis", REGION_PARIETAL, model=model):
+            resp = await client.post(
+                f"{backend_url}/chat/completions",
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": prompt}],
+                    "temperature": 0.3,
+                    "max_tokens": config.settings.hypothesis_shape_max_tokens,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                },
+                timeout=60.0,
+            )
+            resp.raise_for_status()
         raw = resp.json()["choices"][0]["message"].get("content", "")
     except Exception as e:
         log.warning("shape LLM call failed: %s", e)
@@ -2162,6 +2178,11 @@ async def generate_mechanistic_hypotheses(
 
     if scored:
         await store_hypotheses(pool, scored)
+    for _c in scored:
+        await viz_emit(
+            "hypothesis.generated",
+            {"kind": _c.hypothesis_type, "description": (_c.description or "")[:300], "novelty": _c.novelty_score},
+        )
     log.info("mechanistic: stored %d hypotheses", len(scored))
     return scored
 
@@ -2241,6 +2262,11 @@ async def generate_counterfactual_hypotheses(
 
     if scored:
         await store_hypotheses(pool, scored)
+    for _c in scored:
+        await viz_emit(
+            "hypothesis.generated",
+            {"kind": _c.hypothesis_type, "description": (_c.description or "")[:300], "novelty": _c.novelty_score},
+        )
     log.info("counterfactual: stored %d hypotheses", len(scored))
     return scored
 
@@ -2291,6 +2317,10 @@ async def generate_exception_hypothesis(
         default_surprise="moderate",
     )
     await store_hypotheses(pool, [c])
+    await viz_emit(
+        "hypothesis.generated",
+        {"kind": c.hypothesis_type, "description": (c.description or "")[:300], "novelty": c.novelty_score},
+    )
     log.info("exception: stored hypothesis for rule violation")
     return c
 
@@ -2357,6 +2387,11 @@ async def generate_analogical_hypotheses(
 
     if scored:
         await store_hypotheses(pool, scored)
+    for _c in scored:
+        await viz_emit(
+            "hypothesis.generated",
+            {"kind": _c.hypothesis_type, "description": (_c.description or "")[:300], "novelty": _c.novelty_score},
+        )
     log.info("analogical_completion: stored %d hypotheses", len(scored))
     return scored
 

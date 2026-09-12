@@ -127,7 +127,7 @@ def test_unknown_kind_is_skipped():
 def _fake_self(ledger, pool, agent_id="michelle"):
     return types.SimpleNamespace(
         _obligations=ledger, _graph=types.SimpleNamespace(pool=pool),
-        _agent_id=agent_id)
+        _agent_id=agent_id, effective_owner=lambda: agent_id)   # obligation owner = effective_owner
 
 
 def _ledger_with_obligation():

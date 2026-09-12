@@ -35,7 +35,7 @@ from nmem_sym import config
 from nmem_sym.activation import spread_activation, EXPLORATION_PARAMS
 from nmem_sym.hypothesis import generate_hypotheses
 from nmem_sym.plasticity import run_hebbian_pass
-from nmem_sym.viz_events import viz_emit
+from nmem_sym.viz_events import viz_emit, viz_llm, REGION_PARIETAL
 from nmem_sym.drive_events import drive_emit
 
 log = logging.getLogger(__name__)
@@ -690,6 +690,12 @@ class DreamstateScheduler:
                         )
                         stats.hypotheses_generated += len(hypotheses)
                         stats.hypotheses_stored += len(hypotheses)
+                        for _h in hypotheses:
+                            await viz_emit("dreamstate.hypothesis", {
+                                "description": (getattr(_h, "description", "") or "")[:300],
+                                "novelty": getattr(_h, "novelty_score", None),
+                                "plausibility": getattr(_h, "plausibility", None),
+                            })
                     except Exception as e:
                         log.warning("  Hypothesis generation failed: %s", e)
                 await record_op_outcome(self._pool, "hypothesis_generation", ran=True,
@@ -977,6 +983,10 @@ class DreamstateScheduler:
                     metadata={"source": "dreamstate:hole_bridge", "similarity": round(sim, 3),
                               "judge": "llm" if (client and backend and self._vllm_model) else "heuristic"})
                 created += 1
+                await viz_emit("hole.bridged", {
+                    "source_id": hole["id_a"], "target_id": hole["id_b"],
+                    "edge_type": edge_type, "accepted": True,
+                })
                 log.info("  Bridged hole: [%s] -%s-> [%s] (sim=%.2f, conf=%.2f)",
                          hole.get("label_a"), edge_type, hole.get("label_b"), sim, conf)
             except Exception as e:
@@ -1002,17 +1012,18 @@ class DreamstateScheduler:
             "confidence": {"type": "number"}},
             "required": ["related", "edge_type", "confidence"]}
         try:
-            resp = await client.post(
-                f"{backend}/chat/completions",
-                json={"model": self._vllm_model,
-                      "messages": [{"role": "system", "content": system},
-                                   {"role": "user", "content": user}],
-                      "temperature": 0.1, "max_tokens": 120,
-                      "chat_template_kwargs": {"enable_thinking": False},
-                      "response_format": {"type": "json_schema", "json_schema": {
-                          "name": "hole_judgment", "schema": schema}}},
-                timeout=8.0)
-            resp.raise_for_status()
+            async with viz_llm("dreamstate_judge", REGION_PARIETAL, model=self._vllm_model):
+                resp = await client.post(
+                    f"{backend}/chat/completions",
+                    json={"model": self._vllm_model,
+                          "messages": [{"role": "system", "content": system},
+                                       {"role": "user", "content": user}],
+                          "temperature": 0.1, "max_tokens": 120,
+                          "chat_template_kwargs": {"enable_thinking": False},
+                          "response_format": {"type": "json_schema", "json_schema": {
+                              "name": "hole_judgment", "schema": schema}}},
+                    timeout=8.0)
+                resp.raise_for_status()
             content = resp.json()["choices"][0]["message"].get("content", "").strip()
             if content.startswith("```"):
                 content = content.strip("`")

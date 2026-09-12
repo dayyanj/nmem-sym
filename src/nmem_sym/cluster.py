@@ -17,6 +17,7 @@ import asyncpg
 
 from nmem_sym import config
 from nmem_sym.graph import normalize_label
+from nmem_sym.viz_events import viz_emit
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
@@ -163,6 +164,7 @@ async def merge_nodes(pool: asyncpg.Pool, keep_id: int, remove_id: int, dry_run:
         "UPDATE symbol_nodes SET archived = TRUE, updated_at = NOW() WHERE id = $1",
         remove_id,
     )
+    await viz_emit("cluster.merged", {"kept_id": keep_id, "merged_id": remove_id})
 
 
 async def create_alias_edge(pool: asyncpg.Pool, id_a: int, id_b: int, similarity: float, dry_run: bool):
@@ -179,6 +181,7 @@ async def create_alias_edge(pool: asyncpg.Pool, id_a: int, id_b: int, similarity
         """,
         id_a, id_b, similarity,
     )
+    await viz_emit("cluster.alias", {"a_id": id_a, "b_id": id_b})
 
 
 async def run_clustering(

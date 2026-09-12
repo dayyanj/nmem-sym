@@ -35,6 +35,7 @@ import asyncpg
 import httpx
 
 from nmem_sym import config
+from nmem_sym.viz_events import viz_emit, viz_llm, REGION_PREFRONTAL, REGION_PARIETAL
 from nmem_sym.activation import (
     ActivatedNode,
     ActivationParams,
@@ -429,6 +430,9 @@ class PredictionPlugin:
                 deliberation_id=deliberation_id,
             )
 
+        await viz_emit("prediction.made", {
+            "count": len(result.all_outcomes), "horizon": result.depth_mode,
+        })
         return result
 
     def _needs_deep_scan(self, coarse: PredictionResult) -> bool:
@@ -698,25 +702,26 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
         )
         try:
             async with httpx.AsyncClient() as client:
-                resp = await client.post(
-                    f"{backends[0]}/chat/completions",
-                    json={
-                        "model": model,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "temperature": 0.1,
-                        "max_tokens": 200,
-                        "chat_template_kwargs": {"enable_thinking": False},
-                        "response_format": {
-                            "type": "json_schema",
-                            "json_schema": {
-                                "name": "grounding_judgment",
-                                "schema": self.GROUNDING_JUDGE_SCHEMA,
+                async with viz_llm("prediction", REGION_PREFRONTAL, model=model):
+                    resp = await client.post(
+                        f"{backends[0]}/chat/completions",
+                        json={
+                            "model": model,
+                            "messages": [{"role": "user", "content": prompt}],
+                            "temperature": 0.1,
+                            "max_tokens": 200,
+                            "chat_template_kwargs": {"enable_thinking": False},
+                            "response_format": {
+                                "type": "json_schema",
+                                "json_schema": {
+                                    "name": "grounding_judgment",
+                                    "schema": self.GROUNDING_JUDGE_SCHEMA,
+                                },
                             },
                         },
-                    },
-                    timeout=self._config.llm_reasoning_timeout_ms / 1000,
-                )
-                resp.raise_for_status()
+                        timeout=self._config.llm_reasoning_timeout_ms / 1000,
+                    )
+                    resp.raise_for_status()
             content = resp.json()["choices"][0]["message"].get("content", "").strip()
             # Strip markdown fences if the model wrapped the JSON despite the
             # response_format (mirrors _run_causal_reasoning's defensive parse).
@@ -782,6 +787,14 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                 reasoning = await self._run_causal_reasoning(action, mode, result)
                 result.causal_reasoning = reasoning
 
+        _effect = None
+        if result.risks:
+            _effect = max(result.risks, key=lambda r: r.confidence).label
+        elif result.all_outcomes:
+            _effect = result.all_outcomes[0].label
+        await viz_emit("prediction.causal", {
+            "cause": action[:300], "effect": (_effect[:300] if _effect else None),
+        })
         return result
 
     async def _run_causal_reasoning(
@@ -856,25 +869,26 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
 
         try:
             async with httpx.AsyncClient() as client:
-                resp = await client.post(
-                    f"{backends[0]}/chat/completions",
-                    json={
-                        "model": model,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "temperature": 0.2,
-                        "max_tokens": config.settings.prediction_max_tokens,
-                        "chat_template_kwargs": {"enable_thinking": False},
-                        "response_format": {
-                            "type": "json_schema",
-                            "json_schema": {
-                                "name": "causal_reasoning",
-                                "schema": self.CAUSAL_REASONING_SCHEMA,
+                async with viz_llm("causal", REGION_PARIETAL, model=model):
+                    resp = await client.post(
+                        f"{backends[0]}/chat/completions",
+                        json={
+                            "model": model,
+                            "messages": [{"role": "user", "content": prompt}],
+                            "temperature": 0.2,
+                            "max_tokens": config.settings.prediction_max_tokens,
+                            "chat_template_kwargs": {"enable_thinking": False},
+                            "response_format": {
+                                "type": "json_schema",
+                                "json_schema": {
+                                    "name": "causal_reasoning",
+                                    "schema": self.CAUSAL_REASONING_SCHEMA,
+                                },
                             },
                         },
-                    },
-                    timeout=self._config.llm_reasoning_timeout_ms / 1000,
-                )
-                resp.raise_for_status()
+                        timeout=self._config.llm_reasoning_timeout_ms / 1000,
+                    )
+                    resp.raise_for_status()
         except Exception as e:
             log.warning("Causal reasoning LLM call failed: %s", e)
             return CausalReasoning(elapsed_ms=(time.monotonic() - t0) * 1000)
@@ -1510,6 +1524,8 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                             pred["action_description"], pred["outcome_label"],
                             [dict(c) for c in candidates],
                         )
+                    if verdict is not None:
+                        await viz_emit("prediction.grounded", {"id": pred["id"], "verdict": verdict})
                     if verdict == "confirmed":
                         confirming = candidates
                     elif verdict in ("refuted", "unknown"):

@@ -27,7 +27,7 @@ import logging
 from datetime import datetime, timezone
 from nmem_sym import config
 from nmem_sym import drive_backoff
-from nmem_sym.viz_events import viz_emit
+from nmem_sym.viz_events import viz_emit, viz_llm, REGION_PREFRONTAL
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -1175,11 +1175,48 @@ class SymbolBridge:
                  q[:80], p, drive.params.threshold)
         return True
 
+    # ── Canonical owner resolution ───────────────────────────────────────────
+    def effective_owner(self) -> str:
+        """The ONE owner key this agent uses for every owner-scoped read/write.
+
+        Hive agents have a real ``self._agent_id`` (stamped from ``hive.agent_id``);
+        isolated agents (single-tenant DB) leave it empty and carry their identity in
+        ``recall_agent_id``. Resolving here — and using this at BOTH read and write
+        everywhere — removes the write≠read splits that let one subsystem's data land
+        under one key and be read under another (the systemic attribution bug). Empty
+        only for a truly anonymous isolated agent (recall_agent_id unset)."""
+        return self._agent_id or getattr(config.settings, "recall_agent_id", "") or ""
+
+    def _is_isolated(self) -> bool:
+        """True when this bridge has no hive agency id — a single-tenant DB where it is
+        safe to fold legacy ''/NULL-owned rows onto ``effective_owner`` (never on a
+        shared hive DB, where '' rows may belong to other agents)."""
+        return not self._agent_id
+
+    async def _maybe_normalize_owner_scope(self) -> None:
+        """Once per process, fold legacy ''/NULL-owned rows onto ``effective_owner`` —
+        ISOLATED agents only (never a shared hive DB). Persistent run-once marker inside
+        the helper makes it a no-op after the first success. Best-effort."""
+        if getattr(self, "_owner_normalized", False):
+            return
+        self._owner_normalized = True
+        if not self._is_isolated():
+            return                                  # hive: '' may be another agent's — never fold
+        owner = self.effective_owner()
+        if not owner:
+            return                                  # anonymous isolated agent — nothing to fold onto
+        try:
+            from nmem_sym.owner_normalize import normalize_owner_scope
+            stats = await normalize_owner_scope(self._graph.pool, owner)
+            if stats:
+                log.info("[owner-normalize] folded legacy ''/NULL → %r: %s", owner, stats)
+        except Exception as e:  # noqa: BLE001
+            log.debug("owner-normalize failed (non-fatal): %s", e)
+
     # ── Recall backoff contract (design §8.4 / §10.2-R4) ─────────────────────
     def _recall_backoff_owner(self) -> str:
-        """Owner key for the recall backoff ledger — the bridge's agency owner, else the
-        configured recall agent id (drive_backoff normalizes an empty owner to a sentinel)."""
-        return self._agent_id or getattr(config.settings, "recall_agent_id", "") or ""
+        """Owner key for the recall backoff ledger — the canonical effective owner."""
+        return self.effective_owner()
 
     @staticmethod
     def _recall_fingerprint(query: str) -> str:
@@ -1231,6 +1268,11 @@ class SymbolBridge:
         """
         if not self._drives:
             return []
+
+        # One-time owner-scope normalization for isolated agents: fold legacy ''/NULL
+        # rows onto effective_owner so every subsystem keys the same value. Runs before
+        # the first owner-scoped read/write. Isolated-only + run-once (see helper).
+        await self._safe("owner_normalize", self._maybe_normalize_owner_scope())
 
         # Rehydrate persisted native concerns once (Phase 3 #3), before the
         # first tick can act on them.
@@ -1391,7 +1433,7 @@ class SymbolBridge:
         if not getattr(config.settings, "metacog_enabled", False):
             return
         from nmem_sym import metacog
-        ctx = metacog.ControlContext(agent_id=self._agent_id or "")
+        ctx = metacog.ControlContext(agent_id=self.effective_owner())
         directive = await metacog.directive_for(self._graph.pool, ctx,
                                                 live_concerns=self._live_concerns())
         if directive.input_state is not metacog.InputState.OK or directive.deliberation <= 0.0:
@@ -1415,6 +1457,10 @@ class SymbolBridge:
             directive.seek_corroboration, directive.invoke_specialist,
             directive.action.value, directive.provenance, recs,
         )
+        await viz_emit("metacog.directive", {
+            "stance": directive.action.value,
+            "confidence": directive.decision_confidence,
+        })
 
     async def _relational_canary_sample(self) -> None:
         """Relational surface canary (Step 3): compute the RelationalDirective from the
@@ -1438,15 +1484,10 @@ class SymbolBridge:
                 return
             self._last_relational_canary_ts = now
 
-            # Owner resolution: relational beliefs are written under the recall/ledger
-            # agent id, which on some hosts (e.g. michelle) is set via recall_agent_id
-            # while the bridge's own self._agent_id is '' — the systemic attribution
-            # inconsistency codex has flagged. Read under the SAME owner the producer
-            # wrote, else the stance is silently empty. (The narrative/active paths must
-            # use this same resolution.)
-            owner = self._agent_id or getattr(config.settings, "recall_agent_id", "") or ""
+            # Canonical owner (see effective_owner): read the stance under the SAME key
+            # the producer/consolidator wrote, else it is silently empty.
             directive = await asyncio.wait_for(
-                rs.directive_for(self._graph.pool, owner_agent=owner),
+                rs.directive_for(self._graph.pool, owner_agent=self.effective_owner()),
                 timeout=3.0)
 
             # Canonical state key: mode + input_state + boost shape. Logging every
@@ -1465,6 +1506,11 @@ class SymbolBridge:
                 {nid: b for nid, b in list(directive.attention_boost.items())[:8]},
                 directive.provenance,
             )
+            _top = directive.oriented_around[0] if directive.oriented_around else None
+            await viz_emit("relational.directive", {
+                "counterpart": (getattr(_top, "label", None) or getattr(_top, "counterpart_ref", None)) if _top else None,
+                "stance": m,
+            })
         except Exception:  # noqa: BLE001 — canary is diagnostics only; never surface into cognition
             log.debug("relational canary sample failed (non-fatal)", exc_info=True)
 
@@ -1677,20 +1723,21 @@ class SymbolBridge:
                     INSERT INTO symbol_concerns
                         (key, drive, target_kind, target_ref, description,
                          pressure, times_reinforced, times_acted, created_at,
-                         last_reinforced, activation_hint)
-                    VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7,$8,$9,$10,$11)
+                         last_reinforced, activation_hint, owner_agent)
+                    VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7,$8,$9,$10,$11,$12)
                     ON CONFLICT (key) DO UPDATE SET
                         pressure = EXCLUDED.pressure,
                         times_reinforced = EXCLUDED.times_reinforced,
                         times_acted = EXCLUDED.times_acted,
                         description = EXCLUDED.description,
                         last_reinforced = EXCLUDED.last_reinforced,
-                        activation_hint = EXCLUDED.activation_hint
+                        activation_hint = EXCLUDED.activation_hint,
+                        owner_agent = EXCLUDED.owner_agent
                     """,
                     r["key"], r["drive"], r["target_kind"], json.dumps(r["target_ref"]),
                     r["description"], r["pressure"], r["times_reinforced"],
                     r["times_acted"], r["created_at"], r["last_reinforced"],
-                    r["activation_hint"],
+                    r["activation_hint"], self.effective_owner(),
                 )
             # Prune rows for concerns that have since resolved/decayed away.
             keep = store.native_keys()
@@ -1894,7 +1941,7 @@ class SymbolBridge:
             requestor_name=req.name if req is not None else "",
             kind=ev.kind,
             late=bool(ev.meta.get("late")),
-            owner_agent=self._agent_id or "",
+            owner_agent=self.effective_owner(),
             created_epoch=_epoch(obl.created_at),
             deadline_epoch=_epoch(obl.deadline),
             occurred_at=occurred_at,
@@ -2109,7 +2156,7 @@ class SymbolBridge:
             source_type="obligation",
             source_ref={"obligation_id": obl.id, "requester_id": obl.requester_id},
             deadline=obl.deadline,
-            owner_agent=self._agent_id,
+            owner_agent=self.effective_owner(),
         )
         if goal_id and goal_id > 0:
             obl.goal_id = goal_id
@@ -2301,11 +2348,17 @@ class SymbolBridge:
         out: dict = {"self_model_summary": None, "drive_state_prose": None,
                      "active_goals": []}
 
+        # Ensure owner-scope is normalized before this (public, possibly pre-drive-tick)
+        # owner-scoped read — so a drives-off agent, or a wake read before the first tick,
+        # still reads under the canonical owner. Once-per-process + isolated-only; near-free
+        # after the first run.
+        await self._safe("owner_normalize", self._maybe_normalize_owner_scope())
+
         # Active goals — owner-scoped, priority-ranked (not query-driven).
         try:
             from nmem_sym.goals import get_actionable_goals
             goals = await get_actionable_goals(
-                self._graph.pool, limit=5, owner_agent=self._agent_id)
+                self._graph.pool, limit=5, owner_agent=self.effective_owner())
             out["active_goals"] = [g.objective[:100] for g in goals if g.objective]
         except Exception as e:
             log.debug("continuity_inputs: goals read failed: %s", e)
@@ -2321,7 +2374,7 @@ class SymbolBridge:
         try:
             from nmem_sym.capability import format_capability_context
             summary = await format_capability_context(
-                self._graph.pool, agent_id=self._agent_id or "")
+                self._graph.pool, agent_id=self.effective_owner())
             out["self_model_summary"] = (summary or "").strip() or None
         except Exception as e:
             log.debug("continuity_inputs: self-model read failed: %s", e)
@@ -2367,7 +2420,7 @@ class SymbolBridge:
             from nmem_sym import metacog
             if metacog.activation_mode() == "off":
                 return None
-            ctx = metacog.ControlContext(agent_id=self._agent_id or "")
+            ctx = metacog.ControlContext(agent_id=self.effective_owner())
             return await asyncio.wait_for(
                 metacog.directive_for(self._graph.pool, ctx,
                                       live_concerns=self._live_concerns()),
@@ -2410,7 +2463,7 @@ class SymbolBridge:
                 "site": site,
                 "mode": metacog.activation_mode(),
                 "applied": False,                # canary observation ONLY (build step 1)
-                "agent": self._agent_id or "",
+                "agent": self.effective_owner(),
                 "query": query or "",
                 "signal_source": "live" if live else "persisted",
                 "input_state": directive.input_state.value,
@@ -2452,7 +2505,7 @@ class SymbolBridge:
                 return {}
             stakes = context.get("stakes", 0.5)
             ctx = metacog.ControlContext(
-                agent_id=context.get("agent_id") or self._agent_id or "",
+                agent_id=context.get("agent_id") or self.effective_owner(),
                 venture=context.get("venture"),
                 domain=context.get("domain"),
                 task=context.get("task", ""),
@@ -2484,7 +2537,7 @@ class SymbolBridge:
         try:
             stakes = context.get("stakes", 0.5)
             ctx = metacog.ControlContext(
-                agent_id=context.get("agent_id") or self._agent_id or "",
+                agent_id=context.get("agent_id") or self.effective_owner(),
                 venture=context.get("venture"),
                 domain=context.get("domain"),
                 task=context.get("task", ""),
@@ -2612,7 +2665,12 @@ class SymbolBridge:
         if self._graph is None:
             return {}
         from nmem_sym import planning
-        scope = self._agent_id if agent_id == "__bridge_default__" else agent_id
+        # Default to the canonical effective_owner — the SAME scope goals/pursuit/lifecycle
+        # use — else an isolated agent with a nonempty recall_agent_id registers actuators
+        # under '' while its goals are under the recall owner, and the planner finds no
+        # actuator descriptors → executable goals silently defer (P1). An explicit agent_id
+        # (including None) is still honored.
+        scope = self.effective_owner() if agent_id == "__bridge_default__" else agent_id
         return await planning.register_actuators(self._graph.pool, scope, descriptors)
 
     async def inject_goal(
@@ -2632,7 +2690,7 @@ class SymbolBridge:
                 self._graph.pool, self._graph._embedder,
                 objective=objective, priority=priority,
                 source_type=source_type, source_ref=source_ref, deadline=deadline,
-                owner_agent=self._agent_id,
+                owner_agent=self.effective_owner(),
             )
         except Exception as e:
             log.warning("inject_goal failed: %s", e)
@@ -2732,7 +2790,7 @@ class SymbolBridge:
                     turn_id, float(outcome), source, answer, goal_id,
                 )
             else:
-                aid = agent_id if agent_id is not None else (self._agent_id or "")
+                aid = agent_id if agent_id is not None else (self.effective_owner())
                 res = await self._graph.pool.execute(
                     """
                     UPDATE symbol_surfacing_ledger
@@ -2816,14 +2874,14 @@ class SymbolBridge:
         await record_capability_outcome(
             self._graph.pool, capability=capability,
             success=(kwargs.get("status") == "success"), task_success=ts,
-            agent_id=self._agent_id or "")
+            agent_id=self.effective_owner())
 
     async def _record_scoped_capability_from_outcome(self, kwargs: dict, venture: str,
                                                      domain: str) -> None:
         """Fold a real outcome into the (agent, venture, domain, capability='') scoped stats —
         the domain-level aggregate ``gather_signals``/``assess_scoped_capability`` do an
-        exact-match lookup on. Writes ``capability=''`` + the EXECUTING ``agent_id``
-        (``self._agent_id``), NOT the coarse writer's ``capability=action_type``/``agent_id=''``
+        exact-match lookup on. Writes ``capability=''`` + the canonical ``effective_owner``
+        (matching the reader), NOT the coarse writer's ``capability=action_type``
         (§12.3 #2 — those rows are invisible to the reader). Best-effort;
         ``record_scoped_capability_outcome`` is flag-gated and never raises."""
         util = kwargs.get("utility") or {}
@@ -2832,7 +2890,7 @@ class SymbolBridge:
         await record_scoped_capability_outcome(
             self._graph.pool, venture=venture, domain=domain, capability="",
             success=(kwargs.get("status") == "success"), task_success=ts,
-            agent_id=self._agent_id or "")
+            agent_id=self.effective_owner())
 
     async def _record_failure_from_outcome(self, kwargs: dict) -> None:
         """Build a failure signature from a failing outcome and distil it into
@@ -2910,20 +2968,21 @@ class SymbolBridge:
             timeout_s = 8.0
         try:
             async with httpx.AsyncClient() as client:
-                resp = await client.post(
-                    f"{backends[0]}/chat/completions",
-                    json={
-                        "model": model,
-                        "messages": [{"role": "system", "content": system},
-                                     {"role": "user", "content": user}],
-                        "temperature": 0.4, "max_tokens": 160,
-                        "chat_template_kwargs": {"enable_thinking": False},
-                        "response_format": {"type": "json_schema", "json_schema": {
-                            "name": "enriched_goal", "schema": schema}},
-                    },
-                    timeout=timeout_s,
-                )
-                resp.raise_for_status()
+                async with viz_llm("goal_enrich", REGION_PREFRONTAL, model=model):
+                    resp = await client.post(
+                        f"{backends[0]}/chat/completions",
+                        json={
+                            "model": model,
+                            "messages": [{"role": "system", "content": system},
+                                         {"role": "user", "content": user}],
+                            "temperature": 0.4, "max_tokens": 160,
+                            "chat_template_kwargs": {"enable_thinking": False},
+                            "response_format": {"type": "json_schema", "json_schema": {
+                                "name": "enriched_goal", "schema": schema}},
+                        },
+                        timeout=timeout_s,
+                    )
+                    resp.raise_for_status()
             content = resp.json()["choices"][0]["message"].get("content", "").strip()
             if content.startswith("```"):
                 content = content.strip("`")
@@ -2966,7 +3025,7 @@ class SymbolBridge:
               AND ($2::text IS NULL OR owner_agent = $2)
             LIMIT 1
             """,
-            key, self._agent_id,
+            key, self.effective_owner(),   # dedup under the SAME owner goals are written (P2)
         )
         if existing:
             return
@@ -3023,7 +3082,7 @@ class SymbolBridge:
                       AND source_ref->>'action' = $3
                       AND ($1::text IS NULL OR owner_agent = $1)
                     """,
-                    self._agent_id, intent.drive_name, intent.action,
+                    self.effective_owner(), intent.drive_name, intent.action,  # dedup owner (P2)
                 )
                 best_id, best_sim = None, 0.0
                 for r in rows:
@@ -3060,7 +3119,7 @@ class SymbolBridge:
                 log.warning("goal enrichment failed (→ templated objective): %s", e)
         from .goals import create_goal_from_intent
         await create_goal_from_intent(pool, self._graph._embedder, intent, objective=objective,
-                                      owner_agent=self._agent_id)
+                                      owner_agent=self.effective_owner())
 
     async def _handle_drive_intent(self, intent) -> float | None:
         """Execute an intent emitted by the drive system.
@@ -3656,7 +3715,7 @@ class SymbolBridge:
             no capability, no pride.
         Pride is throttled by reckon_pride_min_interval_s; capability credit is not, which is exactly
         why it must be gated on 'resolved' (the only non-farmable signal)."""
-        agent = config.settings.recall_agent_id
+        agent = self.effective_owner()
         if outcome == "resolved":
             try:
                 from .capability import record_capability_outcome
@@ -3689,7 +3748,7 @@ class SymbolBridge:
             from .capability import record_capability_outcome
             await record_capability_outcome(
                 self._graph.pool, capability='honest_reckoning', success=False,
-                agent_id=config.settings.recall_agent_id)
+                agent_id=self.effective_owner())
         except Exception:
             log.debug("Shame: capability record failed", exc_info=True)
         await self._affective_journal(
@@ -3703,7 +3762,7 @@ class SymbolBridge:
             return
         try:
             await self._memory.journal.add(
-                agent_id=config.settings.recall_agent_id,
+                agent_id=self.effective_owner(),
                 entry_type="reflection", title=title, content=content, importance=6,
                 tags=tags, record_type="judgment", grounding="inferred", compress=False)
         except Exception:
@@ -4617,6 +4676,11 @@ class SymbolBridge:
         later grounded outcome can be credited back to them (Phase 1 credit
         assignment). ``agent_id`` overrides the bridge's own scope for the row.
         """
+        # Owner-scope normalization is triggered from the universal retrieval entry too,
+        # so it runs before the first owner-scoped read even when drives are OFF (P2:
+        # tick_drives alone would skip it). Once-per-process + isolated-only; near-free
+        # after the first run; never raises.
+        await self._maybe_normalize_owner_scope()
         if not self._config.search_augmentation:
             return ""
 
@@ -4732,7 +4796,7 @@ class SymbolBridge:
         write must never disturb a live turn."""
         try:
             import json
-            aid = agent_id if agent_id is not None else (self._agent_id or "")
+            aid = agent_id if agent_id is not None else (self.effective_owner())
             await self._graph.pool.execute(
                 """
                 INSERT INTO symbol_surfacing_ledger
@@ -4755,7 +4819,7 @@ class SymbolBridge:
             from nmem_sym.capability import format_capability_context
             # G1 (§23.6): read scoped to match the now owner-scoped write path.
             return await format_capability_context(
-                self._graph.pool, agent_id=self._agent_id or "")
+                self._graph.pool, agent_id=self.effective_owner())
         except Exception:  # noqa: BLE001 — additive context, never a blocker
             return ""
 
@@ -4823,7 +4887,7 @@ class SymbolBridge:
             from nmem_sym.goals import find_active_goals, format_goal_context
             query_emb = await self._graph.aembed(query)
             goals = await find_active_goals(
-                self._graph.pool, query_emb, limit=3, owner_agent=self._agent_id,
+                self._graph.pool, query_emb, limit=3, owner_agent=self.effective_owner(),
             )
             return format_goal_context(goals)
         except Exception as e:

@@ -175,7 +175,10 @@ async def test_unscoped_bridge_reads_unscoped(monkeypatch):
     monkeypatch.setattr(goals_mod, "get_actionable_goals", fake_goals)
     monkeypatch.setattr(cap_mod, "format_capability_context", AsyncMock(return_value=""))
 
-    b = SymbolBridge(make_mock_graph())  # no agent_id → legacy/unscoped
+    b = SymbolBridge(make_mock_graph())  # no agent_id → isolated
     b._drives = None
     await b.continuity_inputs()
-    assert seen["owner"] is None
+    # New contract: continuity reads under the canonical effective_owner (agency id, else
+    # recall_agent_id), NOT the old unscoped '' — that workaround hid reckoning credit
+    # written under recall_agent_id. For a bare bridge this is recall_agent_id's default.
+    assert seen["owner"] == b.effective_owner()

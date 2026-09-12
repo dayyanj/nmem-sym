@@ -26,6 +26,7 @@ import logging
 from dataclasses import dataclass
 
 from nmem_sym import config
+from nmem_sym.viz_events import viz_emit
 
 log = logging.getLogger(__name__)
 
@@ -157,6 +158,7 @@ async def induce_strategies(pool, *, agent_id: str = "", min_instances: int = 2,
         return {"strategies": 0, "error": "write_failed"}
     if strategies:
         log.info("induced %d portable strategies from procedures", len(strategies))
+        await viz_emit("strategy.induced", {"count": len(strategies)})
     return {"strategies": len(strategies)}
 
 

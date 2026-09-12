@@ -22,6 +22,7 @@ import logging
 from dataclasses import dataclass, field
 
 from nmem_sym import config
+from nmem_sym.viz_events import viz_emit
 
 log = logging.getLogger(__name__)
 
@@ -103,6 +104,9 @@ async def record_transition(pool, *, state: str, action: str, next_state: str,
         return False
     try:
         await pool.execute(_UPSERT_SQL, agent_id, state, action, next_state)
+        await viz_emit("worldmodel.transition", {
+            "state": state[:120], "action": action[:120], "next_state": next_state[:120],
+        })
         return True
     except Exception as e:  # noqa: BLE001
         log.debug("record_transition failed (non-fatal): %s", e)
@@ -138,5 +142,10 @@ async def predict_next_state(pool, state: str, action: str, *,
     if not rows:
         return None
     counts = {r["next_state"]: int(r["count"]) for r in rows}
+    probs = _infer(counts)
+    predicted = max(probs, key=probs.get) if probs else None
+    await viz_emit("worldmodel.prediction", {
+        "action": action[:120], "predicted": (predicted[:120] if predicted else None),
+    })
     return TransitionModel(state_sig=state, action=action, total=sum(counts.values()),
-                           probabilities=_infer(counts), counts=counts)
+                           probabilities=probs, counts=counts)

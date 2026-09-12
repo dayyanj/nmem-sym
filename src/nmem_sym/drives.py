@@ -1105,6 +1105,10 @@ class DriveAccumulator:
                 from .relief import select_relief_action
                 decision = select_relief_action(winner_name, top_concern)
                 action = decision.action
+                await viz_emit(
+                    "relief.selected",
+                    {"action": action, "drive": winner_name, "pressure": round(winner_total, 3)},
+                )
             else:
                 action = DRIVE_ACTIONS.get(winner_name, 'dreamstate')
             # Host-actuated (async) actions — configured outward OR the built-in stubs
