@@ -68,11 +68,16 @@ _DEFAULT_ON = {
     "self_model_concept_clusters", "trace_persist_enabled",
     # §6.0 drive-homeostasis: pure-observability rich signals, intentionally default ON.
     "interoception_rich_signals",
+    # Relational/ecological self — GRADUATED default-on 2026-09-12 (validated on michelle;
+    # the novelty-quota actuator makes 'active' safe by construction, and a new agent is
+    # inert until it accrues grounded relationships). relational_surfacing_mode='active' is
+    # a str, not a bool, so it isn't in this set.
+    "relational_self_enabled", "relational_surfacing_enabled",
 }
 
 
 def test_default_on_booleans_stay_on(monkeypatch):
-    """The 25 default-ON flags are exactly these — a guard against accidental flips."""
+    """The default-ON flags are exactly these — a guard against accidental flips."""
     for name in list(SymSettings.model_fields):
         monkeypatch.delenv(PREFIX + name.upper(), raising=False)
     s = SymSettings()

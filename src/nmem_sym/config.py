@@ -242,6 +242,8 @@ class SymSettings(BaseSettings):
     # ── Experiential loop (Slice D+) ─────────────────────────
     consolidation_enabled: bool = Field(default=False, description="Sweep episodes into a per-situation consolidated-pattern ledger.")
     failure_memory_enabled: bool = Field(default=False, description="Distil failing outcomes into symbol_failures and surface analogous prior failures.")
+    postmortem_mode: str = Field(default="off", description="Stage A failure post-mortem distiller: over undistilled failing episodes, an LLM fills symbol_failures.reason_failed(root cause)/recovery_action/preventative_rule/failure_class and stamps symbol_episodes.postmortem_at. 'off' | 'canary' (distil + log, write nothing) | 'active' (write). Runs as a graph-independent, gain-budgeted dreamstate step. Off = byte-identical.")
+    postmortem_max_per_cycle: int = Field(default=20, description="Max failing episodes Stage A distils per dreamstate cycle (bounds LLM cost).")
     self_capability_enabled: bool = Field(default=False, description="Accrue per-capability success stats with a metacognitive stance.")
     strategy_memory_enabled: bool = Field(default=False, description="Promote recurring procedure edge-type shapes into portable strategies.")
 
@@ -376,15 +378,15 @@ class SymSettings(BaseSettings):
     # a durable, append-only, idempotent log of the self engaging any world-entity
     # (agent | person | object | tool | domain | artifact | place | concept) with an
     # outcome. Default OFF; the table sits empty until a producer writes.
-    relational_self_enabled: bool = Field(default=False, description="Master flag for the relational self. Step 0: record interaction-events (the durable relationship-evidence log).")
+    relational_self_enabled: bool = Field(default=True, description="Master flag for the relational self (record interaction-events → consolidate durable relationship beliefs). GRADUATED default-on 2026-09-12 after end-to-end validation on the michelle testbed; new agents inherit the relational/ecological self.")
     relational_consolidate_batch: int = Field(default=200, description="Relational consolidator: max interaction-events claimed per run (SELECT … FOR UPDATE SKIP LOCKED).")
     relational_ground_episodes: int = Field(default=3, description="Relational consolidator: distinct turns required before a belief is 'grounded'.")
     relational_ground_mass: float = Field(default=0.5, description="Relational consolidator: evidence-mass (Σ event weight) required before a belief is 'grounded'.")
     relational_strength_k_mass: float = Field(default=2.0, description="Relational consolidator: strength = min(1, evidence_mass / this).")
     # Surface layer (Step 3) — make the relational self causal. Canary logs the would-boost
     # and applies NOTHING; 'active' lets it actually nudge attention (only on evidence).
-    relational_surfacing_enabled: bool = Field(default=False, description="Master flag for the relational surface layer (narrative + control-path).")
-    relational_surfacing_mode: str = Field(default="canary", description="Relational control path: 'off' | 'canary' (log only) | 'active' (apply the attention nudge).")
+    relational_surfacing_enabled: bool = Field(default=True, description="Master flag for the relational surface layer (narrative + control-path). GRADUATED default-on 2026-09-12.")
+    relational_surfacing_mode: str = Field(default="active", description="Relational control path: 'off' | 'canary' (log only) | 'active' (apply the attention nudge). GRADUATED to 'active' default 2026-09-12: the novelty-quota actuator (attend_k/novelty_quota) bounds novel displacement BY CONSTRUCTION for any agent, and a new agent with no grounded beliefs is inert until beliefs form — so active is safe by default. New agents are still inert until they accrue grounded relationships; per-agent the offline novelty gate (relational_eval.novelty_budget_report) can confirm before relying on it.")
     relational_surface_top_n: int = Field(default=8, description="Relational surface: how many top grounded relationships form the stance.")
     relational_surface_max_boost: float = Field(default=0.5, description="Relational surface: upper bound on the per-counterpart attention boost.")
     relational_surface_attend_k: int = Field(default=16, description="Relational active actuator: size of the attended set (top-K nodes whose context is prioritized per turn). Larger K keeps the boost's ~2-3 promoted relationships a small SHARE of attention (the concentration guard is share-based); tuned with novelty_quota against the novelty-budget eval.")
@@ -572,6 +574,24 @@ class SymSettings(BaseSettings):
                 raise ValueError(
                     "damped_stamp_decay must be > 0 so a damped-signal stamp eventually evicts (the "
                     "naivety window); a non-positive decay would make stamps immortal like guilt.")
+        return self
+
+    @model_validator(mode="after")
+    def _postmortem_mode_valid_and_requires_failure_memory(self) -> "SymSettings":
+        """Stage A validity + dependency. 'active' WRITES distilled lessons via record_failure,
+        which no-ops unless failure_memory_enabled — so coerce it on (else 'active' silently
+        writes nothing). 'canary' only reads/logs, so it doesn't need it."""
+        if self.postmortem_mode not in ("off", "canary", "active"):
+            raise ValueError(
+                "postmortem_mode must be 'off' | 'canary' | 'active', "
+                f"got {self.postmortem_mode!r}")
+        if self.postmortem_mode == "active" and not self.failure_memory_enabled:
+            import warnings
+            warnings.warn(
+                "postmortem_mode='active' requires failure_memory_enabled — Stage A writes "
+                "distilled lessons into symbol_failures (record_failure no-ops otherwise); "
+                "enabling failure_memory_enabled.", stacklevel=2)
+            self.failure_memory_enabled = True
         return self
 
     @model_validator(mode="after")
