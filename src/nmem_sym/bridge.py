@@ -2361,7 +2361,7 @@ class SymbolBridge:
         write paths.
         """
         out: dict = {"self_model_summary": None, "drive_state_prose": None,
-                     "active_goals": []}
+                     "active_goals": [], "relational_self_prose": None}
 
         # Ensure owner-scope is normalized before this (public, possibly pre-drive-tick)
         # owner-scoped read — so a drives-off agent, or a wake read before the first tick,
@@ -2400,7 +2400,46 @@ class SymbolBridge:
         except Exception as e:
             log.debug("continuity_inputs: drive prose failed: %s", e)
 
+        # Relational self as prose (narrative path, slice 2) — SITUATED on what the agent
+        # has recently engaged (the wake "situation"), so the persona surfaces the
+        # relationships live in its current world, not a fixed block (§14.8). Falls back to
+        # the durable core when nothing recent is live. Grounded-only, fail-open.
+        try:
+            from nmem_sym import relational_surface as rs
+            ctx_ids = await self._recent_engaged_node_ids()
+            out["relational_self_prose"] = await rs.relational_self_prose(
+                self._graph.pool, owner_agent=self.effective_owner(), context_node_ids=ctx_ids)
+        except Exception as e:
+            log.debug("continuity_inputs: relational prose failed: %s", e)
+
         return out
+
+    async def _recent_engaged_node_ids(self, *, rows: int = 20, cap: int = 60) -> list[int]:
+        """Union of the nodes activated over the most recent turns (the surfacing ledger) —
+        the agent's CURRENT situation for the situated wake narrative. Best-effort → []."""
+        import json
+        if not config.settings.surfacing_ledger_enabled:
+            return []
+        try:
+            recs = await self._graph.pool.fetch(
+                "SELECT node_ids FROM symbol_surfacing_ledger "
+                "WHERE agent_id = $1 AND surface_kind = 'activation' AND node_ids <> '[]'::jsonb "
+                "ORDER BY surfaced_at DESC NULLS LAST LIMIT $2",
+                self.effective_owner(), int(rows))
+        except Exception:  # noqa: BLE001
+            log.debug("_recent_engaged_node_ids read failed", exc_info=True)
+            return []
+        seen: dict[int, None] = {}
+        for r in recs:
+            v = r["node_ids"]
+            try:
+                for n in (json.loads(v) if isinstance(v, str) else (v or [])):
+                    seen[int(n)] = None
+                    if len(seen) >= cap:
+                        return list(seen)
+            except (TypeError, ValueError):
+                continue
+        return list(seen)
 
     def _live_concerns(self):
         """The agent's LIVE concern store for the metacog controller's live-signal read

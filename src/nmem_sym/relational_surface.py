@@ -345,3 +345,31 @@ def stance_prose(stance: list[StanceItem], *, limit: int = 4) -> str | None:
         return None
     parts = [(it.label or it.counterpart_ref) for it in top]
     return "You are oriented around " + ", ".join(parts) + "."
+
+
+async def relational_self_prose(
+    pool, *, owner_agent: str, context_node_ids=None, limit: int = 4,
+) -> str | None:
+    """The NARRATIVE-path surface (slice 2): a grounded, SITUATION-CONDITIONED one-liner
+    of who the agent is to its world — for the wake snapshot / persona, NOT the control
+    path (kept on separate seams so a narrated-and-gated signal never confounds eval).
+
+    Situated per §14.8: when ``context_node_ids`` is given (the agent's current situation —
+    e.g. recently-engaged nodes at wake), surface only the relationships LIVE in that
+    situation; with no situation, fall back to the durable top grounded stance. Both are
+    grounded-only. Fail-open → None (never raises, never blocks a wake read)."""
+    if mode() == "off":
+        return None
+    try:
+        ids = [int(n) for n in (context_node_ids or [])]
+        if ids:
+            stance = await read_situated_stance(pool, owner_agent=owner_agent, active_node_ids=ids)
+            if not stance:
+                # nothing of the self is live in this situation → fall back to the durable core
+                stance = await read_stance(pool, owner_agent=owner_agent)
+        else:
+            stance = await read_stance(pool, owner_agent=owner_agent)
+    except Exception:  # noqa: BLE001
+        log.debug("relational_self_prose failed (non-fatal)", exc_info=True)
+        return None
+    return stance_prose(stance, limit=limit)

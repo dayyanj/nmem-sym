@@ -11,8 +11,8 @@ from nmem_sym import relational_consolidator as rc
 from nmem_sym import relational_surface as rs
 from nmem_sym.relational_surface import (
     AttendCandidate, StanceItem, compute_directive, directive_for, mode,
-    read_situated_stance, read_stance, select_attended, situated_directive_for,
-    stance_prose,
+    read_situated_stance, read_stance, relational_self_prose, select_attended,
+    situated_directive_for, stance_prose,
 )
 
 
@@ -277,3 +277,34 @@ def test_reserved_only_counts_novel_in_baseline_topk():
     sel = select_attended(cands, {3: 0.5}, k=2, novelty_quota=2)
     # 3's base+boost=0.55 < 0.7,0.9 and it's not in baseline top-2 → excluded.
     assert sel == {1, 2}
+
+
+# ── narrative path (slice 2): situated relational_self_prose ───────────────────
+
+@pytest.mark.asyncio
+async def test_relational_self_prose_situated_with_fallback(_surf_on, monkeypatch):
+    calls = {}
+    async def fake_situated(pool, *, owner_agent, active_node_ids, limit=None):
+        return [_item(label="spwig")] if active_node_ids == [72] else []
+    async def fake_global(pool, *, owner_agent, limit=None):
+        calls["global"] = True
+        return [_item(label="the founder")]
+    monkeypatch.setattr(rs, "read_situated_stance", fake_situated)
+    monkeypatch.setattr(rs, "read_stance", fake_global)
+
+    # situation has a live relationship → situated prose
+    assert await relational_self_prose(object(), owner_agent="m", context_node_ids=[72]) \
+        == "You are oriented around spwig."
+    # situation present but nothing live → fall back to the durable core
+    assert await relational_self_prose(object(), owner_agent="m", context_node_ids=[999]) \
+        == "You are oriented around the founder."
+    assert calls.get("global")
+    # no situation → global stance
+    assert await relational_self_prose(object(), owner_agent="m") \
+        == "You are oriented around the founder."
+
+
+@pytest.mark.asyncio
+async def test_relational_self_prose_off_is_none(monkeypatch):
+    monkeypatch.setattr(cfg.settings, "relational_surfacing_enabled", False)
+    assert await relational_self_prose(object(), owner_agent="m", context_node_ids=[1]) is None

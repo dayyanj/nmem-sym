@@ -160,7 +160,8 @@ async def test_continuity_inputs_is_fail_open(monkeypatch):
     # Must not raise; the failed lane degrades to [].
     out = await b.continuity_inputs()
     assert out["active_goals"] == []
-    assert set(out) == {"self_model_summary", "drive_state_prose", "active_goals"}
+    assert set(out) == {"self_model_summary", "drive_state_prose", "active_goals",
+                        "relational_self_prose"}
 
 
 @pytest.mark.asyncio
