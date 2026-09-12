@@ -4431,6 +4431,41 @@ class SymbolBridge:
         self._last_dream_node_count = await self._count_symbol_nodes()
         return emitted
 
+    async def _goal_relevance(self, text: str) -> float:
+        """business_impact for a curiosity signal = how relevant it is to the agent's STANDING
+        objectives (external goals carry an objective_embedding). Curiosity aligned with the agent's
+        PURPOSE presses harder, so the drive arbiter balances inward-vs-world by relevance and the
+        balance emerges per-agent — no fixed ratio (#2, "pressures not ratios"). Objectives-weighted
+        (stable purpose), NOT the churning active-goal set. Off, no text/embedder, no objectives, or
+        any error → flat 0.5 (byte-identical to the previous hardcoded value), so a missing signal
+        never SUPPRESSES curiosity."""
+        if not self._config.curiosity_business_impact_from_goals:
+            return 0.5
+        embedder = getattr(self._graph, "_embedder", None)
+        if not text or embedder is None:
+            return 0.5
+        try:
+            emb = embedder.embed(text)
+            # Scope to THIS agent's own objectives (owner_agent = effective_owner) — on a shared/hive
+            # graph, unscoped would weight curiosity by OTHER agents' goals (codex P2). Mirrors the
+            # goals.py owner guard: a real owner filters strictly (the startup owner-normalizer has
+            # already folded this isolated agent's legacy ''/NULL rows onto effective_owner, so nothing
+            # is missed, and a hive DB never folds another agent's '' rows); a truly anonymous agent
+            # (effective_owner == '') passes NULL → legacy unscoped, byte-identical. No objectives for
+            # this owner → MIN over empty → NULL → the documented 0.5 fallback.
+            owner = self.effective_owner() or None
+            sim = await self._graph.pool.fetchval(
+                "SELECT 1 - MIN(objective_embedding <=> $1::vector) "
+                "FROM symbol_goals "
+                "WHERE source_type = 'external' AND objective_embedding IS NOT NULL "
+                "AND ($2::text IS NULL OR owner_agent = $2)",
+                json.dumps(emb), owner,  # vector bind matches hypothesis.py:1189
+            )
+            return max(0.0, min(1.0, float(sim))) if sim is not None else 0.5
+        except Exception:
+            log.debug("_goal_relevance failed; defaulting business_impact=0.5", exc_info=True)
+            return 0.5
+
     async def _emit_hypothesis_curiosity(self) -> int:
         """Read recent hypotheses and emit curiosity signals back to nmem. Returns the number emitted
         THIS call (invocation-local — so a caller reports a correct per-cycle count)."""
@@ -4461,7 +4496,7 @@ class SymbolBridge:
                     novelty_score=row["novelty_score"],
                     uncertainty_score=1.0 - (row["plausibility"] or 0),
                     conflict_score=0.0,
-                    business_impact=0.5,
+                    business_impact=await self._goal_relevance(row["description"]),
                 )
                 self._stats.curiosity_signals_emitted += 1
                 emitted += 1
@@ -4709,7 +4744,7 @@ class SymbolBridge:
                         novelty_score=c.novelty_score,
                         uncertainty_score=1.0 - (c.plausibility or 0),
                         conflict_score=0.0,
-                        business_impact=0.5,
+                        business_impact=await self._goal_relevance(c.description),
                     )
                 except Exception:
                     log.debug("hypothesize_for_query: curiosity emit failed",
