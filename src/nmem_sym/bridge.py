@@ -5088,7 +5088,20 @@ class SymbolBridge:
                 return activated_nodes
             # Focus enrichment to the attended set (deterministic order preserved).
             focused = [n for n in activated_nodes if int(n.id) in attended]
-            return focused or activated_nodes
+            if not focused:
+                return activated_nodes
+            # Observability: the relational self is now CAUSAL — surface that it acted
+            # (throttled ~60s so it can't spam), with how many relationships it promoted.
+            import time
+            _now = time.monotonic()
+            if _now - getattr(self, "_last_attn_log_ts", 0.0) > 60.0:
+                self._last_attn_log_ts = _now
+                boost = directive.attention_boost or {}
+                promoted = sum(1 for n in focused if int(n.id) in boost)
+                log.info("[relational active] focused %d→%d activated nodes "
+                         "(%d boosted relationships, novelty_quota=%d)",
+                         len(activated_nodes), len(focused), promoted, quota)
+            return focused
         except Exception:  # noqa: BLE001 — actuator must never break retrieval
             log.debug("relational attention apply failed (non-fatal)", exc_info=True)
             return activated_nodes
