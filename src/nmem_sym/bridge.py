@@ -1212,9 +1212,14 @@ class SymbolBridge:
             return False
         target_ref = dict(ref) if ref else {'query': q[:200]}
         p = pressure if pressure is not None else drive.params.threshold + 0.02
+        # §10/R5: mark the recall concern CONTRACT-governed AT INSERTION — mirror() sets it before its
+        # contract-immune _enforce_cap, so a new concern isn't cap-evicted before it's flagged (codex).
+        # Then legacy relief paths can't move it; only its authorized settlement (a genuine surface) or
+        # the R4 backoff may. Gated: flag off → is_contract stays False → byte-identical.
         self._drives.concerns.mirror(
             'recall', 'recall_query', target_ref,
             p, q, drive.params.max_pressure,
+            is_contract=config.settings.drives_contract_recall,
         )
         self._drives._request_wake()   # fire promptly in event wake mode
         log.info("Recall seeded: '%s' (pressure=%.2f / thr=%.2f)",

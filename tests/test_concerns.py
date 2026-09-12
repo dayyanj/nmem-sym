@@ -89,6 +89,39 @@ def test_suspended_concern_excluded_from_firing_but_preserved():
     assert s.top("recall") is c                     # eligible again at full pressure, no re-seed
 
 
+def test_contract_concern_isolated_from_legacy_paths():
+    """§10/R5: a contract concern (is_contract) is immune to legacy resolve / resolve_target /
+    relieve-eviction / cap-eviction; ONLY resolve(authorized=True) — the contract's own settlement
+    — removes it."""
+    s = _store(floor=0.05, cap=1)
+    c = s.reinforce("recall", "recall_query", {"q": "x"}, 0.72, "x", 3.0)
+    c.is_contract = True
+    # legacy resolve() and resolve_target() are refused (concern preserved)
+    assert s.resolve(c.key) is None
+    assert s.get(c.key) is not None
+    assert s.resolve_target("recall", "recall_query", {"q": "x"}) is None
+    assert s.get(c.key) is not None
+    # relieve below the floor does NOT evict a contract concern
+    s.relieve(c.key, 10.0)
+    assert s.get(c.key) is not None
+    # cap eviction (a 2nd, lower-pressure recall concern forces overflow at cap=1) skips the contract one
+    s.reinforce("recall", "recall_query", {"q": "y"}, 0.10, "y", 3.0)
+    assert s.get(c.key) is not None
+    # the contract's authorized settlement DOES remove it
+    assert s.resolve(c.key, authorized=True) is not None
+    assert s.get(c.key) is None
+
+
+def test_mirror_marks_contract_before_cap():
+    """§10/R5 (codex): mirror() sets is_contract BEFORE the contract-immune _enforce_cap, so a new
+    contract concern added to an already-full contract bucket isn't evicted before it's flagged."""
+    s = _store(cap=1)
+    a = s.mirror("recall", "recall_query", {"q": "a"}, 0.9, "a", 3.0, is_contract=True)
+    b = s.mirror("recall", "recall_query", {"q": "b"}, 0.5, "b", 3.0, is_contract=True)
+    assert b.is_contract is True
+    assert s.get(a.key) is not None and s.get(b.key) is not None   # neither cap-evicted
+
+
 def test_cap_evicts_lowest_pressure():
     s = _store(cap=2)
     s.reinforce("coherence", "node", {"n": "low"}, 0.1, "", 3.0)

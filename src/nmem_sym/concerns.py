@@ -102,6 +102,12 @@ class Concern:
     # backed-off recall query stops re-firing every cooldown but the pending need is preserved and
     # becomes eligible again at expiry. 0.0 = not suspended (default → byte-identical when unused).
     suspended_until: float = 0.0
+    # §10/R5 isolation: this concern is governed by a drive CONTRACT (e.g. the recall-drive contract),
+    # so ONLY its own authorized settlement (a genuine surface → resolve(authorized=True)) or backoff
+    # may move it — legacy relief paths (reconcile, on_event resolve_target, no-handler relief,
+    # stamp-retire, cap/relieve eviction) must NOT silently remove it. False (default) = an ordinary
+    # concern, all paths behave exactly as before (byte-identical when unused).
+    is_contract: bool = False
 
     @property
     def key(self) -> str:
@@ -266,6 +272,7 @@ class ConcernStore:
         description: str,
         max_pressure: float,
         activation_hint: str = "",
+        is_contract: bool = False,
     ) -> Concern:
         """Upsert a concern whose pressure MIRRORS an external score.
 
@@ -273,6 +280,11 @@ class ConcernStore:
         re-syncing an unchanged source (e.g. an nmem curiosity signal whose
         composite hasn't moved) is idempotent. Mirrored concerns are flagged
         resolve_on_action so a single targeted action clears them.
+
+        ``is_contract`` (§10/R5): mark the concern as contract-governed. Set it BEFORE
+        ``_enforce_cap`` below — the cap is contract-immune, so a not-yet-marked new concern in a
+        bucket full of contract concerns would be the only evictable entry and get dropped here
+        before the caller could flag it (codex). Never unset an existing mark.
         """
         key = concern_key(drive, target_kind, target_ref)
         c = self._concerns.get(key)
@@ -290,6 +302,8 @@ class ConcernStore:
                 c.activation_hint = activation_hint
         c.pressure = max(0.0, min(max_pressure, pressure))
         c.last_reinforced = time.time()
+        if is_contract:
+            c.is_contract = True
         self._enforce_cap(drive)
         return c
 
@@ -390,13 +404,25 @@ class ConcernStore:
         # outward action reporting partial internal credit while the host works), and evicting it
         # would drop the in-flight guard and permit a duplicate dispatch. It becomes evictable once
         # the guard is released (completion / discharge / acting-timeout). Mirrors decay_all().
-        if c.pressure <= self._floor and not c.acting:
+        # §10/R5: never relief-evict a CONTRACT concern either — only its own settlement/backoff moves it.
+        if c.pressure <= self._floor and not c.acting and not c.is_contract:
             self._concerns.pop(key, None)
             return None
         return c
 
-    def resolve(self, key: str) -> Concern | None:
-        """Remove a concern outright (the problem is gone)."""
+    def resolve(self, key: str, *, authorized: bool = False) -> Concern | None:
+        """Remove a concern outright (the problem is gone).
+
+        §10/R5 boundary authorization: a CONTRACT concern (``is_contract`` — e.g. a recall-drive
+        contract concern) may be removed ONLY by its own authorized settlement — a genuine surface
+        clears it via ``resolve_on_action`` which passes ``authorized=True``. Every legacy relief
+        path (``resolve_target``/on_event, no-handler relief, reconcile, stamp-retire) calls with the
+        default ``authorized=False`` and is REFUSED for a contract concern, so only the contract
+        machinery governs it (codex §9.1 positive authorization at the store boundary; protects
+        against a missed site, unlike guarding each caller). A non-contract concern is unaffected."""
+        c = self._concerns.get(key)
+        if c is not None and c.is_contract and not authorized:
+            return None                      # refuse — legacy path may not move a contract concern
         return self._concerns.pop(key, None)
 
     def resolve_target(self, drive: str, target_kind: str, target_ref: dict) -> Concern | None:
@@ -560,7 +586,10 @@ class ConcernStore:
         # row would lose the guard (a later reinforce/mirror would recreate it unguarded → duplicate
         # dispatch). Enforce the cap among the evictable (non-acting) concerns, lowest pressure
         # first; if too few are evictable, the cap is briefly exceeded until guards release.
-        evictable = sorted((c for c in items if not c.acting), key=lambda c: c.pressure)
+        # §10/R5: a CONTRACT concern is not cap-evictable either (its contract governs removal); the
+        # pile is bounded instead by the contract's dedup/settlement + ordinary decay of pending ones.
+        evictable = sorted((c for c in items if not c.acting and not c.is_contract),
+                           key=lambda c: c.pressure)
         for c in evictable[:overflow]:
             log.info(
                 "Concern cap for '%s' (%d > %d): evicting '%s' (pressure %.3f)",

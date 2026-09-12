@@ -957,7 +957,9 @@ class DriveAccumulator:
                 self.concerns.clear_acting(target_concern.key)
             if outcome_strength > 0.0:
                 if target_concern.resolve_on_action and outcome_strength >= 1.0:
-                    self.concerns.resolve(target_concern.key)
+                    # §10/R5: the contract's AUTHORIZED settlement (a genuine surface, not a legacy
+                    # relief path) → may move a contract concern.
+                    self.concerns.resolve(target_concern.key, authorized=True)
                     await self._emit_concern_resolved(target_concern)
                 else:
                     survived = self.concerns.relieve(
@@ -1311,7 +1313,9 @@ class DriveAccumulator:
                             # one complete targeted action resolves it (the pre-A1 contract; with
                             # the flag off strength is always 1.0, so this stays byte-identical).
                             # Engine-on mirrored concerns land here (they take no start payment).
-                            self.concerns.resolve(top_concern.key)
+                            # §10/R5: full targeted handling IS the authorized settlement for a
+                            # contract concern (a genuine surface) → may move it.
+                            self.concerns.resolve(top_concern.key, authorized=True)
                             await self._emit_concern_resolved(top_concern)
                         else:
                             # Native concern (engine off), OR a mirrored concern only PARTIALLY
