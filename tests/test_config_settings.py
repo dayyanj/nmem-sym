@@ -73,6 +73,8 @@ _DEFAULT_ON = {
     # inert until it accrues grounded relationships). relational_surfacing_mode='active' is
     # a str, not a bool, so it isn't in this set.
     "relational_self_enabled", "relational_surfacing_enabled",
+    # Relational decay/expiry — default-on maintenance so beliefs reflect the current world.
+    "relational_decay_enabled",
 }
 
 

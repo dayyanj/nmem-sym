@@ -383,6 +383,9 @@ class SymSettings(BaseSettings):
     relational_ground_episodes: int = Field(default=3, description="Relational consolidator: distinct turns required before a belief is 'grounded'.")
     relational_ground_mass: float = Field(default=0.5, description="Relational consolidator: evidence-mass (Σ event weight) required before a belief is 'grounded'.")
     relational_strength_k_mass: float = Field(default=2.0, description="Relational consolidator: strength = min(1, evidence_mass / this).")
+    relational_decay_enabled: bool = Field(default=True, description="Relational decay/expiry sweep: cool beliefs that stop being reinforced so the relational self reflects the CURRENT world, not an ever-accumulating past. Multiplies the additive stats by an age-based half-life factor each dreamstate cycle (composes with the additive fold), demotes grounded→speculative when decayed mass drops below the ground threshold, and soft-expires (valid_until) near-dead edges.")
+    relational_decay_half_life_days: float = Field(default=30.0, description="Relational decay: half-life (days) of an UN-reinforced belief's evidence_mass. Reinforcement resets the cooling by adding fresh mass; ~a month of silence halves a bond's strength.")
+    relational_decay_expire_floor: float = Field(default=0.05, description="Relational decay: soft-expire (valid_until=now) a belief once its decayed evidence_mass falls below this — a near-dead relationship drops out of every read entirely. The evidence trail stays in symbol_interaction_events.")
     # Surface layer (Step 3) — make the relational self causal. Canary logs the would-boost
     # and applies NOTHING; 'active' lets it actually nudge attention (only on evidence).
     relational_surfacing_enabled: bool = Field(default=True, description="Master flag for the relational surface layer (narrative + control-path). GRADUATED default-on 2026-09-12.")

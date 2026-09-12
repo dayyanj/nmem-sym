@@ -576,6 +576,16 @@ class DreamstateScheduler:
                              con["beliefs"], con.get("consumed", 0))
             except Exception as e:  # noqa: BLE001
                 log.warning("  Relational consolidator failed: %s", e)
+            # Decay: cool beliefs that stopped being reinforced so the stance reflects the
+            # CURRENT world (demote when they fall below grounding; expire the near-dead).
+            try:
+                from nmem_sym.relational_consolidator import decay_relational_edges
+                dec = await decay_relational_edges(self._pool)
+                if dec.get("decayed"):
+                    log.info("  Relational decay: %s cooled (%s demoted, %s expired)",
+                             dec["decayed"], dec["demoted"], dec["expired"])
+            except Exception as e:  # noqa: BLE001
+                log.warning("  Relational decay failed: %s", e)
 
         # Step 1: Compute budget
         budget = await compute_budget(self._pool)

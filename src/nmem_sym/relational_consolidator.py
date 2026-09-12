@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS symbol_relational_edges (
     status               TEXT NOT NULL DEFAULT 'speculative',
     first_seen           TIMESTAMPTZ,
     last_reinforced      TIMESTAMPTZ,
+    last_decayed         TIMESTAMPTZ,
     valid_until          TIMESTAMPTZ,
     derivation_version   INTEGER NOT NULL DEFAULT 1,
     source_kinds         JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -184,6 +185,12 @@ async def _ensure_table(pool_or_conn) -> bool:
         return True
     try:
         await pool_or_conn.execute(RELATIONAL_EDGES_TABLE_SQL)
+        # Idempotent additive column for STANDALONE deploys that use this lazy initializer
+        # instead of the migration runner (migration 024 covers migrated DBs) — an EXISTING
+        # table won't gain last_decayed from CREATE IF NOT EXISTS, so the decay query would
+        # hit an undefined column (codex). Cheap + idempotent.
+        await pool_or_conn.execute(
+            "ALTER TABLE symbol_relational_edges ADD COLUMN IF NOT EXISTS last_decayed TIMESTAMPTZ")
         _table_ready = True
     except Exception as e:  # noqa: BLE001
         log.warning("symbol_relational_edges table ensure failed: %s", e)
@@ -210,6 +217,16 @@ ON CONFLICT (owner_agent, counterpart_ref, relation, domain) DO UPDATE SET
     counterpart_type     = COALESCE(EXCLUDED.counterpart_type, symbol_relational_edges.counterpart_type),
     first_seen           = LEAST(symbol_relational_edges.first_seen, EXCLUDED.first_seen),
     last_reinforced      = GREATEST(symbol_relational_edges.last_reinforced, EXCLUDED.last_reinforced),
+    -- Reinforcement is renewed engagement → reset the decay clock so the fresh mass just
+    -- added is NOT retroactively aged by the sweep (codex: else old+fresh mass takes the
+    -- whole historical decay factor and can expire despite active reinforcement).
+    last_decayed         = NOW(),
+    -- Revive a DECAY-expired relationship when genuine reinforcement brings it back above
+    -- the expiry floor — but never revive an attribution-swept (non-ecological) edge (codex).
+    valid_until = CASE
+        WHEN symbol_relational_edges.evidence_mass + EXCLUDED.evidence_mass >= $16::double precision
+         AND (symbol_relational_edges.metadata->>'expired_reason') IS DISTINCT FROM 'non_ecological'
+        THEN NULL ELSE symbol_relational_edges.valid_until END,
     source_kinds         = COALESCE((
         SELECT jsonb_agg(DISTINCT v) FROM jsonb_array_elements(
             symbol_relational_edges.source_kinds || EXCLUDED.source_kinds) AS v),
@@ -241,6 +258,7 @@ async def consolidate(pool, *, batch: int | None = None) -> dict:
     lim = int(batch if batch is not None else config.settings.relational_consolidate_batch)
     E = int(config.settings.relational_ground_episodes)
     M = float(config.settings.relational_ground_mass)
+    floor = float(getattr(config.settings, "relational_decay_expire_floor", 0.05))  # revival gate ($16)
     kinds = list(SUPPORTED_SOURCE_KINDS)
     try:
         async with pool.acquire() as conn:
@@ -271,7 +289,7 @@ async def consolidate(pool, *, batch: int | None = None) -> dict:
                         b.counterpart_node_id, b.counterpart_type, b.event_count,
                         b.episode_count, b.evidence_mass, b.sum_weighted_valence,
                         b.first_seen, b.last_reinforced,
-                        json.dumps(sorted(b.source_kinds)), E, M,
+                        json.dumps(sorted(b.source_kinds)), E, M, floor,
                     )
                     stats["beliefs"] += 1
                 ids = [r["id"] for r in rows]
@@ -409,11 +427,76 @@ async def sweep_non_ecological_edges(pool, *, owner_agent: str, dry_run: bool = 
         return stats
     if doomed:
         try:
+            # Mark the reason so the consolidator's revival path never resurrects a
+            # non-ecological (task/goal) edge when it is somehow reinforced again (codex);
+            # decay-expired edges carry no such marker and CAN revive on renewed evidence.
             status = await pool.execute(
-                "UPDATE symbol_relational_edges SET valid_until = NOW() "
+                "UPDATE symbol_relational_edges "
+                "SET valid_until = NOW(), "
+                "    metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), "
+                "                         '{expired_reason}', '\"non_ecological\"') "
                 "WHERE id = ANY($1::bigint[]) AND valid_until IS NULL",
                 doomed)
             stats["expired"] = int((status or "UPDATE 0").split()[-1])
         except Exception:  # noqa: BLE001
             log.warning("sweep_non_ecological_edges: expire failed", exc_info=True)
+    return stats
+
+
+async def decay_relational_edges(pool, *, owner_agent: str | None = None) -> dict:
+    """Cool relationship beliefs that have stopped being reinforced (design §9.2/§13.6).
+
+    Multiplies the additive statistics (evidence_mass, sum_weighted_valence) by an
+    age-based half-life factor derived from the time since decay was LAST applied — which
+    composes correctly with the additive fold (exp(-t1)·exp(-t2) = exp(-(t1+t2))) and, by
+    scaling mass and Σweighted-valence together, cools STRENGTH while leaving the valence
+    MEAN intact. Demotes grounded→speculative once decayed mass drops below the ground
+    threshold (episode_count, a historical fact, is untouched → reinforcement re-promotes),
+    and soft-expires (valid_until) near-dead edges so they drop out of every read.
+
+    Reinforcement is independent: the consolidator upsert ADDS mass on its own clock; this
+    only ever cools. ``owner_agent=None`` decays ALL owners (each by its own last_decayed
+    clock — correct for a hive too). Idempotent-ish: a freshly reinforced/decayed edge has
+    factor≈1 and is skipped, so re-running within a cycle is ~a no-op. Best-effort."""
+    stats = {"decayed": 0, "demoted": 0, "expired": 0}
+    if not getattr(config.settings, "relational_decay_enabled", False):
+        return stats
+    if not await _ensure_table(pool):
+        return stats
+    half_life_days = float(getattr(config.settings, "relational_decay_half_life_days", 30.0) or 30.0)
+    half_life_seconds = max(1.0, half_life_days * 86400.0)
+    ground_mass = float(getattr(config.settings, "relational_ground_mass", 0.5))
+    floor = float(getattr(config.settings, "relational_decay_expire_floor", 0.05))
+    owner_clause = "AND owner_agent = $5" if owner_agent else ""
+    args = [half_life_seconds, ground_mass, floor, 0.9999]
+    if owner_agent:
+        args.append(owner_agent)
+    try:
+        rows = await pool.fetch(
+            f"""
+            UPDATE symbol_relational_edges e SET
+                evidence_mass        = e.evidence_mass * f.factor,
+                sum_weighted_valence = e.sum_weighted_valence * f.factor,
+                last_decayed         = NOW(),
+                status = CASE WHEN e.evidence_mass * f.factor < $2 THEN 'speculative' ELSE e.status END,
+                valid_until = CASE WHEN e.evidence_mass * f.factor < $3 THEN NOW() ELSE e.valid_until END
+            FROM (
+                SELECT id, status AS old_status,
+                       power(0.5, GREATEST(0, EXTRACT(EPOCH FROM
+                             (NOW() - COALESCE(last_decayed, last_reinforced, first_seen)))) / $1) AS factor
+                FROM symbol_relational_edges
+                WHERE valid_until IS NULL {owner_clause}
+            ) f
+            WHERE e.id = f.id AND f.factor < $4
+            RETURNING f.old_status AS old_status, e.status AS new_status, e.valid_until AS valid_until
+            """,
+            *args,
+        )
+    except Exception:  # noqa: BLE001
+        log.warning("decay_relational_edges failed", exc_info=True)
+        return stats
+    stats["decayed"] = len(rows)
+    stats["demoted"] = sum(1 for r in rows
+                           if r["old_status"] == "grounded" and r["new_status"] == "speculative")
+    stats["expired"] = sum(1 for r in rows if r["valid_until"] is not None)
     return stats

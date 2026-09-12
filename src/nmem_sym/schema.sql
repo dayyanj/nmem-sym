@@ -635,6 +635,7 @@ CREATE TABLE IF NOT EXISTS symbol_relational_edges (
     status               TEXT NOT NULL DEFAULT 'speculative',
     first_seen           TIMESTAMP WITH TIME ZONE,
     last_reinforced      TIMESTAMP WITH TIME ZONE,
+    last_decayed         TIMESTAMP WITH TIME ZONE,   -- decay clock (migration 024); NULL = never decayed
     valid_until          TIMESTAMP WITH TIME ZONE,
     derivation_version   INTEGER NOT NULL DEFAULT 1,
     source_kinds         JSONB NOT NULL DEFAULT '[]'::jsonb,

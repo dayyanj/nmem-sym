@@ -333,3 +333,49 @@ async def test_sweep_idempotent_and_owner_guard(monkeypatch):
     second = await rc.sweep_non_ecological_edges(pool, owner_agent="michelle")
     assert first["expired"] == 1 and second["expired"] == 0     # already expired → untouched
     assert await rc.sweep_non_ecological_edges(pool, owner_agent="") == {"scanned": 0, "expired": 0, "kept": 0}
+
+
+# ── decay / expiry sweep (design §9.2/§13.6) ──────────────────────────────────
+
+class _DecayPool:
+    def __init__(self, ret): self.ret = ret; self.sql = None; self.args = None
+    async def execute(self, *a): return None
+    async def fetch(self, sql, *a):
+        self.sql = sql; self.args = a
+        return self.ret
+
+
+@pytest.mark.asyncio
+async def test_decay_disabled_is_noop(monkeypatch):
+    monkeypatch.setattr(cfg.settings, "relational_decay_enabled", False)
+    monkeypatch.setattr(rc, "_table_ready", True)
+    pool = _DecayPool([])
+    assert await rc.decay_relational_edges(pool) == {"decayed": 0, "demoted": 0, "expired": 0}
+    assert pool.sql is None                         # gated off → no query at all
+
+
+@pytest.mark.asyncio
+async def test_decay_counts_demoted_and_expired(monkeypatch):
+    monkeypatch.setattr(cfg.settings, "relational_decay_enabled", True)
+    monkeypatch.setattr(rc, "_table_ready", True)
+    ret = [
+        {"old_status": "grounded", "new_status": "speculative", "valid_until": None},    # demoted
+        {"old_status": "grounded", "new_status": "grounded", "valid_until": None},       # cooled only
+        {"old_status": "speculative", "new_status": "speculative", "valid_until": "t"},  # expired
+        {"old_status": "grounded", "new_status": "speculative", "valid_until": "t"},     # demoted+expired
+    ]
+    pool = _DecayPool(ret)
+    stats = await rc.decay_relational_edges(pool, owner_agent="michelle")
+    assert stats == {"decayed": 4, "demoted": 2, "expired": 2}
+    assert "power(0.5" in pool.sql                  # half-life decay of the additive stats
+    assert "owner_agent = $5" in pool.sql and pool.args[-1] == "michelle"
+
+
+@pytest.mark.asyncio
+async def test_decay_all_owners_when_none(monkeypatch):
+    monkeypatch.setattr(cfg.settings, "relational_decay_enabled", True)
+    monkeypatch.setattr(rc, "_table_ready", True)
+    pool = _DecayPool([])
+    await rc.decay_relational_edges(pool, owner_agent=None)
+    assert "owner_agent =" not in pool.sql          # no owner filter → all owners, own clocks
+    assert len(pool.args) == 4                       # half_life, ground_mass, floor, factor-threshold
