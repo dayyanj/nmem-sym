@@ -123,6 +123,98 @@ ENGAGEMENT_ELIGIBLE_TYPES = frozenset({"entity", "concept"})
 ENGAGEMENT_OUTCOME_FLOOR = 0.15
 
 
+# ── Ecological-counterpart eligibility (attribution fix, design §14.4) ─────────
+# The ecological self is "what my WORLD is made of, and whether leaning on it pays
+# off" — the things/beings I engage, NOT the intentions/tasks I pursue. Left
+# unchecked, the agent's OWN goal/task nodes (which re-activate every turn a goal is
+# worked) accrue engagement mass and masquerade as durable relationships — a
+# self-reinforcing task-lock loop, confirmed on the michelle testbed 2026-09-12 where
+# half the top grounded "relationships" were her own task descriptions. We exclude
+# three structural kinds, AGENT-AGNOSTICALLY (no michelle specifics, no per-agent
+# tuning, no hardcoded domain verbs):
+#   1. self-references — "goal #N", "pursuit of goal #N", self-model statements
+#      (reusing extract._is_self_reference, the canonical filter);
+#   2. task/action phrases — a label led by a verb the AGENT ITSELF uses to phrase
+#      its goals (self-calibrating from symbol_goals). Inflected node forms are matched
+#      back to base ("mapping"/"extracting" → "map"/"extract"), so a task phrased as a
+#      gerund is still caught IF the agent uses that verb in its goals;
+#   3. degenerate generics — a bare "agent"/"goal"/"task" is not a counterpart.
+# Same spirit as extract._SELF_REF_RE and deliberately CONSERVATIVE: a kept task node
+# only mildly reinforces, while a wrongly-dropped bond loses real relational signal. So
+# we DON'T flag every leading '-ing' word (nouns like "pricing"/"marketing"/"clothing"
+# end in -ing) — only ones whose base verb the agent actually uses. English morphology,
+# like the rest of the extraction pipeline.
+_DEGENERATE_COUNTERPARTS = frozenset({"agent", "goal", "task", "thing", "it", "stuff"})
+
+
+def _lead_token(label) -> str:
+    """First token of a label — hyphens/slashes → spaces, lowercased, alpha-only.
+    ('cross-referencing X' → 'cross', 'Mapping the…' → 'mapping')."""
+    import re
+    s = re.sub(r"[-/]", " ", str(label or "").strip().lower())
+    toks = s.split()
+    return re.sub(r"[^a-z]", "", toks[0]) if toks else ""
+
+
+def _verb_variants(token: str) -> set:
+    """Base-form variants of a leading token so an agent's base-form goal verb ('map')
+    matches a node's inflected form ('mapping'). Cheap morphology, not a lemmatizer:
+    handles -ing incl. doubled-consonant ('mapping'→'map') and dropped-e
+    ('compiling'→'compile'). No -ed (nouns like 'structured'/'shared' would collide
+    with 'structure'/'share' goal verbs — false positives with no offsetting catch)."""
+    if not token:
+        return set()
+    out = {token}
+    if len(token) > 4 and token.endswith("ing"):
+        base = token[:-3]
+        out.add(base)
+        if len(base) >= 2 and base[-1] == base[-2]:
+            out.add(base[:-1])          # mapping → map
+        out.add(base + "e")             # compiling → compile
+    return {v for v in out if v}
+
+
+def is_ecological_counterpart(label, node_type, *, goal_lead_verbs=frozenset()) -> bool:
+    """True if a node is a genuine ecological counterpart (a thing/being in the world),
+    False if it is the agent's own intention / task / self-reference. See the block
+    above. ``goal_lead_verbs`` is the agent's self-calibrated task-verb set (empty is
+    valid — the self-ref and degenerate guards still apply)."""
+    if node_type not in ENGAGEMENT_ELIGIBLE_TYPES:
+        return False
+    from nmem_sym.extract import _is_self_reference  # canonical self-ref filter (cached import)
+    if _is_self_reference(label):
+        return False
+    # Degenerate guard matches the WHOLE label, not the leading token — a bare "agent"
+    # is not a counterpart, but "agent architecture" / "task scheduler" / "goal alignment"
+    # are real things (codex: first-token match would drop them).
+    whole = " ".join(str(label or "").strip().lower().split())
+    if not whole or whole in _DEGENERATE_COUNTERPARTS:
+        return False
+    lead = _lead_token(label)
+    if not lead:
+        return False
+    if goal_lead_verbs and (_verb_variants(lead) & goal_lead_verbs):
+        return False
+    return True
+
+
+async def goal_lead_verbs(pool, owner_agent: str) -> frozenset:
+    """The base-form leading verbs the agent uses to phrase its OWN goal objectives —
+    the self-calibrating task-verb vocabulary (no hardcoded list). Empty on error / no
+    goals; callers must treat empty as 'fall back to the generic guards only'."""
+    try:
+        rows = await pool.fetch(
+            "SELECT objective FROM symbol_goals WHERE owner_agent = $1 AND objective IS NOT NULL",
+            owner_agent or "")
+    except Exception:  # noqa: BLE001
+        log.debug("goal_lead_verbs read failed (non-fatal)", exc_info=True)
+        return frozenset()
+    verbs: set = set()
+    for r in rows:
+        verbs |= _verb_variants(_lead_token(r["objective"]))
+    return frozenset(v for v in verbs if v)
+
+
 def surfacing_engagement_kwargs(
     *,
     owner_agent: str,
@@ -192,7 +284,7 @@ async def record_engagement_from_ledger(pool, *, max_rows: int = 200) -> dict:
     """
     from nmem_sym.interaction_events import _enabled, _ensure_table, insert_event
     stats = {"rows": 0, "events": 0, "skipped": 0, "ineligible_nodes": 0,
-             "marked": 0, "deferred": 0}
+             "task_skipped": 0, "marked": 0, "deferred": 0}
     if not _enabled() or not await _ensure_table(pool):
         return stats
     try:
@@ -246,9 +338,24 @@ async def record_engagement_from_ledger(pool, *, max_rows: int = 200) -> dict:
     from nmem_sym import config as _cfg
     fallback_owner = getattr(_cfg.settings, "recall_agent_id", "") or ""
 
+    # Self-calibrated task-verb vocabulary per owner, cached within this batch — excludes
+    # the agent's OWN goal/task/self-ref nodes from ecological engagement so they can't
+    # masquerade as durable relationships (attribution fix).
+    _verbs_cache: dict = {}
+    async def _verbs_for(owner: str) -> frozenset:
+        if owner not in _verbs_cache:
+            _verbs_cache[owner] = await goal_lead_verbs(pool, owner)
+        return _verbs_cache[owner]
+
     for r, nids in parsed:
-        eligible = [nid for nid in dict.fromkeys(nids) if nid in meta]  # de-dupe within row
-        stats["ineligible_nodes"] += len(set(nids)) - len(eligible)
+        owner = r["agent_id"] or fallback_owner
+        verbs = await _verbs_for(owner)
+        in_meta = [nid for nid in dict.fromkeys(nids) if nid in meta]  # type-eligible, de-duped
+        stats["ineligible_nodes"] += len(set(nids)) - len(in_meta)
+        # Drop the agent's own task/intention nodes: not ecological counterparts.
+        eligible = [nid for nid in in_meta
+                    if is_ecological_counterpart(meta[nid][0], meta[nid][1], goal_lead_verbs=verbs)]
+        stats["task_skipped"] += len(in_meta) - len(eligible)
         diffuse_w = (1.0 / len(eligible)) if eligible else 0.0
         row_ok = True
         for nid in eligible:

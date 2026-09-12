@@ -9,6 +9,8 @@ from nmem_sym import config as cfg
 from nmem_sym import interaction_events as ie
 from nmem_sym.interaction_events import COUNTERPART_TYPES, ROLES
 from nmem_sym.relational_producers import (
+    goal_lead_verbs,
+    is_ecological_counterpart,
     obligation_event_kwargs,
     record_engagement_from_ledger,
     surfacing_engagement_kwargs,
@@ -228,9 +230,10 @@ def _node(nid, label, ntype):
 
 
 class _EngagePool:
-    def __init__(self, ledger_rows, node_rows):
+    def __init__(self, ledger_rows, node_rows, goal_objectives=()):
         self.ledger_rows = ledger_rows
         self.node_rows = node_rows
+        self.goal_objectives = list(goal_objectives)   # for goal_lead_verbs (attribution filter)
         self.inserted: dict[str, dict] = {}
 
     async def execute(self, sql, *a):
@@ -249,6 +252,8 @@ class _EngagePool:
             ids, types = set(a[0]), set(a[1])
             return [n for n in self.node_rows
                     if n["id"] in ids and n["node_type"] in types]
+        if "FROM symbol_goals" in sql:
+            return [{"objective": o} for o in self.goal_objectives]
         raise AssertionError(f"unexpected fetch: {sql[:50]}")
 
     async def fetchval(self, sql, *a):
@@ -327,3 +332,100 @@ async def test_engagement_batch_noop_when_disabled(monkeypatch):
     pool = _EngagePool([_ledger_row(1, [10], 0.7)], [_node(10, "x", "entity")])
     stats = await record_engagement_from_ledger(pool)
     assert stats["events"] == 0 and pool.inserted == {}
+
+
+# ── attribution fix: ecological-counterpart eligibility (design §14.4) ─────────
+# A durable ecological counterpart is a THING/being in the world, not the agent's own
+# intention/task/self-reference. The task/goal nodes re-activate every turn a goal is
+# worked and would otherwise masquerade as relationships (a self-reinforcing task-lock
+# loop). Predicate is agent-agnostic: it self-calibrates from the agent's goal verbs.
+
+_MICHELLE_GOALS = [
+    "compile a structured inventory of dayyan james's articulated decisions",
+    "identify and map the specific technical intersection between spwig and cocos",
+    "cross-reference the deployment ip addresses and ci/cd runner egress",
+    "map the specific technical architecture and interaction patterns",
+]
+
+
+@pytest.mark.asyncio
+async def test_goal_lead_verbs_are_self_calibrated():
+    # base-form leading verbs of the agent's OWN objectives (no hardcoded list)
+    class _P:
+        async def fetch(self, sql, *a):
+            assert "FROM symbol_goals" in sql
+            return [{"objective": o} for o in _MICHELLE_GOALS]
+    verbs = await goal_lead_verbs(_P(), "michelle")
+    assert {"compile", "identify", "cross", "map"} <= verbs
+
+
+def test_ecological_keeps_durable_entities():
+    verbs = frozenset({"compile", "identify", "cross", "map"})
+    for lbl, t in [("structured profile of dayyan james", "entity"),
+                   ("spwig", "entity"),
+                   ("dayyan james's core philosophical tenets", "concept"),
+                   ("spwig's agpl codebase", "entity"),
+                   ("public writings", "concept"),
+                   ("identification of address matches", "concept")]:  # nominalized RESULT — kept
+        assert is_ecological_counterpart(lbl, t, goal_lead_verbs=verbs), lbl
+
+
+def test_ecological_drops_self_references():
+    for lbl in ("goal #22", "pursuit of goal #11", "pursuit", "pursued goal #8"):
+        assert not is_ecological_counterpart(lbl, "entity")
+
+
+def test_ecological_drops_agent_task_verbs():
+    verbs = frozenset({"compile", "identify", "cross", "map"})
+    for lbl in ("compile a cross referenced dossier mapping the overlap",
+                "map the spwig technical architecture",
+                "mapping the overlap between cocos and spwig",     # gerund of an agent verb
+                "cross referencing of officers directors"):
+        assert not is_ecological_counterpart(lbl, "concept", goal_lead_verbs=verbs), lbl
+
+
+def test_ecological_gerund_caught_only_when_agent_uses_that_verb():
+    # An inflected task phrase is caught when its BASE verb is one the agent uses…
+    assert not is_ecological_counterpart("extracting the tech stack", "concept",
+                                         goal_lead_verbs=frozenset({"extract"}))
+    # …but a lone '-ing' noun is NOT flagged (no verb match) — 'pricing'/'marketing'
+    # end in -ing and are real entities (conservative: don't nuke bonds).
+    assert is_ecological_counterpart("pricing", "entity", goal_lead_verbs=frozenset())
+    assert is_ecological_counterpart("marketing strategy", "concept", goal_lead_verbs=frozenset())
+    # 'matching' with no 'match' goal-verb stays a (borderline) kept counterpart.
+    assert is_ecological_counterpart("matching business registration addresses",
+                                     "entity", goal_lead_verbs=frozenset())
+
+
+def test_ecological_drops_degenerate_generics():
+    for lbl in ("agent", "goal", "task", "it", "  Agent "):   # whole-label, case/space-insensitive
+        assert not is_ecological_counterpart(lbl, "entity", goal_lead_verbs=frozenset())
+
+
+def test_ecological_keeps_labels_that_merely_start_with_a_generic():
+    # codex: the degenerate guard is WHOLE-label — a real thing whose first token is a
+    # generic must survive.
+    for lbl in ("agent architecture", "task scheduler", "goal alignment framework",
+                "it infrastructure"):
+        assert is_ecological_counterpart(lbl, "concept", goal_lead_verbs=frozenset()), lbl
+
+
+def test_ecological_wrong_type_is_never_counterpart():
+    assert not is_ecological_counterpart("spwig", "agent")     # social, not ecological
+    assert not is_ecological_counterpart("spwig", "self_coverage")
+
+
+@pytest.mark.asyncio
+async def test_batch_skips_task_nodes_and_reweights(_engage_on):
+    # A turn touches one durable bond + two of the agent's own task nodes. Only the bond
+    # becomes an event, and diffuse weight reflects the 1 eligible node (not 3).
+    ledger = [_ledger_row(1, [10, 20, 21], 0.8)]
+    nodes = [_node(10, "spwig", "entity"),
+             _node(20, "map the spwig technical architecture", "concept"),
+             _node(21, "mapping the overlap between cocos and spwig", "concept")]
+    pool = _EngagePool(ledger, nodes, goal_objectives=_MICHELLE_GOALS)
+    stats = await record_engagement_from_ledger(pool)
+    assert stats["events"] == 1
+    assert set(pool.inserted) == {"engage:michelle:t1:10"}
+    assert stats["task_skipped"] == 2
+    assert pool.inserted["engage:michelle:t1:10"]["weight"] == 1.0   # 1 eligible, not 1/3

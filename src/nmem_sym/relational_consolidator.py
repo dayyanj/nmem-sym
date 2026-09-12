@@ -360,3 +360,60 @@ async def relational_edges_for_owner(pool, *, owner_agent: str, grounded_only: b
         d["valence"] = valence_of(r["sum_weighted_valence"], r["evidence_mass"])
         out.append(d)
     return out
+
+
+async def sweep_non_ecological_edges(pool, *, owner_agent: str, dry_run: bool = False) -> dict:
+    """Soft-expire live relational edges whose counterpart is NOT a genuine ecological
+    counterpart — the agent's own goal/task/self-ref nodes that accreted engagement mass
+    and masqueraded as relationships (attribution repair, design §14.4).
+
+    Reuses the SAME predicate the producer now applies at write time
+    (relational_producers.is_ecological_counterpart), self-calibrated from the owner's
+    goal-lead verbs, so the repair and the prevention can never diverge. Sets
+    ``valid_until = NOW()`` (auditable soft-expire, NOT delete — the evidence trail
+    stays) so the edges drop out of every read (all filter ``valid_until IS NULL``).
+    Idempotent: already-expired edges are untouched. ``dry_run`` reports without
+    writing. Returns {'scanned', 'expired', 'kept', ('labels': [...] when dry_run)}."""
+    from nmem_sym.relational_producers import goal_lead_verbs, is_ecological_counterpart
+    stats = {"scanned": 0, "expired": 0, "kept": 0}
+    if not owner_agent or not await _ensure_table(pool):
+        return stats
+    try:
+        rows = await pool.fetch(
+            """
+            SELECT re.id, re.counterpart_ref, re.counterpart_node_id,
+                   COALESCE(n.normalized_label, re.counterpart_ref) AS label,
+                   COALESCE(n.node_type, re.counterpart_type)       AS node_type
+            FROM symbol_relational_edges re
+            LEFT JOIN symbol_nodes n ON n.id = re.counterpart_node_id
+            WHERE re.owner_agent = $1 AND re.valid_until IS NULL
+            """,
+            owner_agent,
+        )
+    except Exception:  # noqa: BLE001
+        log.warning("sweep_non_ecological_edges: read failed", exc_info=True)
+        return stats
+    stats["scanned"] = len(rows)
+    verbs = await goal_lead_verbs(pool, owner_agent)
+    doomed: list[int] = []
+    doomed_labels: list[str] = []
+    for r in rows:
+        if is_ecological_counterpart(r["label"], r["node_type"], goal_lead_verbs=verbs):
+            stats["kept"] += 1
+        else:
+            doomed.append(r["id"])
+            doomed_labels.append(r["label"])
+    if dry_run:
+        stats["labels"] = doomed_labels
+        stats["expired"] = len(doomed)   # would-expire count
+        return stats
+    if doomed:
+        try:
+            status = await pool.execute(
+                "UPDATE symbol_relational_edges SET valid_until = NOW() "
+                "WHERE id = ANY($1::bigint[]) AND valid_until IS NULL",
+                doomed)
+            stats["expired"] = int((status or "UPDATE 0").split()[-1])
+        except Exception:  # noqa: BLE001
+            log.warning("sweep_non_ecological_edges: expire failed", exc_info=True)
+    return stats

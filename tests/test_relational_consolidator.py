@@ -258,3 +258,78 @@ async def test_belief_viz_event_shape(monkeypatch):
     assert d["strength"] == 0.5 and d["valence"] == pytest.approx(0.6)
     assert d["status"] == "grounded" and d["counterpart_node_id"] == 10
     assert d["label"] == "loyalty"
+
+
+# ── attribution repair: sweep_non_ecological_edges (design §14.4) ──────────────
+
+class _SweepPool:
+    """Models the edge read (LEFT JOIN symbol_nodes), goal read, and the UPDATE."""
+    def __init__(self, edges, goals=()):
+        self.edges = edges          # [{id,label,node_type,valid_until}]
+        self.goals = list(goals)
+        self.expired: set = set()
+
+    async def execute(self, sql, *a):
+        if "UPDATE symbol_relational_edges SET valid_until" in sql:
+            ids = set(a[0])
+            n = 0
+            for e in self.edges:
+                if e["id"] in ids and e.get("valid_until") is None:
+                    e["valid_until"] = "now"; self.expired.add(e["id"]); n += 1
+            return f"UPDATE {n}"
+        return None   # DDL
+
+    async def fetch(self, sql, *a):
+        if "FROM symbol_relational_edges" in sql:
+            return [{"id": e["id"], "counterpart_ref": f"symbol_node:{e['id']}",
+                     "counterpart_node_id": e["id"], "label": e["label"],
+                     "node_type": e["node_type"]}
+                    for e in self.edges if e.get("valid_until") is None]
+        if "FROM symbol_goals" in sql:
+            return [{"objective": o} for o in self.goals]
+        raise AssertionError(sql[:50])
+
+
+@pytest.mark.asyncio
+async def test_sweep_expires_task_and_selfref_keeps_bonds(monkeypatch):
+    monkeypatch.setattr(cfg.settings, "relational_self_enabled", True)
+    monkeypatch.setattr(rc, "_table_ready", True)
+    edges = [
+        {"id": 1, "label": "structured profile of dayyan james", "node_type": "entity", "valid_until": None},
+        {"id": 2, "label": "spwig", "node_type": "entity", "valid_until": None},
+        {"id": 3, "label": "map the spwig technical architecture", "node_type": "concept", "valid_until": None},
+        {"id": 4, "label": "goal #22", "node_type": "entity", "valid_until": None},
+        {"id": 5, "label": "extracting the tech stack and api endpoints", "node_type": "concept", "valid_until": None},
+        {"id": 6, "label": "agent", "node_type": "entity", "valid_until": None},
+    ]
+    pool = _SweepPool(edges, goals=["map the specific architecture", "extract the schema"])
+    stats = await rc.sweep_non_ecological_edges(pool, owner_agent="michelle")
+    assert stats["scanned"] == 6
+    assert stats["expired"] == 4 and stats["kept"] == 2
+    assert pool.expired == {3, 4, 5, 6}          # task-verb / self-ref / gerund-of-agent-verb / degenerate
+    assert {1, 2} & pool.expired == set()        # durable bonds untouched
+
+
+@pytest.mark.asyncio
+async def test_sweep_dry_run_reports_without_writing(monkeypatch):
+    monkeypatch.setattr(cfg.settings, "relational_self_enabled", True)
+    monkeypatch.setattr(rc, "_table_ready", True)
+    edges = [{"id": 1, "label": "spwig", "node_type": "entity", "valid_until": None},
+             {"id": 2, "label": "goal #7", "node_type": "entity", "valid_until": None}]
+    pool = _SweepPool(edges)
+    stats = await rc.sweep_non_ecological_edges(pool, owner_agent="michelle", dry_run=True)
+    assert stats["expired"] == 1 and stats["labels"] == ["goal #7"]
+    assert pool.expired == set()                 # nothing written
+    assert edges[1]["valid_until"] is None
+
+
+@pytest.mark.asyncio
+async def test_sweep_idempotent_and_owner_guard(monkeypatch):
+    monkeypatch.setattr(cfg.settings, "relational_self_enabled", True)
+    monkeypatch.setattr(rc, "_table_ready", True)
+    edges = [{"id": 1, "label": "goal #1", "node_type": "entity", "valid_until": None}]
+    pool = _SweepPool(edges)
+    first = await rc.sweep_non_ecological_edges(pool, owner_agent="michelle")
+    second = await rc.sweep_non_ecological_edges(pool, owner_agent="michelle")
+    assert first["expired"] == 1 and second["expired"] == 0     # already expired → untouched
+    assert await rc.sweep_non_ecological_edges(pool, owner_agent="") == {"scanned": 0, "expired": 0, "kept": 0}
