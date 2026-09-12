@@ -10,8 +10,9 @@ from nmem_sym import config as cfg
 from nmem_sym import relational_consolidator as rc
 from nmem_sym import relational_surface as rs
 from nmem_sym.relational_surface import (
-    StanceItem, compute_directive, directive_for, mode, read_situated_stance,
-    read_stance, situated_directive_for, stance_prose,
+    AttendCandidate, StanceItem, compute_directive, directive_for, mode,
+    read_situated_stance, read_stance, select_attended, situated_directive_for,
+    stance_prose,
 )
 
 
@@ -232,3 +233,47 @@ async def test_situated_stance_disabled_when_off(monkeypatch):
                                       active_node_ids=[72]) == []
     d = await situated_directive_for(_SituatedPool(_SIT_ROWS), owner_agent="m", active_node_ids=[72])
     assert d.input_state == "disabled"
+
+
+# ── active actuator: novelty-quota attention selection (design §14.4) ──────────
+
+def _c(nid, base, novel=False):
+    return AttendCandidate(node_id=nid, base=base, novel=novel)
+
+
+def test_select_attended_empty_or_zero_k():
+    assert select_attended([], {1: 0.5}, k=3, novelty_quota=1) == set()
+    assert select_attended([_c(1, 0.9)], {}, k=0, novelty_quota=1) == set()
+
+
+def test_quota_protects_competitive_novel_from_boost_eviction():
+    # A(0.9 nonnovel), B(0.5 novel, in baseline top-2), C(0.2 relationship, +0.5→0.7).
+    cands = [_c(1, 0.9), _c(2, 0.5, novel=True), _c(3, 0.2)]
+    # quota=0 (ablation): boost re-rank evicts the novel node B.
+    assert select_attended(cands, {3: 0.5}, k=2, novelty_quota=0) == {1, 3}
+    # quota=1: B is reserved, so the boost cannot evict it.
+    assert select_attended(cands, {3: 0.5}, k=2, novelty_quota=1) == {1, 2}
+
+
+def test_boost_still_promotes_relationship_when_slots_remain():
+    # A(0.9), B(0.5 novel), C(0.2 rel +0.5→0.7), D(0.4). k=3, quota=1.
+    cands = [_c(1, 0.9), _c(2, 0.5, novel=True), _c(3, 0.2), _c(4, 0.4)]
+    sel = select_attended(cands, {3: 0.5}, k=3, novelty_quota=1)
+    assert sel == {1, 2, 3}          # B protected, C promoted by boost, D dropped
+
+
+def test_quota_capped_by_available_novel_and_k():
+    # Only one novel node though quota=3 → reserve just the one; rest by base+boost.
+    cands = [_c(1, 0.9), _c(2, 0.8), _c(3, 0.1, novel=True)]
+    sel = select_attended(cands, {}, k=2, novelty_quota=3)
+    # baseline top-2 = {1,2}; node 3 (novel) NOT in baseline top-2 → not competitive →
+    # not reserved; selection stays {1,2}.
+    assert sel == {1, 2}
+
+
+def test_reserved_only_counts_novel_in_baseline_topk():
+    # A novel but very low base (not competitive) must not waste a reserved slot.
+    cands = [_c(1, 0.9), _c(2, 0.7), _c(3, 0.05, novel=True)]
+    sel = select_attended(cands, {3: 0.5}, k=2, novelty_quota=2)
+    # 3's base+boost=0.55 < 0.7,0.9 and it's not in baseline top-2 → excluded.
+    assert sel == {1, 2}

@@ -41,6 +41,16 @@ def test_boost_that_changes_nothing_has_no_displacement():
     assert t.displaced_novel == 0
 
 
+def test_quota_actuator_prevents_the_displacement_the_ablation_causes():
+    # Same turn as test_boost_displaces_a_novel_node: ablation (quota=0) evicts the novel
+    # node; the quota actuator (quota>=1) protects it → zero displacement.
+    nodes = [_n(1, 0.9), _n(2, 0.5, novel=True), _n(3, 0.2)]
+    ablation = turn_novelty(nodes, {3: 0.4}, top_k=2, novelty_quota=0)
+    actuator = turn_novelty(nodes, {3: 0.4}, top_k=2, novelty_quota=1)
+    assert ablation.displaced_novel == 1        # unsafe
+    assert actuator.displaced_novel == 0        # novelty budget preserved by construction
+
+
 def test_turn_novelty_degenerate_returns_none():
     assert turn_novelty([], {5: 0.3}, top_k=4) is None
     assert turn_novelty([_n(1, 0.5)], {}, top_k=0) is None

@@ -4807,9 +4807,17 @@ class SymbolBridge:
                 max_symbols=self._config.search_max_symbols,
             )
 
+            # Relational active actuator (§14.4): in ACTIVE mode, focus the ENRICHMENT
+            # surfacers (C1–C4) on the situated attended set (relationships promoted,
+            # novelty quota protected). Factual recall (format_context above), the situated
+            # canary, and the surfacing ledger deliberately stay on the TRUE activation —
+            # so the engagement evidence is never biased by the actuator (no circularity).
+            # Non-active / any error → returns result.activated_nodes unchanged.
+            attended_nodes = await self._apply_relational_attention(result.activated_nodes)
+
             # ── C1: surface hypotheses overlapping activated nodes ──
             if config.settings.hypotheses_enabled:
-                hypothesis_context, hyp_meta = await self._surface_hypotheses(result.activated_nodes)
+                hypothesis_context, hyp_meta = await self._surface_hypotheses(attended_nodes)
                 if hypothesis_context:
                     context = f"{context}\n\n{hypothesis_context}" if context else hypothesis_context
                 if hyp_meta:
@@ -4817,19 +4825,19 @@ class SymbolBridge:
 
             # ── C2: surface structural patterns (schemas) ──
             if config.settings.schemas_enabled:
-                schema_context = await self._surface_schemas(result.activated_nodes)
+                schema_context = await self._surface_schemas(attended_nodes)
                 if schema_context:
                     context = f"{context}\n\n{schema_context}" if context else schema_context
 
             # ── C3: surface analogies ──
             if config.settings.analogy_enabled:
-                analogy_context = await self._surface_analogies(result.activated_nodes)
+                analogy_context = await self._surface_analogies(attended_nodes)
                 if analogy_context:
                     context = f"{context}\n\n{analogy_context}" if context else analogy_context
 
             # ── C4: surface self-model context ──
             if config.settings.self_model_enabled:
-                self_context = await self._surface_self_model(result.activated_nodes)
+                self_context = await self._surface_self_model(attended_nodes)
                 if self_context:
                     context = f"{context}\n\n{self_context}" if context else self_context
 
@@ -5025,6 +5033,65 @@ class SymbolBridge:
             )
         except Exception:  # noqa: BLE001 — canary is diagnostics only; never surface into cognition
             log.debug("relational situated canary failed (non-fatal)", exc_info=True)
+
+    async def _apply_relational_attention(self, activated_nodes):
+        """Active actuator (design §14.4): in ACTIVE mode, FOCUS the enrichment surfacers
+        on the top-K attended nodes — situated relationships promoted by the boost, with a
+        reserved quota protecting competitive novel/under-explored nodes so the boost can't
+        erode the novelty budget (the eval-validated `select_attended`).
+
+        Returns the node list to hand the C1–C4 surfacers. In off/canary mode, or on ANY
+        error, returns ``activated_nodes`` unchanged (byte-identical, fail-open). The
+        caller keeps the TRUE activation for factual recall, the situated canary, and the
+        surfacing ledger — so the evidence that feeds the engagement producer stays
+        unbiased and this actuator cannot create a ledger-mediated circularity."""
+        import asyncio
+        try:
+            from nmem_sym import relational_surface as rs
+            if rs.mode() != "active" or not activated_nodes:
+                return activated_nodes
+            k, quota = rs.attend_params()
+            if k <= 0 or len(activated_nodes) <= k:
+                return activated_nodes                      # nothing to focus
+            ids = [int(n.id) for n in activated_nodes]
+
+            async def _compute():
+                directive = await rs.situated_directive_for(
+                    self._graph.pool, owner_agent=self.effective_owner(), active_node_ids=ids)
+                # Fail-open: a stance-read ERROR must NOT truncate context to K with an empty
+                # boost (that would suppress relevant enrichment on a relational-store blip) —
+                # return None so the caller keeps the full activated set (codex).
+                if directive.input_state == "error":
+                    return None
+                # Rank base = SALIENCE (a persisted node property) so the offline novelty gate
+                # replays the SAME ranking the live actuator uses — the quota only protects
+                # nodes competitive in the base ranking, so eval and live must share it (codex).
+                # novelty = bottom-quartile lifetime activation_count among this turn's nodes.
+                rows = await self._graph.pool.fetch(
+                    "SELECT id, salience, activation_count FROM symbol_nodes WHERE id = ANY($1::bigint[])", ids)
+                return directive, rows
+
+            # ONE deadline over BOTH reads — factual context is already in hand, so a stalled
+            # query or lock wait here must never delay the search (codex).
+            got = await asyncio.wait_for(_compute(), timeout=3.0)
+            if got is None:
+                return activated_nodes
+            directive, rows = got
+            sal = {int(r["id"]): float(r["salience"] or 0.0) for r in rows}
+            ac = {int(r["id"]): int(r["activation_count"] or 0) for r in rows}
+            counts = sorted(ac.values())
+            cut = counts[max(0, min(len(counts) - 1, int(len(counts) * 0.25)))] if counts else 0
+            cands = [rs.AttendCandidate(node_id=int(n.id), base=sal.get(int(n.id), 0.0),
+                                        novel=ac.get(int(n.id), 0) <= cut) for n in activated_nodes]
+            attended = rs.select_attended(cands, directive.attention_boost or {}, k=k, novelty_quota=quota)
+            if not attended:
+                return activated_nodes
+            # Focus enrichment to the attended set (deterministic order preserved).
+            focused = [n for n in activated_nodes if int(n.id) in attended]
+            return focused or activated_nodes
+        except Exception:  # noqa: BLE001 — actuator must never break retrieval
+            log.debug("relational attention apply failed (non-fatal)", exc_info=True)
+            return activated_nodes
 
     async def _surface_procedures(self, result, query: str) -> str:
         """Return procedures matching the query for context injection."""

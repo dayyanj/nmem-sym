@@ -51,20 +51,29 @@ def _top_k_ids(scored: dict, k: int) -> set:
     return {nid for nid, _ in ordered[:k]}
 
 
-def turn_novelty(nodes: list[NodeSample], boosts: dict, *, top_k: int) -> TurnNovelty | None:
+def turn_novelty(nodes: list[NodeSample], boosts: dict, *, top_k: int,
+                 novelty_quota: int = 0) -> TurnNovelty | None:
     """Counterfactual novelty for ONE turn. ``boosts`` maps node_id → additive boost
-    (only the situated relationship nodes appear). Returns None for an empty/degenerate
-    turn (fewer nodes than 1, or k<=0) so it doesn't skew the aggregate."""
+    (only the situated relationship nodes appear). ``novelty_quota`` selects the ACTUATOR:
+    0 = plain boost re-rank (the unsafe ablation); >0 = the novelty-quota actuator
+    (``relational_surface.select_attended``) that reserves slots for competitive novel
+    nodes — the eval then measures the REAL active behaviour. Returns None for an
+    empty/degenerate turn so it doesn't skew the aggregate."""
     if top_k <= 0 or not nodes:
         return None
     k = min(top_k, len(nodes))
     base = {n.node_id: n.salience for n in nodes}
-    boosted = {n.node_id: n.salience + float(boosts.get(n.node_id, 0.0)) for n in nodes}
     novel_ids = {n.node_id for n in nodes if n.novel}
     boosted_ids = {nid for nid, b in boosts.items() if b > 0.0}
 
     base_top = _top_k_ids(base, k)
-    boost_top = _top_k_ids(boosted, k)
+    if novelty_quota > 0:
+        from nmem_sym.relational_surface import AttendCandidate, select_attended
+        cands = [AttendCandidate(node_id=n.node_id, base=n.salience, novel=n.novel) for n in nodes]
+        boost_top = select_attended(cands, boosts, k=k, novelty_quota=novelty_quota)
+    else:
+        boosted = {n.node_id: n.salience + float(boosts.get(n.node_id, 0.0)) for n in nodes}
+        boost_top = _top_k_ids(boosted, k)
 
     base_novel = base_top & novel_ids
     displaced = base_novel - boost_top          # novel, was attended, boost knocked it out
@@ -120,7 +129,7 @@ def verdict(agg: dict, *, max_mean_displacement: float = 0.25,
 
 async def gather_turn_samples(
     pool, *, owner_agent: str, window_turns: int = 300,
-    novelty_quantile: float = 0.25, top_k: int = 12,
+    novelty_quantile: float = 0.25, top_k: int = 12, novelty_quota: int = 0,
 ) -> list[TurnNovelty]:
     """Replay the most recent ``window_turns`` activation-ledger turns for ``owner`` into
     per-turn novelty results. Each turn: resolve the activated nodes' salience +
@@ -182,19 +191,27 @@ async def gather_turn_samples(
         # sees 0 turns and the verdict fails closed (codex).
         if directive.input_state == "error":
             continue
-        tn = turn_novelty(nodes, directive.attention_boost or {}, top_k=top_k)
+        tn = turn_novelty(nodes, directive.attention_boost or {}, top_k=top_k,
+                          novelty_quota=novelty_quota)
         if tn is not None:
             out.append(tn)
     return out
 
 
 async def novelty_budget_report(
-    pool, *, owner_agent: str, window_turns: int = 300, top_k: int = 12,
+    pool, *, owner_agent: str, window_turns: int = 300,
+    top_k: int | None = None, novelty_quota: int | None = None,
 ) -> dict:
-    """End-to-end: gather → aggregate → verdict. Returns the summary dict plus
-    ``passed``/``reason``. Safe to call in canary; mutates nothing."""
+    """End-to-end: gather → aggregate → verdict. ``top_k``/``novelty_quota`` default to
+    the live actuator config (``relational_surface.attend_params``), so a bare call
+    evaluates exactly what `active` would do. Pass ``novelty_quota=0`` for the unsafe
+    (no-quota) ablation. Safe to call in canary; mutates nothing."""
+    from nmem_sym.relational_surface import attend_params
+    k_cfg, quota_cfg = attend_params()
+    k = k_cfg if top_k is None else int(top_k)
+    quota = quota_cfg if novelty_quota is None else int(novelty_quota)
     turns = await gather_turn_samples(pool, owner_agent=owner_agent,
-                                      window_turns=window_turns, top_k=top_k)
+                                      window_turns=window_turns, top_k=k, novelty_quota=quota)
     agg = aggregate_novelty(turns)
     passed, reason = verdict(agg)
-    return {**agg, "top_k": top_k, "passed": passed, "reason": reason}
+    return {**agg, "top_k": k, "novelty_quota": quota, "passed": passed, "reason": reason}

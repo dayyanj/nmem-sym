@@ -106,6 +106,80 @@ def compute_directive(stance: list[StanceItem], *, max_boost: float | None = Non
     )
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# The active actuator (design §14.4) — novelty-QUOTA attention selection.
+#
+# The eval proved that applying the situated boost as a plain re-rank of the attended
+# set (priority = base + boost) erodes the novelty budget REGARDLESS of boost size:
+# michelle's salience is saturated (73% of activated nodes at ≥0.99), so any positive
+# boost tie-breaks against equally-scored novel nodes and evicts them (displacement
+# plateaus ~0.33, never passing the gate). Shrinking the boost cannot fix it.
+#
+# The fix is structural, not magnitudinal: RESERVE a quota of the attended slots for
+# the competitive novel/under-explored nodes — the ones that WOULD be attended without
+# the boost — so the relationship boost can only compete for the remaining slots. This
+# bounds novel displacement by construction (≤ attended_novel − quota), independent of
+# the base ranking signal, which is why the eval (base = salience) validates the live
+# actuator (base = activation) equally.
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class AttendCandidate:
+    node_id: int
+    base: float          # the base priority (salience live / activation) BEFORE the boost
+    novel: bool          # under-explored this turn (host marks it — e.g. low activation_count)
+
+
+def select_attended(
+    candidates: list[AttendCandidate], boosts: dict, *, k: int, novelty_quota: int,
+) -> set:
+    """The active actuator: choose the attended node-id set of size ≤k from ``candidates``,
+    applying the relationship ``boosts`` (node_id → additive boost) WITHOUT letting them
+    evict the competitive novel nodes beyond ``novelty_quota``.
+
+    Mechanism (novelty budget preserved by construction):
+      1. RESERVE up to ``novelty_quota`` slots for the novel nodes that would already be
+         attended without the boost (top by base among {novel ∩ baseline top-k}) — the
+         boost cannot touch these.
+      2. Fill the remaining k−reserved slots by (base + boost), promoting the situated
+         relationships. Deterministic tie-break on id.
+
+    So novel displacement ≤ max(0, attended_novel − quota) on EVERY turn. quota=0 → pure
+    boost re-rank (the unsafe ablation the eval fails)."""
+    if k <= 0 or not candidates:
+        return set()
+    k = min(k, len(candidates))
+    quota = max(0, min(int(novelty_quota), k))
+    base = {c.node_id: c.base for c in candidates}
+    baseline_top = _top_k_by(base, k)                       # what's attended WITHOUT the boost
+    # competitive novelty = novel nodes the boost would otherwise displace
+    protected = sorted(
+        (c for c in candidates if c.novel and c.node_id in baseline_top),
+        key=lambda c: (-c.base, c.node_id),
+    )
+    reserved = {c.node_id for c in protected[:quota]}
+    rest = sorted(
+        (c for c in candidates if c.node_id not in reserved),
+        key=lambda c: (-(c.base + float(boosts.get(c.node_id, 0.0))), c.node_id),
+    )
+    return reserved | {c.node_id for c in rest[: k - len(reserved)]}
+
+
+def _top_k_by(scored: dict, k: int) -> set:
+    """Ids of the k highest scores (desc score, asc id tie-break)."""
+    if k <= 0 or not scored:
+        return set()
+    return {nid for nid, _ in sorted(scored.items(), key=lambda kv: (-kv[1], kv[0]))[:k]}
+
+
+def attend_params() -> tuple[int, int]:
+    """(attend_k, novelty_quota) from config, with safe fallbacks."""
+    k = int(getattr(config.settings, "relational_surface_attend_k", 12) or 12)
+    quota = int(getattr(config.settings, "relational_surface_novelty_quota", 4) or 0)
+    return k, quota
+
+
 async def _read_stance_or_raise(pool, owner_agent: str, lim: int) -> list[StanceItem]:
     """Fetch the grounded stance; RAISES on a real read error so callers can tell an
     error apart from genuinely-no-relationships (codex surface #5)."""

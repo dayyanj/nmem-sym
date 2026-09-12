@@ -429,3 +429,56 @@ async def test_batch_skips_task_nodes_and_reweights(_engage_on):
     assert set(pool.inserted) == {"engage:michelle:t1:10"}
     assert stats["task_skipped"] == 2
     assert pool.inserted["engage:michelle:t1:10"]["weight"] == 1.0   # 1 eligible, not 1/3
+
+
+# ── active actuator wiring: _apply_relational_attention (design §14.4) ─────────
+
+@pytest.mark.asyncio
+async def test_apply_relational_attention_focuses_in_active(monkeypatch):
+    from types import SimpleNamespace
+    from nmem_sym.bridge import SymbolBridge
+    from nmem_sym import relational_surface as rs
+    from nmem_sym.relational_surface import RelationalDirective
+
+    nodes = [SimpleNamespace(id=1, activation=0.9),
+             SimpleNamespace(id=2, activation=0.5),   # novel (rarely activated)
+             SimpleNamespace(id=3, activation=0.2),   # relationship, gets the boost
+             SimpleNamespace(id=4, activation=0.4)]
+
+    class _Pool:
+        async def fetch(self, sql, *a):
+            # base = salience (matches the offline eval); novelty = low activation_count
+            return [{"id": 1, "salience": 0.9, "activation_count": 50},
+                    {"id": 2, "salience": 0.5, "activation_count": 0},    # novel
+                    {"id": 3, "salience": 0.2, "activation_count": 40},   # relationship (boosted)
+                    {"id": 4, "salience": 0.4, "activation_count": 30}]
+    fake = SimpleNamespace(_graph=SimpleNamespace(pool=_Pool()), effective_owner=lambda: "m")
+
+    monkeypatch.setattr(rs, "attend_params", lambda: (2, 1))
+    async def _dir(*a, **k): return RelationalDirective(input_state="ok", attention_boost={3: 0.5})
+    monkeypatch.setattr(rs, "situated_directive_for", _dir)
+
+    monkeypatch.setattr(rs, "mode", lambda: "active")
+    out = await SymbolBridge._apply_relational_attention(fake, nodes)
+    ids = {int(n.id) for n in out}
+    assert len(out) == 2 and 2 in ids          # focused to K=2; novel node 2 protected by quota
+
+    # canary / off must NOT alter the surfaced set (byte-identical, same object)
+    monkeypatch.setattr(rs, "mode", lambda: "canary")
+    assert await SymbolBridge._apply_relational_attention(fake, nodes) is nodes
+
+
+@pytest.mark.asyncio
+async def test_apply_relational_attention_failopen(monkeypatch):
+    from types import SimpleNamespace
+    from nmem_sym.bridge import SymbolBridge
+    from nmem_sym import relational_surface as rs
+
+    nodes = [SimpleNamespace(id=i, activation=0.5) for i in range(5)]
+    class _BoomPool:
+        async def fetch(self, *a): raise RuntimeError("db down")
+    fake = SimpleNamespace(_graph=SimpleNamespace(pool=_BoomPool()), effective_owner=lambda: "m")
+    monkeypatch.setattr(rs, "mode", lambda: "active")
+    monkeypatch.setattr(rs, "attend_params", lambda: (2, 1))
+    # a failing read must return the original nodes, never break retrieval
+    assert await SymbolBridge._apply_relational_attention(fake, nodes) is nodes

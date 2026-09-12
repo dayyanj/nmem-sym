@@ -387,6 +387,8 @@ class SymSettings(BaseSettings):
     relational_surfacing_mode: str = Field(default="canary", description="Relational control path: 'off' | 'canary' (log only) | 'active' (apply the attention nudge).")
     relational_surface_top_n: int = Field(default=8, description="Relational surface: how many top grounded relationships form the stance.")
     relational_surface_max_boost: float = Field(default=0.5, description="Relational surface: upper bound on the per-counterpart attention boost.")
+    relational_surface_attend_k: int = Field(default=16, description="Relational active actuator: size of the attended set (top-K nodes whose context is prioritized per turn). Larger K keeps the boost's ~2-3 promoted relationships a small SHARE of attention (the concentration guard is share-based); tuned with novelty_quota against the novelty-budget eval.")
+    relational_surface_novelty_quota: int = Field(default=8, description="Relational active actuator: slots in the attended set RESERVED for competitive novel/under-explored nodes, so the relationship boost can never evict more than (attended_novel - this) of them. The measured novelty-budget guard (§14.4): michelle's salience is saturated, so without a reserved quota any additive boost tie-breaks against novel nodes. Default reserves half of attend_k. 0 = no protection (unsafe — ablation only). Validated on michelle: k=16/quota=8 → displacement 0.016, concentration Δ 0.120 (both pass).")
 
     # ── Procedural memory ────────────────────────────────────
     procedures_enabled: bool = Field(default=False, description="Compile successful multi-step reasoning patterns into reusable procedures.")
