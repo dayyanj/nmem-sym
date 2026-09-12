@@ -140,6 +140,11 @@ async def cluster_concept_nodes(
 
     if not node_ids:
         return []
+    # Exclude the agent's OWN self-model nodes (SELF_NODE_TYPES) from clustering: a self_coverage
+    # node labelled "I have sparse coverage of X" must never be re-clustered, or derive_assessments
+    # reuses that label as a concept and mints "coverage of [coverage of X]" — an unbounded
+    # self-referential regress. Only WORLD nodes (entity/concept/…) are clustered; genuine inward
+    # curiosity (coverage of real domain topics) is still produced from those.
     if len(node_ids) > HARD_CEILING:
         # Take the most-grounded nodes; they tend to be the
         # corpus-anchoring concepts we most want to cluster.
@@ -147,18 +152,20 @@ async def cluster_concept_nodes(
             """
             SELECT id, label, embedding, groundedness FROM symbol_nodes
             WHERE id = ANY($1) AND embedding IS NOT NULL AND NOT archived
+              AND node_type <> ALL($3::text[])
             ORDER BY groundedness DESC
             LIMIT $2
             """,
-            node_ids, HARD_CEILING,
+            node_ids, HARD_CEILING, list(SELF_NODE_TYPES),
         )
     else:
         rows = await pool.fetch(
             """
             SELECT id, label, embedding, groundedness FROM symbol_nodes
             WHERE id = ANY($1) AND embedding IS NOT NULL AND NOT archived
+              AND node_type <> ALL($2::text[])
             """,
-            node_ids,
+            node_ids, list(SELF_NODE_TYPES),
         )
 
     if len(rows) < min_size:

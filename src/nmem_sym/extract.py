@@ -69,14 +69,23 @@ def _get_extract_semaphore() -> asyncio.Semaphore | None:
 
 import re as _re
 
-# The agent's OWN goal/pursuit self-references ("goal #171", "pursued goal #208", "pursuit of goal
-# #17") are NOT domain knowledge. Extracting them as graph nodes pollutes the graph with near-identical
-# reference nodes whose ~0.9 mutual similarity drives a self-referential curiosity echo (goal#X ~
-# goal#Y → more goals about the same thing). Filter them so the graph holds what the agent learned
-# about the WORLD, not restatements of its own goals.
+# The agent's OWN self-references are NOT domain knowledge and must not become graph nodes — they
+# drive self-referential curiosity echoes. Two families:
+#   1. goal/pursuit refs ("goal #171", "pursued goal #208", "pursuit of goal #17") — near-identical
+#      reference nodes whose ~0.9 mutual similarity spawns more same-topic goals.
+#   2. the self-model's own assessment STATEMENTS ("I have sparse coverage of X", "I'm good at
+#      predicting Y", "I struggle with Z") — the self-model owns these; re-extracting journaled
+#      copies duplicates them and feeds the coverage-of-coverage regress.
+# Family 2 is matched by the self-model's ACTUAL templates (not a blanket "I " prefix, which would
+# eat real entities like "I Ching" / "I Am Legend" / "I Have a Dream") — see self_model.py.
 _SELF_REF_RE = _re.compile(
-    r"^\s*(?:pursued\s+)?goal\s*#\s*\d+\s*$"          # "goal #171", "pursued goal #208"
-    r"|^\s*pursuit(?:\s+of\s+goal\s*#\s*\d+)?\s*$",    # "pursuit", "pursuit of goal #17"
+    r"^\s*(?:pursued\s+)?goal\s*#\s*\d+\s*$"           # "goal #171", "pursued goal #208"
+    r"|^\s*pursuit(?:\s+of\s+goal\s*#\s*\d+)?\s*$"      # "pursuit", "pursuit of goal #17"
+    # The EXACT self-model label templates (self_model.py) — matched precisely so contracted
+    # titles like "I'm Not There" / "I've Got You Under My Skin" are NOT mistaken for self-refs.
+    r"|^\s*I\s+have\s+(?:dense\s+knowledge|sparse\s+coverage|very\s+few\s+nodes)\b"  # coverage
+    r"|^\s*I['’]m\s+(?:good\s+at\s+predicting|fixated\s+on|neglecting)\b"            # capability/attention
+    r"|^\s*I\s+struggle\s+with\b",                                                    # limitation
     _re.IGNORECASE,
 )
 
