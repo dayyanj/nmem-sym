@@ -150,8 +150,13 @@ async def read_stance(pool, *, owner_agent: str, limit: int | None = None) -> li
 
 
 async def directive_for(pool, *, owner_agent: str) -> RelationalDirective:
-    """Read the stance and compute the directive. A read ERROR → input_state='error';
-    a successful read of nothing → 'missing' (kept distinct — codex surface #5)."""
+    """Read the (global) stance and compute the directive. A read ERROR →
+    input_state='error'; a successful read of nothing → 'missing' (kept distinct —
+    codex surface #5).
+
+    This is the AMBIENT directive ("what I'm oriented around overall") — used for the
+    drive-tick calibration canary. The situated path below is what the ACTIVE apply
+    path must use (§14.8): never inject the whole self."""
     if mode() == "off":
         return RelationalDirective(input_state="disabled")
     lim = int(config.settings.relational_surface_top_n)
@@ -161,6 +166,100 @@ async def directive_for(pool, *, owner_agent: str) -> RelationalDirective:
         log.debug("directive_for read failed (non-fatal)", exc_info=True)
         return RelationalDirective(input_state="error")
     return compute_directive(stance)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Situated surfacing (design §14.8) — the relational self is CONTEXT-CONDITIONED.
+#
+# You do not carry your whole relational self into every moment: you relate to your
+# child differently than to a colleague, because the *situation* selects which
+# relationships are live. The current activation IS that situation — the nodes that
+# lit up for this turn are "what is present" — so the situated stance is simply the
+# grounded relationships whose counterpart is among the activated nodes. This is the
+# projection of the relational self onto the here-and-now, and it is what any ACTIVE
+# apply path must consume (never the global stance).
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+async def _read_situated_stance_or_raise(
+    pool, owner_agent: str, active_node_ids: list[int], lim: int,
+) -> list[StanceItem]:
+    """Grounded relationships whose counterpart node is among the currently-activated
+    nodes, strongest first. RAISES on a real read error (so 'error' stays distinct
+    from 'no live relationship here'). Empty situation → [] without a query."""
+    if not active_node_ids:
+        return []
+    from nmem_sym.relational_consolidator import _ensure_table, strength_of, valence_of
+    if not await _ensure_table(pool):
+        raise RuntimeError("relational edges table not ready")
+    rows = await pool.fetch(
+        """
+        SELECT re.counterpart_ref, re.counterpart_node_id, re.counterpart_type,
+               re.relation, re.evidence_mass, re.sum_weighted_valence,
+               n.normalized_label AS label
+        FROM symbol_relational_edges re
+        LEFT JOIN symbol_nodes n ON n.id = re.counterpart_node_id
+        WHERE re.owner_agent = $1 AND re.status = 'grounded' AND re.valid_until IS NULL
+          AND re.counterpart_node_id = ANY($2::bigint[])
+        ORDER BY re.evidence_mass DESC, re.counterpart_ref
+        LIMIT $3
+        """,
+        owner_agent, [int(n) for n in active_node_ids], lim,
+    )
+    return [
+        StanceItem(
+            counterpart_ref=r["counterpart_ref"], node_id=r["counterpart_node_id"],
+            label=r["label"] or r["counterpart_ref"], relation=r["relation"],
+            strength=strength_of(r["evidence_mass"]),
+            valence=valence_of(r["sum_weighted_valence"], r["evidence_mass"]),
+        )
+        for r in rows
+    ]
+
+
+async def read_situated_stance(
+    pool, *, owner_agent: str, active_node_ids, limit: int | None = None,
+) -> list[StanceItem]:
+    """The relational stance PROJECTED onto the current situation (the activated
+    nodes) — the situationally-live relationships only. Grounded-only. Fail-open → []."""
+    if mode() == "off":
+        return []
+    ids = [int(n) for n in (active_node_ids or [])]
+    if not ids:
+        return []
+    lim = int(limit if limit is not None else config.settings.relational_surface_top_n)
+    try:
+        return await _read_situated_stance_or_raise(pool, owner_agent, ids, lim)
+    except Exception:  # noqa: BLE001
+        log.debug("read_situated_stance failed (non-fatal)", exc_info=True)
+        return []
+
+
+async def situated_directive_for(
+    pool, *, owner_agent: str, active_node_ids,
+) -> RelationalDirective:
+    """Read the SITUATED stance (relationships live in the current activation) and
+    compute the directive. This is the §14.8 context-conditioned path — the only one
+    the active apply path may consume. Distinguishes error / missing like directive_for:
+    an empty situation or no live relationship → 'missing'; a real read error → 'error'."""
+    if mode() == "off":
+        return RelationalDirective(input_state="disabled")
+    ids = [int(n) for n in (active_node_ids or [])]
+    if not ids:
+        return RelationalDirective(input_state="missing")
+    lim = int(config.settings.relational_surface_top_n)
+    try:
+        stance = await _read_situated_stance_or_raise(pool, owner_agent, ids, lim)
+    except Exception:  # noqa: BLE001
+        log.debug("situated_directive_for read failed (non-fatal)", exc_info=True)
+        return RelationalDirective(input_state="error")
+    d = compute_directive(stance)
+    # Provenance carries the situation size for eval (how much of the self was live).
+    return RelationalDirective(
+        oriented_around=d.oriented_around, attention_boost=d.attention_boost,
+        input_state=d.input_state,
+        provenance={**d.provenance, "n_situation": len(ids)},
+    )
 
 
 def stance_prose(stance: list[StanceItem], *, limit: int = 4) -> str | None:

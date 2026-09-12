@@ -4752,6 +4752,12 @@ class SymbolBridge:
                 if strat_context:
                     context = f"{context}\n\n{strat_context}" if context else strat_context
 
+            # ── C10: situated relational canary (§14.8) — CONTEXT-CONDITIONED, canary-only ──
+            # Projects the relational self onto THIS situation (the activated nodes) and logs
+            # the would-boost; applies nothing. The foundation for the active apply path: it
+            # must read the situated stance, never the global one. Self-gated + fail-open.
+            await self._relational_situated_canary(result.activated_nodes)
+
             # Phase 1 — participation ledger. The per-turn surfaced set a later outcome is
             # credited against. Two kinds, both keyed to turn_id: 'activation' = the edges the
             # spreading activation actually traversed this turn (works on any populated graph —
@@ -4867,6 +4873,47 @@ class SymbolBridge:
         except Exception as e:
             log.warning("Self-model surfacing failed: %s", e)
             return ""
+
+    async def _relational_situated_canary(self, activated_nodes) -> None:
+        """Situated relational canary (design §14.8): project the grounded relational
+        stance onto the CURRENTLY-ACTIVATED nodes (the situation) and LOG the
+        context-conditioned directive — applies NOTHING.
+
+        This is the canary for the ACTIVE apply path, and it reads the SITUATED stance,
+        never the global one: you carry into a moment only the relationships that moment
+        makes live (you relate to your child unlike a colleague because the situation
+        selects the relationship). The current activation is that situation. Logs on
+        state CHANGE only (the empty situation — no relationship live this turn — is the
+        common case and dedups after its first line). Never raises."""
+        import asyncio
+        try:
+            from nmem_sym import relational_surface as rs
+            if rs.mode() == "off" or not activated_nodes:
+                return
+            ids = sorted({int(n.id) for n in activated_nodes})
+            # Bound the read: this runs on the hot retrieval path, so a stalled query or a
+            # lock wait must NOT delay a search that already has its context (codex P2 —
+            # mirrors the drive-tick canary's deadline). Diagnostics never block cognition.
+            directive = await asyncio.wait_for(
+                rs.situated_directive_for(
+                    self._graph.pool, owner_agent=self.effective_owner(), active_node_ids=ids),
+                timeout=3.0)
+            boost_shape = tuple(sorted((nid, round(b, 2))
+                                       for nid, b in directive.attention_boost.items()))
+            key = (directive.input_state, boost_shape)
+            if key == getattr(self, "_last_relational_situated_key", None):
+                return
+            self._last_relational_situated_key = key
+            log.info(
+                "[relational situated canary] input=%s live=%s | would_boost=%s | provenance=%s",
+                directive.input_state,
+                [(it.label or it.counterpart_ref, round(rs._clamp01(it.strength), 2))
+                 for it in directive.oriented_around[:5]],
+                {nid: b for nid, b in list(directive.attention_boost.items())[:8]},
+                directive.provenance,
+            )
+        except Exception:  # noqa: BLE001 — canary is diagnostics only; never surface into cognition
+            log.debug("relational situated canary failed (non-fatal)", exc_info=True)
 
     async def _surface_procedures(self, result, query: str) -> str:
         """Return procedures matching the query for context injection."""

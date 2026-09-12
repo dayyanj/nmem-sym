@@ -10,7 +10,8 @@ from nmem_sym import config as cfg
 from nmem_sym import relational_consolidator as rc
 from nmem_sym import relational_surface as rs
 from nmem_sym.relational_surface import (
-    StanceItem, compute_directive, directive_for, mode, read_stance, stance_prose,
+    StanceItem, compute_directive, directive_for, mode, read_situated_stance,
+    read_stance, situated_directive_for, stance_prose,
 )
 
 
@@ -158,3 +159,76 @@ async def test_directive_for_distinguishes_error_from_missing(_surf_on):
         async def fetch(self, *a): raise RuntimeError("db down")
     d_err = await directive_for(_BoomPool(), owner_agent="m")
     assert d_err.input_state == "error" and d_err.attention_boost == {}
+
+
+# ── situated (context-conditioned) read — design §14.8 ────────────────────
+
+class _SituatedPool:
+    """Fake pool that returns rows only whose node_id is in the queried active set —
+    i.e. it honours the counterpart_node_id = ANY($2) filter the situated query adds."""
+    def __init__(self, rows): self._rows = rows
+    async def execute(self, *a): return None
+    async def fetch(self, sql, *a):
+        assert "counterpart_node_id = ANY" in sql   # the situatedness filter is present
+        owner, active_ids, lim = a[0], set(a[1]), a[2]
+        hit = [r for r in self._rows if r["counterpart_node_id"] in active_ids]
+        return hit[:lim]
+
+
+_SIT_ROWS = [
+    {"counterpart_ref": "symbol_node:72", "counterpart_node_id": 72,
+     "counterpart_type": "entity", "relation": "self_engages",
+     "evidence_mass": 6.0, "sum_weighted_valence": 4.5, "label": "dayyan james"},
+    {"counterpart_ref": "symbol_node:99", "counterpart_node_id": 99,
+     "counterpart_type": "concept", "relation": "self_relies_on",
+     "evidence_mass": 4.0, "sum_weighted_valence": 3.0, "label": "spwig"},
+]
+
+
+@pytest.mark.asyncio
+async def test_situated_stance_projects_onto_active_nodes(_surf_on):
+    # Only relationships whose counterpart is present in the situation come back.
+    stance = await read_situated_stance(_SituatedPool(_SIT_ROWS), owner_agent="michelle",
+                                        active_node_ids=[72, 1000])
+    assert [it.node_id for it in stance] == [72]   # 99 not present → excluded
+
+
+@pytest.mark.asyncio
+async def test_situated_stance_empty_situation_is_noop(_surf_on):
+    # No activation → no situation → [] WITHOUT a query (a turn with nothing live).
+    class _NoQuery(_SituatedPool):
+        async def fetch(self, *a): raise AssertionError("must not query on empty situation")
+    assert await read_situated_stance(_NoQuery(_SIT_ROWS), owner_agent="m", active_node_ids=[]) == []
+
+
+@pytest.mark.asyncio
+async def test_situated_directive_carries_situation_size(_surf_on):
+    d = await situated_directive_for(_SituatedPool(_SIT_ROWS), owner_agent="michelle",
+                                     active_node_ids=[72, 99, 1000])
+    assert d.input_state == "ok"
+    assert set(d.attention_boost) == {72, 99}          # both live this situation
+    assert d.provenance["n_situation"] == 3            # size of the situation, for eval
+
+
+@pytest.mark.asyncio
+async def test_situated_directive_empty_situation_missing(_surf_on):
+    d = await situated_directive_for(_SituatedPool(_SIT_ROWS), owner_agent="m", active_node_ids=[])
+    assert d.input_state == "missing" and d.attention_boost == {}
+
+
+@pytest.mark.asyncio
+async def test_situated_directive_distinguishes_error(_surf_on):
+    class _BoomPool:
+        async def execute(self, *a): return None
+        async def fetch(self, *a): raise RuntimeError("db down")
+    d = await situated_directive_for(_BoomPool(), owner_agent="m", active_node_ids=[72])
+    assert d.input_state == "error" and d.attention_boost == {}
+
+
+@pytest.mark.asyncio
+async def test_situated_stance_disabled_when_off(monkeypatch):
+    monkeypatch.setattr(cfg.settings, "relational_surfacing_enabled", False)
+    assert await read_situated_stance(_SituatedPool(_SIT_ROWS), owner_agent="m",
+                                      active_node_ids=[72]) == []
+    d = await situated_directive_for(_SituatedPool(_SIT_ROWS), owner_agent="m", active_node_ids=[72])
+    assert d.input_state == "disabled"
