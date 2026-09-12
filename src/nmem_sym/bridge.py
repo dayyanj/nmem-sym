@@ -3339,6 +3339,14 @@ class SymbolBridge:
         receipt = await mem.request_surface_receipt(
             query, config.settings.recall_agent_id, reason="recall_drive")
         outcome = getattr(receipt, "outcome", None)
+        result_count = getattr(receipt, "result_count", 0) or 0
+        # HOLLOW SURFACE (measured on michelle 2026-09-12): request_surface reports 'surfaced' when it
+        # offered ANYTHING — including incidental SKILL matches that hit almost any query — so a recall
+        # returning 0 MEMORY results but a few skills reads as success, never backs off, and the pump
+        # re-seeds it every pursuit (the observed churn). The recall drive's job is to surface relevant
+        # MEMORY, so a 0-memory-result surface is futility FOR RECALL → treat it as no_match (skills are
+        # a separate, incidental channel). >=1 memory result is a genuine hit that clears the backoff.
+        effective = "no_match" if (outcome == "surfaced" and result_count == 0) else outcome
         fp = self._recall_fingerprint(query)
         owner = self._recall_backoff_owner()
         cr = getattr(receipt, "corpus_revision", None) or 0
@@ -3346,12 +3354,12 @@ class SymbolBridge:
         cap = int(config.settings.recall_backoff_cap_seconds)
         key = dict(owner=owner, drive='recall', action='recall', target_kind='query',
                    target_fingerprint=fp)
-        if outcome == "surfaced":
+        if effective == "surfaced":
             await self._safe("recall_backoff_clear",
                              drive_backoff.clear(self._graph.pool, **key))
             self._recall_backoff_suspended.pop(fp, None)
             return True
-        if outcome == "no_match":
+        if effective == "no_match":
             try:                                     # capture next_retry_at to gate the pump NOW
                 row = await drive_backoff.record_no_match(
                     self._graph.pool, **key, corpus_revision=cr, base_seconds=base, cap_seconds=cap)
@@ -3362,7 +3370,7 @@ class SymbolBridge:
                 log.debug("recall backoff record failed for %r", fp, exc_info=True)
             return False
         await self._safe("recall_backoff_nonattempt", drive_backoff.record_non_attempt(
-            self._graph.pool, **key, outcome=(outcome or "unavailable"), base_seconds=base))
+            self._graph.pool, **key, outcome=(effective or "unavailable"), base_seconds=base))
         return False
 
     async def _do_exploration(self, target: dict | None = None) -> None:

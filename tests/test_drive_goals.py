@@ -261,13 +261,35 @@ async def test_do_recall_surfaced_clears_backoff(monkeypatch):
     fp = b._recall_fingerprint("hit query")
     b._recall_backoff_suspended = {fp: 9e12}
     b._memory = MagicMock()
-    b._memory.request_surface_receipt = AsyncMock(return_value=MagicMock(outcome="surfaced", corpus_revision=None))
+    b._memory.request_surface_receipt = AsyncMock(return_value=MagicMock(
+        outcome="surfaced", result_count=3, corpus_revision=None))   # genuine memory hit
     clr = AsyncMock()
     monkeypatch.setattr(_bo, "clear", clr)
     out = await b._do_recall({"description": "hit query"})
     assert out is True
     clr.assert_awaited_once()
     assert fp not in b._recall_backoff_suspended                                   # reopened
+
+
+@pytest.mark.asyncio
+async def test_do_recall_hollow_surface_treated_as_no_match(monkeypatch):
+    """Measured-on-michelle fix: a 'surfaced' receipt with 0 MEMORY results (only incidental skill
+    matches) is futility FOR RECALL → treated as no_match so the hollow query backs off + gates the
+    pump, instead of reading as success and re-seeding every pursuit."""
+    b = SymbolBridge(make_mock_graph())
+    monkeypatch.setattr(sym_config.settings, "drives_contract_recall", True)
+    b._memory = MagicMock()
+    b._memory.request_surface_receipt = AsyncMock(return_value=MagicMock(
+        outcome="surfaced", result_count=0, skill_count=3, corpus_revision=None))
+    rec = AsyncMock(return_value={"next_retry_at": 9e12})
+    clr = AsyncMock()
+    monkeypatch.setattr(_bo, "record_no_match", rec)
+    monkeypatch.setattr(_bo, "clear", clr)
+    out = await b._do_recall({"description": "hollow query"})
+    assert out is False                                       # NOT a success
+    rec.assert_awaited_once()                                 # recorded as no_match (backs off)
+    clr.assert_not_awaited()                                  # did NOT clear as a surface
+    assert b._recall_fingerprint("hollow query") in b._recall_backoff_suspended
 
 
 @pytest.mark.asyncio
