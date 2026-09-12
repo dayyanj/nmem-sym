@@ -1594,15 +1594,33 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                         pred["id"], pred["outcome_label"], entry_ids,
                     )
                 else:
-                    # Check if expired
-                    age_check = await self.pool.fetchval(
-                        """
-                        SELECT created_at < NOW() - make_interval(hours => $1)
-                        FROM symbol_predictions WHERE id = $2
-                        """,
-                        max_age,
-                        pred["id"],
-                    )
+                    # Check if resolution-eligible. Legacy: created_at older than max_age
+                    # (grounding_lookback_hours). Deadline-resolution (opt-in): ALSO eligible once
+                    # `expected_by` has passed (+ grace) — so an overdue prediction resolves on its
+                    # deadline instead of lingering until created_at+TTL (which leaves its uncertainty
+                    # concern undischargeable). created_at TTL stays as the fallback for deadline-less
+                    # predictions. Same refute-vs-expire branch below either way.
+                    if config.settings.prediction_deadline_resolution:
+                        age_check = await self.pool.fetchval(
+                            """
+                            SELECT (expected_by IS NOT NULL
+                                    AND expected_by < NOW() - make_interval(hours => $1))
+                                OR created_at < NOW() - make_interval(hours => $2)
+                            FROM symbol_predictions WHERE id = $3
+                            """,
+                            config.settings.prediction_deadline_grace_hours,
+                            max_age,
+                            pred["id"],
+                        )
+                    else:
+                        age_check = await self.pool.fetchval(
+                            """
+                            SELECT created_at < NOW() - make_interval(hours => $1)
+                            FROM symbol_predictions WHERE id = $2
+                            """,
+                            max_age,
+                            pred["id"],
+                        )
                     if age_check:
                         # Check for contradicting evidence before expiring
                         # If LTM entries exist about the action but NOT the

@@ -4304,6 +4304,23 @@ class SymbolBridge:
                     log.info("Drive verify (targeted): prediction #%s → grounded %d "
                              "(confirmed %d, refuted %d, expired %d)",
                              pid, st.checked, st.confirmed, st.refuted, st.expired)
+                    # Deadline-resolution (part 2): close the pressure-OUT loop. If the targeted
+                    # prediction reached a terminal verdict (or is gone), resolve its bound
+                    # uncertainty concern directly here — the bridge owns both _drives and the
+                    # prediction plugin, so this is the natural integration point and it's
+                    # envelope-independent (a drive_emit('prediction.resolved') would arrive at
+                    # on_event as a FLAT payload whose ref on_event can't read unless
+                    # drive_event_envelope is on; temporal's mint path calls on_event directly for
+                    # the same reason). resolve_target is idempotent — a no-op if already gone.
+                    if (config.settings.prediction_deadline_resolution
+                            and self._drives is not None
+                            and getattr(self._drives, "concerns", None) is not None):
+                        still_pending = await pool.fetchval(
+                            "SELECT status = 'pending' FROM symbol_predictions WHERE id = $1",
+                            int(pid))
+                        if still_pending is not True:      # resolved verdict, or row gone
+                            self._drives.concerns.resolve_target(
+                                "uncertainty", "prediction", {"prediction_id": int(pid)})
                 except Exception as e:  # noqa: BLE001 — a verify must never crash the drive loop
                     log.warning("Drive verify prediction #%s grounding failed: %s", pid, e)
             else:
