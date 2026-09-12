@@ -192,6 +192,125 @@ def approval_event_kwargs(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Conflict producer (design §15 #5) — agent-agnostic. THE NEGATIVE POLE.
+#
+# Counterpart = a world-node the agent has UNRESOLVED contradictions about (the subject of
+# a coherence contradiction the A6 reconcile loop could not decisively resolve — it
+# accepted irreducible uncertainty). relation = self_conflicts_with, valence NEGATIVE. This
+# is the only producer that registers a FRAUGHT relationship — until now every bond could
+# only warm. Fires organically from the coherence drive (bridge._do_reconcile edge_pair).
+# A DECISIVELY-resolved contradiction (strength 1.0) is NOT recorded — it's no longer a
+# source of tension; only genuinely-unresolved ones make an entity fraught, and it takes
+# repeated DISTINCT contradictions to ground (one is not a fraught relationship).
+# ─────────────────────────────────────────────────────────────────────────────
+
+_CONFLICT_VALENCE = -0.4     # an unresolved contradiction about an entity → a fraught bond
+
+
+def conflict_event_kwargs(
+    *,
+    node_id,
+    node_label: str = "",
+    node_type: str = "concept",
+    owner_agent: str = "",
+    contradiction_ref: str = "",
+    valence: float = _CONFLICT_VALENCE,
+    occurred_at: object | None = None,
+) -> dict | None:
+    """Map one unresolved contradiction about a node → a fraught interaction-event
+    (relation self_conflicts_with via source_kind 'conflict'), or ``None`` without a node.
+
+    Counterpart keyed by the graph node ("symbol_node:{id}", like engagement) with the label
+    in metadata. ``contradiction_ref`` (the contested edge id) makes DISTINCT contradictions
+    distinct events + episodes, so a single persistent contradiction can't inflate
+    fraughtness — only repeated, distinct contested claims ground it. Negative valence."""
+    if node_id is None:
+        return None
+    try:
+        v = float(valence)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(v):
+        return None
+    return {
+        "event_id": f"conflict:{owner_agent or ''}:{node_id}:{contradiction_ref}",
+        "owner_agent": owner_agent or "",
+        "counterpart_ref": f"symbol_node:{node_id}",
+        "counterpart_type": node_type or "concept",
+        "counterpart_node_id": int(node_id),
+        "role": "actor",
+        "outcome": "unresolved",
+        "domain": "",
+        "valence": max(-1.0, min(1.0, v)),
+        "source_kind": "conflict",
+        "occurred_at": occurred_at,
+        "source_ref": {"node_id": int(node_id), "contradiction_ref": str(contradiction_ref),
+                       "turn_id": f"conflict:{node_id}:{contradiction_ref}"},
+        "metadata": {"label": node_label or ""},
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Social producer (design §15 #2) — agent-agnostic.
+#
+# Counterpart = a RECIPIENT the agent reached (delivered an utterance to, via the
+# dispatch/recipients model). This is the SOCIAL self — "who I stay in contact with" —
+# distinct from the ecological self (world entities) and from deference (authorities).
+# relation = self_relates_to. Fires when the host delivers utterances
+# (bridge.dispatch_pending_utterances). One delivery is only evidence; the consolidator
+# turns REPEATED contact into a social bond. VALENCE is a mild positive: reaching out and
+# connecting is a positive social act (content sentiment / responses can colour it later;
+# the fraught pole comes from the conflict producer, not here).
+# ─────────────────────────────────────────────────────────────────────────────
+
+_SOCIAL_CONTACT_VALENCE = 0.3     # a successful, worth-the-interruption delivery = warm contact
+
+
+def social_event_kwargs(
+    *,
+    recipient_id,
+    recipient_name: str,
+    utterance_id,
+    owner_agent: str = "",
+    counterpart_type: str = "person",
+    valence: float = _SOCIAL_CONTACT_VALENCE,
+    occurred_at: object | None = None,
+) -> dict | None:
+    """Map one delivered utterance → a social interaction-event (relation self_relates_to
+    via source_kind 'social'), or ``None`` when no stable recipient identity is given.
+
+    Keyed by the STABLE recipient id ("recipient:{id}"), never the display name (codex,
+    same reasoning as the trust producer — a name key would merge/split recipients); the
+    name rides in metadata. A per-delivery ``turn_id`` makes each delivery a distinct
+    episode so the bond can reach the grounding gate. ``role='actor'`` — the self reached
+    out; the counterpart is the recipient (person by default, or agent)."""
+    if recipient_id in (None, ""):
+        return None
+    try:
+        v = float(valence)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(v):
+        return None
+    ctype = counterpart_type if counterpart_type in ("agent", "person") else "person"
+    return {
+        "event_id": f"social:{owner_agent or ''}:{recipient_id}:{utterance_id}",
+        "owner_agent": owner_agent or "",
+        "counterpart_ref": f"recipient:{recipient_id}",
+        "counterpart_type": ctype,
+        "role": "actor",
+        "outcome": "reached",
+        "domain": "",
+        "valence": max(-1.0, min(1.0, v)),
+        "source_kind": "social",
+        "occurred_at": occurred_at,
+        "source_ref": {"recipient_id": recipient_id, "utterance_id": utterance_id,
+                       "turn_id": f"social:{recipient_id}:{utterance_id}"},
+        "metadata": {"name": recipient_name or ""},
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Ecological engagement producer (Step 1b, design §12) — agent-agnostic.
 #
 # Counterpart = any world-ENTITY the agent's cognition engaged (not a person/agent):

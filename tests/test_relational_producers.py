@@ -572,3 +572,85 @@ async def test_bridge_approval_noop_when_disabled(monkeypatch):
     ok = await SymbolBridge.record_approval_interaction(
         _fake_self(None, pool), authority_id=1, kind="approved")
     assert ok is False and pool.rows == []
+
+
+# ── social producer (design §15 #2) → self_relates_to ─────────────────────────
+
+from nmem_sym.relational_producers import social_event_kwargs  # noqa: E402
+
+
+def test_social_keys_by_recipient_id_with_name_metadata():
+    kw = social_event_kwargs(recipient_id="u7", recipient_name="Ada", utterance_id=42,
+                             owner_agent="michelle")
+    assert kw["counterpart_ref"] == "recipient:u7"        # stable id, not name
+    assert kw["metadata"]["name"] == "Ada"
+    assert kw["counterpart_type"] == "person" and kw["role"] == "actor"
+    assert kw["source_kind"] == "social" and kw["outcome"] == "reached"
+    assert kw["valence"] > 0                              # contact is a warm act
+    assert kw["event_id"] == "social:michelle:u7:42"
+    assert kw["source_ref"]["turn_id"] == "social:u7:42"  # per-delivery episode key
+
+
+def test_social_requires_recipient_and_finite_valence():
+    assert social_event_kwargs(recipient_id="", recipient_name="x", utterance_id=1) is None
+    assert social_event_kwargs(recipient_id="u1", recipient_name="x", utterance_id=1,
+                               valence=float("nan")) is None
+
+
+@pytest.mark.asyncio
+async def test_bridge_records_social_from_delivered(monkeypatch):
+    monkeypatch.setattr(cfg.settings, "relational_self_enabled", True)
+    monkeypatch.setattr(ie, "_table_ready", False)
+    from nmem_sym.bridge import SymbolBridge
+    from nmem_sym import recipients
+    recipients.register_recipient(recipients.Recipient(id="u7", name="Ada"))
+    pool = FakePool()
+    delivered = [{"id": 101, "addressee": "u7"}, {"id": 102, "addressee": "u7"}]
+    await SymbolBridge._record_social_interactions(_fake_self(None, pool), delivered)
+    assert len(pool.rows) == 2
+    assert {r["counterpart_ref"] for r in pool.rows} == {"recipient:u7"}
+    assert pool.rows[0]["owner_agent"] == "michelle" and pool.rows[0]["outcome"] == "reached"
+
+
+# ── conflict producer (design §15 #5) → self_conflicts_with (the NEGATIVE pole) ──
+
+from nmem_sym.relational_producers import conflict_event_kwargs  # noqa: E402
+
+
+def test_conflict_is_fraught_and_node_keyed():
+    kw = conflict_event_kwargs(node_id=88, node_label="spwig pricing", node_type="concept",
+                               owner_agent="michelle", contradiction_ref="e123")
+    assert kw["valence"] < 0                              # FRAUGHT — the negative pole
+    assert kw["counterpart_ref"] == "symbol_node:88" and kw["counterpart_node_id"] == 88
+    assert kw["source_kind"] == "conflict" and kw["outcome"] == "unresolved"
+    assert kw["metadata"]["label"] == "spwig pricing"
+    assert kw["event_id"] == "conflict:michelle:88:e123"
+    assert kw["source_ref"]["turn_id"] == "conflict:88:e123"   # per-contradiction episode
+
+
+def test_conflict_requires_node():
+    assert conflict_event_kwargs(node_id=None, owner_agent="m") is None
+
+
+@pytest.mark.asyncio
+async def test_bridge_records_conflict_only_when_unresolved(monkeypatch):
+    monkeypatch.setattr(cfg.settings, "relational_self_enabled", True)
+    monkeypatch.setattr(ie, "_table_ready", False)
+    from nmem_sym.bridge import SymbolBridge
+
+    class _RecPool(FakePool):
+        async def fetchrow(self, sql, *a):
+            if "FROM symbol_edges" in sql:
+                return {"source_id": 88}
+            if "FROM symbol_nodes" in sql:
+                return {"normalized_label": "spwig pricing", "node_type": "concept"}
+            return None
+    pool = _RecPool()
+    fake = _fake_self(None, pool)
+    # decisive resolution (1.0) → NOT fraught (no event)
+    await SymbolBridge._record_conflict_from_edge_pair(fake, pool, {"existing_edge_id": 5}, 1.0)
+    assert pool.rows == []
+    # accepted uncertainty (partial) → fraught event toward the contested node
+    await SymbolBridge._record_conflict_from_edge_pair(fake, pool, {"existing_edge_id": 5}, 0.6)
+    assert len(pool.rows) == 1 and pool.rows[0]["counterpart_ref"] == "symbol_node:88"
+    assert pool.rows[0]["valence"] < 0

@@ -420,3 +420,34 @@ async def test_consolidate_engagement_and_approval_are_separate_beliefs(_con_on)
     await consolidate(pool)
     assert ("michelle", "symbol_node:5", "self_engages", "") in pool.beliefs
     assert ("michelle", "founder", "self_defers_to", "") in pool.beliefs
+
+
+@pytest.mark.asyncio
+async def test_consolidate_social_grounds_relates_to(_con_on):
+    def _soc(rid, uid, eid):
+        return {"id": eid, "owner_agent": "michelle", "counterpart_ref": f"recipient:{rid}",
+                "counterpart_node_id": None, "counterpart_type": "person",
+                "source_kind": "social", "domain": "", "valence": 0.3, "weight": 1.0,
+                "occurred_at": 1, "source_ref": {"turn_id": f"social:{rid}:{uid}"}}
+    events = [_soc("u7", 1, 1), _soc("u7", 2, 2), _soc("u7", 3, 3)]   # 3 deliveries to one recipient
+    pool = _FakePool(events)
+    await consolidate(pool)
+    b = pool.beliefs[("michelle", "recipient:u7", "self_relates_to", "")]
+    assert b["status"] == "grounded" and b["episode_count"] == 3     # a social bond formed
+
+
+@pytest.mark.asyncio
+async def test_consolidate_conflict_grounds_fraught(_con_on):
+    def _cf(ref, eid):
+        return {"id": eid, "owner_agent": "michelle", "counterpart_ref": "symbol_node:88",
+                "counterpart_node_id": 88, "counterpart_type": "concept",
+                "source_kind": "conflict", "domain": "", "valence": -0.4, "weight": 1.0,
+                "occurred_at": 1, "source_ref": {"turn_id": f"conflict:88:{ref}"}}
+    # three DISTINCT unresolved contradictions about node 88 → a grounded FRAUGHT bond
+    events = [_cf("e1", 1), _cf("e2", 2), _cf("e3", 3)]
+    pool = _FakePool(events)
+    await consolidate(pool)
+    from nmem_sym.relational_consolidator import valence_of
+    b = pool.beliefs[("michelle", "symbol_node:88", "self_conflicts_with", "")]
+    assert b["status"] == "grounded" and b["episode_count"] == 3
+    assert valence_of(b["sum_weighted_valence"], b["evidence_mass"]) < 0   # fraught, not warm

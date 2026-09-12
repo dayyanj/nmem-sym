@@ -889,7 +889,38 @@ class SymbolBridge:
             return []
         from .dispatch import dispatch_pending
         kwargs.setdefault("embedder", getattr(self._graph, "_embedder", None))
-        return await dispatch_pending(self._graph.pool, deliver, **kwargs)
+        delivered = await dispatch_pending(self._graph.pool, deliver, **kwargs)
+        # Relational self (design §15 #2 — SOCIAL): a successful delivery is a social
+        # contact → record it as evidence toward the recipient (self_relates_to). This is
+        # the organic hook (unlike trust/obligation, delivery happens in-stack). Flag-gated,
+        # best-effort — never perturbs delivery.
+        if delivered and config.settings.relational_self_enabled:
+            await self._safe("record_social_interactions",
+                             self._record_social_interactions(delivered))
+        return delivered
+
+    async def _record_social_interactions(self, delivered: list) -> None:
+        """Record each delivered utterance as a social interaction-event toward its
+        recipient (relation self_relates_to). Owner = effective_owner; recipient display
+        name resolved from the registry. Idempotent per (owner, recipient, utterance)."""
+        from nmem_sym import recipients as _recips
+        from nmem_sym.interaction_events import insert_event
+        from nmem_sym.relational_producers import social_event_kwargs
+        by_id = {r.id: r for r in _recips.get_recipients()}
+        for u in delivered:
+            rid = u.get("addressee")
+            r = by_id.get(rid)
+            kw = social_event_kwargs(
+                recipient_id=rid, recipient_name=(r.name if r is not None else ""),
+                utterance_id=u.get("id"), owner_agent=self.effective_owner(),
+            )
+            if kw is None:
+                continue
+            try:
+                await insert_event(self._graph.pool, **kw)
+            except Exception:  # noqa: BLE001 — one bad row must not drop the rest
+                log.debug("record_social_interactions: insert failed (utt %s)",
+                          u.get("id"), exc_info=True)
 
     async def record_comms_response(self, *, utterance_id: int, source: str,
                                     action_type: str, outcome_strength: float,
@@ -2008,6 +2039,42 @@ class SymbolBridge:
         except Exception:  # noqa: BLE001 — a host-facing seam must never raise into the host
             log.debug("record_approval_interaction failed (non-fatal)", exc_info=True)
             return False
+
+    async def _record_conflict_from_edge_pair(self, pool, ref: dict, strength) -> None:
+        """Relational self (design §15 #5): record a FRAUGHT interaction toward the subject of
+        an UNRESOLVED contradiction. Only 0 < strength < 1.0 (a real contradiction the reconcile
+        accepted as irreducible) counts — a decisive resolution (1.0) leaves no tension, and 0.0
+        means no contradiction was even identified. Counterpart = the contested edge's source
+        node. Flag-gated, best-effort."""
+        if not config.settings.relational_self_enabled:
+            return
+        try:
+            s = float(strength)
+        except (TypeError, ValueError):
+            return
+        if not (0.0 < s < 1.0):
+            return
+        eid = ref.get("existing_edge_id") if isinstance(ref, dict) else None
+        if eid is None:
+            return
+        erow = await pool.fetchrow("SELECT source_id FROM symbol_edges WHERE id = $1", int(eid))
+        if erow is None or erow["source_id"] is None:
+            return
+        sid = int(erow["source_id"])
+        nrow = await pool.fetchrow(
+            "SELECT normalized_label, node_type FROM symbol_nodes WHERE id = $1", sid)
+        from nmem_sym.interaction_events import insert_event
+        from nmem_sym.relational_producers import conflict_event_kwargs
+        kw = conflict_event_kwargs(
+            node_id=sid,
+            node_label=(nrow["normalized_label"] if nrow else ""),
+            node_type=(nrow["node_type"] if nrow else "concept"),
+            owner_agent=self.effective_owner(),
+            contradiction_ref=str(eid),
+        )
+        if kw is None:
+            return
+        await insert_event(pool, **kw)
 
     async def _handle_obligation_intent(self, obl_top, now) -> None:
         """Act on the winning obligation. Marks its action-cooldown, then hands
@@ -3682,6 +3749,10 @@ class SymbolBridge:
             strength = await self._reconcile_hypothesis(pool, ref.get('hypothesis_id'))
         elif kind == 'edge_pair':
             strength = await self._reconcile_edge_pair(pool, ref)
+            # Relational self (design §15 #5 — the NEGATIVE pole): an unresolved contradiction
+            # about an entity makes it FRAUGHT. Best-effort, never perturbs reconcile.
+            await self._safe("record_conflict",
+                             self._record_conflict_from_edge_pair(pool, ref, strength))
         else:
             # Diffuse coherence: work the single most-pressing EXISTING contradiction, if any.
             return await self._reconcile_diffuse(pool)
