@@ -1902,13 +1902,25 @@ class SelfModelPlugin:
         # EVENT_PRESSURE_MAP entries fire once each, so a cycle that
         # discovered 5 capabilities reduces competence pressure once,
         # not five times.
+        # §6.4/competence-contract INTAKE: carry the NAMED capabilities (label/domain/confidence),
+        # not just a count, so the competence drive can bind a target-specific concern / standing-
+        # pressure projection per weak capability (the count alone can't name a target — the reason
+        # self_model.limitation_discovered never minted a competence concern). ADDITIVE: 'count' is
+        # kept, still ONE event/cycle, so the EVENT_PRESSURE_MAP diffuse delta fires once as before;
+        # the per-capability list is consumed only by the (flag-gated) contract. Bounded to keep the
+        # event small.
+        def _cap_payload(items):
+            return [{'label': a.label, 'domain': a.domain, 'confidence': round(a.confidence, 3)}
+                    for a in items[:20]]
         if result.capabilities_derived > 0:
             await drive_emit('self_model.capability_discovered', {
                 'count': result.capabilities_derived,
+                'capabilities': _cap_payload(capabilities),
             })
         if result.limitations_derived > 0:
             await drive_emit('self_model.limitation_discovered', {
                 'count': result.limitations_derived,
+                'capabilities': _cap_payload(limitations),
             })
 
         log.info(
