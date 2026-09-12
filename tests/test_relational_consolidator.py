@@ -379,3 +379,44 @@ async def test_decay_all_owners_when_none(monkeypatch):
     await rc.decay_relational_edges(pool, owner_agent=None)
     assert "owner_agent =" not in pool.sql          # no owner filter → all owners, own clocks
     assert len(pool.args) == 4                       # half_life, ground_mass, floor, factor-threshold
+
+
+# ── trust/deference consolidation: approval events → self_defers_to belief ─────
+
+@pytest.mark.asyncio
+async def test_consolidate_approval_grounds_deference(_con_on):
+    from nmem_sym.relational_consolidator import valence_of
+
+    def _ap(turn, valence, eid):
+        return {"id": eid, "owner_agent": "michelle", "counterpart_ref": "founder",
+                "counterpart_node_id": None, "counterpart_type": "person",
+                "source_kind": "approval", "domain": "", "valence": valence,
+                "weight": 1.0, "occurred_at": 1, "source_ref": {"turn_id": turn}}
+    # three DISTINCT decisions from one authority (two approvals + one correction)
+    events = [_ap("act1:100:approved", 0.5, 1),
+              _ap("act2:200:corrected", 0.15, 2),
+              _ap("act3:300:approved", 0.5, 3)]
+    pool = _FakePool(events)
+    stats = await consolidate(pool)
+    assert stats["beliefs"] == 1
+    b = pool.beliefs[("michelle", "founder", "self_defers_to", "")]   # NOT self_engages
+    assert b["status"] == "grounded"                 # 3 episodes, mass 3.0 ≥ 0.5
+    assert b["episode_count"] == 3
+    assert valence_of(b["sum_weighted_valence"], b["evidence_mass"]) > 0   # net warm deference
+
+
+@pytest.mark.asyncio
+async def test_consolidate_engagement_and_approval_are_separate_beliefs(_con_on):
+    # the same counterpart name via two source kinds must NOT merge — distinct relations.
+    ev_engage = {"id": 10, "owner_agent": "michelle", "counterpart_ref": "symbol_node:5",
+                 "counterpart_node_id": 5, "counterpart_type": "entity",
+                 "source_kind": "surfacing", "domain": "", "valence": 0.6, "weight": 0.5,
+                 "occurred_at": 1, "source_ref": {"turn_id": "t1"}}
+    ev_approve = {"id": 11, "owner_agent": "michelle", "counterpart_ref": "founder",
+                  "counterpart_node_id": None, "counterpart_type": "person",
+                  "source_kind": "approval", "domain": "", "valence": 0.5, "weight": 1.0,
+                  "occurred_at": 1, "source_ref": {"turn_id": "act1:1:approved"}}
+    pool = _FakePool([ev_engage, ev_approve])
+    await consolidate(pool)
+    assert ("michelle", "symbol_node:5", "self_engages", "") in pool.beliefs
+    assert ("michelle", "founder", "self_defers_to", "") in pool.beliefs

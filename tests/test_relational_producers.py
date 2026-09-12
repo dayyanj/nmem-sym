@@ -482,3 +482,93 @@ async def test_apply_relational_attention_failopen(monkeypatch):
     monkeypatch.setattr(rs, "attend_params", lambda: (2, 1))
     # a failing read must return the original nodes, never break retrieval
     assert await SymbolBridge._apply_relational_attention(fake, nodes) is nodes
+
+
+# ── trust / deference producer (design §15 #1) ────────────────────────────────
+
+from nmem_sym.relational_producers import approval_event_kwargs  # noqa: E402
+
+
+def test_approval_kinds_and_valence_ordered():
+    ap = approval_event_kwargs(authority_id=1, authority_name="founder", kind="approved")
+    co = approval_event_kwargs(authority_id=1, authority_name="founder", kind="corrected")
+    ov = approval_event_kwargs(authority_id=1, authority_name="founder", kind="overridden")
+    assert ap["valence"] > co["valence"] > 0 > ov["valence"]      # endorse > instruct > 0 > override
+    assert ap["source_kind"] == "approval" and ap["role"] == "actor"
+    assert ap["outcome"] == "approved"
+    assert ap["counterpart_ref"] == "authority:1"                 # STABLE id key, not name
+    assert ap["metadata"]["name"] == "founder"                    # display name kept separate
+    assert ap["counterpart_type"] == "agent"
+
+
+def test_approval_keys_by_id_not_name():
+    # two authorities sharing a display name stay DISTINCT; one renamed stays the SAME belief
+    a = approval_event_kwargs(authority_id=1, authority_name="Chris", kind="approved")
+    b = approval_event_kwargs(authority_id=2, authority_name="Chris", kind="approved")
+    assert a["counterpart_ref"] != b["counterpart_ref"]           # same name, different id → distinct
+    renamed = approval_event_kwargs(authority_id=1, authority_name="Christopher", kind="approved")
+    assert renamed["counterpart_ref"] == a["counterpart_ref"]     # renamed → same belief
+    # a missing stable id is unusable (can't key a durable belief)
+    assert approval_event_kwargs(authority_id="", authority_name="x", kind="approved") is None
+
+
+def test_approval_person_counterpart():
+    kw = approval_event_kwargs(authority_id=42, authority_name="", kind="approved",
+                               counterpart_type="person")
+    assert kw["counterpart_type"] == "person"
+    assert kw["counterpart_ref"] == "authority:42"
+    assert kw["metadata"]["name"] == ""
+
+
+def test_approval_unknown_kind_skipped():
+    assert approval_event_kwargs(authority_id=1, authority_name="x", kind="ignored") is None
+    assert approval_event_kwargs(authority_id=1, authority_name="x", kind="deleted") is None
+
+
+def test_approval_event_id_idempotent_and_disambiguated():
+    a = approval_event_kwargs(authority_id=1, authority_name="f", kind="approved",
+                              subject_ref="act9", owner_agent="m", decided_epoch=100)
+    a2 = approval_event_kwargs(authority_id=1, authority_name="f", kind="approved",
+                               subject_ref="act9", owner_agent="m", decided_epoch=100)
+    assert a["event_id"] == a2["event_id"]                        # same decision → idempotent
+    # approved → corrected on the SAME subject is a distinct event (progression kept)
+    c = approval_event_kwargs(authority_id=1, authority_name="f", kind="corrected",
+                              subject_ref="act9", owner_agent="m", decided_epoch=100)
+    assert c["event_id"] != a["event_id"]
+    # a different authority, or a different subject, never collides
+    b = approval_event_kwargs(authority_id=2, authority_name="g", kind="approved",
+                              subject_ref="act9", owner_agent="m", decided_epoch=100)
+    assert b["event_id"] != a["event_id"]
+
+
+def test_approval_maps_to_deference_relation():
+    from nmem_sym.relational_consolidator import relation_for_source, SUPPORTED_SOURCE_KINDS
+    assert relation_for_source("approval") == "self_defers_to"    # NOT self_engages
+    assert relation_for_source("surfacing") == "self_engages"     # kept distinct
+    assert "approval" in SUPPORTED_SOURCE_KINDS                   # so it gets claimed + consolidated
+
+
+@pytest.mark.asyncio
+async def test_bridge_records_approval(monkeypatch):
+    monkeypatch.setattr(cfg.settings, "relational_self_enabled", True)
+    monkeypatch.setattr(ie, "_table_ready", False)
+    from nmem_sym.bridge import SymbolBridge
+    pool = FakePool()
+    ok = await SymbolBridge.record_approval_interaction(
+        _fake_self(None, pool), authority_id=7, authority_name="founder",
+        kind="corrected", subject_ref="draft-3", counterpart_type="person")
+    assert ok is True and len(pool.rows) == 1
+    row = pool.rows[0]
+    assert row["counterpart_ref"] == "authority:7" and row["counterpart_type"] == "person"
+    assert row["outcome"] == "corrected" and row["owner_agent"] == "michelle"
+    assert row["event_id"].startswith("approval:michelle:7:draft-3:")
+
+
+@pytest.mark.asyncio
+async def test_bridge_approval_noop_when_disabled(monkeypatch):
+    monkeypatch.setattr(cfg.settings, "relational_self_enabled", False)
+    from nmem_sym.bridge import SymbolBridge
+    pool = FakePool()
+    ok = await SymbolBridge.record_approval_interaction(
+        _fake_self(None, pool), authority_id=1, kind="approved")
+    assert ok is False and pool.rows == []

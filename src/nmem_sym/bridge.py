@@ -1965,6 +1965,50 @@ class SymbolBridge:
             return
         await record_interaction_event(self._graph.pool, **kwargs)
 
+    async def record_approval_interaction(
+        self, *, authority_id, kind: str, authority_name: str = "",
+        subject_ref: str = "", counterpart_type: str = "agent", decided_at=None,
+    ) -> bool:
+        """PUBLIC seam (relational self, design §15 #1 — TRUST/deference): record a host's
+        decision on the agent's work as deference evidence toward the deciding AUTHORITY.
+        The host calls this from its governance / human-in-the-loop / peer-review path;
+        nmem-sym has no organic approval signal (it never approves itself), so this stays
+        dormant until wired — like the obligation producer.
+
+        ``kind`` ∈ {approved, corrected, overridden, rejected}. ``authority_id`` identifies
+        the decider (stable id); ``authority_name`` is the display counterpart;
+        ``counterpart_type`` is 'agent' (default) or 'person'; ``subject_ref`` names what
+        was judged (an action/output id) so distinct decisions don't collide.
+        Flag-gated (relational_self_enabled), best-effort: returns True when recorded (or
+        idempotently de-duped), False on skip/disable; never raises into the caller."""
+        if not config.settings.relational_self_enabled:
+            return False
+        try:
+            from nmem_sym.interaction_events import insert_event
+            from nmem_sym.relational_producers import approval_event_kwargs
+
+            def _epoch(dt) -> int:
+                try:
+                    return int(dt.timestamp()) if dt is not None else 0
+                except Exception:  # noqa: BLE001
+                    return 0
+
+            kwargs = approval_event_kwargs(
+                authority_id=authority_id, authority_name=authority_name, kind=kind,
+                subject_ref=subject_ref, owner_agent=self.effective_owner(),
+                counterpart_type=counterpart_type, decided_epoch=_epoch(decided_at),
+                occurred_at=decided_at,
+            )
+            if kwargs is None:
+                return False
+            # insert_event RAISES on a real DB error (returns True inserted / False dup) —
+            # so a lost decision surfaces as False here, not a false success (codex).
+            await insert_event(self._graph.pool, **kwargs)
+            return True                  # inserted or idempotently de-duped = handled
+        except Exception:  # noqa: BLE001 — a host-facing seam must never raise into the host
+            log.debug("record_approval_interaction failed (non-fatal)", exc_info=True)
+            return False
+
     async def _handle_obligation_intent(self, obl_top, now) -> None:
         """Act on the winning obligation. Marks its action-cooldown, then hands
         an ObligationIntent to host handlers (Phase 3 will advance its goal)."""

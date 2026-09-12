@@ -104,6 +104,94 @@ def obligation_event_kwargs(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Trust / deference producer (design §15 #1) — agent-agnostic.
+#
+# Counterpart = an AUTHORITY (agent|person) who approves, corrects, or overrides the
+# agent's proposed action/output. This is the FIRST non-engagement axis: it records
+# DEFERENCE — "whose judgement bears on mine" — which §14.6 says must be tested off
+# engagement's home turf. relation = self_defers_to. Like the obligation producer this
+# has no organic in-stack signal (nmem-sym never approves itself); a HOST wires it via
+# bridge.record_approval_interaction when its governance / human-in-the-loop / peer-review
+# path decides on the agent's work. Deference STRENGTH accrues from every decision
+# (approvals and corrections both — the authority's judgement mattered); VALENCE is the
+# warmth: a validating approval warms, an instructive correction is muted-positive (I
+# learn from and defer to them), an override/rejection cools (my judgement was blocked).
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Signed affective weight per approval-decision kind (the warmth of the deference bond).
+_APPROVAL_VALENCE = {
+    "approved": 0.5,       # the authority endorsed the agent's work — validating, warm
+    "corrected": 0.15,     # the authority fixed it — instructive deference, muted-positive
+    "overridden": -0.3,    # the authority overrode/blocked it — my judgement set aside
+    "rejected": -0.3,      # the authority rejected it
+}
+
+
+def approval_event_kwargs(
+    *,
+    authority_id,
+    authority_name: str,
+    kind: str,
+    subject_ref: str = "",
+    owner_agent: str = "",
+    counterpart_type: str = "agent",
+    decided_epoch: int = 0,
+    occurred_at: object | None = None,
+) -> dict | None:
+    """Map one approval/correction/override decision to interaction-event kwargs, or
+    ``None`` for an unrecognised ``kind`` (approved | corrected | overridden | rejected)
+    so an unknown transition is skipped, not mis-recorded.
+
+    Records DEFERENCE toward the authority (relation self_defers_to via source_kind
+    'approval'), NOT the authority's declared power and NOT the agent's own competence
+    (that is the competence self-model). ``role='actor'`` names the self's role — it acted
+    and was judged; the counterpart is the deciding authority. ``counterpart_type`` is
+    'agent' by default; pass 'person' for a human authority.
+
+    **Event-key composition** (mirrors the obligation producer, codex step-1 #2/#3): the
+    key is built from fields that survive persistence and disambiguate reuse —
+
+        approval:{owner}:{authority}:{subject}:{decided_epoch}:{kind}
+
+    so re-emitting the same decision stays idempotent (ON CONFLICT drops it), while a
+    genuine approved→corrected progression on the same subject, or a re-decision at a new
+    time, yields distinct events."""
+    if kind not in _APPROVAL_VALENCE:
+        return None
+    if authority_id in (None, ""):
+        return None                      # a stable identity is required (see counterpart_ref)
+    # Key the counterpart by STABLE ID, not display name (codex): the belief key is
+    # (owner, counterpart_ref, relation, domain), so a name-based ref would MERGE two
+    # authorities that share a display name and SPLIT one that gets renamed. The display
+    # name rides in metadata for rendering.
+    counterpart = f"authority:{authority_id}"
+    ctype = counterpart_type if counterpart_type in ("agent", "person") else "agent"
+    event_id = (
+        f"approval:{owner_agent or ''}:{authority_id}:{subject_ref}"
+        f":{int(decided_epoch)}:{kind}"
+    )
+    return {
+        "event_id": event_id,
+        "owner_agent": owner_agent or "",
+        "counterpart_ref": counterpart,
+        "counterpart_type": ctype,
+        "role": "actor",                 # the self acted and was judged (self's role)
+        "outcome": kind,
+        "domain": "",
+        "valence": _APPROVAL_VALENCE[kind],
+        "source_kind": "approval",
+        "occurred_at": occurred_at,
+        "metadata": {"name": authority_name or ""},   # display name (belief keys on the id)
+        # turn_id makes each DISTINCT decision an episode for grounding (the consolidator
+        # counts distinct turn_ids). A decision is (subject, time, kind); re-emitting the
+        # same one collapses (same event_id dedups upstream anyway). Without this, approval
+        # beliefs would carry episode_count=0 and could never reach the grounding gate.
+        "source_ref": {"authority_id": authority_id, "subject_ref": subject_ref,
+                       "turn_id": f"{subject_ref}:{int(decided_epoch)}:{kind}"},
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Ecological engagement producer (Step 1b, design §12) — agent-agnostic.
 #
 # Counterpart = any world-ENTITY the agent's cognition engaged (not a person/agent):

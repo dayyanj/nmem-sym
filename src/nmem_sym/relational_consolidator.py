@@ -68,14 +68,17 @@ CREATE INDEX IF NOT EXISTS ix_relational_edges_node
     ON symbol_relational_edges (counterpart_node_id) WHERE counterpart_node_id IS NOT NULL;
 """
 
-# Only these interaction-event source_kinds are consumed by v1. Filtering BEFORE the
-# claim means unsupported events (obligation, future producers) are never consumed
-# without a derivation, nor left blocking the queue (codex #5).
-SUPPORTED_SOURCE_KINDS = ("surfacing",)
+# Only these interaction-event source_kinds are consumed. Filtering BEFORE the claim
+# means unsupported events (obligation, future producers) are never consumed without a
+# derivation, nor left blocking the queue (codex #5). Must stay in sync with the relations
+# in _RELATION_BY_SOURCE (a claimed kind with no relation would be dropped in aggregate).
+SUPPORTED_SOURCE_KINDS = ("surfacing", "approval")
 
 # source_kind -> relation. Engagement is attention coloured by outcome, never promoted
-# to reliance/trust (codex #11).
-_RELATION_BY_SOURCE = {"surfacing": "self_engages"}
+# to reliance/trust (codex #11). Approval/correction is DEFERENCE toward an authority —
+# a distinct axis (design §15 #1), so it maps to its own relation, never conflated with
+# engagement. (Obligations stay DEFERRED from consolidation — §13.5.)
+_RELATION_BY_SOURCE = {"surfacing": "self_engages", "approval": "self_defers_to"}
 
 
 def relation_for_source(source_kind: str) -> str | None:
