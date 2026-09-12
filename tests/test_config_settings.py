@@ -75,6 +75,12 @@ _DEFAULT_ON = {
     "relational_self_enabled", "relational_surfacing_enabled",
     # Relational decay/expiry — default-on maintenance so beliefs reflect the current world.
     "relational_decay_enabled",
+    # Drive-homeostasis — GRADUATED default-on 2026-09-12 (both validated live on michelle):
+    #  novelty_concern_cap: the setpoint temper's concern-channel half — stops novelty pinning at
+    #    max and starving the winner-take-all arbiter (inert unless threshold < setpoint < max).
+    #  prediction_deadline_resolution: overdue predictions resolve on their deadline so the bound
+    #    uncertainty concern can discharge (closes the pressure-out loop).
+    "novelty_concern_cap", "prediction_deadline_resolution",
 }
 
 
