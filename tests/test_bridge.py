@@ -1024,7 +1024,8 @@ class TestAmbientActivationCanary:
         monkeypatch.setattr(_metacog, "directive_for", spy)
         graph = make_mock_graph()
         bridge = SymbolBridge(graph)
-        assert await bridge._ambient_directive() is None
+        d, _m = await bridge._ambient_directive()
+        assert d is None
         spy.assert_not_awaited()
         graph.pool.fetch.assert_not_called()
 
@@ -1039,7 +1040,8 @@ class TestAmbientActivationCanary:
         monkeypatch.setattr(_metacog, "directive_for", spy)
         graph = make_mock_graph()
         bridge = SymbolBridge(graph)
-        assert await bridge._ambient_directive() is None
+        d, _m = await bridge._ambient_directive()
+        assert d is None
         spy.assert_not_awaited()
         graph.pool.fetch.assert_not_called()
 
@@ -1052,19 +1054,20 @@ class TestAmbientActivationCanary:
         monkeypatch.setattr(_metacog, "directive_for", spy)
         graph = make_mock_graph()
         bridge = SymbolBridge(graph)
-        bridge._agent_id = "michelle"
-        assert await bridge._ambient_directive() is d
+        d0, _m = await bridge._ambient_directive()
+        assert d0 is d
         _, kwargs = spy.call_args
         assert spy.call_args.args[0] is graph.pool
-        assert spy.call_args.args[1].agent_id == "michelle"
-        assert "live_concerns" in kwargs
+        assert isinstance(spy.call_args.args[1], _metacog.ControlContext)
+        assert "live_concerns" in kwargs and "novelty_pressure" in kwargs
 
     @pytest.mark.asyncio
     async def test_ambient_directive_failopen_on_error(self, monkeypatch):
         _canary_on(monkeypatch)
         monkeypatch.setattr(_metacog, "directive_for", AsyncMock(side_effect=RuntimeError("boom")))
         bridge = SymbolBridge(make_mock_graph())
-        assert await bridge._ambient_directive() is None      # fail-open, no raise
+        d, _m = await bridge._ambient_directive()
+        assert d is None      # fail-open, no raise
 
     @pytest.mark.asyncio
     async def test_ambient_directive_deadline_on_stall(self, monkeypatch):
@@ -1076,7 +1079,8 @@ class TestAmbientActivationCanary:
         monkeypatch.setattr(_metacog, "directive_for", _hang)
         bridge = SymbolBridge(make_mock_graph())
         monkeypatch.setattr(bridge, "_AMBIENT_DIRECTIVE_DEADLINE_S", 0.02)
-        assert await bridge._ambient_directive() is None
+        d, _m = await bridge._ambient_directive()
+        assert d is None
 
     def test_record_decision_emits_every_call_no_dedup(self, monkeypatch, caplog):
         """No dedup: the replay eval needs multiplicity (codex P2-2)."""
@@ -1129,7 +1133,7 @@ class TestAmbientActivationCanary:
         monkeypatch.setattr(sym_config.settings, "metacog_activation_mode", mode, raising=False)
         graph = make_mock_graph()
         bridge = SymbolBridge(graph)
-        monkeypatch.setattr(bridge, "_ambient_directive", AsyncMock(return_value=_ok_directive()))
+        monkeypatch.setattr(bridge, "_ambient_directive", AsyncMock(return_value=(_ok_directive(), {})))
         await bridge._do_exploration({"kind": "node", "ref": {"node_label": "widget"}})
         graph.activate.assert_awaited_once_with("widget")   # no directive= in any mode
         assert bridge.stats.explorations_run == 1
@@ -1139,7 +1143,7 @@ class TestAmbientActivationCanary:
         _canary_on(monkeypatch)
         graph = make_mock_graph()
         bridge = SymbolBridge(graph)
-        monkeypatch.setattr(bridge, "_ambient_directive", AsyncMock(return_value=_ok_directive()))
+        monkeypatch.setattr(bridge, "_ambient_directive", AsyncMock(return_value=(_ok_directive(), {})))
         with caplog.at_level(logging.INFO, logger="nmem_sym.bridge"):
             await bridge._do_exploration({"kind": "node", "ref": {"node_label": "widget"}})
         assert _decision_records(caplog)
@@ -1166,3 +1170,59 @@ class TestAmbientActivationCanary:
         await bridge._do_exploration({"kind": "node", "ref": {"node_label": "widget"}})
         graph.activate.assert_awaited_once_with("widget")
         assert bridge.stats.explorations_run == 1
+
+    @pytest.mark.asyncio
+    async def test_target_novelty_threads_into_breadth_and_record(self, monkeypatch, caplog):
+        """§21: a curiosity target's RAW novelty_score (fetched via signal id) → exploration_breadth
+        + is captured in the decision record with novelty meta + expansion_driver (P1-1/P2-6)."""
+        _canary_on(monkeypatch)
+        graph = make_mock_graph()
+        graph.pool.fetchrow = AsyncMock(return_value={
+            "novelty_score": 0.9, "uncertainty_score": 0.2, "composite_score": 0.8,
+            "trigger_type": "graph_hypothesis", "status": "pending",
+            "created_at": "2026-09-12T00:00:00+00:00"})
+        graph.pool.fetch = AsyncMock(return_value=[])
+        bridge = SymbolBridge(graph)
+        target = {"kind": "node", "ref": {"node_label": "widget", "curiosity_signal_id": 75},
+                  "pressure": 0.38}
+        with caplog.at_level(logging.INFO, logger="nmem_sym.bridge"):
+            await bridge._do_exploration(target)
+        graph.activate.assert_awaited_once_with("widget")     # activate() still unchanged
+        import json
+        recs = _decision_records(caplog)
+        assert len(recs) == 1
+        payload = json.loads(recs[0].getMessage().split("[metacog decision] ", 1)[1])
+        assert payload["exploration_breadth"] == pytest.approx(0.9)
+        assert payload["deliberation"] == 0.0                 # novelty does not touch deliberation
+        assert payload["expansion_driver"] == "breadth"
+        assert payload["novelty"]["curiosity_signal_id"] == 75
+        assert payload["novelty"]["novelty_score"] == pytest.approx(0.9)
+        assert payload["novelty"]["trigger_type"] == "graph_hypothesis"
+        assert payload["would_change_params"] is True
+
+    @pytest.mark.asyncio
+    async def test_target_novelty_absent_when_no_signal_id(self, monkeypatch):
+        """A non-curiosity target (no signal id) → novelty None (never substitute pressure)."""
+        _canary_on(monkeypatch)
+        graph = make_mock_graph()
+        graph.pool.fetchrow = AsyncMock(return_value=None)
+        bridge = SymbolBridge(graph)
+        nov, meta = await bridge._target_novelty({"kind": "node", "ref": {"node_label": "x"},
+                                                  "pressure": 0.38})
+        assert nov is None and meta == {}
+
+    @pytest.mark.asyncio
+    async def test_ambient_directive_deadline_covers_novelty_fetch(self, monkeypatch):
+        """A stalled NOVELTY fetch (not just directive_for) must also hit the deadline →
+        (None, {}); the whole gather is under wait_for (codex build-1 P2-1)."""
+        _canary_on(monkeypatch)
+        graph = make_mock_graph()
+
+        async def _hang_fetchrow(*a, **k):
+            await asyncio.sleep(5)
+        graph.pool.fetchrow = _hang_fetchrow
+        bridge = SymbolBridge(graph)
+        monkeypatch.setattr(bridge, "_AMBIENT_DIRECTIVE_DEADLINE_S", 0.02)
+        d, m = await bridge._ambient_directive(
+            {"kind": "node", "ref": {"curiosity_signal_id": 7, "node_label": "x"}})
+        assert d is None and m == {}

@@ -335,14 +335,29 @@ def test_bind_no_actuators_is_empty():
     assert bind_directive(d, frozenset()) == {}      # host honours nothing → no-op
 
 
+def _delib(**kw):
+    # a directive carrying a real DELIBERATION-bearing signal (provenance), so bind_directive
+    # emits reasoning_effort (§21.6 P2-6: it now requires such a signal, not just input_state OK)
+    kw.setdefault("provenance", {"uncertainty_pressure": kw.get("deliberation", 0.0)})
+    kw.setdefault("input_state", InputState.OK)
+    return ControlDirective(**kw)
+
+
 def test_bind_deliberation_bands():
-    ok = InputState.OK
-    assert bind_directive(ControlDirective(deliberation=0.9, input_state=ok),
+    assert bind_directive(_delib(deliberation=0.9),
                           {"reasoning_effort"})["reasoning_effort"] == "high"
-    assert bind_directive(ControlDirective(deliberation=0.5, input_state=ok),
+    assert bind_directive(_delib(deliberation=0.5),
                           {"reasoning_effort"})["reasoning_effort"] == "medium"
-    assert bind_directive(ControlDirective(deliberation=0.1, input_state=ok),
+    assert bind_directive(_delib(deliberation=0.1),
                           {"reasoning_effort"})["reasoning_effort"] == "low"
+
+
+def test_bind_novelty_only_does_not_recommend_reasoning_effort():
+    """§21.6 P2-6: a novelty-only directive (input_state OK, deliberation 0, exploration_breadth>0)
+    must NOT recommend reasoning_effort — that would silently downgrade the host to 'low'."""
+    d = ControlDirective(deliberation=0.0, exploration_breadth=0.8, input_state=InputState.OK,
+                         provenance={"novelty_pressure": 0.8})
+    assert bind_directive(d, {"reasoning_effort", "model_tier"}) == {}
 
 
 def test_bind_only_includes_declared_actuators():
@@ -356,9 +371,8 @@ def test_bind_only_includes_declared_actuators():
 
 
 def test_bind_full_set():
-    d = ControlDirective(deliberation=0.9, invoke_specialist=True,
-                         seek_corroboration=True, action=DeferAction.CLARIFY,
-                         input_state=InputState.OK)
+    d = _delib(deliberation=0.9, invoke_specialist=True,
+               seek_corroboration=True, action=DeferAction.CLARIFY)
     rec = bind_directive(d, _ALL)
     assert rec == {"reasoning_effort": "high", "model_tier": "escalate",
                    "pre_answer_retrieval": True, "defer_action": "clarify"}
@@ -775,3 +789,52 @@ async def test_directive_for_uses_live_concerns(_metacog_master_on, monkeypatch)
     d = await directive_for(_Pool(), ControlContext(), live_concerns=_FakeStore(1.0, None, False))
     assert d.input_state is InputState.OK
     assert d.deliberation > 0.0        # live uncertainty drove deliberation
+
+
+# ── §21 novelty → exploration_breadth (the falsification-harness substrate) ──
+
+def test_novelty_only_signal_is_not_empty_and_sets_breadth():
+    s = SelfSignals(novelty_pressure=0.8)
+    assert not s.is_empty()                     # §21.6 P2-7: novelty-only must not read as empty
+    d = compute_directive(s, ControlContext())
+    assert d.input_state is InputState.OK
+    assert d.deliberation == 0.0                # novelty does NOT touch deliberation
+    assert d.exploration_breadth == pytest.approx(0.8)   # W_NOVELTY=1.0
+    assert "novelty_pressure" in d.provenance
+    # and it must NOT carry a deliberation-bearing provenance key → no reasoning_effort
+    assert bind_directive(d, {"reasoning_effort"}) == {}
+
+
+def test_activation_gate_deepens_on_novelty_alone():
+    """max(deliberation, exploration_breadth): novelty-only (deliberation 0) still expands
+    the activation gate — the whole point of the §21 pivot."""
+    d = compute_directive(SelfSignals(novelty_pressure=0.9), ControlContext())
+    p = activation_params_for(d)
+    assert p.max_hops > QUERY_PARAMS.max_hops            # novelty broadened the search
+    assert p.threshold_scale < QUERY_PARAMS.threshold_scale
+
+
+def test_novelty_varies_hops_across_range():
+    """0.61 vs 0.90 novelty give different depth (allocatable), unlike a flat signal."""
+    lo = activation_params_for(compute_directive(SelfSignals(novelty_pressure=0.61), ControlContext()))
+    hi = activation_params_for(compute_directive(SelfSignals(novelty_pressure=0.90), ControlContext()))
+    assert hi.max_hops >= lo.max_hops
+    assert hi.max_hops == QUERY_PARAMS.max_hops + 2 and lo.max_hops == QUERY_PARAMS.max_hops + 1
+
+
+def test_deliberation_still_wins_when_higher():
+    """Union: a higher deliberation masks novelty (documented coupling, §21.6 P2-6)."""
+    d = ControlDirective(deliberation=0.9, exploration_breadth=0.2, input_state=InputState.OK)
+    assert activation_params_for(d).max_hops == activation_params_for(
+        ControlDirective(deliberation=0.9, input_state=InputState.OK)).max_hops
+
+
+def test_bind_legacy_directive_without_provenance_still_binds():
+    """§21.6 P2-3: the reasoning_effort confinement touches NOVELTY-only directives only.
+    A non-novelty OK directive (even with empty provenance) keeps legacy binding."""
+    d = ControlDirective(deliberation=0.9, input_state=InputState.OK)   # no provenance, no novelty
+    assert bind_directive(d, {"reasoning_effort"})["reasoning_effort"] == "high"
+    # a genuine uncertainty=0 reading still binds 'low' (legacy), because it's not novelty-only
+    d0 = ControlDirective(deliberation=0.0, input_state=InputState.OK,
+                          provenance={"uncertainty_pressure": 0.0})
+    assert bind_directive(d0, {"reasoning_effort"})["reasoning_effort"] == "low"

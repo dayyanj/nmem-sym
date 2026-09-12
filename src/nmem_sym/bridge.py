@@ -23,6 +23,7 @@ Usage:
 """
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime, timezone
 from nmem_sym import config
@@ -36,6 +37,19 @@ if TYPE_CHECKING:
     from nmem_sym.drives import DriveAccumulator, Intent
 
 log = logging.getLogger(__name__)
+
+
+def _expansion_driver(breadth: float, deliberation: float) -> str:
+    """Attribute which ambient signal drove the activation-gate expansion (§21.6 P3-5). Both
+    feed activation_params_for via max(), so a positive TIE is 'both' (not mis-credited to
+    deliberation) and a zero tie is 'none'."""
+    if breadth <= 0.0 and deliberation <= 0.0:
+        return "none"
+    if breadth > deliberation:
+        return "breadth"
+    if deliberation > breadth:
+        return "deliberation"
+    return "both"
 
 
 @dataclass
@@ -72,6 +86,7 @@ class BridgeConfig:
     cluster_on_full_cycle: bool = config.settings.cluster_on_full_cycle
     dreamstate_on_nightly: bool = config.settings.dreamstate_on_nightly
     emit_curiosity_for_hypotheses: bool = config.settings.emit_curiosity_for_hypotheses
+    curiosity_business_impact_from_goals: bool = config.settings.curiosity_business_impact_from_goals
     dream_node_backlog: int = config.settings.dream_node_backlog
     dream_node_backlog_fraction: float = config.settings.dream_node_backlog_fraction
     curiosity_min_confidence: float = 0.3
@@ -2400,36 +2415,82 @@ class SymbolBridge:
     # (or an in-memory concern scan); anything slower than this is a fault, fall to None.
     _AMBIENT_DIRECTIVE_DEADLINE_S = 0.25
 
-    async def _ambient_directive(self):
+    async def _target_novelty(self, target):
+        """The RAW per-decision novelty source score for a targeted-explore concern (§21 /
+        §21.6 P1-1). The dispatched `target` carries only a composite-derived `pressure`
+        (~flat), NOT the novelty_score — so fetch the raw score from nmem_curiosity_signals
+        via the signal id in `target['ref']`. Returns (novelty, meta) or (None, {}) when the
+        target isn't a curiosity concern / the row is gone (→ neutral, never a substitute).
+        Fail-open."""
+        try:
+            ref = (target or {}).get("ref") or {}
+            sig_id = ref.get("curiosity_signal_id")
+            if sig_id is None:
+                return None, {}
+            # Eligibility/freshness (§21.6 P2-2): only an OPEN (unresolved) signal drives
+            # breadth — a resolved/stale signal's score is obsolete → neutral (row filtered
+            # out → None), never used just because the id still resolves.
+            row = await self._graph.pool.fetchrow(
+                "SELECT novelty_score, uncertainty_score, composite_score, trigger_type, "
+                "created_at, status FROM nmem_curiosity_signals "
+                "WHERE id = $1 AND resolved_at IS NULL", sig_id)
+            if row is None or row["novelty_score"] is None:
+                return None, {}
+            return float(row["novelty_score"]), {
+                "curiosity_signal_id": sig_id,
+                "novelty_score": float(row["novelty_score"]),   # raw score, kept in the record even
+                                                                # if the directive later errors (P3-4)
+                "status": row["status"],
+                "trigger_type": row["trigger_type"],
+                "uncertainty_score": (float(row["uncertainty_score"])
+                                      if row["uncertainty_score"] is not None else None),
+                "composite_score": (float(row["composite_score"])
+                                    if row["composite_score"] is not None else None),
+                "concern_pressure": (target or {}).get("pressure"),
+                "source_created_at": str(row["created_at"]),
+            }
+        except Exception as e:  # noqa: BLE001
+            log.debug("_target_novelty failed (fail-open to None): %s", e)
+            return None, {}
+
+    async def _ambient_directive(self, target=None):
         """Compute the AMBIENT self-state ControlDirective for the exploration/retrieval
-        activation gate (design §19). Returns None — skipping the self-state read entirely
-        — when the activation actuator is ``off``, so an off (or master-off) gate is
-        byte-identical AND costs nothing.
+        activation gate (design §19/§21). Returns ``(directive, novelty_meta)`` or
+        ``(None, {})`` — skipping the self-state read entirely — when the activation actuator
+        is ``off``, so an off (or master-off) gate is byte-identical AND costs nothing.
 
         The off-check keys on ``activation_mode()`` rather than the master switch that
-        ``directive_for`` guards on (codex §19.1 P2-8): the master switch may be on for a
-        *different* actuator (e.g. reasoning_effort), so gating the gather on the master
-        alone would do a self-state read on every targeted exploration while the activation
-        gate itself is off.
+        ``directive_for`` guards on (codex §19.1 P2-8). When a targeted concern is supplied,
+        its RAW novelty score (§21) is threaded as ``novelty_pressure`` → drives
+        exploration_breadth (NOT reasoning_effort — §21.6 P2-6).
 
-        Fail-open to None on ANY error OR a stalled read (a bounded deadline, codex build-1
-        P2-1) — exploration must never break or hang on this instrumentation read. External
-        cancellation still propagates (CancelledError is not an ``Exception``)."""
+        Fail-open to ``(None, {})`` on ANY error OR a stalled read (bounded deadline, codex
+        build-1 P2-1) — exploration must never break or hang on this instrumentation read.
+        External cancellation still propagates (CancelledError is not an ``Exception``)."""
         try:
             import asyncio
             from nmem_sym import metacog
             if metacog.activation_mode() == "off":
-                return None
-            ctx = metacog.ControlContext(agent_id=self.effective_owner())
-            return await asyncio.wait_for(
-                metacog.directive_for(self._graph.pool, ctx,
-                                      live_concerns=self._live_concerns()),
-                timeout=self._AMBIENT_DIRECTIVE_DEADLINE_S)
+                return None, {}
+
+            async def _gather():
+                # BOTH reads (the novelty fetch AND directive_for) run under the one deadline —
+                # a stalled novelty fetch must not hang the drive loop either (codex build-1 P2-1;
+                # the fetch is outside wait_for otherwise). Returns (directive, meta).
+                novelty, nmeta = await self._target_novelty(target)
+                ctx = metacog.ControlContext(agent_id=self.effective_owner())
+                directive = await metacog.directive_for(
+                    self._graph.pool, ctx, live_concerns=self._live_concerns(),
+                    novelty_pressure=novelty)
+                return directive, nmeta
+
+            return await asyncio.wait_for(_gather(), timeout=self._AMBIENT_DIRECTIVE_DEADLINE_S)
         except Exception as e:  # noqa: BLE001 (incl. TimeoutError; not CancelledError)
             log.debug("_ambient_directive failed/timed out (fail-open to None): %s", e)
-            return None
+            return None, {}
 
-    def _record_activation_decision(self, site: str, query: str, directive) -> None:
+    def _record_activation_decision(self, site: str, query: str, directive,
+                                    novelty_meta: dict | None = None) -> None:
         """Emit a structured, site-attributed decision record for the ambient activation
         gate (design §19.1 P2-9: the generic api.py canary log is not enough to drive the
         step-2 REPLAY eval — it lacks the site, the query, and the ambient inputs).
@@ -2468,10 +2529,16 @@ class SymbolBridge:
                 "signal_source": "live" if live else "persisted",
                 "input_state": directive.input_state.value,
                 "deliberation": directive.deliberation,           # full precision
+                "exploration_breadth": directive.exploration_breadth,   # §21 novelty-driven
                 "decision_confidence": directive.decision_confidence,
                 "base_params": base_d,
                 "would_params": would_d,
                 "would_change_params": base_d != would_d,          # a PARAM delta, not an output delta
+                # which input drove the expansion (§21.6 P2-6/P3-5 — attribution survives the
+                # max(): a positive tie is "both", a zero tie is "none", never mis-credited):
+                "expansion_driver": _expansion_driver(directive.exploration_breadth,
+                                                      directive.deliberation),
+                "novelty": novelty_meta or {},     # raw novelty score + signal id + freshness (§21.6 P1-1)
                 "provenance": directive.provenance,
             }
             log.info("[metacog decision] %s", json.dumps(record, default=str))
@@ -3400,8 +3467,9 @@ class SymbolBridge:
                 # canary/active. Wrapped so instrumentation NEVER breaks exploration, even
                 # on an unexpected error inside the (already fail-open) helpers (codex P3-5).
                 try:
-                    directive = await self._ambient_directive()
-                    self._record_activation_decision("targeted_explore", str(label), directive)
+                    directive, nmeta = await self._ambient_directive(target)
+                    self._record_activation_decision("targeted_explore", str(label),
+                                                     directive, nmeta)
                 except Exception as e:  # noqa: BLE001
                     log.debug("metacog canary instrumentation failed (ignored): %s", e)
                 await self._graph.activate(str(label))

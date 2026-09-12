@@ -108,18 +108,25 @@ class SelfSignals:
     ambiguity_ratio: float | None = None
     predicted_success: float | None = None
     recent_surprise: float | None = None
+    # novelty (§21 — per-decision novelty of the concern being explored; drives
+    # exploration_breadth, NOT deliberation, so it never touches reasoning_effort).
+    # NOTE (§21.6 P1-2): for structural-hole curiosity this equals the endpoint pair's
+    # cosine SIMILARITY — a HYPOTHESIS input, not an established "search deeper" signal.
+    novelty_pressure: float | None = None
 
     def is_empty(self) -> bool:
         """True when no signal at all was available — the mapping should abstain.
 
-        Every independently-optional field counts, including ``evidence`` and
-        ``predicted_success`` (codex step-1 P2): a caller supplying only one of
-        those still carries real self-state that must survive into the directive."""
+        Every independently-optional field counts, including ``evidence``,
+        ``predicted_success`` (codex step-1 P2) and ``novelty_pressure`` (§21.6 P2-7 —
+        else a novelty-only signal is wrongly read as empty → neutral): a caller
+        supplying only one of those still carries real self-state."""
         return all(
             v is None for v in (
                 self.stance, self.success_rate, self.evidence, self.known,
                 self.uncertainty_pressure, self.coherence_pressure,
                 self.ambiguity_ratio, self.predicted_success, self.recent_surprise,
+                self.novelty_pressure,
             )
         ) and not self.named_contradiction
 
@@ -127,7 +134,9 @@ class SelfSignals:
 @dataclass(frozen=True)
 class ControlDirective:
     """Structured control output. Consumed by *actuators*, never rendered to prose."""
-    deliberation: float = 0.0                # 0..1 "think harder" pressure
+    deliberation: float = 0.0                # 0..1 "think harder" pressure (→ reasoning_effort)
+    exploration_breadth: float = 0.0         # 0..1 novelty-driven retrieval expansion (§21) — activation
+                                             # gate ONLY; deliberately NOT a reasoning_effort input (P2-6)
     seek_corroboration: bool = False         # gather counter-evidence before committing
     action: DeferAction = DeferAction.NONE
     invoke_specialist: bool = False          # DEMONSTRATED weakness (not unfamiliarity)
@@ -151,7 +160,29 @@ _W_UNCERTAINTY = 0.5
 _W_AMBIGUITY = 0.3
 _W_SURPRISE = 0.2
 _W_COMPETENCE = 0.4      # how much demonstrated competence pulls deliberation up/down
+_W_NOVELTY = 1.0         # novelty_pressure → exploration_breadth (§21; tuned against the eval)
 _HIGH_STAKES = 0.7
+
+# Provenance keys that mean a DELIBERATION-bearing signal was actually read. reasoning_effort
+# is bound ONLY when one is present (§21.6 P2-6): a novelty-only directive is input_state=OK
+# but must NOT recommend reasoning_effort='low' (a silent host downgrade). novelty is NOT here.
+_DELIBERATION_PROV_KEYS = frozenset(
+    {"uncertainty_pressure", "ambiguity_ratio", "recent_surprise", "competence"})
+
+
+def _has_deliberation_signal(d: "ControlDirective") -> bool:
+    return any(k in d.provenance for k in _DELIBERATION_PROV_KEYS)
+
+
+def _reasoning_effort_eligible(d: "ControlDirective") -> bool:
+    """reasoning_effort binding eligibility (§21.6 P2-6, scoped per codex P2-3). LEGACY
+    behaviour is preserved for every non-novelty directive (they still bind on deliberation,
+    including 'low') — the ONLY new restriction is that a NOVELTY-ONLY directive (novelty in
+    provenance, no deliberation-bearing signal) must NOT bind reasoning_effort, else it would
+    silently downgrade the host to 'low'. So the confinement touches novelty alone; nothing
+    else changes → byte-identical for the pre-§21 cases."""
+    novelty_only = ("novelty_pressure" in d.provenance) and not _has_deliberation_signal(d)
+    return not novelty_only
 
 
 def _clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
@@ -196,6 +227,16 @@ def compute_directive(signals: SelfSignals, ctx: ControlContext) -> ControlDirec
 
     delib = _clamp(delib)
 
+    # exploration_breadth (§21): per-decision novelty → retrieval expansion. Separate from
+    # deliberation so it drives ONLY the activation gate (never reasoning_effort — P2-6).
+    # HYPOTHESIS input, not an established law: for structural-hole curiosity novelty == the
+    # endpoint pair's cosine similarity (§21.6 P1-2), so "more similar ⇒ broader" is exactly
+    # what the falsification eval tests (positive vs inverse arm), not an assumption.
+    breadth = 0.0
+    if signals.novelty_pressure is not None:
+        breadth = _clamp(_W_NOVELTY * _clamp(signals.novelty_pressure))
+        prov["novelty_pressure"] = signals.novelty_pressure
+
     # seek_corroboration: a named contradiction under coherence pressure, OR
     # unfamiliarity on a high-stakes task (gather evidence before committing).
     seek = False
@@ -231,6 +272,7 @@ def compute_directive(signals: SelfSignals, ctx: ControlContext) -> ControlDirec
 
     return ControlDirective(
         deliberation=delib,
+        exploration_breadth=breadth,
         seek_corroboration=seek,
         action=action,
         invoke_specialist=specialist,
@@ -294,7 +336,8 @@ async def _read_concern_signals(pool, agent_id: str):
     return unc, coh, named
 
 
-async def gather_signals(pool, ctx: ControlContext, *, live_concerns=None) -> SelfSignals:
+async def gather_signals(pool, ctx: ControlContext, *, live_concerns=None,
+                         novelty_pressure=None) -> SelfSignals:
     """Populate SelfSignals from existing tables, fail-open. Never raises.
 
     Reads venture+domain-scoped competence (capability.assess_scoped_capability) and
@@ -332,6 +375,7 @@ async def gather_signals(pool, ctx: ControlContext, *, live_concerns=None) -> Se
     return SelfSignals(
         stance=stance, success_rate=success_rate, evidence=evidence, known=known,
         uncertainty_pressure=unc, coherence_pressure=coh, named_contradiction=named,
+        novelty_pressure=novelty_pressure,   # §21 — per-decision, supplied by the explore site
     )
 
 
@@ -355,7 +399,12 @@ def activation_params_for(
     both signals asking for care should not cancel; the envelope keeps it safe. (In
     step 1 ``emotion`` is always None; the parameter fixes the contract for step 2.)
     """
-    d = _clamp(directive.deliberation)
+    # "Either signal requests expansion" policy (§21.6 P2-6): the activation gate deepens on
+    # whichever ambient signal is higher — deliberation (uncertainty/difficulty) OR
+    # exploration_breadth (novelty). Union by max; breadth defaults 0 so this is byte-identical
+    # to the pre-§21 deliberation-only mapping when no novelty is present. The decision record
+    # (bridge) captures BOTH inputs so attribution isn't lost to the max.
+    d = _clamp(max(directive.deliberation, directive.exploration_breadth))
 
     extra_hops = round(d * _MAX_EXTRA_HOPS)
     max_hops = min(base.max_hops + extra_hops, _HOPS_CEILING)
@@ -407,7 +456,8 @@ _EFFORT_HIGH = 0.67
 _EFFORT_MEDIUM = 0.34
 
 
-async def directive_for(pool, ctx: ControlContext, *, live_concerns=None) -> ControlDirective:
+async def directive_for(pool, ctx: ControlContext, *, live_concerns=None,
+                        novelty_pressure=None) -> ControlDirective:
     """Read self-state and compute the directive for a decision point:
     ``gather_signals`` ∘ ``compute_directive``. Fail-open to a neutral directive so a
     provider can call this unconditionally.
@@ -420,7 +470,8 @@ async def directive_for(pool, ctx: ControlContext, *, live_concerns=None) -> Con
     if not getattr(config.settings, "metacog_enabled", False):
         return ControlDirective.neutral(InputState.DISABLED)
     try:
-        signals = await gather_signals(pool, ctx, live_concerns=live_concerns)
+        signals = await gather_signals(pool, ctx, live_concerns=live_concerns,
+                                       novelty_pressure=novelty_pressure)
         return compute_directive(signals, ctx)
     except Exception as e:  # noqa: BLE001
         log.debug("directive_for failed (fail-open to neutral): %s", e)
@@ -451,7 +502,11 @@ def bind_directive(directive: ControlDirective, actuators: frozenset[str]) -> di
     rec: dict = {}
     if directive.input_state is not InputState.OK or not actuators:
         return rec
-    if "reasoning_effort" in actuators:
+    # reasoning_effort requires an actual DELIBERATION-bearing signal (§21.6 P2-6). A
+    # novelty-only directive is input_state=OK with deliberation 0 — binding it here would
+    # recommend 'low', silently DOWNGRADING the host below baseline. Novelty is confined to
+    # the activation gate; it must not reach reasoning_effort.
+    if "reasoning_effort" in actuators and _reasoning_effort_eligible(directive):
         d = directive.deliberation
         rec["reasoning_effort"] = (
             "high" if d >= _EFFORT_HIGH else "medium" if d >= _EFFORT_MEDIUM else "low"
@@ -557,7 +612,8 @@ def _directive_snapshot(d: ControlDirective | None) -> dict | None:
     if d is None:
         return None
     return {
-        "deliberation": d.deliberation, "seek_corroboration": d.seek_corroboration,
+        "deliberation": d.deliberation, "exploration_breadth": d.exploration_breadth,
+        "seek_corroboration": d.seek_corroboration,
         "action": d.action.value, "invoke_specialist": d.invoke_specialist,
         "evidence_sufficiency": d.evidence_sufficiency,
         "predicted_success": d.predicted_success,
