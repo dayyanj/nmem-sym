@@ -3184,6 +3184,60 @@ class SymbolBridge:
                 objective = await self._enrich_goal_objective(intent)
             except Exception as e:  # noqa: BLE001
                 log.warning("goal enrichment failed (→ templated objective): %s", e)
+        # SECOND dedup gate — on the ENRICHED objective. The pre-check above compares the raw
+        # per-signal target_emb, but DRIVES_GOAL_LLM_ENRICH collapses diverse raw signals about ONE
+        # topic into near-identical objectives (michelle: target_emb sim 0.37-0.71 → no reinforce, yet
+        # enriched objectives 0.87-0.97 → near-dup goals accumulate). So re-check the enriched objective
+        # against existing OPEN same-(drive,action) goals' objective_embedding; reinforce+skip if
+        # >= goal_reinforce_objective_similarity. Same owner + REINFORCE_TOPIC_KINDS scope as the
+        # pre-check. OFF (default) → byte-identical. Enrichment cost is already paid (the alternative
+        # was wasting it on a duplicate). Best-effort: any error falls through to create.
+        if (config.settings.goal_reinforce_post_enrich and objective
+                and kind in REINFORCE_TOPIC_KINDS
+                and config.settings.goal_reinforce_objective_similarity < 1.0):
+            try:
+                import json as _json
+                obj_emb = self._graph._embedder.embed(objective)
+                # Exact scan over the small scoped subset (no ORDER BY/LIMIT → no HNSW approximation a
+                # status/owner filter could hollow out; same exactness rationale as the target_emb path).
+                # `source_ref ? 'target_emb'` restricts candidates to eligible TOPIC goals: create_goal_
+                # from_intent only stores target_emb for REINFORCE_TOPIC_KINDS, so this excludes
+                # identity-bound goals (prediction/entity) — else a topic concern could be merged into an
+                # independent identity-bound goal that happens to share (drive,action) (codex P2, mirrors
+                # the pre-check's candidate restriction).
+                rows = await pool.fetch(
+                    """
+                    SELECT id, 1 - (objective_embedding <=> $1::vector) AS sim
+                    FROM symbol_goals
+                    WHERE source_type = 'drive_intent'
+                      AND status NOT IN ('achieved', 'failed', 'abandoned')
+                      AND objective_embedding IS NOT NULL
+                      AND source_ref ? 'target_emb'
+                      AND source_ref->>'drive' = $2
+                      AND source_ref->>'action' = $3
+                      AND ($4::text IS NULL OR owner_agent = $4)
+                    """,
+                    _json.dumps(obj_emb), intent.drive_name, intent.action,
+                    self.effective_owner(),  # dedup under the SAME owner goals are written (P2)
+                )
+                best_id, best_sim = None, 0.0
+                for r in rows:
+                    s = float(r["sim"]) if r["sim"] is not None else 0.0
+                    if s > best_sim:
+                        best_sim, best_id = s, r["id"]
+                if best_id is not None and best_sim >= config.settings.goal_reinforce_objective_similarity:
+                    await pool.execute(
+                        "UPDATE symbol_goals SET priority = GREATEST(priority, $2), "
+                        "updated_at = now() WHERE id = $1",
+                        best_id, float(intent.pressure))
+                    log.info("drive-goal dedup (post-enrich): reinforced #%d (obj_sim=%.2f) for '%s' "
+                             "— skipped create", best_id, best_sim, objective[:60])
+                    await viz_emit("goal.reinforced",
+                                   {"goal_id": best_id, "similarity": round(best_sim, 3),
+                                    "stage": "post_enrich"})
+                    return
+            except Exception as e:  # noqa: BLE001 — dedup is best-effort; never block creation
+                log.warning("post-enrich goal dedup failed (→ create): %s", e)
         from .goals import create_goal_from_intent
         await create_goal_from_intent(pool, self._graph._embedder, intent, objective=objective,
                                       owner_agent=self.effective_owner())
