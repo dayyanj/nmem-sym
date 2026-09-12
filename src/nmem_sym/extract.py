@@ -69,6 +69,37 @@ def _get_extract_semaphore() -> asyncio.Semaphore | None:
 
 import re as _re
 
+# The agent's OWN goal/pursuit self-references ("goal #171", "pursued goal #208", "pursuit of goal
+# #17") are NOT domain knowledge. Extracting them as graph nodes pollutes the graph with near-identical
+# reference nodes whose ~0.9 mutual similarity drives a self-referential curiosity echo (goal#X ~
+# goal#Y → more goals about the same thing). Filter them so the graph holds what the agent learned
+# about the WORLD, not restatements of its own goals.
+_SELF_REF_RE = _re.compile(
+    r"^\s*(?:pursued\s+)?goal\s*#\s*\d+\s*$"          # "goal #171", "pursued goal #208"
+    r"|^\s*pursuit(?:\s+of\s+goal\s*#\s*\d+)?\s*$",    # "pursuit", "pursuit of goal #17"
+    _re.IGNORECASE,
+)
+
+
+def _is_self_reference(label) -> bool:
+    """True if a node label is the agent's own goal/pursuit reference (not domain knowledge).
+    Non-string labels (malformed LLM output, e.g. an int) are NOT self-references — return False
+    rather than let re.match raise and abort the whole extraction run at the filter step."""
+    return isinstance(label, str) and bool(_SELF_REF_RE.match(label))
+
+
+def _triple_is_self_ref(t) -> bool:
+    """A Triple (accepted) with a goal/pursuit self-reference at either endpoint."""
+    return _is_self_reference(getattr(t, "subject_label", "")) or _is_self_reference(getattr(t, "object_label", ""))
+
+
+def _proposal_is_self_ref(r: dict) -> bool:
+    """A rejected edge-type proposal (dict) with a self-reference at either endpoint — filtered too,
+    so auto-promotion (dreamstate) can't replay the pollution back into the graph."""
+    td = r.get("triple_data") or {}
+    return (_is_self_reference((td.get("subject") or {}).get("label"))
+            or _is_self_reference((td.get("object") or {}).get("label")))
+
 
 def _split_paragraphs(content: str) -> list[str]:
     """Split content into paragraphs on blank-line boundaries.
@@ -959,6 +990,7 @@ async def run_extraction(
     total_triples = 0
     total_nodes = 0
     total_edges = 0
+    total_self_ref_filtered = 0   # triples dropped because an endpoint was a goal/pursuit self-ref
     # Nodes whose degree may change this run — the endpoints of every edge we
     # upsert. Only these need their firing_threshold recomputed, so we scope
     # update_firing_thresholds to them instead of re-scanning the whole table
@@ -986,6 +1018,15 @@ async def run_extraction(
                     continue
 
                 triples_result, rejected_result = result
+                # Drop the agent's own goal/pursuit self-references from BOTH the accepted triples AND
+                # the rejected edge-type proposals — not domain knowledge, and their near-identical
+                # embeddings drive a self-referential curiosity echo. Filtering the proposals too
+                # stops auto-promotion (dreamstate) replaying the pollution back in (codex).
+                _n0 = len(triples_result) + len(rejected_result)
+                triples_result = [t for t in triples_result if not _triple_is_self_ref(t)]
+                rejected_result = [r for r in rejected_result if not _proposal_is_self_ref(r)]
+                total_self_ref_filtered += _n0 - len(triples_result) - len(rejected_result)
+
                 if rejected_result:
                     await _record_proposals(pool, entry["id"], domain, rejected_result)
 
@@ -1087,7 +1128,8 @@ async def run_extraction(
     stats = await graph_stats(pool)
 
     log.info(f"\n=== Extraction Complete ({elapsed:.1f}s) ===")
-    log.info(f"  Triples: {total_triples}, New nodes: {total_nodes}, New edges: {total_edges}")
+    log.info(f"  Triples: {total_triples}, New nodes: {total_nodes}, New edges: {total_edges}"
+             + (f", self-ref filtered: {total_self_ref_filtered}" if total_self_ref_filtered else ""))
     log.info(f"  Graph: {stats['nodes']} nodes, {stats['edges']} edges ({stats['archived']} archived)")
 
     await pool.close()
