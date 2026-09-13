@@ -4531,14 +4531,22 @@ class SymbolBridge:
             return
         pool = self._graph.pool
 
-        if target and target.get('kind') == 'hypothesis':
-            hyp_id = target.get('ref', {}).get('hypothesis_id')
+        # Targeted hypothesis verify. Two concern kinds route here:
+        #   • 'speculation' (Phase-1 Uncertainty §8.4): a low-confidence speculative hypothesis the
+        #     backlog sweep surfaced — verify it by DETERMINISTIC grounding only (no LLM feed; a
+        #     speculative claim needs evidence accumulation, not abduction).
+        #   • 'hypothesis' (legacy/disputed): additionally FEED via abductive rechallenge (generate
+        #     candidate explanations for the dispute) BEFORE grounding.
+        # DISCHARGE for both is Law-6 gated on the deterministic grounding verdict (a committed
+        # speculative→grounded|disputed transition), never on the abductive generation.
+        if target and target.get('kind') in ('hypothesis', 'speculation'):
+            kind = target.get('kind')
+            hyp_id = (target.get('ref') or {}).get('hypothesis_id')
             if hyp_id is not None:
-                log.info("Drive verify (targeted): hypothesis #%s", hyp_id)
                 self._stats.verifications_run += 1
                 self._stats.last_verification_at = datetime.now(timezone.utc)
-                await self._trigger_abductive_for_disputed({'hypothesis_id': hyp_id})
-                return
+                return await self._verify_hypothesis_target(
+                    int(hyp_id), kind, feed_abductive=(kind == 'hypothesis'))
 
         # Prediction-overdue verify (temporal.prediction_overdue concern). Ground THAT
         # prediction directly — cheap LTM-matching, not a full dreamstate. Previously this
@@ -4552,40 +4560,45 @@ class SymbolBridge:
             plugin = self._prediction_plugin
             self._stats.verifications_run += 1
             self._stats.last_verification_at = datetime.now(timezone.utc)
-            if plugin is not None and pid is not None:
-                try:
-                    st = await plugin.ground_predictions(prediction_ids=[int(pid)])
-                    log.info("Drive verify (targeted): prediction #%s → grounded %d "
-                             "(confirmed %d, refuted %d, expired %d)",
-                             pid, st.checked, st.confirmed, st.refuted, st.expired)
-                    # Deadline-resolution (part 2): close the pressure-OUT loop. If the targeted
-                    # prediction reached a terminal verdict (or is gone), resolve its bound
-                    # uncertainty concern directly here — the bridge owns both _drives and the
-                    # prediction plugin, so this is the natural integration point and it's
-                    # envelope-independent (a drive_emit('prediction.resolved') would arrive at
-                    # on_event as a FLAT payload whose ref on_event can't read unless
-                    # drive_event_envelope is on; temporal's mint path calls on_event directly for
-                    # the same reason). resolve_target is idempotent — a no-op if already gone.
-                    if (config.settings.prediction_deadline_resolution
-                            and self._drives is not None
-                            and getattr(self._drives, "concerns", None) is not None):
-                        still_pending = await pool.fetchval(
-                            "SELECT status = 'pending' FROM symbol_predictions WHERE id = $1",
-                            int(pid))
-                        if still_pending is not True:      # resolved verdict, or row gone
-                            self._drives.concerns.resolve_target(
-                                "uncertainty", "prediction", {"prediction_id": int(pid)})
-                except Exception as e:  # noqa: BLE001 — a verify must never crash the drive loop
-                    log.warning("Drive verify prediction #%s grounding failed: %s", pid, e)
-            else:
-                # If the plugin is missing, register_dreamstate never ran — so nightly
-                # grounding isn't registered either, and this pressure would go unresolved.
-                # Surface it rather than swallow it silently.
+            if plugin is None or pid is None:
+                # No plugin/pid → we cannot ground, so we verified NOTHING: honest 0.0 (Law 1) so the
+                # pressure persists rather than falsely discharging (the pre-Phase-1 None→1.0 bug).
                 log.warning("Drive verify: could not ground prediction target "
                             "(pid=%s, plugin=%s) — overdue prediction pressure left "
                             "unresolved; check PredictionPlugin wiring",
                             pid, "set" if plugin is not None else "MISSING")
-            return
+                return 0.0
+            try:
+                st = await plugin.ground_predictions(prediction_ids=[int(pid)])
+                log.info("Drive verify (targeted): prediction #%s → grounded %d "
+                         "(confirmed %d, refuted %d, expired %d)",
+                         pid, st.checked, st.confirmed, st.refuted, st.expired)
+                # The DISCHARGE VERDICT (Law 1): did the prediction reach a terminal status? A row
+                # still 'pending' after grounding is a genuine no-op — no source-state transition —
+                # so verify must NOT discharge (the pre-Phase-1 None→1.0 falsely quieted uncertainty
+                # for an unresolved prediction). A resolved verdict (or a row gone) is a real
+                # transition → full discharge. `still_pending` is the committed-state signal.
+                still_pending = await pool.fetchval(
+                    "SELECT status = 'pending' FROM symbol_predictions WHERE id = $1", int(pid))
+                resolved = (still_pending is not True)      # terminal verdict, or row gone
+                ref = {"prediction_id": int(pid)}
+                if resolved:
+                    # Close the pressure-OUT loop: resolve the bound uncertainty concern directly
+                    # (envelope-independent — the bridge owns _drives + the plugin). Gated on
+                    # prediction_deadline_resolution for backward-compat; the verdict strength
+                    # discharges the pressure regardless via settlement. resolve_target is idempotent.
+                    if (config.settings.prediction_deadline_resolution
+                            and self._drives is not None
+                            and getattr(self._drives, "concerns", None) is not None):
+                        self._drives.concerns.resolve_target("uncertainty", "prediction", ref)
+                    await self._settle_uncertainty_backoff("prediction", str(int(pid)), verdict=True)
+                    return 1.0
+                # Pending → honest 0.0 + Law-5 backoff so an ungroundable prediction stops re-firing.
+                await self._settle_uncertainty_backoff("prediction", str(int(pid)), verdict=False, ref=ref)
+                return 0.0
+            except Exception as e:  # noqa: BLE001 — a verify must never crash the drive loop
+                log.warning("Drive verify prediction #%s grounding failed: %s", pid, e)
+                return 0.0
 
         # Info-gain experiment selection (Slice C): ONLY for a DIFFUSE verify (no target)
         # and ONLY when A4 posteriors are enabled. Gating on `target is None` keeps a
@@ -4602,8 +4615,13 @@ class SymbolBridge:
                          "most-discriminating experiment among competing sets", chosen)
                 self._stats.verifications_run += 1
                 self._stats.last_verification_at = datetime.now(timezone.utc)
+                # The abductive rechallenge FEEDS candidate explanations (LLM generation); it is not
+                # itself a source-state transition, so a DIFFUSE verify that only generated must
+                # honest-0 (Law 6) — discharge is re-earned when the resulting hypotheses ground.
+                # (Targeted verify carries a concern whose grounding verdict discharges; this diffuse
+                # path has no bound target to resolve.)
                 await self._trigger_abductive_for_disputed({'hypothesis_id': chosen})
-                return
+                return 0.0
 
         count = await pool.fetchval("""
             SELECT count(*) FROM symbol_hypotheses
@@ -4625,6 +4643,80 @@ class SymbolBridge:
             # honest ZERO — nothing was verified here, so uncertainty must not fully discharge.
             return 0.0
         return None
+
+    async def _verify_hypothesis_target(self, hyp_id: int, target_kind: str, *,
+                                        feed_abductive: bool) -> float:
+        """Targeted verify of one speculative hypothesis (Phase-1 Uncertainty §8.4).
+
+        FEED (optional, Law 6): for a disputed hypothesis, abductive rechallenge generates candidate
+        explanations — a FEED, never a discharge. DISCHARGE (Law 1): run the DETERMINISTIC grounding
+        watcher on exactly this hypothesis (age-bypassed) and read whether it committed a terminal
+        transition (speculative → grounded|disputed). A committed verdict → resolve the bound
+        uncertainty concern + clear backoff → 1.0; no verdict (still speculative, no new evidence) →
+        honest 0.0 + Law-5 backoff so an ungroundable hypothesis stops re-firing verify.
+
+        Returns the honest grounding-verdict strength; the registry's GROUNDING_VERDICT_PREDICATE
+        then re-gates it (binary) at the discharge seam."""
+        log.info("Drive verify (targeted %s): hypothesis #%s", target_kind, hyp_id)
+        if feed_abductive:
+            await self._trigger_abductive_for_disputed({'hypothesis_id': hyp_id})
+        ref = {"hypothesis_id": int(hyp_id)}
+        try:
+            from .hypothesis import auto_ground_hypotheses
+            from .drive_events import drive_emit
+            embedder = getattr(self._graph, "_embedder", None)
+            stats = await auto_ground_hypotheses(
+                self._graph.pool, embedder, event_emitter=drive_emit,
+                hypothesis_ids=[int(hyp_id)])
+        except Exception as e:  # noqa: BLE001 — a verify must never crash the drive loop
+            log.warning("Drive verify hypothesis #%s grounding failed: %s", hyp_id, e)
+            return 0.0
+        transitioned = (stats.confirmed + stats.disputed) > 0
+        if transitioned:
+            log.info("Drive verify: hypothesis #%s reached a verdict (grounded %d, disputed %d)",
+                     hyp_id, stats.confirmed, stats.disputed)
+            # The hypothesis.confirmed/disputed event (emitted by auto_ground) already resolves the
+            # COHERENCE hypothesis concern; resolve the UNCERTAINTY target concern here too.
+            if self._drives is not None and getattr(self._drives, "concerns", None) is not None:
+                self._drives.concerns.resolve_target("uncertainty", target_kind, ref)
+            await self._settle_uncertainty_backoff(target_kind, str(int(hyp_id)), verdict=True)
+            return 1.0
+        # No verdict — nothing committed. Honest 0.0 + backoff (evidence may arrive later).
+        await self._settle_uncertainty_backoff(target_kind, str(int(hyp_id)), verdict=False, ref=ref)
+        return 0.0
+
+    async def _settle_uncertainty_backoff(self, target_kind: str, fingerprint: str, *,
+                                          verdict: bool, ref: dict | None = None) -> None:
+        """Law-5 backoff for a uncertainty verify (mirrors recall/competence). A grounding VERDICT
+        clears the target's ledger row; a NO-VERDICT verify accrues exponential futility and stamps
+        the bound concern's `suspended_until` so it stops re-firing verify every cooldown (preserved,
+        not resolved — I1). Inert unless `drives_contract_uncertainty` is on (fail-open)."""
+        if not config.settings.drives_contract_uncertainty:
+            return
+        key = dict(owner=self.effective_owner(), drive='uncertainty', action='verify',
+                   target_kind=target_kind, target_fingerprint=fingerprint)
+        base = int(config.settings.uncertainty_backoff_base_seconds)
+        cap = int(config.settings.uncertainty_backoff_cap_seconds)
+        if verdict:
+            await self._safe("uncertainty_backoff_clear", drive_backoff.clear(self._graph.pool, **key))
+            return
+        try:
+            row = await drive_backoff.record_no_match(
+                self._graph.pool, **key, corpus_revision=0, base_seconds=base, cap_seconds=cap)
+            retry = row.get("next_retry_at") if isinstance(row, dict) else None
+        except Exception:                        # fail-open — a ledger write must not break verify
+            log.debug("uncertainty backoff record failed for %r", fingerprint, exc_info=True)
+            return
+        # Suspend the bound concern's firing eligibility in memory (aggregate/top exclude suspended
+        # concerns; decay preserves them) so it stops re-firing until next_retry_at.
+        if retry is not None and ref is not None and self._drives is not None:
+            concerns = getattr(self._drives, "concerns", None)
+            if concerns is not None:
+                from .concerns import concern_key
+                c = concerns.get(concern_key("uncertainty", target_kind, ref))
+                if c is not None:
+                    c.suspended_until = (retry.timestamp() if hasattr(retry, "timestamp")
+                                         else float(retry))
 
     async def _do_extraction(self, target: dict | None = None) -> None:
         """Drive-triggered extraction from unprocessed LTM entries."""

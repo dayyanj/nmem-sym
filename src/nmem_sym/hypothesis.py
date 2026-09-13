@@ -901,6 +901,7 @@ async def auto_ground_hypotheses(
     min_age_hours: int | None = None,
     ttl_hours: int | None = None,
     event_emitter=None,
+    hypothesis_ids: list[int] | None = None,
 ) -> HypothesisGroundingStats:
     """Two-outcome accumulating watcher closing the hypothesis loop.
 
@@ -918,9 +919,17 @@ async def auto_ground_hypotheses(
             hypothesis.confirmed / hypothesis.disputed events.
             Bridge sets this to its drive_emit. None = no emission
             (test/standalone path).
+        hypothesis_ids: TARGETED grounding (Phase-1 Uncertainty). When
+            given, ground exactly these speculative hypotheses and
+            BYPASS the min_age/ttl freshness window — a drive-triggered
+            targeted verify grounds the specific hypothesis its concern
+            named regardless of age (the age window is only relevant to
+            the periodic sweep's ordering). The caller then reads
+            stats.confirmed + stats.disputed to know whether the target
+            committed a terminal transition (the discharge verdict).
 
-    Returns HypothesisGroundingStats. The caller (dreamstate cycle)
-    decides what to do with them.
+    Returns HypothesisGroundingStats. The caller (dreamstate cycle /
+    targeted verify) decides what to do with them.
 
     Defensive — failures inside the per-row loop log warnings and
     continue so one bad hypothesis doesn't take down the whole pass.
@@ -935,21 +944,33 @@ async def auto_ground_hypotheses(
     refute_threshold = config.settings.hypothesis_refutation_threshold
     stats = HypothesisGroundingStats()
 
+    _cols = ("id, description, path_edges, path_nodes, created_at, test_predicate, "
+             "evidence_confirming, evidence_refuting, evidence_ids, hypothesis_type")
     try:
-        pending = await pool.fetch(
-            """
-            SELECT id, description, path_edges, path_nodes, created_at,
-                   test_predicate, evidence_confirming, evidence_refuting,
-                   evidence_ids, hypothesis_type
-            FROM symbol_hypotheses
-            WHERE status = 'speculative'
-              AND created_at < NOW() - make_interval(hours => $1)
-              AND created_at > NOW() - make_interval(hours => $2)
-            ORDER BY created_at ASC
-            LIMIT 100
-            """,
-            min_age, ttl,
-        )
+        if hypothesis_ids is not None:
+            ids = [int(h) for h in hypothesis_ids]
+            if not ids:
+                return stats
+            # Targeted: exactly these speculative hypotheses, age window bypassed.
+            pending = await pool.fetch(
+                f"SELECT {_cols} FROM symbol_hypotheses "
+                "WHERE status = 'speculative' AND id = ANY($1::bigint[]) "
+                "ORDER BY id ASC",
+                ids,
+            )
+        else:
+            pending = await pool.fetch(
+                f"""
+                SELECT {_cols}
+                FROM symbol_hypotheses
+                WHERE status = 'speculative'
+                  AND created_at < NOW() - make_interval(hours => $1)
+                  AND created_at > NOW() - make_interval(hours => $2)
+                ORDER BY created_at ASC
+                LIMIT 100
+                """,
+                min_age, ttl,
+            )
     except Exception as e:
         log.warning("auto_ground_hypotheses: fetch pending failed: %s", e)
         return stats

@@ -38,6 +38,7 @@ class TemporalState:
     overdue_predictions: int = 0
     approaching_predictions: int = 0
     stale_regions: int = 0
+    speculation_backlog: int = 0
     backlog_size: int = 0
     last_check: float = 0.0
 
@@ -86,6 +87,7 @@ class TemporalAwareness:
         # Run all temporal signals
         await self._check_silence(drives)
         await self._check_prediction_deadlines(pool, drives)
+        await self._check_speculation_backlog(pool, drives)
         await self._check_staleness(pool, drives)
         await self._check_backlog(pool, drives)
 
@@ -214,6 +216,57 @@ class TemporalAwareness:
 
         if overdue:
             log.info("Temporal: %d overdue predictions, %d approaching", overdue, approaching)
+
+    # ── T2b: Speculation backlog (Phase-1 Uncertainty intake, §8.4) ──────
+
+    async def _check_speculation_backlog(self, pool: Any, drives: Any) -> None:
+        """Convert the standing low-confidence speculative-hypothesis reservoir into TARGETED
+        `speculation` concerns so diffuse verify becomes targeted verify.
+
+        The reservoir (design §5: 6,000+ speculative hypotheses) otherwise only ever fed uncertainty
+        diffuse pressure that a diffuse verify honest-0s — pressure with no dischargeable target. This
+        sweep surfaces the most-uncertain (lowest-confidence) speculative hypotheses as object-bound
+        concerns keyed on `hypothesis_id`, which route to a targeted verify (deterministic grounding).
+        Bounded to `uncertainty_speculation_max_concerns` per tick so the reservoir is metered into
+        pressure rather than flooding arbitration in one pass (the setpoint is the aggregate ceiling).
+
+        OFF by default (`uncertainty_speculation_backlog`) → no emission, byte-identical."""
+        if not config.settings.uncertainty_speculation_backlog:
+            return
+        limit = max(0, int(config.settings.uncertainty_speculation_max_concerns))
+        if limit == 0:
+            return
+        max_conf = float(config.settings.uncertainty_speculation_max_confidence)
+        try:
+            rows = await pool.fetch(
+                """
+                SELECT id, description, confidence
+                FROM symbol_hypotheses
+                WHERE status = 'speculative'
+                  AND COALESCE(confidence, 0.0) < $1
+                ORDER BY COALESCE(confidence, 0.0) ASC, id ASC
+                LIMIT $2
+                """,
+                max_conf, limit,
+            )
+        except Exception as e:
+            log.debug("Temporal: speculation backlog check failed: %s", e)
+            return
+
+        self.state.speculation_backlog = len(rows)
+        for row in rows:
+            desc = row["description"] or f"speculative hypothesis #{row['id']}"
+            drives.on_event({
+                "type": "temporal.speculation_backlog",
+                "data": {
+                    "hypothesis_id": row["id"],
+                    "description": desc,
+                    "confidence": round(float(row["confidence"] or 0.0), 3),
+                },
+            })
+        if rows:
+            log.info("Temporal: surfaced %d speculative hypotheses as verify targets "
+                     "(most-uncertain first)", len(rows))
 
     # ── T3: Knowledge staleness ───────────────────────────
 

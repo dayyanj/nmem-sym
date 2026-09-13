@@ -54,12 +54,20 @@ def test_predicate_can_gate_on_committed_state():
 
 # ── Phase-0 invariant: the seam is UNWIRED (empty) for every drive ────────────
 
-def test_no_predicate_registered_in_phase0():
-    """Byte-identity: no spec registers a predicate yet, so dispatch uses the handler-reported
-    strength verbatim. A Phase-1 session that homes a real predicate will (intentionally) fail
-    this — a signal to update the seam's wiring + this guard together."""
+# Drives that have HOMED a real (drive, target_kind) predicate at the dispatch seam (Phase 1). A
+# per-drive session that wires its predicate appends its target_kinds here; every other drive stays
+# empty (dispatch uses the handler-reported strength verbatim → byte-identical).
+REGISTERED_PREDICATES = {
+    "uncertainty": {"prediction", "speculation"},   # Phase-1 Uncertainty: grounding-verdict authority
+}
+
+
+def test_only_known_phase1_predicates_are_registered():
+    """Each drive registers exactly its known Phase-1 predicate set (uncertainty: the grounding
+    verdict for both verify target kinds); all others stay empty so dispatch is verbatim for them.
+    A newly-homed predicate must be added here deliberately (mirrors the seam-wiring guard)."""
     for name, spec in reg.DRIVE_REGISTRY.items():
-        assert spec.outcome_predicates == {}, f"{name} registered a predicate before dispatch wiring"
+        assert set(spec.outcome_predicates) == REGISTERED_PREDICATES.get(name, set()), name
 
 
 def test_accessor_returns_none_when_unregistered():
