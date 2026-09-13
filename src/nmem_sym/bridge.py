@@ -1311,6 +1311,50 @@ class SymbolBridge:
             elif c.suspended_until:
                 c.suspended_until = 0.0   # expired / reopened → firing-eligible again
 
+    async def _refresh_competence_projection(self) -> None:
+        """§6.4 competence contract: source-derived STANDING pressure (the §8.6 projection path —
+        no event/envelope). Re-derived each tick from the live source (self_capability_stats) so it
+        is idempotent + always current (no stale-read). For each WEAK capability (mean_task_success
+        < limitation_threshold, sample_size >= competence_min_samples) mirror a standing competence
+        concern (target='capability', is_contract so R5 isolation protects it from legacy relief).
+        A concern whose capability has RECOVERED (measured AND now >= threshold) is discharged by an
+        AUTHORIZED resolve — a VERIFIED source-state change (I1), never a handler-success boolean. A
+        capability that merely STOPS being measured is NOT discharged (no false 'improved' credit);
+        its concern persists for the action/backoff to handle. Fail-open."""
+        drives = self._drives
+        if drives is None or getattr(drives, "concerns", None) is None:
+            return
+        thr = config.settings.self_model_limitation_threshold
+        owner = self.effective_owner()
+        rows = await self._graph.pool.fetch(
+            """
+            SELECT capability, mean_task_success
+            FROM self_capability_stats
+            WHERE sample_size >= $2 AND ($1 = '' OR agent_id = $1)
+            """,
+            owner, int(config.settings.competence_min_samples),
+        )
+        measured = {r["capability"]: float(r["mean_task_success"]) for r in rows}
+        drive = drives.drives.get('competence')
+        max_p = drive.params.max_pressure if drive is not None else 3.0
+        for cap, rate in measured.items():
+            if rate < thr:   # weak → standing competence pressure (weaker = more pressure)
+                cc = drives.concerns.mirror(
+                    'competence', 'capability', {'capability': cap},
+                    min(max_p, 1.0 - rate), f"Weak capability: {cap} (success {rate:.2f})",
+                    max_p, is_contract=True)
+                # §6.4/I1 + codex P1: competence discharges ONLY on VERIFIED recovery (this
+                # projection's authorized resolve when mean_task_success >= threshold), NOT via
+                # resolve_on_action on an action's success — else a legacy extract (or even the
+                # remedy action) "succeeding" would clear the concern without the capability
+                # actually improving, and the next projection re-mints it (churn). Standing need.
+                cc.resolve_on_action = False
+        for c in list(drives.concerns.all()):
+            if c.drive == 'competence' and c.target_kind == 'capability' and c.is_contract:
+                cap = (c.target_ref or {}).get('capability')
+                if cap is not None and cap in measured and measured[cap] >= thr:
+                    drives.concerns.resolve(c.key, authorized=True)   # VERIFIED recovery (I1)
+
     async def tick_drives(self, dt: float) -> list:
         """Advance drives by dt seconds. Returns any intents that fired.
 
@@ -1334,6 +1378,12 @@ class SymbolBridge:
         # per tick; fail-open. Inert unless the contract flag is on.
         if config.settings.drives_contract_recall:
             await self._safe("recall_backoff_refresh", self._refresh_recall_backoff())
+
+        # §6.4 competence contract: re-derive the capability standing-pressure projection from the
+        # live source (self_capability_stats). Source-derived (no event/envelope); fail-open. Inert
+        # unless the contract flag is on (and dormant until a weak capability is tracked).
+        if config.settings.drives_contract_competence:
+            await self._safe("competence_projection", self._refresh_competence_projection())
 
         # Temporal awareness: check for silence, overdue predictions, staleness
         if self._temporal:

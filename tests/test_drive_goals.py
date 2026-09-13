@@ -331,6 +331,61 @@ async def test_refresh_suspends_backed_off_concern_from_firing(monkeypatch):
     assert live.suspended_until == 0.0     # reopened → firing-eligible again
 
 
+# ── §6.4 competence contract: the capability standing-pressure projection ─────
+
+def _competence_bridge(monkeypatch):
+    from nmem_sym.drives import DriveAccumulator
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "self_model_limitation_threshold", 0.3)
+    monkeypatch.setattr(sym_config.settings, "competence_min_samples", 3)
+    b = SymbolBridge(make_mock_graph())
+    b._drives = DriveAccumulator()
+    return b
+
+
+def _cap_concern(b, cap):
+    from nmem_sym.concerns import concern_key
+    return b._drives.concerns.get(concern_key("competence", "capability", {"capability": cap}))
+
+
+@pytest.mark.asyncio
+async def test_competence_projection_mints_weak_and_discharges_on_recovery(monkeypatch):
+    b = _competence_bridge(monkeypatch)
+    # weak capability (success < 0.3) → mint a standing is_contract competence concern
+    b._graph.pool.fetch = AsyncMock(return_value=[{"capability": "decompose", "mean_task_success": 0.1}])
+    await b._refresh_competence_projection()
+    c = _cap_concern(b, "decompose")
+    assert c is not None and c.is_contract and c.pressure > 0
+    # codex P1: must NOT be resolve_on_action — only verified recovery (the projection) discharges it,
+    # not an action's success (else a legacy extract/remedy 'success' false-clears it → re-mint churn).
+    assert c.resolve_on_action is False
+    # recovered ABOVE threshold (verified source change, I1) → authorized discharge
+    b._graph.pool.fetch = AsyncMock(return_value=[{"capability": "decompose", "mean_task_success": 0.9}])
+    await b._refresh_competence_projection()
+    assert _cap_concern(b, "decompose") is None
+
+
+@pytest.mark.asyncio
+async def test_competence_projection_no_false_discharge_when_unmeasured(monkeypatch):
+    b = _competence_bridge(monkeypatch)
+    b._graph.pool.fetch = AsyncMock(return_value=[{"capability": "decompose", "mean_task_success": 0.1}])
+    await b._refresh_competence_projection()
+    assert _cap_concern(b, "decompose") is not None
+    # capability stops being measured (gone / low sample) → NOT a verified recovery → preserved (I1)
+    b._graph.pool.fetch = AsyncMock(return_value=[])
+    await b._refresh_competence_projection()
+    assert _cap_concern(b, "decompose") is not None
+
+
+@pytest.mark.asyncio
+async def test_competence_projection_ignores_healthy_capability(monkeypatch):
+    b = _competence_bridge(monkeypatch)
+    # michelle's real case: pursue_knowledge @0.68 (> 0.3) → no competence concern (dormant)
+    b._graph.pool.fetch = AsyncMock(return_value=[{"capability": "pursue_knowledge", "mean_task_success": 0.68}])
+    await b._refresh_competence_projection()
+    assert _cap_concern(b, "pursue_knowledge") is None
+
+
 @pytest.mark.asyncio
 async def test_do_recall_flag_off_uses_legacy_bool(monkeypatch):
     b = SymbolBridge(make_mock_graph())
