@@ -111,6 +111,7 @@ class _Belief:
     domain: str
     counterpart_node_id: int | None = None
     counterpart_type: str = "entity"
+    display_name: str | None = None      # from event metadata (name/label) — for id-keyed reads
     event_count: int = 0
     evidence_mass: float = 0.0
     sum_weighted_valence: float = 0.0
@@ -174,6 +175,19 @@ def aggregate_events(events) -> dict:
             b.counterpart_node_id = e["counterpart_node_id"]
         if e.get("counterpart_type"):
             b.counterpart_type = e["counterpart_type"]
+        # Carry a display name from event metadata (name/label) so id-keyed counterparts
+        # (authority:/peer:/recipient:) read as names, not ids, at the surface. Latest
+        # non-empty wins. Node-keyed counterparts get their label from symbol_nodes instead.
+        md = e.get("metadata")
+        if isinstance(md, str):
+            try:
+                md = json.loads(md)
+            except (TypeError, ValueError):
+                md = None
+        if isinstance(md, dict):
+            nm = md.get("name") or md.get("label")
+            if nm:
+                b.display_name = str(nm)
         b.source_kinds.add(e["source_kind"])
         if turn is not None:
             b._turns.add(turn)
@@ -207,13 +221,20 @@ _UPSERT_SQL = """
 INSERT INTO symbol_relational_edges
     (owner_agent, counterpart_ref, relation, domain, counterpart_node_id,
      counterpart_type, event_count, episode_count, evidence_mass,
-     sum_weighted_valence, status, first_seen, last_reinforced, source_kinds)
+     sum_weighted_valence, status, first_seen, last_reinforced, source_kinds, metadata)
 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,
         CASE WHEN $8::integer >= $14::integer
               AND $9::double precision >= $15::double precision
              THEN 'grounded' ELSE 'speculative' END,
-        $11,$12,$13::jsonb)
+        $11,$12,$13::jsonb,
+        CASE WHEN $17::text <> '' THEN jsonb_build_object('name', $17::text) ELSE '{}'::jsonb END)
 ON CONFLICT (owner_agent, counterpart_ref, relation, domain) DO UPDATE SET
+    -- Keep the display name current for id-keyed counterparts (preserves other metadata
+    -- keys like expired_reason); only overwrite when a fresh non-empty name is supplied.
+    metadata = CASE WHEN $17::text <> ''
+        THEN jsonb_set(COALESCE(symbol_relational_edges.metadata, '{}'::jsonb),
+                       '{name}', to_jsonb($17::text))
+        ELSE symbol_relational_edges.metadata END,
     event_count          = symbol_relational_edges.event_count + EXCLUDED.event_count,
     episode_count        = symbol_relational_edges.episode_count + EXCLUDED.episode_count,
     evidence_mass        = symbol_relational_edges.evidence_mass + EXCLUDED.evidence_mass,
@@ -272,7 +293,7 @@ async def consolidate(pool, *, batch: int | None = None) -> dict:
                     """
                     SELECT id, owner_agent, counterpart_ref, counterpart_node_id,
                            counterpart_type, source_kind, domain, valence, weight,
-                           occurred_at, source_ref
+                           occurred_at, source_ref, metadata
                     FROM symbol_interaction_events
                     WHERE consumed_at IS NULL AND source_kind = ANY($1::text[])
                     ORDER BY id
@@ -295,6 +316,7 @@ async def consolidate(pool, *, batch: int | None = None) -> dict:
                         b.episode_count, b.evidence_mass, b.sum_weighted_valence,
                         b.first_seen, b.last_reinforced,
                         json.dumps(sorted(b.source_kinds)), E, M, floor,
+                        b.display_name or "",                    # $17: id-keyed display name
                     )
                     stats["beliefs"] += 1
                 ids = [r["id"] for r in rows]

@@ -190,7 +190,7 @@ async def _read_stance_or_raise(pool, owner_agent: str, lim: int) -> list[Stance
         """
         SELECT re.counterpart_ref, re.counterpart_node_id, re.counterpart_type,
                re.relation, re.evidence_mass, re.sum_weighted_valence,
-               n.normalized_label AS label
+               n.normalized_label AS label, re.metadata->>'name' AS meta_name
         FROM symbol_relational_edges re
         LEFT JOIN symbol_nodes n ON n.id = re.counterpart_node_id
         WHERE re.owner_agent = $1 AND re.status = 'grounded' AND re.valid_until IS NULL
@@ -202,7 +202,7 @@ async def _read_stance_or_raise(pool, owner_agent: str, lim: int) -> list[Stance
     return [
         StanceItem(
             counterpart_ref=r["counterpart_ref"], node_id=r["counterpart_node_id"],
-            label=r["label"] or r["counterpart_ref"], relation=r["relation"],
+            label=r["label"] or r["meta_name"] or r["counterpart_ref"], relation=r["relation"],
             strength=strength_of(r["evidence_mass"]),
             valence=valence_of(r["sum_weighted_valence"], r["evidence_mass"]),
         )
@@ -270,7 +270,7 @@ async def _read_situated_stance_or_raise(
         """
         SELECT re.counterpart_ref, re.counterpart_node_id, re.counterpart_type,
                re.relation, re.evidence_mass, re.sum_weighted_valence,
-               n.normalized_label AS label
+               n.normalized_label AS label, re.metadata->>'name' AS meta_name
         FROM symbol_relational_edges re
         LEFT JOIN symbol_nodes n ON n.id = re.counterpart_node_id
         WHERE re.owner_agent = $1 AND re.status = 'grounded' AND re.valid_until IS NULL
@@ -283,7 +283,7 @@ async def _read_situated_stance_or_raise(
     return [
         StanceItem(
             counterpart_ref=r["counterpart_ref"], node_id=r["counterpart_node_id"],
-            label=r["label"] or r["counterpart_ref"], relation=r["relation"],
+            label=r["label"] or r["meta_name"] or r["counterpart_ref"], relation=r["relation"],
             strength=strength_of(r["evidence_mass"]),
             valence=valence_of(r["sum_weighted_valence"], r["evidence_mass"]),
         )
@@ -398,14 +398,14 @@ _ROLE_FRAME = [
 ]
 
 
-def _role_label(counterpart_ref: str, node_label: str | None) -> str:
-    """Readable counterpart name: the graph-node label when present, else the ref with
-    its stable-id prefix stripped (authority:7 → 7). Person-name display for the
-    id-keyed relations (defers/collaborates/relates) awaits carrying the event's name
-    onto the belief edge — a follow-up; node-keyed relations (engages/conflicts) read
-    cleanly today."""
+def _role_label(counterpart_ref: str, node_label: str | None, meta_name: str | None = None) -> str:
+    """Readable counterpart name: the graph-node label when present (engages/conflicts),
+    else the display name carried on the belief for id-keyed relations (authority/peer/
+    recipient — trust/social/peer), else the ref with its stable-id prefix stripped."""
     if node_label:
         return node_label
+    if meta_name:
+        return meta_name
     ref = counterpart_ref or ""
     for pre in ("symbol_node:", "authority:", "peer:", "recipient:", "requestor#"):
         if ref.startswith(pre):
@@ -430,7 +430,7 @@ async def relational_self_narrative(
         rows = await pool.fetch(
             """
             SELECT re.relation, re.counterpart_ref, re.evidence_mass,
-                   n.normalized_label AS label
+                   n.normalized_label AS label, re.metadata->>'name' AS meta_name
             FROM symbol_relational_edges re
             LEFT JOIN symbol_nodes n ON n.id = re.counterpart_node_id
             WHERE re.owner_agent = $1 AND re.status = 'grounded' AND re.valid_until IS NULL
@@ -447,7 +447,7 @@ async def relational_self_narrative(
     for r in rows:
         bucket = per_rel.setdefault(r["relation"], [])
         if len(bucket) < max(1, int(per_relation)):
-            bucket.append(_role_label(r["counterpart_ref"], r["label"]))
+            bucket.append(_role_label(r["counterpart_ref"], r["label"], r["meta_name"]))
     clauses = []
     for relation, frame in _ROLE_FRAME:
         items = per_rel.get(relation)

@@ -127,7 +127,8 @@ def _surf_on(monkeypatch):
 async def test_read_stance_maps_rows(_surf_on):
     rows = [{"counterpart_ref": "symbol_node:72", "counterpart_node_id": 72,
              "counterpart_type": "entity", "relation": "self_engages",
-             "evidence_mass": 4.0, "sum_weighted_valence": 3.0, "label": "dayyan james"}]
+             "evidence_mass": 4.0, "sum_weighted_valence": 3.0, "label": "dayyan james",
+             "meta_name": None}]
     stance = await read_stance(_StancePool(rows), owner_agent="michelle")
     assert len(stance) == 1
     it = stance[0]
@@ -179,10 +180,12 @@ class _SituatedPool:
 _SIT_ROWS = [
     {"counterpart_ref": "symbol_node:72", "counterpart_node_id": 72,
      "counterpart_type": "entity", "relation": "self_engages",
-     "evidence_mass": 6.0, "sum_weighted_valence": 4.5, "label": "dayyan james"},
+     "evidence_mass": 6.0, "sum_weighted_valence": 4.5, "label": "dayyan james",
+     "meta_name": None},
     {"counterpart_ref": "symbol_node:99", "counterpart_node_id": 99,
      "counterpart_type": "concept", "relation": "self_relies_on",
-     "evidence_mass": 4.0, "sum_weighted_valence": 3.0, "label": "spwig"},
+     "evidence_mass": 4.0, "sum_weighted_valence": 3.0, "label": "spwig",
+     "meta_name": None},
 ]
 
 
@@ -324,8 +327,9 @@ class _RollupPool:
         return self._rows
 
 
-def _edge(rel, ref, label, mass):
-    return {"relation": rel, "counterpart_ref": ref, "evidence_mass": mass, "label": label}
+def _edge(rel, ref, label, mass, meta_name=None):
+    return {"relation": rel, "counterpart_ref": ref, "evidence_mass": mass,
+            "label": label, "meta_name": meta_name}
 
 
 @pytest.mark.asyncio
@@ -334,14 +338,23 @@ async def test_self_role_rollup_composes_all_relations(_surf_on):
         _edge("self_engages", "symbol_node:1", "spwig", 6.0),
         _edge("self_engages", "symbol_node:2", "dayyan james", 5.0),
         _edge("self_conflicts_with", "symbol_node:3", "pricing", 3.0),
-        _edge("self_defers_to", "authority:7", None, 4.0),          # no node label → strip prefix
-        _edge("self_collaborates_with", "peer:dj-ai", None, 4.5),
+        # id-keyed relations read the carried display name (name-carry), NOT the raw id
+        _edge("self_defers_to", "authority:7", None, 4.0, meta_name="the founder"),
+        _edge("self_collaborates_with", "peer:dj-ai", None, 4.5, meta_name="DJ-AI"),
     ]
     text = await relational_self_narrative(_RollupPool(rows), owner_agent="michelle")
     # reading order: engages, collaborates, defers, (relates), conflicts
     assert text == ("You are oriented around spwig, dayyan james; "
-                    "collaborating with dj-ai; deferring to 7; "
+                    "collaborating with DJ-AI; deferring to the founder; "
                     "in unresolved tension with pricing.")
+
+
+@pytest.mark.asyncio
+async def test_self_role_rollup_strips_id_when_no_name(_surf_on):
+    # without a carried name, an id-keyed counterpart falls back to the stripped id
+    rows = [_edge("self_defers_to", "authority:7", None, 4.0)]
+    text = await relational_self_narrative(_RollupPool(rows), owner_agent="m")
+    assert text == "You are deferring to 7."
 
 
 @pytest.mark.asyncio

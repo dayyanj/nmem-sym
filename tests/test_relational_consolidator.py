@@ -468,3 +468,28 @@ async def test_consolidate_delegation_grounds_collaboration(_con_on):
     b = pool.beliefs[("michelle", "peer:dj-ai", "self_collaborates_with", "")]
     assert b["status"] == "grounded" and b["episode_count"] == 3
     assert valence_of(b["sum_weighted_valence"], b["evidence_mass"]) > 0
+
+
+# ── name-carry: display name flows from event metadata to the belief (§Tier3) ──
+
+def test_aggregate_carries_display_name_from_metadata():
+    base = {"id": 1, "owner_agent": "michelle", "counterpart_ref": "authority:7",
+            "counterpart_node_id": None, "counterpart_type": "agent",
+            "source_kind": "approval", "domain": "", "valence": 0.5, "weight": 1.0,
+            "occurred_at": 1, "source_ref": {"turn_id": "d1"}}
+    # dict metadata
+    b = aggregate_events([dict(base, metadata={"name": "founder"})])[
+        ("michelle", "authority:7", "self_defers_to", "")]
+    assert b.display_name == "founder"
+    # JSON-string metadata (asyncpg returns JSONB as text)
+    b2 = aggregate_events([dict(base, id=2, metadata='{"name": "founder"}')])[
+        ("michelle", "authority:7", "self_defers_to", "")]
+    assert b2.display_name == "founder"
+    # engagement's 'label' metadata key also works; no metadata → None
+    b3 = aggregate_events([dict(base, id=3, counterpart_ref="symbol_node:5",
+                                counterpart_node_id=5, source_kind="surfacing",
+                                metadata={"label": "spwig"})])[
+        ("michelle", "symbol_node:5", "self_engages", "")]
+    assert b3.display_name == "spwig"
+    b4 = aggregate_events([dict(base, id=4)])[("michelle", "authority:7", "self_defers_to", "")]
+    assert b4.display_name is None
