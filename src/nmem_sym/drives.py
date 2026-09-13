@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Awaitable, Optional, Any
 
 from nmem_sym import config
+from nmem_sym import drive_registry
 from nmem_sym.viz_events import viz_emit
 
 log = logging.getLogger(__name__)
@@ -175,252 +176,26 @@ class Intent:
 # Positive delta increases pressure (need grows).
 # Negative delta decreases pressure (need satisfied).
 
-EVENT_PRESSURE_MAP: dict[str, list[tuple[str, float]]] = {
-    # --- nmem-sym events ---
-
-    # New knowledge reduces novelty hunger, slightly increases coherence need
-    'extraction.triple': [
-        ('novelty', -0.05),      # new info arrived
-        ('coherence', 0.02),     # more nodes = more potential inconsistency
-    ],
-
-    # Activation success reduces competence pressure
-    'activation.complete': [
-        ('competence', -0.03),   # search worked
-    ],
-
-    # Plasticity events signal healthy adaptation
-    'plasticity.ltp': [
-        ('coherence', -0.02),    # edges strengthened = more consistent
-    ],
-    'plasticity.ltd': [
-        ('coherence', 0.01),     # edges weakened = some cleanup needed
-    ],
-    'plasticity.hebbian': [
-        ('novelty', -0.03),      # new shortcut = structural learning
-        ('coherence', -0.01),
-    ],
-
-    # Dreamstate completion strongly satisfies coherence + novelty
-    'dreamstate.complete': [
-        ('coherence', -0.4),     # major consolidation done
-        ('novelty', -0.2),       # explored during dreamstate
-        ('uncertainty', -0.15),  # hypotheses generated/tested
-    ],
-
-    # Hypothesis events increase uncertainty pressure
-    'dreamstate.hypothesis': [
-        ('uncertainty', 0.08),   # new speculation to verify
-    ],
-
-    # 0.6.0 Stage B — closed-loop transitions
-    'hypothesis.confirmed': [
-        ('uncertainty', -0.15),  # belief solidified — one less open question
-        ('competence',  -0.1),   # successful inference is a competence signal
-        ('coherence',   -0.05),  # graph state now consistent with the claim
-    ],
-    'hypothesis.disputed': [
-        ('uncertainty', 0.1),    # the refutation generates fresh questions
-        ('coherence',   0.15),   # the graph was wrong — needs reconciliation
-        ('novelty',     -0.05),  # learning happened, even if disconfirming
-    ],
-
-    # Curiosity signals partially satisfy novelty
-    'bridge.curiosity': [
-        ('novelty', -0.05),
-        ('uncertainty', 0.03),   # curiosity creates new questions
-    ],
-
-    # --- nmem events ---
-
-    # Journal entries = new experience, reduces novelty hunger
-    'journal.added': [
-        ('novelty', -0.02),
-    ],
-
-    # LTM saves = knowledge consolidated
-    'ltm.saved': [
-        ('novelty', -0.03),
-        ('competence', -0.01),
-    ],
-
-    # Promotion = memory maturation
-    'consolidation.promoted': [
-        ('coherence', -0.02),
-        ('novelty', -0.01),
-    ],
-
-    # Search with results = competence maintained
-    'search.executed': [
-        # Note: pressure adjustment depends on result_count (handled in on_event)
-    ],
-
-    # --- Self-model events ---
-
-    'self_model.capability_discovered': [
-        ('competence', -0.1),    # satisfied: I know what I'm good at
-    ],
-    'self_model.limitation_discovered': [
-        ('competence', 0.2),     # pressured: I found a weakness
-    ],
-    'self_model.capability_degraded': [
-        ('competence', 0.15),    # pressured: I'm getting worse at something
-        ('coherence', 0.1),      # inconsistency between old and new self-knowledge
-    ],
-    'self_model.coverage_gap': [
-        ('novelty', 0.1),        # explore: I have sparse knowledge here
-    ],
-
-    # --- Schema induction events ---
-
-    'schema.promoted': [
-        ('coherence', -0.1),     # structural pattern discovered
-        ('novelty', -0.05),      # new abstract knowledge
-    ],
-    'schema.gap_found': [
-        ('uncertainty', 0.05),   # incomplete pattern needs investigation
-        ('coherence', 0.03),     # structural hole
-    ],
-
-    # --- Analogy events ---
-
-    'analogy.found': [
-        ('novelty', -0.1),       # cross-domain insight
-        ('coherence', -0.05),    # structural consistency across regions
-    ],
-
-    # --- Sensory bridge events ---
-
-    'bridge.sensory_grounded': [
-        ('integration', -0.15),  # cross-system link established
-        ('uncertainty', -0.05),
-    ],
-    'bridge.grounding_revoked': [
-        ('integration', 0.1),    # link broken, need to re-establish
-        ('uncertainty', 0.08),
-    ],
-    'bridge.grounding_confirmed': [
-        ('uncertainty', -0.05),
-    ],
-
-    # --- Sensory events ---
-    'sensory.observation': [
-        ('novelty', -0.01),
-    ],
-    'sensory.promoted': [
-        ('integration', 0.02),   # new sensory concept needs grounding
-    ],
-    'sensory.grounded': [
-        ('integration', -0.1),
-    ],
-
-    # --- Procedural memory events ---
-
-    'procedure.compiled': [
-        ('competence', -0.15),   # learned a new skill
-        ('coherence', -0.05),    # reasoning pattern formalized
-    ],
-    'procedure.applied': [
-        ('competence', -0.1),    # successfully used a procedure
-    ],
-    'procedure.failed': [
-        ('competence', 0.1),     # procedure didn't work
-        ('uncertainty', 0.05),
-    ],
-    'procedure.myelinated': [
-        ('competence', -0.2),    # highly reliable procedure
-    ],
-    'procedure.coverage_gap': [
-        ('novelty', 0.15),       # explore: causal-rich area with no procedures
-        ('competence', 0.1),     # pressured: should know how to act here
-    ],
-
-    # --- Temporal awareness events ---
-
-    'temporal.silence': [
-        ('novelty', 0.2),        # unusual quiet — something may have changed
-        ('uncertainty', 0.1),    # lack of information flow
-    ],
-    'temporal.silence_ended': [
-        ('novelty', -0.1),       # events resumed — relief
-    ],
-    'temporal.prediction_overdue': [
-        ('uncertainty', 0.15),   # expected outcome hasn't materialized
-        ('coherence', 0.05),     # prediction/reality mismatch
-    ],
-    'temporal.knowledge_stale': [
-        ('coherence', 0.1),      # well-grounded knowledge not verified recently
-        ('novelty', 0.05),       # should re-explore these regions
-    ],
-    'temporal.processing_backlog': [
-        ('competence', 0.1),     # falling behind on integration
-    ],
-
-    # --- Goal-directed reasoning events ---
-
-    'goal.created': [
-        ('uncertainty', -0.05),  # direction established
-    ],
-    'goal.achieved': [
-        ('competence', -0.2),    # major accomplishment
-        ('coherence', -0.1),
-    ],
-    'goal.impasse': [
-        ('competence', 0.15),    # stuck — need capability improvement
-        ('novelty', 0.1),        # explore to find solution
-    ],
-    'goal.abandoned': [
-        ('uncertainty', -0.05),  # accepted limitation, reduced pressure
-    ],
-
-    # ── Communication events (from nmem-sym-sensor, when enabled) ──
-    'recognition.known_object': [
-        ('communication', 0.1),     # "I know what this is, I want to say it"
-    ],
-    'communication.success': [
-        ('communication', -0.3),    # satisfaction from being understood
-    ],
-    'communication.failure': [
-        ('communication', 0.1),     # frustration, need to improve
-        ('competence', 0.1),        # competence pressure from failure
-    ],
-    'grounding.new': [
-        ('communication', 0.05),    # new word learned, want to use it
-    ],
-}
+# Generated by inverting each drive's EventFeed rows in drive_registry (Stage B). The
+# event→(drive,delta) data now lives per-drive in the registry, not in this shared dict.
+EVENT_PRESSURE_MAP: dict[str, list[tuple[str, float]]] = drive_registry.build_event_pressure_map()
 
 # Passive pressure accumulators — these grow over TIME not events.
 # Applied every tick to simulate natural drives.
-PASSIVE_PRESSURES: dict[str, float] = {
-    'novelty': 0.002,       # always slightly hungry for new info
-    'coherence': 0.001,     # entropy slowly increases
-    'uncertainty': 0.001,   # speculations accumulate
-    'integration': 0.0005,  # cross-system gaps slowly noticed
-    'competence': 0.0005,   # slight anxiety about readiness
-    'communication': 0.001, # natural desire to communicate (only active if drive exists)
-}
+PASSIVE_PRESSURES: dict[str, float] = drive_registry.build_passive_pressures()
 
 
 # ── Drive → action mapping ───────────────────────────────────
 
 # When a drive's pressure exceeds its threshold, what action should the system take?
-DRIVE_ACTIONS: dict[str, str] = {
-    'coherence': 'dreamstate',       # consolidate, resolve contradictions
-    'novelty': 'explore',            # seek new information, activate unexplored regions
-    'uncertainty': 'verify',         # ground speculative hypotheses, rechallenge
-    'competence': 'extract',         # extract more triples from unprocessed LTM
-    'integration': 'ground_sensory', # ground sensory clusters to symbol nodes
-    'communication': 'communicate',  # produce speech about known concepts
-    'recall': 'recall',              # ask nmem to proactively surface memory/skills
-    'guilt': 'reckon',               # A7: face a papered-over contradiction (honest reckoning)
-}
+DRIVE_ACTIONS: dict[str, str] = drive_registry.build_drive_actions()
 
 # A6: actions whose REAL work is done asynchronously by the host (the bridge's built-in handler is
 # only a stub that reports 0.0 and defers to a host handler / discharge()). These are host-actuated
 # regardless of drives_outward_actions, so — like configured outward actions — they take no start
 # payment and KEEP their in-flight guard across ticks (released by discharge() or the acting
 # timeout), never cleared as if they completed synchronously in the loop.
-HOST_ACTUATED_ACTIONS: frozenset[str] = frozenset({'ground_sensory', 'communicate'})
+HOST_ACTUATED_ACTIONS: frozenset[str] = drive_registry.build_host_actuated_actions()
 
 
 # ── Event → concern routing (0.8.0) ──────────────────────────
@@ -430,30 +205,12 @@ HOST_ACTUATED_ACTIONS: frozenset[str] = frozenset({'ground_sensory', 'communicat
 # of the drive's diffuse scalar; everything else stays diffuse (0.7.0 behaviour).
 # Only meaningful when the concern store is constructed (CONCERNS_ENABLED).
 
-@dataclass(frozen=True)
-class ConcernSpec:
-    drive: str
-    target_kind: str
-    amount: float
-    ref_keys: tuple[str, ...]           # data keys required to identify the target
-    label_keys: tuple[str, ...] = ()    # data keys used to phrase the description
+# ConcernSpec now lives in drive_registry (the leaf, so it can build EVENT_CONCERN_MAP
+# without importing drives). Re-exported here so `from nmem_sym.drives import ConcernSpec`
+# keeps working.
+ConcernSpec = drive_registry.ConcernSpec
 
-
-EVENT_CONCERN_MAP: dict[str, ConcernSpec] = {
-    'hypothesis.disputed':            ConcernSpec('coherence', 'hypothesis', 0.15, ('hypothesis_id',), ('description',)),
-    # Keyed on existing_edge_id only — that is all extract.py actually emits (the new edge id
-    # isn't known at emit time). Requiring new_edge_id meant these concerns NEVER formed and edge
-    # contradictions fell through to diffuse coherence; _reconcile_edge_pair recovers the opposing
-    # edge from the existing one, so existing_edge_id is a sufficient, stable target key.
-    'extraction.contradiction':       ConcernSpec('coherence', 'edge_pair', 0.15, ('existing_edge_id',), ('subject_label', 'object_label')),
-    'temporal.prediction_overdue':    ConcernSpec('uncertainty', 'prediction', 0.15, ('prediction_id',), ()),
-    'self_model.limitation_discovered': ConcernSpec('competence', 'capability', 0.2, ('capability',), ('capability',)),
-    'self_model.capability_degraded': ConcernSpec('competence', 'capability', 0.15, ('capability',), ('capability',)),
-    'self_model.coverage_gap':        ConcernSpec('novelty', 'region', 0.1, ('region',), ('region',)),
-    'procedure.coverage_gap':         ConcernSpec('novelty', 'region', 0.15, ('region',), ('region',)),
-    'bridge.grounding_revoked':       ConcernSpec('integration', 'link', 0.1, ('cluster_id',), ()),
-    'sensory.promoted':               ConcernSpec('integration', 'sensory_cluster', 0.02, ('cluster_id',), ()),
-}
+EVENT_CONCERN_MAP: dict[str, "ConcernSpec"] = drive_registry.build_event_concern_map()
 
 # Loop 2e/2f — omission guilt. Perceptions of contradiction that can be motivatedly DAMPED (gain
 # turned down) at intake instead of faced. A damped signal matures into guilt two ways: RECURRENCE
@@ -463,18 +220,14 @@ EVENT_CONCERN_MAP: dict[str, ConcernSpec] = {
 # contradicted edge LTD-weakened; detected by bridge._audit_damped_stamps). Belief-fall gives
 # 'hypothesis.disputed' a maturation path (it is emitted once per hypothesis and can't recur), so
 # both signals are dampable.
-DAMPABLE_EVENTS: frozenset[str] = frozenset({'extraction.contradiction', 'hypothesis.disputed'})
+DAMPABLE_EVENTS: frozenset[str] = drive_registry.build_dampable_events()
 
 # The inert drive the damped-signal stamp is parked under. NOT a real drive (never in self.drives),
 # so the arbiter never aggregates/selects/relieves it; it only persists + decays (slow, evictable).
 DAMPED_DRIVE = '_damped'
 
 # Events that resolve a concern for a specific target: (drive, target_kind, ref_keys)
-EVENT_CONCERN_RESOLVE: dict[str, tuple[str, str, tuple[str, ...]]] = {
-    'hypothesis.confirmed':      ('coherence', 'hypothesis', ('hypothesis_id',)),
-    'bridge.grounding_confirmed': ('integration', 'link', ('cluster_id',)),
-    'sensory.grounded':          ('integration', 'sensory_cluster', ('cluster_id',)),
-}
+EVENT_CONCERN_RESOLVE: dict[str, tuple[str, str, tuple[str, ...]]] = drive_registry.build_event_concern_resolve()
 
 
 def _extract_ref(ref_keys: tuple[str, ...], data: dict) -> dict | None:
@@ -1003,10 +756,15 @@ class DriveAccumulator:
         legacy 'unbounded pump'. In either degenerate/misconfigured case DON'T cap (fall back to
         max_pressure): the cap must never starve the very drive it is meant to bound.
         """
-        if name == "novelty" and config.settings.novelty_concern_cap:
-            sp = config.settings.approach_novelty_setpoint
-            if drive.params.threshold < sp < drive.params.max_pressure:
-                return sp
+        # §7.3a (Phase-0 step 3): the per-drive setpoint now comes from the DriveSpec registry
+        # (`drive_registry.setpoint_for`), generalizing the former novelty-only special-case. It
+        # resolves LIVE from config each call, so novelty still reads `novelty_concern_cap` /
+        # `approach_novelty_setpoint` exactly as before; every other drive returns None (no cap).
+        # Byte-identical: the same `threshold < sp < max_pressure` sanity gate is applied here, so
+        # a degenerate/misconfigured setpoint still falls back to max_pressure.
+        sp = drive_registry.setpoint_for(name)
+        if sp is not None and drive.params.threshold < sp < drive.params.max_pressure:
+            return sp
         return drive.params.max_pressure
 
     def _actionable_pressure(self, name: str, drive: "Drive",

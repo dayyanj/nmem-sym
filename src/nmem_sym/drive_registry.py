@@ -1,0 +1,534 @@
+"""Drive registry — the single self-contained declaration of each drive's loop.
+
+Phase 0 (Foundational, see `_design/drives-phase0-plan.md`) converts the scattered
+"collision surface" (§9.0: `EVENT_PRESSURE_MAP`, `DRIVE_ACTIONS`, `PASSIVE_PRESSURES`,
+`HOST_ACTUATED_ACTIONS`, `CONCERN_KIND_RELIEF`, `DRIVE_DEFAULT_RELIEF`, … edited by *every*
+drive) into one `DriveSpec` per drive, so a Phase-1 per-drive session touches its spec, not
+five shared dicts.
+
+**Adoption is two-stage to keep the refactor byte-identical:**
+
+* **Stage A (this module today):** the registry declares each drive's *scalar/routing* metadata
+  (relief + legacy action, host-actuation, whether the action reaches the LLM generation seam,
+  its setpoint resolver, the config flag that gates its construction, its per-concern-kind relief
+  routing, and its `DriveParams` kwargs). It is a **leaf** — it imports nothing from `drives.py`
+  or `relief.py`, so there is no import cycle. The generator functions here rebuild the *simple*
+  shared maps *from* the specs; a test (`tests/test_drive_registry.py`) asserts those rebuilt maps
+  equal today's hand-written literals, and cross-checks the declared params against the live
+  `DriveAccumulator`. As of step 3, `drives._arbitration_cap` consumes `setpoint_for` (the only
+  downstream consumer so far — a byte-identical re-expression of the old novelty special-case);
+  the event/concern maps are still the literals in `drives.py` until Stage B.
+
+* **Stage B (Phase-0 step 5):** the event→pressure / concern data moves *into* the specs, the
+  maps are generated from the registry, and `drives.py`/`relief.py` flip to the generated names
+  (with `drive_registry` as the leaf they import). The equivalence + behavioural tests are the
+  gate for that flip.
+
+Keeping this module a leaf in Stage A is deliberate: Stage B needs `drives.py` to import *from*
+here, so nothing here may import *from* `drives.py`.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Callable, Optional
+
+from nmem_sym import config
+
+
+# ── Setpoint resolver (§7.3a / Phase-0 step 3) ───────────────────────────────
+# A drive's arbitration setpoint is resolved LIVE (each call), not frozen at registry build,
+# so novelty keeps reading `config.settings` on every `_arbitration_cap` call exactly as today
+# (tests flip `novelty_concern_cap` at runtime). `None` (no resolver, or resolver returns None)
+# means "no cap" — the drive is bounded only by its `max_pressure`.
+
+@dataclass(frozen=True)
+class SetpointResolver:
+    """Resolves a drive's arbitration setpoint live from config. `resolve(name) -> float | None`."""
+    fn: Callable[[str], Optional[float]]
+
+    def resolve(self, name: str) -> Optional[float]:
+        return self.fn(name)
+
+
+def _novelty_setpoint(_name: str) -> Optional[float]:
+    """Novelty's live setpoint: the approach setpoint when `novelty_concern_cap` is on, else no
+    cap — a verbatim re-expression of today's `_arbitration_cap` novelty special-case."""
+    if config.settings.novelty_concern_cap:
+        return config.settings.approach_novelty_setpoint
+    return None
+
+
+NOVELTY_SETPOINT = SetpointResolver(_novelty_setpoint)
+
+
+# ── Outcome-predicate seam (Law 1/6 / Phase-0 step 4) ────────────────────────
+# The single, typed place a drive declares WHAT observable source-state transition authorizes its
+# discharge — "the selector proposes; reality discharges" (Law 1), and specifically the Law-6
+# split: an LLM step FEEDS (mints/updates the target), and a deterministic predicate over the
+# COMMITTED state re-earns the relief. A predicate is keyed per `(drive, target_kind)` because the
+# discharge condition differs by target (hypothesis→grounded/refuted, prediction→resolved,
+# capability→success-rate-up, …).
+#
+# PHASE-0 CONTRACT: the seam EXISTS but is not wired into dispatch, and every spec's
+# `outcome_predicates` is EMPTY, so runtime is byte-identical (the accumulator's existing
+# handler-reported-strength path is used verbatim). Each Phase-1 per-drive session fills in its
+# drive's real predicate here — this is the one file that change touches. The identity predicate
+# below is the documented default meaning of "no predicate registered": authorize exactly the
+# strength the handler reported.
+#
+# Two de-facto predicates already exist in the codebase (documented here, NOT yet homed in the
+# registry — that migration is Phase-1 per-drive work, tracked so the seam isn't mistaken for
+# unused):
+#   • competence/capability — the §6.4 contract PROJECTION discharges (authorized resolve) only
+#     when self_capability_stats.mean_task_success recovers above threshold (a verified source
+#     transition, not a handler boolean). See config.drives_contract_competence.
+#   • recall/recall_query   — §10 recall discharges only on a genuine surface
+#     (resolve_on_action → resolve(authorized=True)); a no-match is honest-0 + R4 backoff.
+
+@dataclass(frozen=True)
+class OutcomePredicate:
+    """Deterministic discharge authority for a `(drive, target_kind)`.
+
+    `fn(reported, **ctx) -> float`: given the handler-`reported` strength and any committed-state
+    context a Phase-1 session chooses to pass (before/after source snapshot, concern, …), return
+    the AUTHORIZED outcome_strength. `evaluate` clamps to [0,1]. Frozen/pure — no I/O in the seam
+    itself; a predicate that needs to read committed state is handed that state via `ctx`.
+    """
+    fn: Callable[..., float]
+    description: str = ""
+
+    def evaluate(self, *, reported: float, **ctx) -> float:
+        """Authorized outcome_strength in [0,1]. A non-finite predicate result (NaN/±inf — which
+        `max(0,min(1,x))` would silently pass through as 1.0, a false FULL discharge) is treated as
+        0.0 (ran, authorized nothing) — matching `drives._coerce_outcome_strength` (codex)."""
+        try:
+            value = float(self.fn(reported=reported, **ctx))
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(value):
+            return 0.0
+        return max(0.0, min(1.0, value))
+
+
+# The documented meaning of "no predicate registered": authorize exactly what the handler
+# reported (today's behaviour). Phase-0 dispatch never calls this — it is the semantic default the
+# seam falls back to and the reference a Phase-1 predicate is compared against.
+IDENTITY_PREDICATE = OutcomePredicate(
+    fn=lambda *, reported, **_ctx: reported,
+    description="identity — authorize the handler-reported strength unchanged (Phase-0 default)",
+)
+
+
+# ── Backoff policy handle (Law 5 / Phase-0 step 6) ───────────────────────────
+# The negative-result ledger (`drive_backoff.py`) is ALREADY generalized to any
+# `(owner, drive, action, target_kind, target_fingerprint)` and is used today by recall (§10/R4)
+# and competence (§6.4). This is a thin, declarative HANDLE that lets a spec name its Law-5 policy
+# (the config knobs its existing bridge calls use) so the policy is visible in one place. Phase 0
+# only DECLARES it — recall/competence keep their exact current `drive_backoff` calls; nothing
+# reads this handle yet (a Phase-1 session may route its calls through it).
+
+@dataclass(frozen=True)
+class BackoffPolicy:
+    """Names a drive's backoff config over the shared `drive_backoff` ledger (Law 5)."""
+    action: str                     # the relief action whose no-match accrues backoff
+    base_seconds_setting: str       # config attr → base delay seconds
+    cap_seconds_setting: str        # config attr → cap seconds
+    flag: str                       # config attr → the contract flag gating it
+
+    def base_seconds(self) -> int:
+        return int(getattr(config.settings, self.base_seconds_setting))
+
+    def cap_seconds(self) -> int:
+        return int(getattr(config.settings, self.cap_seconds_setting))
+
+    def enabled(self) -> bool:
+        return bool(getattr(config.settings, self.flag))
+
+
+# ── Intake schema: ConcernSpec (relocated leaf) + EventFeed (Stage B) ─────────
+# `ConcernSpec` lives here (the leaf) rather than in drives.py so the registry can BUILD
+# `EVENT_CONCERN_MAP` without importing drives (which would be a cycle once drives imports the
+# generated maps). `drives.py` re-exports it, so `from nmem_sym.drives import ConcernSpec` still
+# works. Fields identical to the former drives.py definition.
+
+@dataclass(frozen=True)
+class ConcernSpec:
+    drive: str
+    target_kind: str
+    amount: float
+    ref_keys: tuple[str, ...]           # data keys required to identify the target
+    label_keys: tuple[str, ...] = ()    # data keys used to phrase the description
+
+
+@dataclass(frozen=True)
+class EventFeed:
+    """One drive's contribution from one event — its slice of the scattered event maps (§9.0).
+
+    A single event may feed several drives (each declares its own EventFeed), which is how the
+    per-drive spec replaces the shared `EVENT_PRESSURE_MAP`/`EVENT_CONCERN_MAP`/… dicts. The maps
+    are regenerated by inverting all specs' feeds (see the build_* functions).
+    """
+    event: str
+    delta: Optional[float] = None       # diffuse EVENT_PRESSURE_MAP contribution; None ⇒ no diffuse
+                                        # row (a concern-only or resolve-only feed)
+    concern: Optional[ConcernSpec] = None            # → EVENT_CONCERN_MAP (this event mints it)
+    resolves: Optional[tuple[str, tuple[str, ...]]] = None  # (target_kind, ref_keys) →
+                                        # EVENT_CONCERN_RESOLVE (this event resolves it for s.name)
+    dampable: bool = False              # → DAMPABLE_EVENTS (Loop 2e/2f perception-time damping)
+
+
+# ── Spec schema ──────────────────────────────────────────────────────────────
+
+@dataclass(frozen=True)
+class DriveSpec:
+    name: str
+    params_kwargs: dict          # DriveParams(**this) — kept as kwargs so this module imports no
+                                 # drives.py symbol (leaf invariant); the test builds DriveParams.
+    passive_rate: float = 0.0    # → PASSIVE_PRESSURES (omitted from the map when 0.0)
+    relief_action: str = "defer"   # → DRIVE_DEFAULT_RELIEF (the live relief-engine diffuse action)
+    legacy_action: str = "dreamstate"  # → DRIVE_ACTIONS (engine-off legacy map)
+    host_actuated: bool = False  # → HOST_ACTUATED_ACTIONS (via relief_action)
+    llm_feed_action: bool = False  # the relief_action reaches the vLLM generation seam (Law-6
+                                 # metadata; the guard VALIDATES this behaviourally, never trusts
+                                 # it alone — codex P1).
+    has_outcome_predicate: bool = False  # a deterministic predicate re-earns discharge after the
+                                 # LLM feed (Law 6). Stage-A documentation of the two existing
+                                 # de-facto predicates; the seam itself lands in step 4.
+    setpoint: Optional[SetpointResolver] = None  # None ⇒ no cap (§2.4)
+    optional_flag: Optional[str] = None  # config attr gating construction; None ⇒ always built
+    kind_relief: dict[str, str] = field(default_factory=dict)  # concern target_kind → action
+                                 # (this drive's slice of the global CONCERN_KIND_RELIEF)
+    outcome_predicates: dict[str, "OutcomePredicate"] = field(default_factory=dict)  # (Law 1/6)
+                                 # target_kind → deterministic discharge authority. EMPTY in
+                                 # Phase 0 (seam not wired); each Phase-1 session fills its own.
+    feeds: tuple[EventFeed, ...] = ()  # this drive's event→delta / concern-mint / resolve rows —
+                                 # its slice of the shared event maps, inverted by the build_*
+                                 # generators (Stage B). Recall/guilt have none (event-free intake).
+    backoff: Optional["BackoffPolicy"] = None  # Law-5 negative-result policy over drive_backoff;
+                                 # declarative in Phase 0 (recall/competence keep their bridge calls).
+
+
+# ── Per-drive feeds (Stage B) ─────────────────────────────────────────────────
+# Each drive's slice of the former EVENT_PRESSURE_MAP / EVENT_CONCERN_MAP / EVENT_CONCERN_RESOLVE
+# / DAMPABLE_EVENTS. Transcribed from those literals; the build_* generators invert them back and
+# the equivalence tests assert the round-trip is exact. A concern-only event (extraction.
+# contradiction) has delta=None; an event that both diffuses AND mints (hypothesis.disputed) has
+# both. `dampable` attaches to the concern-minting (coherence) feed.
+
+_COHERENCE_FEEDS = (
+    EventFeed("extraction.triple", delta=0.02),
+    EventFeed("plasticity.ltp", delta=-0.02),
+    EventFeed("plasticity.ltd", delta=0.01),
+    EventFeed("plasticity.hebbian", delta=-0.01),
+    EventFeed("dreamstate.complete", delta=-0.4),
+    EventFeed("hypothesis.confirmed", delta=-0.05,
+              resolves=("hypothesis", ("hypothesis_id",))),
+    EventFeed("hypothesis.disputed", delta=0.15, dampable=True,
+              concern=ConcernSpec("coherence", "hypothesis", 0.15, ("hypothesis_id",), ("description",))),
+    EventFeed("extraction.contradiction", dampable=True,
+              concern=ConcernSpec("coherence", "edge_pair", 0.15, ("existing_edge_id",),
+                                  ("subject_label", "object_label"))),
+    EventFeed("consolidation.promoted", delta=-0.02),
+    EventFeed("self_model.capability_degraded", delta=0.1),
+    EventFeed("schema.promoted", delta=-0.1),
+    EventFeed("schema.gap_found", delta=0.03),
+    EventFeed("analogy.found", delta=-0.05),
+    EventFeed("procedure.compiled", delta=-0.05),
+    EventFeed("temporal.prediction_overdue", delta=0.05),
+    EventFeed("temporal.knowledge_stale", delta=0.1),
+    EventFeed("goal.achieved", delta=-0.1),
+)
+
+_NOVELTY_FEEDS = (
+    EventFeed("extraction.triple", delta=-0.05),
+    EventFeed("plasticity.hebbian", delta=-0.03),
+    EventFeed("dreamstate.complete", delta=-0.2),
+    EventFeed("hypothesis.disputed", delta=-0.05),
+    EventFeed("bridge.curiosity", delta=-0.05),
+    EventFeed("journal.added", delta=-0.02),
+    EventFeed("ltm.saved", delta=-0.03),
+    EventFeed("consolidation.promoted", delta=-0.01),
+    EventFeed("self_model.coverage_gap", delta=0.1,
+              concern=ConcernSpec("novelty", "region", 0.1, ("region",), ("region",))),
+    EventFeed("schema.promoted", delta=-0.05),
+    EventFeed("analogy.found", delta=-0.1),
+    EventFeed("sensory.observation", delta=-0.01),
+    EventFeed("procedure.coverage_gap", delta=0.15,
+              concern=ConcernSpec("novelty", "region", 0.15, ("region",), ("region",))),
+    EventFeed("temporal.silence", delta=0.2),
+    EventFeed("temporal.silence_ended", delta=-0.1),
+    EventFeed("temporal.knowledge_stale", delta=0.05),
+    EventFeed("goal.impasse", delta=0.1),
+)
+
+_UNCERTAINTY_FEEDS = (
+    EventFeed("dreamstate.complete", delta=-0.15),
+    EventFeed("dreamstate.hypothesis", delta=0.08),
+    EventFeed("hypothesis.confirmed", delta=-0.15),
+    EventFeed("hypothesis.disputed", delta=0.1),
+    EventFeed("bridge.curiosity", delta=0.03),
+    EventFeed("schema.gap_found", delta=0.05),
+    EventFeed("bridge.sensory_grounded", delta=-0.05),
+    EventFeed("bridge.grounding_revoked", delta=0.08),
+    EventFeed("bridge.grounding_confirmed", delta=-0.05),
+    EventFeed("procedure.failed", delta=0.05),
+    EventFeed("temporal.silence", delta=0.1),
+    EventFeed("temporal.prediction_overdue", delta=0.15,
+              concern=ConcernSpec("uncertainty", "prediction", 0.15, ("prediction_id",), ())),
+    EventFeed("goal.created", delta=-0.05),
+    EventFeed("goal.abandoned", delta=-0.05),
+)
+
+_COMPETENCE_FEEDS = (
+    EventFeed("activation.complete", delta=-0.03),
+    EventFeed("hypothesis.confirmed", delta=-0.1),
+    EventFeed("ltm.saved", delta=-0.01),
+    EventFeed("self_model.capability_discovered", delta=-0.1),
+    EventFeed("self_model.limitation_discovered", delta=0.2,
+              concern=ConcernSpec("competence", "capability", 0.2, ("capability",), ("capability",))),
+    EventFeed("self_model.capability_degraded", delta=0.15,
+              concern=ConcernSpec("competence", "capability", 0.15, ("capability",), ("capability",))),
+    EventFeed("procedure.compiled", delta=-0.15),
+    EventFeed("procedure.applied", delta=-0.1),
+    EventFeed("procedure.failed", delta=0.1),
+    EventFeed("procedure.myelinated", delta=-0.2),
+    EventFeed("procedure.coverage_gap", delta=0.1),
+    EventFeed("temporal.processing_backlog", delta=0.1),
+    EventFeed("goal.achieved", delta=-0.2),
+    EventFeed("goal.impasse", delta=0.15),
+    EventFeed("communication.failure", delta=0.1),
+)
+
+_INTEGRATION_FEEDS = (
+    EventFeed("bridge.sensory_grounded", delta=-0.15),
+    EventFeed("bridge.grounding_revoked", delta=0.1,
+              concern=ConcernSpec("integration", "link", 0.1, ("cluster_id",), ())),
+    EventFeed("bridge.grounding_confirmed", resolves=("link", ("cluster_id",))),
+    EventFeed("sensory.promoted", delta=0.02,
+              concern=ConcernSpec("integration", "sensory_cluster", 0.02, ("cluster_id",), ())),
+    EventFeed("sensory.grounded", delta=-0.1, resolves=("sensory_cluster", ("cluster_id",))),
+)
+
+_COMMUNICATION_FEEDS = (
+    EventFeed("recognition.known_object", delta=0.1),
+    EventFeed("communication.success", delta=-0.3),
+    EventFeed("communication.failure", delta=0.1),
+    EventFeed("grounding.new", delta=0.05),
+)
+
+
+# ── The registry ─────────────────────────────────────────────────────────────
+# One spec per drive. Values mirror today's scattered literals EXACTLY (proven by the equivalence
+# test). Order matches `DriveAccumulator.__init__` construction order for the always-on drives,
+# then the optional drives in their construction order.
+
+DRIVE_REGISTRY: dict[str, DriveSpec] = {
+    "coherence": DriveSpec(
+        name="coherence",
+        params_kwargs=dict(threshold=0.8, decay_rate=0.003, satisfaction=0.5, cooldown=60),
+        passive_rate=0.001,
+        relief_action="reconcile",
+        legacy_action="dreamstate",
+        kind_relief={"hypothesis": "reconcile", "edge_pair": "reconcile"},
+        feeds=_COHERENCE_FEEDS,
+    ),
+    "novelty": DriveSpec(
+        name="novelty",
+        params_kwargs=dict(threshold=0.7, decay_rate=0.004, satisfaction=0.4, cooldown=45),
+        passive_rate=0.002,
+        relief_action="explore",
+        legacy_action="explore",
+        setpoint=NOVELTY_SETPOINT,        # the one drive with an arbitration cap today
+        kind_relief={"region": "explore", "curiosity_signal": "explore"},
+        feeds=_NOVELTY_FEEDS,
+    ),
+    "uncertainty": DriveSpec(
+        name="uncertainty",
+        params_kwargs=dict(threshold=0.9, decay_rate=0.003, satisfaction=0.5, cooldown=90),
+        passive_rate=0.001,
+        relief_action="verify",
+        legacy_action="verify",
+        llm_feed_action=True,             # abductive rechallenge can generate; BUT discharge is
+        has_outcome_predicate=True,       # gated on the deterministic grounding verdict (Law-6 OK)
+        kind_relief={"prediction": "verify"},
+        feeds=_UNCERTAINTY_FEEDS,
+    ),
+    "competence": DriveSpec(
+        name="competence",
+        params_kwargs=dict(threshold=1.0, decay_rate=0.002, satisfaction=0.4, cooldown=60),
+        passive_rate=0.0005,
+        relief_action="extract",
+        legacy_action="extract",
+        llm_feed_action=True,             # extract ALWAYS generates via LLM …
+        has_outcome_predicate=False,      # … and full-discharges on generation → the §5 Law-6
+                                          # violation the Competence Phase-1 session splits.
+        kind_relief={"capability": "extract"},
+        feeds=_COMPETENCE_FEEDS,
+        backoff=BackoffPolicy("improve_capability", "competence_backoff_base_seconds",
+                              "competence_backoff_cap_seconds", "drives_contract_competence"),
+    ),
+    "integration": DriveSpec(
+        name="integration",
+        params_kwargs=dict(threshold=0.8, decay_rate=0.002, satisfaction=0.5, cooldown=120),
+        passive_rate=0.0005,
+        relief_action="ground_sensory",
+        legacy_action="ground_sensory",
+        host_actuated=True,               # stub logs only; host must discharge (open loop, §5)
+        kind_relief={"link": "ground_sensory", "sensory_cluster": "ground_sensory"},
+        feeds=_INTEGRATION_FEEDS,
+    ),
+    "communication": DriveSpec(
+        name="communication",
+        params_kwargs=dict(threshold=0.8, decay_rate=0.002, satisfaction=0.4, cooldown=30),
+        passive_rate=0.001,
+        relief_action="communicate",
+        legacy_action="communicate",
+        host_actuated=True,               # viz only; host produces speech (open loop by design, §5)
+        optional_flag="communication_drive_enabled",
+        feeds=_COMMUNICATION_FEEDS,
+    ),
+    "recall": DriveSpec(
+        name="recall",
+        params_kwargs=dict(threshold=0.9, decay_rate=0.004, satisfaction=0.3, cooldown=60),
+        passive_rate=0.0,                 # no passive drift — recall needs a target
+        relief_action="recall",
+        legacy_action="recall",
+        optional_flag="recall_drive_enabled",
+        kind_relief={"recall_query": "recall"},
+        backoff=BackoffPolicy("recall", "recall_backoff_base_seconds",
+                              "recall_backoff_cap_seconds", "drives_contract_recall"),
+    ),
+    "guilt": DriveSpec(
+        name="guilt",
+        params_kwargs=dict(threshold=0.6, decay_rate=0.0002, satisfaction=0.5, cooldown=90),
+        passive_rate=0.0,                 # no passive drift — guilt accrues only from self-deception
+        relief_action="reckon",
+        legacy_action="reckon",
+        optional_flag="drives_affective_integrity",
+        kind_relief={"papered_over": "reckon"},
+    ),
+}
+
+
+# ── Accessors (used by later Phase-0 steps: guards, setpoint) ─────────────────
+
+def spec(name: str) -> Optional[DriveSpec]:
+    return DRIVE_REGISTRY.get(name)
+
+
+def setpoint_for(name: str) -> Optional[float]:
+    """Live arbitration setpoint for a drive, or None (no cap). Reads config on every call."""
+    s = DRIVE_REGISTRY.get(name)
+    if s is None or s.setpoint is None:
+        return None
+    return s.setpoint.resolve(name)
+
+
+def outcome_predicate_for(name: str, target_kind: str) -> Optional[OutcomePredicate]:
+    """The registered discharge predicate for a `(drive, target_kind)`, or None.
+
+    None means "no predicate registered" ⇒ callers use the handler-reported strength verbatim
+    (semantically `IDENTITY_PREDICATE`). In Phase 0 this returns None for every pair (the seam is
+    unwired); Phase-1 sessions register real predicates in their spec's `outcome_predicates`.
+    """
+    s = DRIVE_REGISTRY.get(name)
+    if s is None:
+        return None
+    return s.outcome_predicates.get(target_kind)
+
+
+def discharge_actions() -> set[str]:
+    """The distinct relief actions across all drives (the discharge vocabulary the guards scan)."""
+    return {s.relief_action for s in DRIVE_REGISTRY.values()}
+
+
+# ── Map generators (Stage A: rebuild the SIMPLE literals from specs) ──────────
+# The equivalence test asserts each of these deep-equals today's hand-written literal. Stage B
+# adds the harder `EVENT_PRESSURE_MAP`/`EVENT_CONCERN_MAP` generators (order-sensitive) behind the
+# same test. Building these now proves the scalar data was transcribed correctly.
+
+def build_drive_actions() -> dict[str, str]:
+    """→ drives.DRIVE_ACTIONS (engine-off legacy map)."""
+    return {s.name: s.legacy_action for s in DRIVE_REGISTRY.values()}
+
+
+def build_drive_default_relief() -> dict[str, str]:
+    """→ relief.DRIVE_DEFAULT_RELIEF (relief-engine diffuse action)."""
+    return {s.name: s.relief_action for s in DRIVE_REGISTRY.values()}
+
+
+def build_passive_pressures() -> dict[str, float]:
+    """→ drives.PASSIVE_PRESSURES (drives with a non-zero passive drift only)."""
+    return {s.name: s.passive_rate for s in DRIVE_REGISTRY.values() if s.passive_rate > 0.0}
+
+
+def build_host_actuated_actions() -> frozenset[str]:
+    """→ drives.HOST_ACTUATED_ACTIONS (relief actions whose real work is host-actuated)."""
+    return frozenset(s.relief_action for s in DRIVE_REGISTRY.values() if s.host_actuated)
+
+
+def build_concern_kind_relief() -> dict[str, str]:
+    """→ relief.CONCERN_KIND_RELIEF (union of every drive's per-kind routing).
+
+    Raises if two drives claim the same concern kind with *different* actions — that would be an
+    ambiguous global routing table and a registry authoring bug.
+    """
+    out: dict[str, str] = {}
+    for s in DRIVE_REGISTRY.values():
+        for kind, action in s.kind_relief.items():
+            if kind in out and out[kind] != action:
+                raise ValueError(
+                    f"concern kind '{kind}' routed to both '{out[kind]}' and '{action}'")
+            out[kind] = action
+    return out
+
+
+# ── Event-map generators (Stage B: invert per-drive feeds) ────────────────────
+# These reconstruct the former drives.py literals from the specs' feeds. The equivalence tests
+# assert the round-trip is exact (order-insensitively for EVENT_PRESSURE_MAP — no event feeds the
+# same drive twice, so within-event `(drive, delta)` order is runtime-irrelevant).
+
+def build_event_pressure_map() -> dict[str, list[tuple[str, float]]]:
+    """→ drives.EVENT_PRESSURE_MAP. A feed with `delta is None` (concern-only / resolve-only)
+    contributes no diffuse row, so a purely concern-only event (extraction.contradiction) is
+    absent here exactly as in the literal."""
+    out: dict[str, list[tuple[str, float]]] = {}
+    for s in DRIVE_REGISTRY.values():
+        for f in s.feeds:
+            if f.delta is not None:
+                out.setdefault(f.event, []).append((s.name, f.delta))
+    return out
+
+
+def build_event_concern_map() -> dict[str, ConcernSpec]:
+    """→ drives.EVENT_CONCERN_MAP (each concern-minting event → its ConcernSpec)."""
+    out: dict[str, ConcernSpec] = {}
+    for s in DRIVE_REGISTRY.values():
+        for f in s.feeds:
+            if f.concern is not None:
+                if f.concern.drive != s.name:
+                    raise ValueError(
+                        f"{s.name} feed for {f.event!r} mints a concern for {f.concern.drive}")
+                if f.event in out:
+                    raise ValueError(f"two drives mint a concern for event {f.event!r}")
+                out[f.event] = f.concern
+    return out
+
+
+def build_event_concern_resolve() -> dict[str, tuple[str, str, tuple[str, ...]]]:
+    """→ drives.EVENT_CONCERN_RESOLVE (event → (drive, target_kind, ref_keys))."""
+    out: dict[str, tuple[str, str, tuple[str, ...]]] = {}
+    for s in DRIVE_REGISTRY.values():
+        for f in s.feeds:
+            if f.resolves is not None:
+                kind, ref_keys = f.resolves
+                if f.event in out:
+                    raise ValueError(f"two drives resolve a concern for event {f.event!r}")
+                out[f.event] = (s.name, kind, ref_keys)
+    return out
+
+
+def build_dampable_events() -> frozenset[str]:
+    """→ drives.DAMPABLE_EVENTS (Loop 2e/2f perception-time damping)."""
+    return frozenset(f.event for s in DRIVE_REGISTRY.values() for f in s.feeds if f.dampable)

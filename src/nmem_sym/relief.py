@@ -27,6 +27,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from nmem_sym import drive_registry
+
 if TYPE_CHECKING:  # avoid a circular import at runtime — only the type is needed
     from .concerns import Concern
 
@@ -64,33 +66,16 @@ RELIEF_ACTIONS: frozenset[str] = frozenset({
 #   integration: link (grounding revoked), sensory_cluster         → ground_sensory
 #   recall:      recall_query                                      → recall
 #   curiosity:   curiosity_signal (mirrored)                       → explore (seek information)
-CONCERN_KIND_RELIEF: dict[str, str] = {
-    "hypothesis": RECONCILE,
-    "edge_pair": RECONCILE,
-    "prediction": VERIFY,
-    "capability": EXTRACT,
-    "region": SEEK_EXPLORE,
-    "link": GROUND_SENSORY,
-    "sensory_cluster": GROUND_SENSORY,
-    "recall_query": RECALL,
-    "curiosity_signal": SEEK_EXPLORE,
-    "papered_over": RECKON,      # A7: a self-deceptively-suppressed contradiction → face it
-}
+# Generated from each drive's `kind_relief` slice in drive_registry (Stage B); the per-drive
+# routing (coherence: hypothesis/edge_pair→reconcile, competence: capability→extract, …) now lives
+# in the specs. curiosity_signal (mirrored, not a spec concern kind) is contributed by novelty.
+CONCERN_KIND_RELIEF: dict[str, str] = drive_registry.build_concern_kind_relief()
 
 # Drive → relief action for the DIFFUSE case (the drive fired with no object-bound concern).
 # Character of the drive picks the action. Coherence's diffuse relief is RECONCILE (work the
 # single most-pressing existing contradiction, if any) — explicitly NOT dreamstate. A drive
 # with no sensible diffuse action defers.
-DRIVE_DEFAULT_RELIEF: dict[str, str] = {
-    "coherence": RECONCILE,
-    "novelty": SEEK_EXPLORE,
-    "uncertainty": VERIFY,
-    "competence": EXTRACT,
-    "integration": GROUND_SENSORY,
-    "communication": COMMUNICATE,
-    "recall": RECALL,
-    "guilt": RECKON,             # A7: diffuse guilt → reckon (finds a papered-over item to face)
-}
+DRIVE_DEFAULT_RELIEF: dict[str, str] = drive_registry.build_drive_default_relief()
 
 
 @dataclass(frozen=True)
