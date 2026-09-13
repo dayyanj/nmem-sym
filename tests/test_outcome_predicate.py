@@ -1,9 +1,9 @@
 """Phase-0 step 4 — the OutcomePredicate seam (Law 1/6).
 
 The seam is the single typed place a drive declares WHAT committed-state transition authorizes
-its discharge. In Phase 0 it is CREATED but not wired into dispatch, and every spec's
-`outcome_predicates` is empty — so runtime is byte-identical. These tests pin: the identity
-default's meaning, clamping, the empty-in-Phase-0 invariant (no dispatch change), and the
+its discharge. It was CREATED in Phase 0 (empty ⇒ byte-identical) and wired into dispatch in
+Phase 0.5; Phase-1 per-drive sessions now home real predicates (see DRIVES_WITH_PREDICATES). These
+tests pin: the identity default's meaning, clamping, which drives register a predicate, and the
 accessor's "None ⇒ handler-reported strength" contract.
 """
 import pytest
@@ -52,18 +52,27 @@ def test_predicate_can_gate_on_committed_state():
     assert p.evaluate(reported=1.0, improved=False) == 0.0
 
 
-# ── Phase-0 invariant: the seam is UNWIRED (empty) for every drive ────────────
+# ── The registered-predicate set is EXACTLY the drives whose Phase-1 loop homes one ──
+# A per-drive Phase-1 session that homes a predicate appends its (drive → {target_kinds}) here;
+# every drive NOT listed must keep an empty `outcome_predicates` (the seam falls back to identity /
+# handler-reported strength, byte-identical). competence: the Law-6 capability feed-not-discharge
+# belt (drives-feed-discharge-map.md §5).
+DRIVES_WITH_PREDICATES = {"competence": {"capability"}}
 
-def test_no_predicate_registered_in_phase0():
-    """Byte-identity: no spec registers a predicate yet, so dispatch uses the handler-reported
-    strength verbatim. A Phase-1 session that homes a real predicate will (intentionally) fail
-    this — a signal to update the seam's wiring + this guard together."""
+
+def test_only_phase1_drives_register_predicates():
+    """The homed-predicate set is exactly the tracked set — a NEW registration fails until listed
+    (forcing the author to confirm the dispatch wiring), and a removed one fails once its drive is
+    delisted."""
     for name, spec in reg.DRIVE_REGISTRY.items():
-        assert spec.outcome_predicates == {}, f"{name} registered a predicate before dispatch wiring"
+        expected = DRIVES_WITH_PREDICATES.get(name, set())
+        assert set(spec.outcome_predicates) == expected, name
 
 
-def test_accessor_returns_none_when_unregistered():
-    assert reg.outcome_predicate_for("competence", "capability") is None
+def test_accessor_returns_predicate_when_registered_else_none():
+    assert reg.outcome_predicate_for("competence", "capability") is not None
+    assert reg.outcome_predicate_for("competence", "not_a_kind") is None
+    assert reg.outcome_predicate_for("no_such_drive", "x") is None
     assert reg.outcome_predicate_for("recall", "recall_query") is None
     assert reg.outcome_predicate_for("no_such_drive", "whatever") is None
 

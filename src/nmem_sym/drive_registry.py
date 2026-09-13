@@ -62,6 +62,36 @@ def _novelty_setpoint(_name: str) -> Optional[float]:
 NOVELTY_SETPOINT = SetpointResolver(_novelty_setpoint)
 
 
+def _competence_setpoint(_name: str) -> Optional[float]:
+    """Competence's ABSOLUTE arbitration setpoint (§7.3a / Phase-1 Competence). Read live from
+    config so Phase-2 balance work can tune it without a code change. Unconditional (not flag-
+    gated): a weak-capability agent can mint MANY standing `capability` concerns via the §6.4
+    projection, whose aggregate would otherwise pin competence's arbitration total at max_pressure
+    (3.0) and let it monopolize the winner-take-all arbiter — the §7.2 gap-#1 pathology for a
+    non-novelty drive. Capping the TOTAL at the setpoint keeps competence able to win when a
+    capability genuinely needs work (setpoint ≫ threshold 1.0) yet OVERTAKEABLE by any drive with
+    real pressure above the setpoint. Absolute, per this drive's own semantics — cross-drive
+    relative tuning is Phase 2. `_arbitration_cap`'s `threshold < sp < max_pressure` sanity gate
+    still applies (a misconfigured setpoint falls back to no cap)."""
+    return config.settings.competence_setpoint
+
+
+COMPETENCE_SETPOINT = SetpointResolver(_competence_setpoint)
+
+
+def _coherence_setpoint(_name: str) -> Optional[float]:
+    """Coherence's live arbitration setpoint (Phase-1 Coherence, §7.3a). Read from config on every
+    call so a Phase-2 maturity schedule can retune it at runtime like novelty's. Generalises the
+    former novelty-only cap to coherence — the second drive that can saturate once
+    `drive_event_envelope` feeds it named-contradiction concerns (§5). `_arbitration_cap` still
+    applies the `threshold < sp < max_pressure` sanity gate, so a degenerate value falls back to
+    no cap."""
+    return config.settings.coherence_setpoint
+
+
+COHERENCE_SETPOINT = SetpointResolver(_coherence_setpoint)
+
+
 # ── Outcome-predicate seam (Law 1/6 / Phase-0 step 4) ────────────────────────
 # The single, typed place a drive declares WHAT observable source-state transition authorizes its
 # discharge — "the selector proposes; reality discharges" (Law 1), and specifically the Law-6
@@ -119,6 +149,30 @@ class OutcomePredicate:
 IDENTITY_PREDICATE = OutcomePredicate(
     fn=lambda *, reported, **_ctx: reported,
     description="identity — authorize the handler-reported strength unchanged (Phase-0 default)",
+)
+
+
+# ── Competence: capability discharge is a FEED, never earned by the action (Law 6) ──
+# The competence loop's relief actions BOTH reach a generation/remedy seam: `extract` runs the vLLM
+# triple extractor (always), `improve_capability` delegates to the LLM-backed remedy arm. Per Law 6
+# an LLM completion is never an observable source-state change, so NEITHER may discharge on its own
+# strength — they FEED. A `capability` concern discharges ONLY when the §6.4 bridge PROJECTION
+# verifies mean_task_success recovered above threshold and issues an authorized resolve (a VERIFIED
+# source transition, I1) — that path lives in the bridge (it needs live DB state) and bypasses this
+# seam entirely. So the seam's job here is the pure re-gate the task calls for: clamp ANY
+# action-reported capability strength to 0.0, structurally guaranteeing the feed can never phantom-
+# discharge even if a future handler/host reports non-zero. Pure (no I/O); the live-state verdict
+# stays in the projection, not here (competence §6.4). Redundant-by-design with the handlers'
+# hardcoded 0.0 — defense in depth, and the single declarative statement of the invariant.
+def _competence_capability_feed_only(*, reported, **_ctx) -> float:
+    return 0.0
+
+
+COMPETENCE_CAPABILITY_PREDICATE = OutcomePredicate(
+    fn=_competence_capability_feed_only,
+    description="capability discharge is re-earned only by the §6.4 projection's verified-recovery "
+                "authorized-resolve; the feed actions (extract / improve_capability) never "
+                "discharge on their own strength (Law 6)",
 )
 
 
@@ -287,10 +341,18 @@ _COMPETENCE_FEEDS = (
     EventFeed("hypothesis.confirmed", delta=-0.1),
     EventFeed("ltm.saved", delta=-0.01),
     EventFeed("self_model.capability_discovered", delta=-0.1),
-    EventFeed("self_model.limitation_discovered", delta=0.2,
-              concern=ConcernSpec("competence", "capability", 0.2, ("capability",), ("capability",))),
-    EventFeed("self_model.capability_degraded", delta=0.15,
-              concern=ConcernSpec("competence", "capability", 0.15, ("capability",), ("capability",))),
+    # DIFFUSE-ONLY (Phase-1 Competence D7 cleanup): these two events carry a NUDGE, not a named
+    # concern. Their former `concern=ConcernSpec(..., ("capability",), ...)` declarations could
+    # NEVER mint — the emitter sends a `capabilities` LIST + a `count` scalar (one event/cycle for
+    # all weak capabilities), not the scalar `capability` ref-key the spec required, so
+    # `_extract_ref` always returned None (drives-feed-discharge-map.md §5; config.
+    # drive_event_envelope docstring). The verified, target-bound `capability` concern intake is the
+    # envelope-free §6.4 bridge PROJECTION (reads self_capability_stats directly, per weak
+    # capability, is_contract), which also owns the recovery discharge — so an event-minted concern
+    # would be a redundant, unverifiable duplicate that false-discharges on `extract`. Removing the
+    # dead declarations makes the registry honest; the diffuse deltas still fire once per cycle.
+    EventFeed("self_model.limitation_discovered", delta=0.2),
+    EventFeed("self_model.capability_degraded", delta=0.15),
     EventFeed("procedure.compiled", delta=-0.15),
     EventFeed("procedure.applied", delta=-0.1),
     EventFeed("procedure.failed", delta=0.1),
@@ -332,6 +394,15 @@ DRIVE_REGISTRY: dict[str, DriveSpec] = {
         passive_rate=0.001,
         relief_action="reconcile",
         legacy_action="dreamstate",
+        setpoint=COHERENCE_SETPOINT,      # Phase-1: cap the contradiction-concern flood (§7.2 gap #1)
+        # NO outcome_predicate (deliberate — Law 6 is already satisfied): `reconcile` is
+        # LLM-FREE and NON-GENERATIVE (bridge._do_reconcile), operating only on EXISTING rows. It
+        # already returns an honest float — 1.0 for a decisive supersede/LTD-weaken (a verified
+        # committed source-state transition), reconcile_acceptance_strength for honest acceptance,
+        # 0.0 when there is nothing to reconcile — so the handler-reported strength IS the authorized
+        # discharge. The seam default (identity) is correct here; adding a predicate would be a
+        # redundant re-gate of an already-deterministic signal. (Contrast competence's `extract`,
+        # whose LLM feed must be re-earned by a predicate.) `outcome_predicates` stays EMPTY.
         kind_relief={"hypothesis": "reconcile", "edge_pair": "reconcile"},
         feeds=_COHERENCE_FEEDS,
     ),
@@ -362,10 +433,16 @@ DRIVE_REGISTRY: dict[str, DriveSpec] = {
         passive_rate=0.0005,
         relief_action="extract",
         legacy_action="extract",
-        llm_feed_action=True,             # extract ALWAYS generates via LLM …
-        has_outcome_predicate=False,      # … and full-discharges on generation → the §5 Law-6
-                                          # violation the Competence Phase-1 session splits.
-        kind_relief={"capability": "extract"},
+        setpoint=COMPETENCE_SETPOINT,     # Phase-1: cap the standing-capability-concern flood (§5)
+        llm_feed_action=True,             # extract / improve_capability BOTH reach the LLM seam …
+        has_outcome_predicate=True,       # … so they FEED; discharge is re-earned by the §6.4
+                                          # projection's verified mean_task_success recovery (Law-6
+                                          # split landed — extract no longer full-discharges).
+        kind_relief={"capability": "extract"},   # inert: projection concerns are is_contract →
+                                          # IMPROVE_CAPABILITY (relief.select_relief_action), which
+                                          # short-circuits before this table; no non-contract
+                                          # capability concern is minted anywhere.
+        outcome_predicates={"capability": COMPETENCE_CAPABILITY_PREDICATE},  # Law-6 pure re-gate
         feeds=_COMPETENCE_FEEDS,
         backoff=BackoffPolicy("improve_capability", "competence_backoff_base_seconds",
                               "competence_backoff_cap_seconds", "drives_contract_competence"),

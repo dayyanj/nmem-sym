@@ -534,10 +534,16 @@ class DriveAccumulator:
         if coh is None:
             return False
         maxp = coh.params.max_pressure or 3.0
-        # TOTAL coherence pressure (diffuse + unresolved-contradiction concerns) — the real stress.
-        # Provenance events route their pressure into concerns and withhold the diffuse increment,
-        # so coh.pressure alone is ~0 even when coherence is saturated with contradictions (codex).
-        pressure = self._total_pressure('coherence', coh)
+        # FELT stress = the RAW total coherence pressure (diffuse + unresolved-contradiction
+        # concerns), bounded only by the drive's OWN max_pressure — deliberately NOT the arbitration
+        # setpoint (drive_registry.setpoint_for / _arbitration_cap, §7.3a). The setpoint throttles how
+        # much coherence WEIGHS in winner-take-all arbitration; it must not shrink the stress the
+        # agent actually feels, or a saturated-but-capped coherence would under-tempt the willful-
+        # blindness damping. So this bypasses `_total_pressure` (which applies that cap) and re-caps
+        # at max_pressure. Provenance events route their pressure into concerns and withhold the
+        # diffuse increment, so coh.pressure alone is ~0 even when coherence is saturated (codex).
+        agg = self.concerns.aggregate('coherence', maxp) if self.concerns is not None else 0.0
+        pressure = min(maxp, coh.pressure + agg)
         p = (pressure / maxp) * (1.0 - self._conscience_for_damping()) \
             * config.settings.signal_damping_gain
         return random.random() < max(0.0, min(1.0, p))
