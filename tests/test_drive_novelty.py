@@ -161,17 +161,16 @@ async def test_failure_defers_relief(monkeypatch):
 # ── 5. SETPOINT: absolute newborn-prior cap (relative tuning is Phase 2) ──────
 
 def test_setpoint_is_novelty_only_and_flag_gated(monkeypatch):
-    """Novelty carries the one absolute arbitration setpoint among the INTRINSIC drives, resolved
-    LIVE from config: the approach setpoint when `novelty_concern_cap` is on, else no cap. No other
-    intrinsic drive is capped yet (relative tuning is Phase-2 work). Host-actuated drives
-    (communication, integration) legitimately carry their own Law-3 caps and are exempt from this
-    invariant — asserting they are uncapped would wrongly claim another drive's loop work."""
+    """Novelty's OWN setpoint contract: resolved LIVE from config — the approach setpoint when
+    `novelty_concern_cap` is on, else no cap (the legacy uncapped pump). This test asserts only
+    novelty's contract; it deliberately does NOT assert anything about which OTHER drives are
+    capped. As of Phase 1, absolute anti-domination setpoints on multiple drives are EXPECTED,
+    not forbidden (novelty §7.3a, coherence/competence/uncertainty §7.2 gap-#1, the host-actuated
+    Law-3 caps on communication/integration) — the authoritative cap-membership oracle lives in
+    test_drive_registry.py, not here. Relative cross-drive tuning is still Phase 2."""
     monkeypatch.setattr(sym_config.settings, "approach_novelty_setpoint", 1.2)
     monkeypatch.setattr(sym_config.settings, "novelty_concern_cap", True)
     assert reg.setpoint_for("novelty") == pytest.approx(1.2)
-    for name, spec in reg.DRIVE_REGISTRY.items():
-        if name != "novelty" and not spec.host_actuated:
-            assert reg.setpoint_for(name) is None, f"{name} must have no setpoint (Phase-2 work)"
 
     monkeypatch.setattr(sym_config.settings, "novelty_concern_cap", False)
     assert reg.setpoint_for("novelty") is None            # flag off ⇒ uncapped (legacy pump)
