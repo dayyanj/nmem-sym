@@ -819,13 +819,19 @@ class DriveAccumulator:
         drive with no genuine need over threshold: it is a service guarantee, not a pressure floor.
 
         NEVER applied to an open-loop (host-actuated) drive — boosting a drive that cannot in-repo
-        relieve itself would just manufacture unrelievable work (Law 3). Disabled ⇒ 0.0, and the
-        boost is 0.0 whenever ``starved_ticks`` is 0 (no accrued starvation), so with no chronic
-        starvation the arbiter is byte-identical to pure winner-take-all."""
+        relieve itself would just manufacture unrelievable work (Law 3). "Host-actuated" is judged
+        the same way tick() classifies an ``async_action``: the drive's relief action is a
+        statically host-actuated spec (``spec.host_actuated``) OR a runtime-configured outward action
+        (``config.settings.drives_outward_actions`` — e.g. novelty's ``explore`` dispatched to
+        nmem-act), so a drive made outward purely by configuration is excluded too. Disabled ⇒ 0.0,
+        and the boost is 0.0 whenever ``starved_ticks`` is 0 (no accrued starvation), so with no
+        chronic starvation the arbiter is byte-identical to pure winner-take-all."""
         if not config.settings.drives_aging_enabled:
             return 0.0
         spec = drive_registry.spec(name)
-        if spec is not None and spec.host_actuated:   # open-loop: never age (would manufacture work)
+        if spec is not None and (                     # open-loop: never age (would manufacture work)
+                spec.host_actuated
+                or spec.relief_action in config.settings.drives_outward_actions):
             return 0.0
         starved = self._starved_ticks.get(name, 0)
         if starved <= 0:

@@ -111,6 +111,17 @@ def test_open_loop_drives_are_never_aged(full_acc, open_loop):
     assert acc._aging_boost(open_loop, acc.drives[open_loop]) == 0.0
 
 
+def test_configured_outward_action_drive_is_never_aged(full_acc, monkeypatch):
+    """Law 3 under runtime config (codex finding 8): a drive whose relief action is made
+    host-actuated via `drives_outward_actions` (e.g. novelty's 'explore' dispatched to nmem-act) is
+    open-loop just like a statically host_actuated one, so it must never accrue an aging boost — even
+    though its registry spec.host_actuated is False. Mirrors tick()'s async_action classification."""
+    monkeypatch.setattr(sym_config.settings, "drives_outward_actions", ["explore"])
+    acc = full_acc
+    acc._starved_ticks["novelty"] = 10_000  # novelty's action is 'explore' → now outward/open-loop
+    assert acc._aging_boost("novelty", acc.drives["novelty"]) == 0.0
+
+
 def test_aging_boost_disabled_is_zero(full_acc, monkeypatch):
     monkeypatch.setattr(sym_config.settings, "drives_aging_enabled", False)
     acc = full_acc
