@@ -118,6 +118,7 @@ async def test_zero_outcome_strength_fires_but_does_not_relieve(monkeypatch):
 @pytest.mark.asyncio
 async def test_none_return_relieves_fully_backward_compat(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "concerns_enabled", False)
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", False)  # legacy path (now non-default)
     acc = DriveAccumulator()
     _prime(acc, "coherence", 2.0)
 
@@ -250,6 +251,7 @@ async def test_zero_outcome_keeps_concern_but_counts_attempt(monkeypatch):
 @pytest.mark.asyncio
 async def test_none_return_relieves_concern_like_before(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", False)  # legacy path (now non-default)
     acc = DriveAccumulator()
     drive = acc.drives["coherence"]
     acc.concerns.reinforce("coherence", "hypothesis", {"hypothesis_id": 1},

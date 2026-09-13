@@ -219,6 +219,7 @@ def test_integration_setpoint_disable_restores_uncapped(monkeypatch):
     """Setting integration_setpoint >= max_pressure restores the legacy uncapped drive (the sanity
     gate `threshold < sp < max` no longer bites) — the documented escape hatch."""
     monkeypatch.setattr(sym_config.settings, "integration_setpoint", 3.0)
+    monkeypatch.setattr(sym_config.settings, "drives_maturity_schedule", False)  # test the base gate
     acc = DriveAccumulator()
     drive = acc.drives["integration"]
     assert acc._arbitration_cap("integration", drive) == drive.params.max_pressure

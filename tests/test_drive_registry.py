@@ -93,6 +93,11 @@ def all_drives_acc(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "communication_drive_enabled", True)
     monkeypatch.setattr(sym_config.settings, "recall_drive_enabled", True)
     monkeypatch.setattr(sym_config.settings, "drives_affective_integrity", True)
+    # The cap-formula cross-check tests the BASE setpoint gate, which the §7.3b maturity schedule
+    # (default-ON in production) modulates on top of; pin it OFF here so `_arbitration_cap` equals the
+    # fixed setpoint the independent oracle reproduces. Maturity's dynamic caps are tested separately
+    # in tests/test_drive_maturity.py.
+    monkeypatch.setattr(sym_config.settings, "drives_maturity_schedule", False)
     return DriveAccumulator()
 
 
@@ -248,6 +253,7 @@ def test_arbitration_cap_matches_old_formula_across_degenerate_setpoints(monkeyp
     sanity gate `threshold < sp < max_pressure` still bites identically."""
     monkeypatch.setattr(sym_config.settings, "novelty_concern_cap", True)
     monkeypatch.setattr(sym_config.settings, "approach_novelty_setpoint", setpoint)
+    monkeypatch.setattr(sym_config.settings, "drives_maturity_schedule", False)  # test the base gate
     acc = DriveAccumulator()
     nov = acc.drives["novelty"]
     assert acc._arbitration_cap("novelty", nov) == _expected_arbitration_cap("novelty", nov)

@@ -182,6 +182,7 @@ def test_setpoint_keeps_novelty_dominant_but_overtakeable(monkeypatch):
     property. (This pins the ABSOLUTE semantics; the relative values are Phase 2.)"""
     monkeypatch.setattr(sym_config.settings, "novelty_concern_cap", True)
     monkeypatch.setattr(sym_config.settings, "approach_novelty_setpoint", 1.2)
+    monkeypatch.setattr(sym_config.settings, "drives_maturity_schedule", False)  # ABSOLUTE base cap
     acc = DriveAccumulator()
     nov = acc.drives["novelty"]
     nov.pressure = 3.0                                     # pinned at max

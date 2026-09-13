@@ -63,13 +63,18 @@ import pytest                                                                 # 
 
 @pytest.fixture
 def cap_flag():
-    """Toggle novelty_concern_cap around a test, restoring the prior value."""
+    """Toggle novelty_concern_cap around a test, restoring the prior value. Also pins the §7.3b
+    maturity schedule OFF (default-ON in production) so `_arbitration_cap` returns the fixed base
+    setpoint these cap tests assert; the maturity modulation is tested in tests/test_drive_maturity."""
     orig = config.settings.novelty_concern_cap
+    orig_mat = config.settings.drives_maturity_schedule
+    config.settings.drives_maturity_schedule = False
 
     def _set(on: bool):
         config.settings.novelty_concern_cap = on
     yield _set
     config.settings.novelty_concern_cap = orig
+    config.settings.drives_maturity_schedule = orig_mat
 
 
 def _acc_with_pinned_novelty():

@@ -39,6 +39,10 @@ def full_acc(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "recall_drive_enabled", True)
     monkeypatch.setattr(sym_config.settings, "drives_affective_integrity", True)
     monkeypatch.setattr(sym_config.settings, "novelty_concern_cap", True)
+    # This harness tests the BASE cap + §7.3c aging, which are maturity-independent; pin the §7.3b
+    # maturity schedule OFF (it is default-ON in production) so caps equal the fixed setpoints here.
+    # The maturity ON-path is covered by tests/test_drive_maturity.py.
+    monkeypatch.setattr(sym_config.settings, "drives_maturity_schedule", False)
     return DriveAccumulator()
 
 

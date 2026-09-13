@@ -97,6 +97,15 @@ _DEFAULT_ON = {
     # self_capability_stats AND a capability is weak; the remedy action arm additionally needs
     # postmortem_remedy_goals (else improve_capability → 'disabled', backoff-bounded). Safe default.
     "drives_contract_competence",
+    # Drive-homeostasis Phase-2 balance — §7.3b situational-maturity schedule: GRADUATED default-on.
+    # Modulates the per-drive arbitration setpoints by developmental stage (graph size × cumulative
+    # genuine discharges) + per-drive discharge success; clamped in-band (never uncaps). It REQUIRES
+    # honest discharge (the validator coerces it on — see drives_honest_discharge below), so both
+    # flags are default-on together.
+    "drives_maturity_schedule",
+    # Coerced on by the maturity-schedule validator (its discharge-success signal is outcome-gated);
+    # default-on follows from drives_maturity_schedule being default-on.
+    "drives_honest_discharge",
 }
 
 
