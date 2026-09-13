@@ -1,0 +1,197 @@
+"""Phase 2 — end-to-end drive-arbitration balance harness (map §9.3, final bullet).
+
+This is the cross-drive fairness gate Phase-2 tuning must not regress, plus the no-starvation
+target the bounded aging term (§7.3c) will turn green. It is deliberately a *pure-arbitration*
+harness: a full 8-drive ``DriveAccumulator`` with the concern store off, diffuse pressure set
+directly, so it exercises ``_total_pressure`` / ``_fire_pressure`` and the winner-take-all arbiter
+(``peek_ready``) WITHOUT the LLM/bridge. That keeps it deterministic and lets it assert the balance
+laws directly on the mechanism that enforces them.
+
+The setpoint oracle is IMPORTED from ``test_drive_registry`` (``_expected_arbitration_cap``) rather
+than re-derived here, so there is exactly ONE independent oracle for the cap formula (map §9.3 note:
+if Phase-2 makes caps dynamic, that oracle — not this file — must reproduce the dynamic formula).
+
+Invariants:
+  A. Overtakeability — no capped drive can dominate a drive with genuine pressure above its
+     setpoint (the generalization of the novelty-only "no starve" guarantee to every capped drive).
+  B. Cap ceiling — a saturated drive's ARBITRATION total equals its setpoint (capped) / max (not).
+  C. Open-loop signal-not-dominate — integration/communication are capped just above threshold.
+  D. No starvation over a run — RED until the §7.3c bounded aging term lands (xfail, strict).
+"""
+import pytest
+
+from nmem_sym import config as sym_config
+from nmem_sym import drives as drives_mod
+from nmem_sym.drives import DriveAccumulator
+
+# ONE oracle for the cap formula — imported, never re-derived (map §9.3 note).
+from tests.test_drive_registry import _expected_arbitration_cap, CAPPED_DRIVES
+
+
+@pytest.fixture
+def full_acc(monkeypatch):
+    """A full 8-drive accumulator (all optional drives on, novelty cap on), concern store off.
+
+    Mirrors ``test_drive_registry.all_drives_acc`` but also turns on ``novelty_concern_cap`` so
+    novelty is one of the capped drives under test. Concerns stay off, so every arbitration total
+    is exactly ``min(cap, drive.pressure)`` — diffuse pressure set directly is the whole input."""
+    monkeypatch.setattr(sym_config.settings, "communication_drive_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "recall_drive_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "drives_affective_integrity", True)
+    monkeypatch.setattr(sym_config.settings, "novelty_concern_cap", True)
+    return DriveAccumulator()
+
+
+# ── B. Cap ceiling: a saturated drive's ARBITRATION total is bounded at its setpoint ──────────
+
+def test_arbitration_total_capped_at_setpoint_for_every_drive(full_acc):
+    """Saturate each drive's diffuse pressure to ``max_pressure``; its arbitration total must equal
+    the setpoint (capped drives) or ``max_pressure`` (uncapped) — the structural ceiling that makes
+    domination impossible. Arbitration-total-level companion to test_drive_registry's unit check on
+    ``_arbitration_cap`` (this asserts the cap actually flows through ``_total_pressure``)."""
+    acc = full_acc
+    for name, drive in acc.drives.items():
+        drive.pressure = drive.params.max_pressure
+        total = acc._total_pressure(name, drive)
+        assert total == _expected_arbitration_cap(name, drive), name
+        if name in CAPPED_DRIVES:
+            assert total < drive.params.max_pressure, f"{name} must be capped below max_pressure"
+        else:
+            assert total == drive.params.max_pressure, f"{name} must be uncapped"
+
+
+# ── A. Overtakeability: a capped drive is beaten by genuine pressure above its setpoint ───────
+
+@pytest.mark.parametrize("capped", sorted(CAPPED_DRIVES))
+def test_capped_drive_is_overtaken_by_genuine_higher_pressure(full_acc, capped):
+    """The anti-domination law for EVERY capped drive (§7.2 gap #1): saturate the capped drive so
+    its arbitration total pins at its setpoint, then give an uncapped drive (guilt) real pressure
+    just above that setpoint — the arbiter must pick the overtaker, not the saturated capped drive.
+    This is the ex-novelty 'starve everyone' pathology proven impossible for coherence, uncertainty,
+    competence, integration, communication AND novelty at once."""
+    acc = full_acc
+    capped_drive = acc.drives[capped]
+    cap = acc._arbitration_cap(capped, capped_drive)
+    capped_drive.pressure = capped_drive.params.max_pressure  # → arbitration total == setpoint
+
+    overtaker = "guilt"  # uncapped (setpoint None), threshold 0.6 — can rise above any setpoint
+    assert overtaker != capped and overtaker not in CAPPED_DRIVES
+    acc.drives[overtaker].pressure = cap + 0.2  # genuine pressure above the capped drive's ceiling
+
+    winner = acc.peek_ready()
+    assert winner is not None and winner[0] == overtaker, (
+        f"{capped} (cap={cap}) must be overtaken by {overtaker}, got {winner}")
+
+
+# ── C. Open-loop drives signal but never dominate (Law 3) ─────────────────────────────────────
+
+@pytest.mark.parametrize("open_loop", ["integration", "communication"])
+def test_open_loop_drive_capped_just_above_threshold(full_acc, open_loop):
+    """Host-actuated open-loop drives must be able to SIGNAL (setpoint > threshold ⇒ can fire) but
+    are capped 'just above' threshold so external pressure they cannot in-repo relieve can never let
+    them dominate the arbiter (Law 3). This locks the *intent* of their absolute setpoints so Phase-2
+    relative tuning doesn't accidentally promote an open loop into a dominator."""
+    d = full_acc.drives[open_loop]
+    sp = full_acc._arbitration_cap(open_loop, d)
+    assert d.params.threshold < sp < d.params.max_pressure, (open_loop, sp)
+    assert sp - d.params.threshold <= 0.2, (
+        f"{open_loop} setpoint {sp} sits too far above threshold {d.params.threshold} "
+        f"for a signal-not-dominate open loop")
+
+
+# ── §7.3c aging-boost boundary properties (unit) ──────────────────────────────────────────────
+
+@pytest.mark.parametrize("open_loop", ["integration", "communication"])
+def test_open_loop_drives_are_never_aged(full_acc, open_loop):
+    """Law 3: an open-loop (host-actuated) drive is NEVER aged — boosting a drive that cannot
+    in-repo relieve itself would manufacture unrelievable work. Even with heavy accrued starvation
+    its boost stays 0."""
+    acc = full_acc
+    acc._starved_ticks[open_loop] = 10_000
+    assert acc._aging_boost(open_loop, acc.drives[open_loop]) == 0.0
+
+
+def test_aging_boost_disabled_is_zero(full_acc, monkeypatch):
+    monkeypatch.setattr(sym_config.settings, "drives_aging_enabled", False)
+    acc = full_acc
+    acc._starved_ticks["uncertainty"] = 50
+    assert acc._aging_boost("uncertainty", acc.drives["uncertainty"]) == 0.0
+
+
+def test_aging_boost_is_zero_without_accrued_starvation(full_acc):
+    """No accrued starvation ⇒ no boost ⇒ arbiter byte-identical to pure winner-take-all."""
+    acc = full_acc
+    for name, drive in acc.drives.items():
+        assert acc._starved_ticks[name] == 0
+        assert acc._aging_boost(name, drive) == 0.0
+
+
+def test_aging_boost_grows_by_rate_then_saturates_at_cap(full_acc, monkeypatch):
+    """Boost == min(cap, rate * starved_ticks): linear in starvation until it saturates at the cap
+    (bounded — it guarantees a turn, never unbounded dominance)."""
+    monkeypatch.setattr(sym_config.settings, "drives_aging_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "drives_aging_rate", 0.1)
+    monkeypatch.setattr(sym_config.settings, "drives_aging_cap", 0.5)
+    acc = full_acc
+    d = acc.drives["uncertainty"]  # closed-loop
+    for starved, expected in [(0, 0.0), (1, 0.1), (3, 0.3), (5, 0.5), (50, 0.5)]:
+        acc._starved_ticks["uncertainty"] = starved
+        assert acc._aging_boost("uncertainty", d) == pytest.approx(expected), starved
+
+
+# ── D. No starvation over a run — the §7.3c bounded aging service guarantee ───────────────────
+#
+# End-to-end through the REAL arbiter loop (``tick``). To model a *persistent* unmet need (so the
+# scenario is genuine starvation, not the winner being relieved and stepping aside), an honest no-op
+# handler returns 0.0 for every intent — nothing discharges, so the dominant keeps its pressure and
+# would win forever under pure winner-take-all. Time is advanced past every cooldown each round so
+# both competitors are always eligible; dt=0 means no decay, so the only thing that changes across
+# rounds is the accrued starvation ledger. The two tests are a matched pair: aging OFF ⇒ the starved
+# drive never wins (the pathology); aging ON ⇒ it wins within a bounded number of rounds.
+
+async def _run_starvation(acc, monkeypatch, *, aging: bool, rounds: int):
+    """Pin competence (capped 2.0) dominant over uncertainty (genuine 1.2, over its 0.9 threshold),
+    run `rounds` real ticks with an honest no-op handler + a clock past every cooldown, and return
+    the per-drive win Counter. No drive discharges (handler → 0.0), so pressures hold steady."""
+    from collections import Counter
+
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)  # honor handler's 0.0
+    monkeypatch.setattr(sym_config.settings, "drives_aging_enabled", aging)
+
+    async def noop_handler(_intent):
+        return 0.0  # acted, achieved nothing → no relief → the need persists
+
+    acc.on_intent(noop_handler)
+
+    clock = [10_000.0]
+    monkeypatch.setattr(drives_mod.time, "monotonic", lambda: clock[0])
+    acc.drives["competence"].pressure = acc.drives["competence"].params.max_pressure  # → cap 2.0
+    acc.drives["uncertainty"].pressure = 1.2  # genuine need, below competence's 2.0
+
+    wins: Counter = Counter()
+    for _ in range(rounds):
+        intents = await acc.tick(0.0)
+        if intents:
+            wins[intents[0].drive_name] += 1
+        clock[0] += 100.0  # > every drive's cooldown (max ~120s? use a large step) → both eligible
+    return wins
+
+
+@pytest.mark.asyncio
+async def test_out_competed_closed_loop_drive_eventually_wins(full_acc, monkeypatch):
+    """§7.3c: with aging ON, a chronically out-competed CLOSED-LOOP drive (uncertainty) must win a
+    turn within a bounded number of rounds despite a persistent dominant (competence)."""
+    wins = await _run_starvation(full_acc, monkeypatch, aging=True, rounds=60)
+    assert wins["competence"] > 0, "competence should still win most rounds (it dominates)"
+    assert wins["uncertainty"] > 0, (
+        f"uncertainty must get a turn under bounded aging — no starvation: {dict(wins)}")
+
+
+@pytest.mark.asyncio
+async def test_without_aging_the_out_competed_drive_starves(full_acc, monkeypatch):
+    """The matched control: with aging OFF, pure winner-take-all starves uncertainty for the whole
+    run — proving the aging boost (not some incidental dynamic) is what buys the turn above."""
+    wins = await _run_starvation(full_acc, monkeypatch, aging=False, rounds=60)
+    assert wins["uncertainty"] == 0, (
+        f"without aging the out-competed drive must starve (pure winner-take-all): {dict(wins)}")
+    assert wins["competence"] == 60, f"competence should win every round with aging off: {dict(wins)}"

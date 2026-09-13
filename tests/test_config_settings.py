@@ -86,6 +86,11 @@ _DEFAULT_ON = {
     # coherence has an arbitration setpoint cap and both discharge paths (reconcile + reckon) are
     # verified. See config.drive_event_envelope + _design/drives-feed-discharge-map.md §5.
     "drive_event_envelope",
+    # Drive-homeostasis Phase-2 balance — §7.3c bounded arbitration aging: a service guarantee so a
+    # chronically out-competed CLOSED-LOOP drive eventually wins a turn. Default-on (rank-only +
+    # eligibility-gated on un-boosted pressure ⇒ NOT a pressure floor; open-loop drives never aged),
+    # and the boost is 0 without accrued starvation, so an unstarved arbiter is byte-identical.
+    "drives_aging_enabled",
 }
 
 

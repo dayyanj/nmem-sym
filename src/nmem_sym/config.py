@@ -167,6 +167,17 @@ class SymSettings(BaseSettings):
     drives_relief_engine: bool = Field(default=False, description="A6: route a fired drive through the deliberative relief-action selector instead of the static DRIVE_ACTIONS map; dreamstate leaves the drive loop entirely (periodic-only).")
     drives_start_fraction: float = Field(default=0.2, description="A6: fraction of the drive's satisfaction discharged the moment a relief action STARTS ('ok, I'm dealing with it') — enough to calm re-firing, not so much it fakes satisfaction. The rest discharges on verified completion.")
     drives_acting_timeout_s: float = Field(default=600.0, description="A6: how long a concern stays marked 'acting' (in-flight guard, not re-selected) before it is eligible again — covers async world actions that take minutes or fail silently. On timeout the start-relief is NOT auto-restored; the concern simply becomes re-selectable.")
+    # §7.3c bounded arbitration aging (Phase-2 balance): a service guarantee, NOT a pressure floor.
+    # A CLOSED-LOOP drive that stays READY (over threshold, off cooldown) yet keeps LOSING the
+    # winner-take-all arbiter earns a small per-tick boost to its arbitration RANK only — never to
+    # its reported pressure and never to its firing-eligibility (eligibility stays on the un-boosted
+    # actionable pressure), so aging can never lift a drive with no genuine need over threshold. It
+    # is NEVER applied to open-loop (host-actuated) drives — boosting a drive that can't relieve
+    # itself would manufacture unrelievable work (Law 3). The boost resets to 0 the tick the drive
+    # wins, so it guarantees a chronically out-competed genuine need a TURN, not domination.
+    drives_aging_enabled: bool = Field(default=True, description="§7.3c: enable bounded arbitration aging so a chronically out-competed CLOSED-LOOP drive eventually wins a turn. Off ⇒ pure winner-take-all (byte-identical to pre-Phase-2). Rank-only + eligibility-gated on un-boosted pressure ⇒ NOT a pressure floor; open-loop drives are never aged.")
+    drives_aging_rate: float = Field(default=0.15, ge=0.0, description="§7.3c: arbitration-rank boost added per consecutive starved (ready-but-lost) tick for a closed-loop drive. Small so the boost only accrues under CHRONIC starvation; the running total is capped by drives_aging_cap.")
+    drives_aging_cap: float = Field(default=1.5, ge=0.0, description="§7.3c: maximum arbitration-rank aging boost. Sized so a starved closed-loop drive can overtake the CAPPED-drive setpoints (≤ competence's 2.0) while a genuinely-maxed uncapped drive (guilt, 3.0 — it 'must be able to seize the wheel') still wins: aging guarantees a turn against dominators, it does not override real right-of-way.")
     # 'reconcile' (coherence's real relief, replacing dreamstate) resolves a NAMED contradiction
     # by evidence-gated belief revision — never by generating hypotheses. These knobs govern when
     # the evidence is 'decisive' enough to revise the least-supported representation vs. honestly
