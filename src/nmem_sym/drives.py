@@ -819,25 +819,38 @@ class DriveAccumulator:
         drive with no genuine need over threshold: it is a service guarantee, not a pressure floor.
 
         NEVER applied to an open-loop (host-actuated) drive — boosting a drive that cannot in-repo
-        relieve itself would just manufacture unrelievable work (Law 3). "Host-actuated" is judged
-        the same way tick() classifies an ``async_action``: the drive's relief action is a
-        statically host-actuated spec (``spec.host_actuated``) OR a runtime-configured outward action
-        (``config.settings.drives_outward_actions`` — e.g. novelty's ``explore`` dispatched to
-        nmem-act), so a drive made outward purely by configuration is excluded too. Disabled ⇒ 0.0,
-        and the boost is 0.0 whenever ``starved_ticks`` is 0 (no accrued starvation), so with no
-        chronic starvation the arbiter is byte-identical to pure winner-take-all."""
+        relieve itself would just manufacture unrelievable work (Law 3). Open-loop is judged by the
+        drive's THIS-TICK selected relief action via ``_relief_is_outward`` — the same guard-aware
+        action selection + async_action classification tick() uses — so a drive that is host-actuated
+        statically, by configuration, OR by the relief engine's per-concern action choice is excluded.
+        Disabled ⇒ 0.0, and the boost is 0.0 whenever ``starved_ticks`` is 0 (no accrued starvation),
+        so with no chronic starvation the arbiter is byte-identical to pure winner-take-all."""
         if not config.settings.drives_aging_enabled:
             return 0.0
-        spec = drive_registry.spec(name)
-        if spec is not None and (                     # open-loop: never age (would manufacture work)
-                spec.host_actuated
-                or spec.relief_action in config.settings.drives_outward_actions):
+        if self._relief_is_outward(name, drive):      # open-loop: never age (would manufacture work)
             return 0.0
         starved = self._starved_ticks.get(name, 0)
         if starved <= 0:
             return 0.0
         return min(config.settings.drives_aging_cap,
                    config.settings.drives_aging_rate * starved)
+
+    def _relief_is_outward(self, name: str, drive: "Drive") -> bool:
+        """Whether this drive's CURRENT-tick relief action would be host-actuated (outward/open-loop),
+        determined exactly as tick() does so the two never disagree: the relief-engine's guard-aware
+        action selection on the drive's top concern when the engine is on, else the legacy
+        DRIVE_ACTIONS action — then the same ``async_action`` test (a runtime-configured outward
+        action OR a statically host-actuated spec action). Aging excludes such a drive (Law 3)."""
+        if config.settings.drives_relief_engine:
+            from .relief import select_relief_action
+            top = (self.concerns.top(
+                       name, exclude_guarded_timeout=config.settings.drives_acting_timeout_s)
+                   if self.concerns is not None else None)
+            action = select_relief_action(name, top).action
+        else:
+            action = DRIVE_ACTIONS.get(name, 'dreamstate')
+        return (action in config.settings.drives_outward_actions
+                or action in HOST_ACTUATED_ACTIONS)
 
     def _rank_ceiling(self) -> float:
         """The upper bound an aging BOOST may lift a drive's arbitration rank to: the smallest

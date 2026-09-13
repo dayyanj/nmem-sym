@@ -122,6 +122,22 @@ def test_configured_outward_action_drive_is_never_aged(full_acc, monkeypatch):
     assert acc._aging_boost("novelty", acc.drives["novelty"]) == 0.0
 
 
+def test_relief_engine_selected_outward_action_excludes_aging(full_acc, monkeypatch):
+    """Law 3 under the relief engine (codex finding 9): open-loop classification must use the
+    drive's ACTUALLY-selected relief action, not its registry default. With the engine on, if the
+    action the relief selector picks for competence is configured outward, competence must not be
+    aged — even though its spec default ('extract') is in-repo. Derives competence's selected action
+    so the test is robust to relief.py's mapping rather than hardcoding it."""
+    from nmem_sym.relief import select_relief_action
+    monkeypatch.setattr(sym_config.settings, "drives_relief_engine", True)
+    acc = full_acc
+    action = select_relief_action("competence", None).action  # what the engine would dispatch
+    monkeypatch.setattr(sym_config.settings, "drives_outward_actions", [action])
+    acc._starved_ticks["competence"] = 10_000
+    assert acc._relief_is_outward("competence", acc.drives["competence"]) is True
+    assert acc._aging_boost("competence", acc.drives["competence"]) == 0.0
+
+
 def test_aging_boost_disabled_is_zero(full_acc, monkeypatch):
     monkeypatch.setattr(sym_config.settings, "drives_aging_enabled", False)
     acc = full_acc
