@@ -101,3 +101,14 @@ async def test_missing_episode_ledger_is_skipped_not_fatal():
     pool = _FakePool(counts={"symbol_goals": 3}, missing={"symbol_relational_episodes"})
     stats = await normalize_owner_scope(pool, "michelle")
     assert stats == {"symbol_goals": 3}          # episode move skipped, no raise
+
+
+@pytest.mark.asyncio
+async def test_episode_move_skipped_when_edge_move_fails():
+    # If the relational-edges move collides (aborts, leaving beliefs under ''), the episode
+    # ledger must NOT be moved either — else episodes detach from their beliefs (codex).
+    pool = _FakePool(counts={"symbol_goals": 3}, missing={"symbol_relational_edges"},
+                     episodes_moved=5)
+    stats = await normalize_owner_scope(pool, "michelle")
+    assert pool.episodes_inserted is False           # coupled: no edge move → no episode move
+    assert "symbol_relational_episodes" not in stats

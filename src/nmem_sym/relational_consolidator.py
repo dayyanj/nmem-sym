@@ -37,6 +37,7 @@ from nmem_sym.viz_events import viz_emit, viz_is_enabled
 log = logging.getLogger(__name__)
 
 _table_ready = False
+_legacy_obl_migrated = False    # one-shot per process: legacy obligation-event normalization
 
 RELATIONAL_EDGES_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS symbol_relational_edges (
@@ -100,6 +101,31 @@ WHERE re.episode_count > 0
       WHERE e.owner_agent = re.owner_agent AND e.counterpart_ref = re.counterpart_ref
         AND e.relation = re.relation AND e.domain = re.domain)
 ON CONFLICT DO NOTHING;
+"""
+
+# One-shot legacy-event normalization (codex): before obligation was un-deferred, the
+# bridge already RECORDED obligation transitions into symbol_interaction_events (the
+# reverse-channel hook is flag-gated on relational_self, not on consolidation), so an
+# existing deployment can hold UNCONSUMED obligation events in the OLD shape — name-keyed
+# counterpart_ref, no metadata.name, no source_ref.turn_id. Claiming them as-is would
+# create a dead name-keyed accountability belief with 0 episodes, split from the
+# requestor:{id} beliefs new events accrue to. Rewrite them to the new scheme first:
+# rekey to requestor:{requester_id}, move the old name into metadata.name (name-carry),
+# and inject a stable instance turn_id (obligation:{owner}:{id}) so a legacy lifecycle
+# collapses to ONE episode. Idempotent: NOT LIKE 'requestor:%' skips already-migrated and
+# new-format rows. (created/deadline epochs aren't in the old source_ref, so the legacy
+# turn_id is the shorter owner:id form — fine; those obligations are already resolved.)
+LEGACY_OBLIGATION_NORMALIZE_SQL = """
+UPDATE symbol_interaction_events e
+SET counterpart_ref = 'requestor:' || (e.source_ref->>'requester_id'),
+    metadata = COALESCE(e.metadata, '{}'::jsonb) || jsonb_build_object('name', e.counterpart_ref),
+    source_ref = e.source_ref || jsonb_build_object(
+        'turn_id', 'obligation:' || COALESCE(e.owner_agent, '') || ':' || (e.source_ref->>'obligation_id'))
+WHERE e.source_kind = 'obligation'
+  AND e.consumed_at IS NULL
+  AND e.counterpart_ref NOT LIKE 'requestor:%'
+  AND e.source_ref ? 'requester_id'
+  AND e.source_ref ? 'obligation_id';
 """
 
 # Only these interaction-event source_kinds are consumed. Filtering BEFORE the claim
@@ -327,6 +353,17 @@ async def consolidate(pool, *, batch: int | None = None) -> dict:
     from nmem_sym.interaction_events import _ensure_table as _ensure_events
     if not await _ensure_events(pool) or not await _ensure_table(pool):
         return stats
+    # One-shot: normalize any legacy (pre-un-defer) obligation events to the new identity
+    # scheme BEFORE they can be claimed, so they don't create a dead name-keyed belief
+    # split from the requestor:{id} beliefs (codex). Runs here (both tables guaranteed to
+    # exist) rather than in _ensure_table (whose ordering vs interaction_events isn't fixed).
+    global _legacy_obl_migrated
+    if not _legacy_obl_migrated:
+        try:
+            await pool.execute(LEGACY_OBLIGATION_NORMALIZE_SQL)
+            _legacy_obl_migrated = True
+        except Exception:  # noqa: BLE001 — best-effort; retried next cycle
+            log.debug("legacy obligation-event normalization failed (non-fatal)", exc_info=True)
 
     lim = int(batch if batch is not None else config.settings.relational_consolidate_batch)
     E = int(config.settings.relational_ground_episodes)

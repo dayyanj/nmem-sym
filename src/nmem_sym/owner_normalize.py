@@ -73,25 +73,36 @@ async def normalize_owner_scope(pool, owner: str) -> dict:
     # copy the legacy rows onto `owner` ignoring conflicts, then drop the originals — so
     # historical episodes follow their belief (else post-normalization consolidation would
     # overwrite the moved belief's absolute episode_count without its history).
-    try:
-        await pool.execute(
-            """
-            INSERT INTO symbol_relational_episodes
-                  (owner_agent, counterpart_ref, relation, domain, turn_id, first_seen)
-            SELECT $1, counterpart_ref, relation, domain, turn_id, first_seen
-            FROM symbol_relational_episodes
-            WHERE owner_agent = '' OR owner_agent IS NULL
-            ON CONFLICT DO NOTHING
-            """, owner)
-        deleted = await pool.execute(
-            "DELETE FROM symbol_relational_episodes WHERE owner_agent = '' OR owner_agent IS NULL")
-        n = _rowcount(deleted)
-        if n:
-            stats["symbol_relational_episodes"] = n
-    except Exception:  # noqa: BLE001 — missing table → skip
-        failed.append("symbol_relational_episodes")
-        log.debug("owner-normalize: symbol_relational_episodes move raised (missing table)",
-                  exc_info=True)
+    #
+    # Move episodes ONLY when the relational-edges move itself succeeded (codex): the edges
+    # UPDATE is atomic (all-or-nothing), so if a legacy edge collided with an existing owner
+    # edge it aborted and ALL legacy beliefs stayed under ''. Detaching their episode history
+    # onto `owner` there would count legacy episodes against a destination belief that never
+    # received the matching evidence stats — premature grounding — while orphaning the
+    # originals. Keep belief and episode moves coupled: skip episodes if edges didn't move.
+    if "symbol_relational_edges" in failed:
+        log.warning("owner-normalize: relational-edges move failed (collision) — leaving the "
+                    "episode ledger under the legacy owner too, so history stays with its belief")
+    else:
+        try:
+            await pool.execute(
+                """
+                INSERT INTO symbol_relational_episodes
+                      (owner_agent, counterpart_ref, relation, domain, turn_id, first_seen)
+                SELECT $1, counterpart_ref, relation, domain, turn_id, first_seen
+                FROM symbol_relational_episodes
+                WHERE owner_agent = '' OR owner_agent IS NULL
+                ON CONFLICT DO NOTHING
+                """, owner)
+            deleted = await pool.execute(
+                "DELETE FROM symbol_relational_episodes WHERE owner_agent = '' OR owner_agent IS NULL")
+            n = _rowcount(deleted)
+            if n:
+                stats["symbol_relational_episodes"] = n
+        except Exception:  # noqa: BLE001 — missing table → skip
+            failed.append("symbol_relational_episodes")
+            log.debug("owner-normalize: symbol_relational_episodes move raised (missing table)",
+                      exc_info=True)
     if failed:
         # Not silent (codex): a collision means some ''-owned rows are genuine duplicates
         # of an existing effective-owner row and can't be folded; surface which.

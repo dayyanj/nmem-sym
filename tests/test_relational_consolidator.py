@@ -176,6 +176,7 @@ def _con_on(monkeypatch):
     monkeypatch.setattr(cfg.settings, "relational_self_enabled", True)
     monkeypatch.setattr(rc, "_table_ready", False)
     monkeypatch.setattr(ie, "_table_ready", False)   # consolidate ensures both tables
+    monkeypatch.setattr(rc, "_legacy_obl_migrated", False)   # re-run the one-shot legacy fixup
     monkeypatch.setattr(cfg.settings, "relational_ground_episodes", 3, raising=False)
     monkeypatch.setattr(cfg.settings, "relational_ground_mass", 0.5, raising=False)
 

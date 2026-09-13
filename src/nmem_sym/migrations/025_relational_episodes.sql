@@ -46,3 +46,24 @@ WHERE re.episode_count > 0
       WHERE e.owner_agent = re.owner_agent AND e.counterpart_ref = re.counterpart_ref
         AND e.relation = re.relation AND e.domain = re.domain)
 ON CONFLICT DO NOTHING;
+
+-- LEGACY OBLIGATION EVENTS (codex): obligation transitions were RECORDED into
+-- symbol_interaction_events before obligation was un-deferred from consolidation (the
+-- reverse-channel hook is gated on relational_self, not on consolidation), so an existing
+-- deployment may hold UNCONSUMED obligation events in the OLD shape — name-keyed
+-- counterpart_ref, no metadata.name, no source_ref.turn_id. Now that consolidation claims
+-- 'obligation', rewrite them to the new scheme first (else they'd form a dead name-keyed
+-- belief with 0 episodes, split from requestor:{id}): rekey to requestor:{requester_id},
+-- move the old name into metadata.name, inject a stable instance turn_id
+-- (obligation:{owner}:{id}) so a legacy lifecycle collapses to ONE episode. Idempotent
+-- (NOT LIKE 'requestor:%' skips migrated/new rows). Mirrors relational_consolidator.
+UPDATE symbol_interaction_events e
+SET counterpart_ref = 'requestor:' || (e.source_ref->>'requester_id'),
+    metadata = COALESCE(e.metadata, '{}'::jsonb) || jsonb_build_object('name', e.counterpart_ref),
+    source_ref = e.source_ref || jsonb_build_object(
+        'turn_id', 'obligation:' || COALESCE(e.owner_agent, '') || ':' || (e.source_ref->>'obligation_id'))
+WHERE e.source_kind = 'obligation'
+  AND e.consumed_at IS NULL
+  AND e.counterpart_ref NOT LIKE 'requestor:%'
+  AND e.source_ref ? 'requester_id'
+  AND e.source_ref ? 'obligation_id';
