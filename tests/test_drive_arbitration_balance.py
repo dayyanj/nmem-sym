@@ -215,6 +215,38 @@ async def test_maxed_guilt_keeps_right_of_way_under_aging(full_acc, monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_right_of_way_holds_with_unequal_max_pressure(full_acc, monkeypatch):
+    """Right-of-way with unequal ceilings (codex finding 5): giving competence a custom
+    max_pressure of 4.0 (setpoint still 2.0) must NOT let its aged rank climb past a saturated
+    guilt at 3.0. The bound is the min max_pressure among UNCAPPED drives (guilt/recall = 3.0), not
+    the aged drive's own ceiling, so guilt keeps right-of-way regardless of competence's ceiling."""
+    acc = full_acc
+    acc.drives["competence"].params.max_pressure = 4.0  # custom ceiling; arbitration setpoint stays 2.0
+    wins = await _run_arbitration(
+        acc, monkeypatch, {"guilt": 3.0, "competence": 4.0}, aging=True, rounds=60)
+    assert wins["guilt"] == 60, f"maxed guilt must keep right-of-way despite unequal ceilings: {dict(wins)}"
+    assert "competence" not in wins, (
+        f"an aged high-ceiling capped drive must not overtake a saturated uncapped guilt: {dict(wins)}")
+
+
+def test_peek_ready_reports_boosted_rank_for_aged_winner(full_acc):
+    """Meta-arbiter bid (codex finding 4): peek_ready must report the winner's aging-boosted RANK,
+    not its raw pressure. When aging elevates a low-pressure but heavily-starved drive to winner,
+    reporting its raw 0.75 would collapse the intrinsic side's bid to the meta-arbiter (letting an
+    obligation preempt and — with reset-on-preempt — starve it forever). The reported priority must
+    reflect its true arbitration standing (> the dominator it just overtook)."""
+    acc = full_acc
+    acc.drives["competence"].pressure = 3.0   # genuine dominant, capped at 2.0
+    acc.drives["novelty"].pressure = 0.75     # low genuine, over its 0.7 threshold
+    acc._starved_ticks["novelty"] = 100        # heavily aged → outranks competence
+    peek = acc.peek_ready()
+    assert peek is not None and peek[0] == "novelty", peek
+    assert peek[1] > 2.0, (
+        f"peek must report novelty's boosted rank (not its 0.75 raw pressure) so the meta-arbiter "
+        f"sees an intact intrinsic bid: got {peek}")
+
+
+@pytest.mark.asyncio
 async def test_starvation_credit_resets_when_drive_stops_competing(full_acc, monkeypatch):
     """Credit-leak fix (codex finding 2): starvation credit must NOT survive ticks where a drive
     isn't competing. A drive that loses a few rounds, then drops below threshold (need resolved or
