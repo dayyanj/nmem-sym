@@ -62,6 +62,19 @@ def _novelty_setpoint(_name: str) -> Optional[float]:
 NOVELTY_SETPOINT = SetpointResolver(_novelty_setpoint)
 
 
+def _coherence_setpoint(_name: str) -> Optional[float]:
+    """Coherence's live arbitration setpoint (Phase-1 Coherence, §7.3a). Read from config on every
+    call so a Phase-2 maturity schedule can retune it at runtime like novelty's. Generalises the
+    former novelty-only cap to coherence — the second drive that can saturate once
+    `drive_event_envelope` feeds it named-contradiction concerns (§5). `_arbitration_cap` still
+    applies the `threshold < sp < max_pressure` sanity gate, so a degenerate value falls back to
+    no cap."""
+    return config.settings.coherence_setpoint
+
+
+COHERENCE_SETPOINT = SetpointResolver(_coherence_setpoint)
+
+
 # ── Outcome-predicate seam (Law 1/6 / Phase-0 step 4) ────────────────────────
 # The single, typed place a drive declares WHAT observable source-state transition authorizes its
 # discharge — "the selector proposes; reality discharges" (Law 1), and specifically the Law-6
@@ -332,6 +345,15 @@ DRIVE_REGISTRY: dict[str, DriveSpec] = {
         passive_rate=0.001,
         relief_action="reconcile",
         legacy_action="dreamstate",
+        setpoint=COHERENCE_SETPOINT,      # Phase-1: cap the contradiction-concern flood (§7.2 gap #1)
+        # NO outcome_predicate (deliberate — Law 6 is already satisfied): `reconcile` is
+        # LLM-FREE and NON-GENERATIVE (bridge._do_reconcile), operating only on EXISTING rows. It
+        # already returns an honest float — 1.0 for a decisive supersede/LTD-weaken (a verified
+        # committed source-state transition), reconcile_acceptance_strength for honest acceptance,
+        # 0.0 when there is nothing to reconcile — so the handler-reported strength IS the authorized
+        # discharge. The seam default (identity) is correct here; adding a predicate would be a
+        # redundant re-gate of an already-deterministic signal. (Contrast competence's `extract`,
+        # whose LLM feed must be re-earned by a predicate.) `outcome_predicates` stays EMPTY.
         kind_relief={"hypothesis": "reconcile", "edge_pair": "reconcile"},
         feeds=_COHERENCE_FEEDS,
     ),
