@@ -54,14 +54,16 @@ ON CONFLICT DO NOTHING;
 -- counterpart_ref, no metadata.name, no source_ref.turn_id. Now that consolidation claims
 -- 'obligation', rewrite them to the new scheme first (else they'd form a dead name-keyed
 -- belief with 0 episodes, split from requestor:{id}): rekey to requestor:{requester_id},
--- move the old name into metadata.name, inject a stable instance turn_id
--- (obligation:{owner}:{id}) so a legacy lifecycle collapses to ONE episode. Idempotent
--- (NOT LIKE 'requestor:%' skips migrated/new rows). Mirrors relational_consolidator.
+-- move the old name into metadata.name, and inject the instance turn_id derived from
+-- event_id (obligation:{owner}:{id}:{created}:{deadline}:{kind}) by dropping the final
+-- :kind — reproducing the new producer's turn_id EXACTLY, so a reused id / renegotiated
+-- deadline stays distinct and a legacy-missed + post-upgrade-fulfilled of the same
+-- obligation share one episode. Idempotent (NOT LIKE 'requestor:%'). Mirrors consolidator.
 UPDATE symbol_interaction_events e
 SET counterpart_ref = 'requestor:' || (e.source_ref->>'requester_id'),
     metadata = COALESCE(e.metadata, '{}'::jsonb) || jsonb_build_object('name', e.counterpart_ref),
     source_ref = e.source_ref || jsonb_build_object(
-        'turn_id', 'obligation:' || COALESCE(e.owner_agent, '') || ':' || (e.source_ref->>'obligation_id'))
+        'turn_id', regexp_replace(e.event_id, ':[^:]*$', ''))
 WHERE e.source_kind = 'obligation'
   AND e.consumed_at IS NULL
   AND e.counterpart_ref NOT LIKE 'requestor:%'

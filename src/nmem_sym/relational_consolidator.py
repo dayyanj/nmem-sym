@@ -111,16 +111,18 @@ ON CONFLICT DO NOTHING;
 # create a dead name-keyed accountability belief with 0 episodes, split from the
 # requestor:{id} beliefs new events accrue to. Rewrite them to the new scheme first:
 # rekey to requestor:{requester_id}, move the old name into metadata.name (name-carry),
-# and inject a stable instance turn_id (obligation:{owner}:{id}) so a legacy lifecycle
-# collapses to ONE episode. Idempotent: NOT LIKE 'requestor:%' skips already-migrated and
-# new-format rows. (created/deadline epochs aren't in the old source_ref, so the legacy
-# turn_id is the shorter owner:id form — fine; those obligations are already resolved.)
-LEGACY_OBLIGATION_NORMALIZE_SQL = """
+# and inject the instance turn_id. The turn_id is derived from event_id
+# (obligation:{owner}:{id}:{created}:{deadline}:{kind}) by dropping the final :kind — which
+# reproduces the new producer's turn_id EXACTLY (codex): keeping created/deadline means a
+# reused id or renegotiated deadline stays a DISTINCT instance, and a legacy 'missed' plus a
+# post-upgrade 'fulfilled' of the SAME obligation share one turn (not double-counted).
+# Idempotent: NOT LIKE 'requestor:%' skips already-migrated and new-format rows.
+LEGACY_OBLIGATION_NORMALIZE_SQL = r"""
 UPDATE symbol_interaction_events e
 SET counterpart_ref = 'requestor:' || (e.source_ref->>'requester_id'),
     metadata = COALESCE(e.metadata, '{}'::jsonb) || jsonb_build_object('name', e.counterpart_ref),
     source_ref = e.source_ref || jsonb_build_object(
-        'turn_id', 'obligation:' || COALESCE(e.owner_agent, '') || ':' || (e.source_ref->>'obligation_id'))
+        'turn_id', regexp_replace(e.event_id, ':[^:]*$', ''))
 WHERE e.source_kind = 'obligation'
   AND e.consumed_at IS NULL
   AND e.counterpart_ref NOT LIKE 'requestor:%'
@@ -370,6 +372,12 @@ async def consolidate(pool, *, batch: int | None = None) -> dict:
     M = float(config.settings.relational_ground_mass)
     floor = float(getattr(config.settings, "relational_decay_expire_floor", 0.05))  # revival gate ($16)
     kinds = list(SUPPORTED_SOURCE_KINDS)
+    # If legacy normalization hasn't succeeded (transient failure above), do NOT claim
+    # obligation events this batch — consuming an un-migrated (old-shape) obligation event
+    # would strand a name-keyed 0-episode belief that the retry can't repair (it skips
+    # consumed rows). Defer obligations until a later cycle's normalization succeeds (codex).
+    if not _legacy_obl_migrated:
+        kinds = [k for k in kinds if k != "obligation"]
     try:
         async with pool.acquire() as conn:
             async with conn.transaction():

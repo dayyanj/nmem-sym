@@ -279,6 +279,32 @@ async def test_consolidate_below_threshold_is_speculative(_con_on):
 
 
 @pytest.mark.asyncio
+async def test_consolidate_defers_obligations_when_normalization_fails(monkeypatch, _con_on):
+    # If legacy normalization fails, obligation events must NOT be claimed this batch (a
+    # retry can't repair a consumed un-migrated event), while other kinds still consolidate.
+    monkeypatch.setattr(rc, "_legacy_obl_migrated", False)
+
+    class _FailNorm(_FakePool):
+        async def execute(self, sql, *a):
+            if "UPDATE symbol_interaction_events e" in sql and "regexp_replace" in sql:
+                raise RuntimeError("boom")
+            return await super().execute(sql, *a)
+    obl = {"id": 1, "owner_agent": "michelle", "counterpart_ref": "requestor:1",
+           "counterpart_node_id": None, "counterpart_type": "agent", "source_kind": "obligation",
+           "domain": "", "valence": 0.6, "weight": 1.0, "occurred_at": 1,
+           "source_ref": {"turn_id": "obligation:michelle:1:0:0"}}
+    soc = {"id": 2, "owner_agent": "michelle", "counterpart_ref": "recipient:u1",
+           "counterpart_node_id": None, "counterpart_type": "person", "source_kind": "social",
+           "domain": "", "valence": 0.3, "weight": 1.0, "occurred_at": 1,
+           "source_ref": {"turn_id": "social:u1:1"}}
+    pool = _FailNorm([obl, soc])
+    await consolidate(pool)
+    assert obl.get("consumed") is None                  # obligation deferred, not consumed
+    assert soc.get("consumed") is True                  # other kinds still processed
+    assert not any(k[2] == "self_accountable_to" for k in pool.beliefs)
+
+
+@pytest.mark.asyncio
 async def test_consolidate_ignores_unsupported_events(_con_on):
     events = [_ev(source_kind="bogus", eid=1)]          # not claimed (filtered by source_kind)
     pool = _FakePool(events)
