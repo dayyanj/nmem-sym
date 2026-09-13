@@ -74,15 +74,29 @@ def obligation_event_kwargs(
     """
     if kind not in _OBLIGATION_VALENCE:
         return None
+    if requester_id in (None, ""):
+        return None                      # a stable identity is required (see counterpart_ref)
     valence = _OBLIGATION_VALENCE[kind]
     if kind == "fulfilled" and late:
         valence = _OBLIGATION_VALENCE_LATE
-    # Namespaced fallback (codex #6): 'requestor#{id}' can't be mistaken for — nor
-    # collide with — a real requestor name used as a counterpart identity.
-    counterpart = requestor_name or f"requestor#{requester_id}"
+    # Key the counterpart by STABLE ID, not display name (codex; matches approval/peer):
+    # the belief key is (owner, counterpart_ref, relation, domain), so a name-based ref
+    # would MERGE two requestors sharing a name and SPLIT one who gets renamed. The
+    # display name rides in metadata for rendering (name-carry).
+    counterpart = f"requestor:{requester_id}"
     event_id = (
         f"obligation:{owner_agent or ''}:{obligation_id}"
         f":{int(created_epoch)}:{int(deadline_epoch)}:{kind}"
+    )
+    # The instance turn_id DROPS ``kind`` so one obligation's whole lifecycle
+    # (missed → fulfilled(late), or breached) collapses to ONE episode in the
+    # cross-batch episode ledger (§13.5) — accountability grounds on distinct
+    # *commitments honoured/broken*, not on the number of lifecycle transitions.
+    # A renegotiated deadline (different deadline_epoch) is a fresh commitment
+    # cycle, hence a new instance/episode — intentional.
+    instance_turn = (
+        f"obligation:{owner_agent or ''}:{obligation_id}"
+        f":{int(created_epoch)}:{int(deadline_epoch)}"
     )
     return {
         "event_id": event_id,
@@ -95,7 +109,9 @@ def obligation_event_kwargs(
         "valence": valence,
         "source_kind": "obligation",
         "occurred_at": occurred_at,
+        "metadata": {"name": requestor_name or ""},   # display name (belief keys on the id)
         "source_ref": {
+            "turn_id": instance_turn,
             "obligation_id": obligation_id,
             "requester_id": requester_id,
             "late": bool(late),

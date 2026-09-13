@@ -27,14 +27,17 @@ def test_fulfilled_ontime_is_positive():
         kind="fulfilled", late=False, owner_agent="michelle",
         created_epoch=1000, deadline_epoch=2000)
     assert kw["event_id"] == "obligation:michelle:7:1000:2000:fulfilled"
-    assert kw["counterpart_ref"] == "founder"
+    assert kw["counterpart_ref"] == "requestor:1"        # keyed by STABLE id
+    assert kw["metadata"] == {"name": "founder"}         # display name rides in metadata
     assert kw["counterpart_type"] in COUNTERPART_TYPES
     assert kw["role"] in ROLES and kw["role"] == "obligor"
     assert kw["outcome"] == "fulfilled"
     assert kw["owner_agent"] == "michelle"
     assert kw["valence"] > 0
     assert kw["source_kind"] == "obligation"
-    assert kw["source_ref"] == {"obligation_id": 7, "requester_id": 1, "late": False}
+    # instance turn_id DROPS kind so the whole lifecycle is ONE episode (§13.5):
+    assert kw["source_ref"] == {"turn_id": "obligation:michelle:7:1000:2000",
+                                "obligation_id": 7, "requester_id": 1, "late": False}
 
 
 def test_late_fulfilment_is_muted_positive():
@@ -111,10 +114,21 @@ def test_different_owners_do_not_collide():
     assert a["event_id"] != b["event_id"]
 
 
-def test_missing_requestor_name_falls_back_to_namespaced_id():
+def test_missing_requestor_name_still_keys_on_id():
+    # Name-carry: no display name is fine — the belief keys on the stable id and the
+    # (empty) name rides in metadata, to be filled by a later event that has one.
     kw = obligation_event_kwargs(
         obligation_id=1, requester_id=42, requestor_name="", kind="fulfilled")
-    assert kw["counterpart_ref"] == "requestor#42"     # '#' can't be a real name
+    assert kw["counterpart_ref"] == "requestor:42"
+    assert kw["metadata"] == {"name": ""}
+
+
+def test_missing_requester_id_is_skipped():
+    # A stable identity is required — without it the counterpart can't be keyed.
+    assert obligation_event_kwargs(
+        obligation_id=1, requester_id=None, requestor_name="founder", kind="fulfilled") is None
+    assert obligation_event_kwargs(
+        obligation_id=1, requester_id="", requestor_name="founder", kind="fulfilled") is None
 
 
 def test_unknown_kind_is_skipped():
@@ -153,7 +167,7 @@ async def test_bridge_adapter_records_fulfilment(monkeypatch):
 
     assert len(pool.rows) == 1
     row = pool.rows[0]
-    assert row["counterpart_ref"] == "founder"     # resolved from the ledger, not the id
+    assert row["counterpart_ref"] == f"requestor:{obl.requester_id}"   # keyed by stable id
     assert row["outcome"] == "fulfilled"
     assert row["owner_agent"] == "michelle"
     assert row["event_id"].startswith(f"obligation:michelle:{obl.id}:")

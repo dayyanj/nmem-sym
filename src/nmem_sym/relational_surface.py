@@ -202,7 +202,8 @@ async def _read_stance_or_raise(pool, owner_agent: str, lim: int) -> list[Stance
     return [
         StanceItem(
             counterpart_ref=r["counterpart_ref"], node_id=r["counterpart_node_id"],
-            label=r["label"] or r["meta_name"] or r["counterpart_ref"], relation=r["relation"],
+            label=_role_label(r["counterpart_ref"], r["label"], r["meta_name"]),
+            relation=r["relation"],
             strength=strength_of(r["evidence_mass"]),
             valence=valence_of(r["sum_weighted_valence"], r["evidence_mass"]),
         )
@@ -283,7 +284,8 @@ async def _read_situated_stance_or_raise(
     return [
         StanceItem(
             counterpart_ref=r["counterpart_ref"], node_id=r["counterpart_node_id"],
-            label=r["label"] or r["meta_name"] or r["counterpart_ref"], relation=r["relation"],
+            label=_role_label(r["counterpart_ref"], r["label"], r["meta_name"]),
+            relation=r["relation"],
             strength=strength_of(r["evidence_mass"]),
             valence=valence_of(r["sum_weighted_valence"], r["evidence_mass"]),
         )
@@ -393,6 +395,7 @@ _ROLE_FRAME = [
     ("self_engages",        "oriented around {items}"),
     ("self_collaborates_with", "collaborating with {items}"),
     ("self_defers_to",      "deferring to {items}"),
+    ("self_accountable_to", "accountable to {items}"),               # commitments owed
     ("self_relates_to",     "in regular contact with {items}"),
     ("self_conflicts_with", "in unresolved tension with {items}"),   # the fraught pole
 ]
@@ -407,7 +410,7 @@ def _role_label(counterpart_ref: str, node_label: str | None, meta_name: str | N
     if meta_name:
         return meta_name
     ref = counterpart_ref or ""
-    for pre in ("symbol_node:", "authority:", "peer:", "recipient:", "requestor#"):
+    for pre in ("symbol_node:", "authority:", "peer:", "recipient:", "requestor:"):
         if ref.startswith(pre):
             return ref[len(pre):]
     return ref

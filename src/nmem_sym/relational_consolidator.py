@@ -68,19 +68,39 @@ CREATE INDEX IF NOT EXISTS ix_relational_edges_node
     ON symbol_relational_edges (counterpart_node_id) WHERE counterpart_node_id IS NOT NULL;
 """
 
+# One row per DISTINCT (belief, instance) — the durable set of occasions a belief has been
+# evidenced by. episode_count is derived as the distinct count here, NOT accumulated per batch,
+# so an instance whose events span multiple consolidation runs (an obligation's lifecycle)
+# counts once (design §13.5 / codex). Idempotent insert (ON CONFLICT DO NOTHING).
+RELATIONAL_EPISODES_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS symbol_relational_episodes (
+    owner_agent     TEXT NOT NULL,
+    counterpart_ref TEXT NOT NULL,
+    relation        TEXT NOT NULL,
+    domain          TEXT NOT NULL DEFAULT '',
+    turn_id         TEXT NOT NULL,
+    first_seen      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (owner_agent, counterpart_ref, relation, domain, turn_id)
+);
+"""
+
 # Only these interaction-event source_kinds are consumed. Filtering BEFORE the claim
 # means unsupported events (obligation, future producers) are never consumed without a
 # derivation, nor left blocking the queue (codex #5). Must stay in sync with the relations
 # in _RELATION_BY_SOURCE (a claimed kind with no relation would be dropped in aggregate).
-SUPPORTED_SOURCE_KINDS = ("surfacing", "approval", "social", "conflict", "delegation")
+SUPPORTED_SOURCE_KINDS = ("surfacing", "approval", "social", "conflict", "delegation",
+                          "obligation")
 
 # source_kind -> relation. Engagement is attention coloured by outcome, never promoted
 # to reliance/trust (codex #11). Approval/correction is DEFERENCE toward an authority —
 # a distinct axis (design §15 #1), so it maps to its own relation, never conflated with
-# engagement. (Obligations stay DEFERRED from consolidation — §13.5.)
+# engagement. Obligation is ACCOUNTABILITY toward whoever the agent is bound to (§13.5):
+# it grounds only now that episode_count is a cross-batch DISTINCT count (an obligation's
+# imposed→missed→fulfilled lifecycle shares one instance turn_id = one episode).
 _RELATION_BY_SOURCE = {"surfacing": "self_engages", "approval": "self_defers_to",
                        "social": "self_relates_to", "conflict": "self_conflicts_with",
-                       "delegation": "self_collaborates_with"}
+                       "delegation": "self_collaborates_with",
+                       "obligation": "self_accountable_to"}
 
 
 def relation_for_source(source_kind: str) -> str | None:
@@ -210,6 +230,7 @@ async def _ensure_table(pool_or_conn) -> bool:
         # hit an undefined column (codex). Cheap + idempotent.
         await pool_or_conn.execute(
             "ALTER TABLE symbol_relational_edges ADD COLUMN IF NOT EXISTS last_decayed TIMESTAMPTZ")
+        await pool_or_conn.execute(RELATIONAL_EPISODES_TABLE_SQL)   # distinct-instance episode set
         _table_ready = True
     except Exception as e:  # noqa: BLE001
         log.warning("symbol_relational_edges table ensure failed: %s", e)
@@ -236,7 +257,11 @@ ON CONFLICT (owner_agent, counterpart_ref, relation, domain) DO UPDATE SET
                        '{name}', to_jsonb($17::text))
         ELSE symbol_relational_edges.metadata END,
     event_count          = symbol_relational_edges.event_count + EXCLUDED.event_count,
-    episode_count        = symbol_relational_edges.episode_count + EXCLUDED.episode_count,
+    -- episode_count is ABSOLUTE (the DISTINCT-instance count from symbol_relational_episodes,
+    -- computed cross-batch), NOT additive — else an instance whose events span consolidation
+    -- batches (an obligation's missed-then-fulfilled) would be counted once per batch and
+    -- inflate grounding (codex/§13.5). event_count/mass stay additive (total evidence).
+    episode_count        = EXCLUDED.episode_count,
     evidence_mass        = symbol_relational_edges.evidence_mass + EXCLUDED.evidence_mass,
     sum_weighted_valence = symbol_relational_edges.sum_weighted_valence + EXCLUDED.sum_weighted_valence,
     counterpart_node_id  = COALESCE(EXCLUDED.counterpart_node_id, symbol_relational_edges.counterpart_node_id),
@@ -258,7 +283,7 @@ ON CONFLICT (owner_agent, counterpart_ref, relation, domain) DO UPDATE SET
             symbol_relational_edges.source_kinds || EXCLUDED.source_kinds) AS v),
         '[]'::jsonb),
     status = CASE
-        WHEN symbol_relational_edges.episode_count + EXCLUDED.episode_count >= $14::integer
+        WHEN EXCLUDED.episode_count >= $14::integer
          AND symbol_relational_edges.evidence_mass + EXCLUDED.evidence_mass >= $15::double precision
         THEN 'grounded' ELSE 'speculative' END
 """
@@ -309,11 +334,28 @@ async def consolidate(pool, *, batch: int | None = None) -> dict:
                 # Deterministic key order → no A→B/B→A deadlocks under concurrency.
                 for key in sorted(groups):
                     b = groups[key]
+                    # Record this batch's DISTINCT instance turn_ids, then derive episode_count
+                    # as the cross-batch distinct count (idempotent) — so a multi-event instance
+                    # spanning batches counts ONCE (§13.5). Beliefs with no scalar turn_id
+                    # contribute no episodes (b.episode_count == 0) — same as before.
+                    if b._turns:
+                        await conn.executemany(
+                            "INSERT INTO symbol_relational_episodes "
+                            "(owner_agent, counterpart_ref, relation, domain, turn_id) "
+                            "VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
+                            [(b.owner_agent, b.counterpart_ref, b.relation, b.domain, str(t))
+                             for t in b._turns])
+                        ep = await conn.fetchval(
+                            "SELECT count(*) FROM symbol_relational_episodes "
+                            "WHERE owner_agent=$1 AND counterpart_ref=$2 AND relation=$3 AND domain=$4",
+                            b.owner_agent, b.counterpart_ref, b.relation, b.domain)
+                    else:
+                        ep = b.episode_count
                     await conn.execute(
                         _UPSERT_SQL,
                         b.owner_agent, b.counterpart_ref, b.relation, b.domain,
                         b.counterpart_node_id, b.counterpart_type, b.event_count,
-                        b.episode_count, b.evidence_mass, b.sum_weighted_valence,
+                        int(ep), b.evidence_mass, b.sum_weighted_valence,
                         b.first_seen, b.last_reinforced,
                         json.dumps(sorted(b.source_kinds)), E, M, floor,
                         b.display_name or "",                    # $17: id-keyed display name

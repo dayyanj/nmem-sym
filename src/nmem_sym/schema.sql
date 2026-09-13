@@ -645,6 +645,18 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_relational_edges_identity ON symbol_relatio
 CREATE INDEX IF NOT EXISTS ix_relational_edges_owner ON symbol_relational_edges (owner_agent, status, evidence_mass DESC);
 CREATE INDEX IF NOT EXISTS ix_relational_edges_node ON symbol_relational_edges (counterpart_node_id) WHERE counterpart_node_id IS NOT NULL;
 
+-- Distinct-instance episode ledger (migration 025; design §13.5). One row per (belief, instance-turn);
+-- episode_count is derived as the cross-batch distinct count so a multi-event instance counts once.
+CREATE TABLE IF NOT EXISTS symbol_relational_episodes (
+    owner_agent     TEXT NOT NULL,
+    counterpart_ref TEXT NOT NULL,
+    relation        TEXT NOT NULL,
+    domain          TEXT NOT NULL DEFAULT '',
+    turn_id         TEXT NOT NULL,
+    first_seen      TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (owner_agent, counterpart_ref, relation, domain, turn_id)
+);
+
 -- Drive backoff ledger (migration 023; design §8.4/§10.2-R4). Recall-drive negative-result ledger:
 -- a no_match recall suspends re-seeding/eligibility for that query fingerprint (exponential),
 -- reopening on a corpus_revision bump or a surfaced retrieval. Gated by NMEM_SYM_DRIVES_CONTRACT_RECALL.

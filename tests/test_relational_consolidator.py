@@ -29,7 +29,7 @@ def _ev(owner="michelle", ref="symbol_node:10", node_id=10, ntype="entity",
 
 def test_relation_mapping():
     assert relation_for_source("surfacing") == "self_engages"
-    assert relation_for_source("obligation") is None      # deferred
+    assert relation_for_source("obligation") == "self_accountable_to"
     assert relation_for_source("nope") is None
 
 
@@ -70,7 +70,7 @@ def test_aggregate_distinct_turns_not_event_count():
 
 def test_aggregate_rejects_bad_values_without_empty_groups():
     # unsupported source, NaN/inf/negative weight, NaN valence → no group at all
-    evs = [_ev(source_kind="obligation"),
+    evs = [_ev(source_kind="bogus"),
            _ev(ref="symbol_node:12", weight=float("nan")),
            _ev(ref="symbol_node:13", weight=float("inf")),
            _ev(ref="symbol_node:14", weight=-0.5),
@@ -107,6 +107,7 @@ class _FakeStore:
     def __init__(self, events):
         self.events = events                    # list of event dicts (+ 'consumed' flag)
         self.beliefs: dict[tuple, dict] = {}
+        self.episodes: dict[tuple, set] = {}    # (owner,ref,rel,domain) -> {turn_id, ...}
 
     async def execute(self, sql, *a):
         if "INSERT INTO symbol_relational_edges" in sql:
@@ -119,12 +120,13 @@ class _FakeStore:
                        "sum_weighted_valence": 0.0, "node_id": None, "type": None}
                 self.beliefs[key] = row
             row["event_count"] += ec
-            row["episode_count"] += epc
+            row["episode_count"] = epc          # ABSOLUTE (EXCLUDED.episode_count), not additive
             row["evidence_mass"] += mass
             row["sum_weighted_valence"] += swv
             row["node_id"] = a[4] if a[4] is not None else row["node_id"]
             row["type"] = a[5] or row["type"]
-            row["status"] = ("grounded" if row["episode_count"] >= E
+            # Grounding uses EXCLUDED.episode_count (absolute) AND accumulated mass.
+            row["status"] = ("grounded" if epc >= E
                              and row["evidence_mass"] >= M else "speculative")
             return None
         if "UPDATE symbol_interaction_events SET consumed_at" in sql:
@@ -134,6 +136,18 @@ class _FakeStore:
                     e["consumed"] = True
             return None
         return None  # DDL
+
+    async def executemany(self, sql, rows):
+        if "INSERT INTO symbol_relational_episodes" in sql:
+            for (owner, ref, rel, domain, turn) in rows:
+                self.episodes.setdefault((owner, ref, rel, domain), set()).add(turn)
+            return None
+        return None
+
+    async def fetchval(self, sql, *a):
+        if "count(*) FROM symbol_relational_episodes" in sql:
+            return len(self.episodes.get((a[0], a[1], a[2], a[3]), set()))
+        raise AssertionError(sql[:50])
 
     async def fetch(self, sql, *a):
         if "FROM symbol_interaction_events" in sql:
@@ -195,6 +209,37 @@ async def test_consolidate_is_batch_insensitive(_con_on):
 
 
 @pytest.mark.asyncio
+async def test_consolidate_same_instance_across_batches_counts_one_episode(_con_on):
+    # An instance whose lifecycle emits several events across DIFFERENT batches (the
+    # obligation case: imposed → missed → fulfilled) must count as ONE episode — the
+    # episodes table dedups by turn_id cross-batch, so episode_count stays 1 even though
+    # mass keeps accruing. (§13.5 — additive episode_count would falsely ground it.)
+    events = [_ev(ref="symbol_node:8", turn="obl1", weight=0.5, valence=0.6, eid=i)
+              for i in range(3)]                       # same instance, 3 events
+    pool = _FakePool(events)
+    await consolidate(pool, batch=1)                   # batch 1 of 3
+    await consolidate(pool, batch=1)                   # batch 2 of 3
+    await consolidate(pool, batch=1)                   # batch 3 of 3
+    b = pool.beliefs[("michelle", "symbol_node:8", "self_engages", "")]
+    assert b["event_count"] == 3                       # all evidence counted
+    assert b["episode_count"] == 1                     # but ONE distinct occasion
+    assert b["evidence_mass"] == pytest.approx(1.5)
+    assert b["status"] == "speculative"                # 1 episode < 3 → not grounded
+
+
+@pytest.mark.asyncio
+async def test_consolidate_distinct_instances_across_batches_accumulate_episodes(_con_on):
+    # Control: genuinely distinct instances across batches DO accumulate episodes.
+    events = [_ev(ref="symbol_node:8", turn=f"obl{i}", weight=0.5, valence=0.6, eid=i)
+              for i in range(3)]                       # 3 distinct instances
+    pool = _FakePool(events)
+    for _ in range(3):
+        await consolidate(pool, batch=1)
+    b = pool.beliefs[("michelle", "symbol_node:8", "self_engages", "")]
+    assert b["episode_count"] == 3 and b["status"] == "grounded"
+
+
+@pytest.mark.asyncio
 async def test_consolidate_rerun_after_consume_is_noop(_con_on):
     events = [_ev(turn=f"t{i}", eid=i) for i in range(3)]
     pool = _FakePool(events)
@@ -215,7 +260,7 @@ async def test_consolidate_below_threshold_is_speculative(_con_on):
 
 @pytest.mark.asyncio
 async def test_consolidate_ignores_unsupported_events(_con_on):
-    events = [_ev(source_kind="obligation", eid=1)]     # not claimed (filtered by source_kind)
+    events = [_ev(source_kind="bogus", eid=1)]          # not claimed (filtered by source_kind)
     pool = _FakePool(events)
     stats = await consolidate(pool)
     assert stats["claimed"] == 0 and events[0].get("consumed") is None  # left for a future consumer
@@ -468,6 +513,44 @@ async def test_consolidate_delegation_grounds_collaboration(_con_on):
     b = pool.beliefs[("michelle", "peer:dj-ai", "self_collaborates_with", "")]
     assert b["status"] == "grounded" and b["episode_count"] == 3
     assert valence_of(b["sum_weighted_valence"], b["evidence_mass"]) > 0
+
+
+@pytest.mark.asyncio
+async def test_consolidate_obligation_grounds_accountability(_con_on):
+    # Three DISTINCT commitments to one requestor (kept) → grounded accountability bond.
+    def _ob(oid, val, eid):
+        return {"id": eid, "owner_agent": "michelle", "counterpart_ref": "requestor:1",
+                "counterpart_node_id": None, "counterpart_type": "agent",
+                "source_kind": "obligation", "domain": "", "valence": val, "weight": 1.0,
+                "occurred_at": 1, "metadata": {"name": "founder"},
+                "source_ref": {"turn_id": f"obligation:michelle:{oid}:0:0"}}
+    events = [_ob(1, 0.6, 1), _ob(2, 0.6, 2), _ob(3, 0.6, 3)]
+    pool = _FakePool(events)
+    await consolidate(pool)
+    from nmem_sym.relational_consolidator import valence_of
+    b = pool.beliefs[("michelle", "requestor:1", "self_accountable_to", "")]
+    assert b["status"] == "grounded" and b["episode_count"] == 3
+    assert valence_of(b["sum_weighted_valence"], b["evidence_mass"]) > 0   # a reliably-kept bond
+
+
+@pytest.mark.asyncio
+async def test_consolidate_obligation_lifecycle_is_one_episode(_con_on):
+    # ONE obligation's imposed→missed→fulfilled(late) lifecycle shares an instance turn_id,
+    # so it grounds on ONE episode's worth even across batches — it must NOT reach the
+    # 3-episode gate on its own (§13.5: the whole point of the instance-dedup fix).
+    def _ob(kind, val, eid):
+        return {"id": eid, "owner_agent": "michelle", "counterpart_ref": "requestor:2",
+                "counterpart_node_id": None, "counterpart_type": "agent",
+                "source_kind": "obligation", "domain": "", "valence": val, "weight": 1.0,
+                "occurred_at": 1, "metadata": {"name": "dj-ai"},
+                "source_ref": {"turn_id": "obligation:michelle:9:100:200"}}   # SAME instance
+    events = [_ob("missed", -0.3, 1), _ob("fulfilled", 0.2, 2)]
+    pool = _FakePool(events)
+    await consolidate(pool, batch=1)                    # split across batches
+    await consolidate(pool, batch=1)
+    b = pool.beliefs[("michelle", "requestor:2", "self_accountable_to", "")]
+    assert b["episode_count"] == 1                      # ONE occasion, not two
+    assert b["status"] == "speculative"                 # 1 < 3 episodes → not grounded
 
 
 # ── name-carry: display name flows from event metadata to the belief (§Tier3) ──
