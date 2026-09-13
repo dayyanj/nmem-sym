@@ -68,17 +68,25 @@ async def test_host_can_discharge_the_open_loop(monkeypatch):
     assert acc.drives["integration"].pressure < 1.0
 
 
-# ── 3. The stronger invariant (unwired host-actuated ⇒ capped) — Phase-1 (strict xfail) ──
+# ── 3. The stronger invariant (unwired host-actuated ⇒ capped) — Phase-1 ──
 
 @pytest.mark.parametrize("name", HOST_ACTUATED_DRIVES)
 def test_host_actuated_drive_effective_pressure_is_capped(request, name):
     """Exercise REAL arbitration (codex): push the drive's diffuse pressure to its max and assert
     the effective (`_total_pressure`) value is capped below max — so it can't dominate on pressure
-    it can't relieve. Today there is no cap (setpoint=None), so this fails → xfail(strict); the
-    Host-actuated Phase-1 session adds the cap, flipping this to XPASS (removing the marker)."""
-    request.node.add_marker(pytest.mark.xfail(strict=True, raises=AssertionError,
-        reason=f"Host-actuated Phase-1: {name} is not yet capped (setpoint=None); a cap would "
-               "change Phase-0 behaviour. Remove when the cap lands."))
+    it can't relieve (Law 3).
+
+    A host-actuated drive that has NOT yet been given a setpoint (`setpoint_for` → None) is the
+    Phase-0 open-loop hazard: uncapped, it could dominate. That is a tracked Phase-1 gap, asserted
+    as `xfail(strict)` per still-uncapped drive. Once its Phase-1 session lands the cap
+    (`setpoint_for` → a value), the marker no longer applies and the assertion must hold GREEN —
+    proving the cap really bounds arbitration. So the xfail is gated on "still uncapped", letting the
+    per-drive sessions flip in independently (communication capped here; integration flips when its
+    session lands) without editing each other's cases."""
+    if reg.setpoint_for(name) is None:      # still uncapped → the tracked Phase-1 gap
+        request.node.add_marker(pytest.mark.xfail(strict=True, raises=AssertionError,
+            reason=f"Host-actuated Phase-1: {name} is not yet capped (setpoint=None); a cap would "
+                   "change Phase-0 behaviour. Removed when its Phase-1 session lands the cap."))
     acc = DriveAccumulator()
     drive = acc.drives.get(name)
     if drive is None:                      # optional drive not constructed — build a bare one
