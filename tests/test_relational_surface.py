@@ -308,3 +308,55 @@ async def test_relational_self_prose_situated_with_fallback(_surf_on, monkeypatc
 async def test_relational_self_prose_off_is_none(monkeypatch):
     monkeypatch.setattr(cfg.settings, "relational_surfacing_enabled", False)
     assert await relational_self_prose(object(), owner_agent="m", context_node_ids=[1]) is None
+
+
+# ── self_role rollup (design §6) — "my place in the world" ────────────────────
+
+from nmem_sym.relational_surface import relational_self_narrative  # noqa: E402
+
+
+class _RollupPool:
+    """Returns grounded edges (already ordered by mass desc) across relations."""
+    def __init__(self, rows): self._rows = rows
+    async def execute(self, *a): return None
+    async def fetch(self, sql, *a):
+        assert "status = 'grounded'" in sql and "symbol_relational_edges" in sql
+        return self._rows
+
+
+def _edge(rel, ref, label, mass):
+    return {"relation": rel, "counterpart_ref": ref, "evidence_mass": mass, "label": label}
+
+
+@pytest.mark.asyncio
+async def test_self_role_rollup_composes_all_relations(_surf_on):
+    rows = [
+        _edge("self_engages", "symbol_node:1", "spwig", 6.0),
+        _edge("self_engages", "symbol_node:2", "dayyan james", 5.0),
+        _edge("self_conflicts_with", "symbol_node:3", "pricing", 3.0),
+        _edge("self_defers_to", "authority:7", None, 4.0),          # no node label → strip prefix
+        _edge("self_collaborates_with", "peer:dj-ai", None, 4.5),
+    ]
+    text = await relational_self_narrative(_RollupPool(rows), owner_agent="michelle")
+    # reading order: engages, collaborates, defers, (relates), conflicts
+    assert text == ("You are oriented around spwig, dayyan james; "
+                    "collaborating with dj-ai; deferring to 7; "
+                    "in unresolved tension with pricing.")
+
+
+@pytest.mark.asyncio
+async def test_self_role_rollup_caps_per_relation(_surf_on):
+    rows = [_edge("self_engages", f"symbol_node:{i}", f"e{i}", 9.0 - i) for i in range(5)]
+    text = await relational_self_narrative(_RollupPool(rows), owner_agent="m", per_relation=2)
+    assert text == "You are oriented around e0, e1."          # only the top 2 by mass
+
+
+@pytest.mark.asyncio
+async def test_self_role_rollup_empty_is_none(_surf_on):
+    assert await relational_self_narrative(_RollupPool([]), owner_agent="m") is None
+
+
+@pytest.mark.asyncio
+async def test_self_role_rollup_off_is_none(monkeypatch):
+    monkeypatch.setattr(cfg.settings, "relational_surfacing_enabled", False)
+    assert await relational_self_narrative(_RollupPool([]), owner_agent="m") is None

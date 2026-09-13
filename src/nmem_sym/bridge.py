@@ -2714,7 +2714,8 @@ class SymbolBridge:
         write paths.
         """
         out: dict = {"self_model_summary": None, "drive_state_prose": None,
-                     "active_goals": [], "relational_self_prose": None}
+                     "active_goals": [], "relational_self_prose": None,
+                     "relational_self_role": None}
 
         # Ensure owner-scope is normalized before this (public, possibly pre-drive-tick)
         # owner-scoped read — so a drives-off agent, or a wake read before the first tick,
@@ -2764,6 +2765,16 @@ class SymbolBridge:
                 self._graph.pool, owner_agent=self.effective_owner(), context_node_ids=ctx_ids)
         except Exception as e:
             log.debug("continuity_inputs: relational prose failed: %s", e)
+
+        # self_role rollup (design §6) — the agent's PLACE in the world across ALL relations
+        # (a stable niche statement, distinct from the situated prose above). Grounded to the
+        # edge topology, deterministic (never authored), fail-open.
+        try:
+            from nmem_sym import relational_surface as rs
+            out["relational_self_role"] = await rs.relational_self_narrative(
+                self._graph.pool, owner_agent=self.effective_owner())
+        except Exception as e:
+            log.debug("continuity_inputs: relational self_role failed: %s", e)
 
         return out
 

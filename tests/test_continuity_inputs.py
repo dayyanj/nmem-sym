@@ -161,7 +161,7 @@ async def test_continuity_inputs_is_fail_open(monkeypatch):
     out = await b.continuity_inputs()
     assert out["active_goals"] == []
     assert set(out) == {"self_model_summary", "drive_state_prose", "active_goals",
-                        "relational_self_prose"}
+                        "relational_self_prose", "relational_self_role"}
 
 
 @pytest.mark.asyncio

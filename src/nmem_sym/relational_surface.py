@@ -373,3 +373,86 @@ async def relational_self_prose(
         log.debug("relational_self_prose failed (non-fatal)", exc_info=True)
         return None
     return stance_prose(stance, limit=limit)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# The self_role rollup (design §6) — "my place in the world", derived from the
+# TOPOLOGY of the relational edges, grounded to them, NEVER authored/confabulated.
+#
+# A dedicated relational NARRATIVE, deliberately separate from the episode-provenance
+# autobiography (run_narrative_synthesis) whose value is that every claim traces to a
+# journal id — relational beliefs don't, so they get their own grounded artifact instead.
+# Deterministic composition (no LLM): every clause maps to grounded edges, so it is
+# confabulation-proof and reads as EMERGENT structure, not an assertion. On-demand /
+# always-fresh (the edges are the durable store); persisting it as a durable self_role
+# node with revision history is the deferred §6 option.
+# ─────────────────────────────────────────────────────────────────────────────
+
+# relation → how it reads in the niche statement. Order = reading order.
+_ROLE_FRAME = [
+    ("self_engages",        "oriented around {items}"),
+    ("self_collaborates_with", "collaborating with {items}"),
+    ("self_defers_to",      "deferring to {items}"),
+    ("self_relates_to",     "in regular contact with {items}"),
+    ("self_conflicts_with", "in unresolved tension with {items}"),   # the fraught pole
+]
+
+
+def _role_label(counterpart_ref: str, node_label: str | None) -> str:
+    """Readable counterpart name: the graph-node label when present, else the ref with
+    its stable-id prefix stripped (authority:7 → 7). Person-name display for the
+    id-keyed relations (defers/collaborates/relates) awaits carrying the event's name
+    onto the belief edge — a follow-up; node-keyed relations (engages/conflicts) read
+    cleanly today."""
+    if node_label:
+        return node_label
+    ref = counterpart_ref or ""
+    for pre in ("symbol_node:", "authority:", "peer:", "recipient:", "requestor#"):
+        if ref.startswith(pre):
+            return ref[len(pre):]
+    return ref
+
+
+async def relational_self_narrative(
+    pool, *, owner_agent: str, per_relation: int = 3,
+) -> str | None:
+    """The §6 self_role rollup: a grounded, cross-relation statement of the agent's place
+    in its world — "You are oriented around X, Y; in unresolved tension with Z." Reads the
+    grounded relational edges (all relations, current validity), takes the strongest few
+    per relation, and composes them deterministically in reading order. Grounded-only,
+    fail-open → None (never raises, never blocks a wake read)."""
+    if mode() == "off":
+        return None
+    try:
+        from nmem_sym.relational_consolidator import _ensure_table
+        if not await _ensure_table(pool):
+            return None
+        rows = await pool.fetch(
+            """
+            SELECT re.relation, re.counterpart_ref, re.evidence_mass,
+                   n.normalized_label AS label
+            FROM symbol_relational_edges re
+            LEFT JOIN symbol_nodes n ON n.id = re.counterpart_node_id
+            WHERE re.owner_agent = $1 AND re.status = 'grounded' AND re.valid_until IS NULL
+            ORDER BY re.evidence_mass DESC, re.counterpart_ref
+            """,
+            owner_agent,
+        )
+    except Exception:  # noqa: BLE001
+        log.debug("relational_self_narrative failed (non-fatal)", exc_info=True)
+        return None
+    if not rows:
+        return None
+    per_rel: dict = {}
+    for r in rows:
+        bucket = per_rel.setdefault(r["relation"], [])
+        if len(bucket) < max(1, int(per_relation)):
+            bucket.append(_role_label(r["counterpart_ref"], r["label"]))
+    clauses = []
+    for relation, frame in _ROLE_FRAME:
+        items = per_rel.get(relation)
+        if items:
+            clauses.append(frame.format(items=", ".join(items)))
+    if not clauses:
+        return None
+    return "You are " + "; ".join(clauses) + "."
