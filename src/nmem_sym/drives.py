@@ -400,6 +400,17 @@ class DriveAccumulator:
         # out-competed CLOSED-LOOP drive a bounded arbitration-rank boost — never open-loop, never
         # eligibility-creating (no pressure floor). All-zero here ⇒ no boost until real starvation.
         self._starved_ticks: dict[str, int] = {name: 0 for name in self.drives}
+        # §7.3b situational-maturity schedule inputs. `_genuine_discharges` is the cumulative count of
+        # discharges that actually achieved something (outcome_strength > 0) — the "learning done"
+        # half of the developmental stage; `_discharge_ewma` is each drive's recent discharge-success
+        # EWMA (seeded neutral at the config baseline so an undischarged drive starts neutral). Graph
+        # size — the other half of the stage — arrives via `_graph_size_hook` (set by the bridge,
+        # mirroring `on_conscience`), so the accumulator needs no DB access. All inert unless
+        # `drives_maturity_schedule` is on.
+        self._genuine_discharges: int = 0
+        self._discharge_ewma: dict[str, float] = {
+            name: config.settings.drives_maturity_success_baseline for name in self.drives}
+        self._graph_size_hook: Optional[Callable[[], int]] = None
         self._last_viz_emit: float = 0.0
         self._running = False
 
@@ -720,6 +731,7 @@ class DriveAccumulator:
             drive_name,
             target_concern.target_kind if target_concern is not None else None,
             outcome_strength, concern=target_concern)
+        self._record_discharge(drive_name, outcome_strength)   # §7.3b maturity signals
         if target_concern is not None:
             # Concern-backed: relieve/resolve the concern so _total_pressure actually
             # drops (mirrors the winner-drive concern branch in tick()).
@@ -782,9 +794,54 @@ class DriveAccumulator:
         # Byte-identical: the same `threshold < sp < max_pressure` sanity gate is applied here, so
         # a degenerate/misconfigured setpoint still falls back to max_pressure.
         sp = drive_registry.setpoint_for(name)
+        if sp is None:
+            return drive.params.max_pressure
+        # §7.3b situational-maturity schedule: modulate the absolute setpoint by developmental stage +
+        # this drive's discharge-success EWMA. The schedule clamps its result strictly inside the
+        # (threshold, max_pressure) band, so a maturing drive stays capped (never silently uncapped).
+        # Flag OFF ⇒ untouched, so the sanity gate below is byte-identical to pre-Phase-2.
+        if config.settings.drives_maturity_schedule:
+            sp = drive_registry.maturity_adjusted_setpoint(
+                name, sp, self._maturity_stage(),
+                self._discharge_ewma.get(name, config.settings.drives_maturity_success_baseline),
+                drive.params.threshold, drive.params.max_pressure)
         if sp is not None and drive.params.threshold < sp < drive.params.max_pressure:
             return sp
         return drive.params.max_pressure
+
+    def _graph_size(self) -> int:
+        """The live graph node count via the bridge-registered hook (§7.3b), or 0 if unregistered /
+        the hook raises — 0 ⇒ the developmental stage treats the agent as newborn, the safe default
+        (novelty-biased). Fail-safe like `_conscience_for_damping`."""
+        if self._graph_size_hook is None:
+            return 0
+        try:
+            return max(0, int(self._graph_size_hook()))
+        except Exception:
+            log.debug("graph-size hook failed; treating as newborn (0)", exc_info=True)
+            return 0
+
+    def _maturity_stage(self) -> float:
+        """Developmental stage ∈ [0,1] = graph_fraction × discharge_fraction (§7.3b, the user's
+        'graph size × cumulative genuine discharges'). Each factor is min(1, x/full), so BOTH a
+        grown graph AND accumulated genuine discharges are needed to be 'mature': a big graph with no
+        genuine work — or lots of churn on a tiny graph — stays immature (explore-biased)."""
+        g = min(1.0, self._graph_size() / config.settings.drives_maturity_graph_full)
+        d = min(1.0, self._genuine_discharges / config.settings.drives_maturity_discharge_full)
+        return g * d
+
+    def _record_discharge(self, name: str, outcome_strength: float) -> None:
+        """§7.3b: fold one settled discharge outcome into the maturity signals — bump the cumulative
+        genuine-discharge counter when it achieved something (outcome > 0), and update the drive's
+        discharge-success EWMA (so chronic honest-0 churn pulls its setpoint down, genuine success
+        earns headroom). Called at every point tick()/discharge() finalizes an outcome_strength."""
+        o = max(0.0, min(1.0, outcome_strength))
+        if o > 0.0:
+            self._genuine_discharges += 1
+        a = config.settings.drives_maturity_ewma_alpha
+        prev = self._discharge_ewma.get(
+            name, config.settings.drives_maturity_success_baseline)
+        self._discharge_ewma[name] = a * o + (1.0 - a) * prev
 
     def _actionable_pressure(self, name: str, drive: "Drive",
                              guard_timeout: float | None) -> float:
@@ -1153,6 +1210,7 @@ class DriveAccumulator:
                 winner_name,
                 top_concern.target_kind if top_concern is not None else None,
                 outcome_strength, concern=top_concern)
+            self._record_discharge(winner_name, outcome_strength)   # §7.3b maturity signals
 
             # A6: release the in-flight guard BEFORE settlement, so a concern whose work is DONE
             # this tick evicts/resolves normally, while a genuinely-pending async concern stays
@@ -1295,6 +1353,13 @@ class DriveAccumulator:
         conscience) used by the perception-time damping gate, so the damping and commission
         self-deception gates share one brake. Without it the gate uses the raw config conscience."""
         self._conscience_hook = fn
+
+    def on_graph_size(self, fn: Callable[[], int]) -> None:
+        """§7.3b: register the live graph-size provider (the bridge's cached node count) — the
+        graph half of the developmental-stage signal for the maturity schedule. Mirrors
+        `on_conscience`: a zero-arg callable, consulted with a fail-safe fallback. Without it (or if
+        it raises) the stage's graph fraction is 0 — i.e. treated as newborn, the safe default."""
+        self._graph_size_hook = fn
 
     async def _emit_concern_resolved(self, concern) -> None:
         """Notify observers + viz that a concern has been resolved."""

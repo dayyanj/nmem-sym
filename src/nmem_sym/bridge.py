@@ -622,6 +622,9 @@ class SymbolBridge:
             self._drives.on_concern_resolved(self._on_concern_resolved)
             # Loop 2e: share the emotion-adjusted conscience with the perception-time damping gate.
             self._drives.on_conscience(self._effective_conscience)
+            # §7.3b: feed the cached graph node count as the graph half of the developmental-stage
+            # signal for the maturity setpoint schedule (inert unless drives_maturity_schedule is on).
+            self._drives.on_graph_size(lambda: self._last_dream_node_count)
             self._last_curiosity_sync = 0.0
             # Concern persistence (Phase 3 #3): load once on first tick, flush
             # on a debounced cadence thereafter.

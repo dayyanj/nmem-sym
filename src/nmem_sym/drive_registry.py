@@ -707,6 +707,46 @@ def setpoint_for(name: str) -> Optional[float]:
     return s.setpoint.resolve(name)
 
 
+# ── §7.3b situational-maturity schedule (Phase-2 balance) ─────────────────────
+# The single, pure source of the maturity setpoint modulation, called by both
+# DriveAccumulator._arbitration_cap (live) and the test oracle (so the oracle reproduces the
+# dynamic formula rather than bypassing it). Reads the gain knobs live from config, exactly like the
+# resolvers above. Given a drive's BASE (absolute) setpoint, the developmental `stage` ∈ [0,1]
+# (graph size × cumulative genuine discharges, normalized) and its recent discharge-success EWMA,
+# return the modulated setpoint CLAMPED to the (threshold, max_pressure) arbitration band so the cap
+# still bites — a maturing drive is capped HIGH, never silently uncapped.
+
+def maturity_adjusted_setpoint(name: str, base_sp: float, stage: float, success_ewma: float,
+                               threshold: float, max_pressure: float) -> float:
+    """Modulate a drive's base setpoint by developmental stage (§7.3b) + per-drive discharge success.
+
+    - novelty: setpoint high early, relaxing to base as the agent matures — scaled by
+      ``1 + explore_gain·(1 − stage)`` (newborn "everything is novel" → consolidate).
+    - coherence / competence: setpoint rises with maturity — scaled by ``1 + consolidate_gain·stage``.
+    - all drives: a per-drive success term ``1 + success_gain·(success_ewma − baseline)`` — genuine
+      dischargers earn headroom; chronic honest-0 churn is throttled (Law 5's arbiter-level analogue).
+
+    The result is clamped strictly inside ``(threshold, max_pressure)`` so ``_arbitration_cap``'s
+    sanity gate always passes (never falls back to uncapped for a maturing drive). Pure: the caller
+    supplies the live stage/EWMA; gains are read live from config, matching the resolvers."""
+    stage = max(0.0, min(1.0, stage))
+    factor = 1.0
+    if name == "novelty":
+        factor *= 1.0 + config.settings.drives_maturity_explore_gain * (1.0 - stage)
+    elif name in ("coherence", "competence"):
+        factor *= 1.0 + config.settings.drives_maturity_consolidate_gain * stage
+    # Per-drive discharge-success feedback (all drives).
+    factor *= 1.0 + config.settings.drives_maturity_success_gain * (
+        success_ewma - config.settings.drives_maturity_success_baseline)
+    sp = base_sp * factor
+    # Clamp strictly inside the arbitration band so the cap still bites (never uncap a maturing drive).
+    lo = threshold + 1e-6
+    hi = max_pressure - 1e-6
+    if lo >= hi:                 # degenerate band (threshold ≥ max) — nothing sane to cap at
+        return base_sp
+    return max(lo, min(sp, hi))
+
+
 def outcome_predicate_for(name: str, target_kind: str) -> Optional[OutcomePredicate]:
     """The registered discharge predicate for a `(drive, target_kind)`, or None.
 

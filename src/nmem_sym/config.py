@@ -178,6 +178,23 @@ class SymSettings(BaseSettings):
     drives_aging_enabled: bool = Field(default=True, description="§7.3c: enable bounded arbitration aging so a chronically out-competed CLOSED-LOOP drive eventually wins a turn. Off ⇒ pure winner-take-all (byte-identical to pre-Phase-2). Rank-only + eligibility-gated on un-boosted pressure ⇒ NOT a pressure floor; open-loop drives are never aged.")
     drives_aging_rate: float = Field(default=0.15, ge=0.0, description="§7.3c: arbitration-rank boost added per consecutive starved (ready-but-lost) tick for a closed-loop drive. Small so the boost only accrues under CHRONIC starvation; the running total is capped by drives_aging_cap.")
     drives_aging_cap: float = Field(default=1.5, ge=0.0, description="§7.3c: maximum arbitration-rank aging boost. Sized so a starved closed-loop drive can overtake the CAPPED-drive setpoints (≤ competence's 2.0) while a genuinely-maxed uncapped drive (guilt, 3.0 — it 'must be able to seize the wheel') still wins: aging guarantees a turn against dominators, it does not override real right-of-way.")
+    # §7.3b situational-maturity schedule (Phase-2 balance): make the per-drive arbitration setpoints a
+    # function of DEVELOPMENTAL STAGE (graph size × cumulative genuine discharges) + recent per-drive
+    # discharge success, instead of the fixed absolutes. Early/immature ⇒ novelty setpoint high
+    # (newborn "everything is novel"), coherence/competence lower — EXPLORE first; maturing ⇒ novelty
+    # relaxes and coherence/competence rise — CONSOLIDATE. A drive that keeps genuinely discharging
+    # earns a little more headroom; one that keeps firing and honest-0'ing (churning) is pulled down.
+    # The modulated setpoint is clamped to the (threshold, max_pressure) arbitration band, so the cap
+    # still bites (a maturing drive is capped HIGH, never silently uncapped). Default OFF ⇒ the fixed
+    # absolute setpoints, byte-identical to pre-Phase-2; graduate after live validation.
+    drives_maturity_schedule: bool = Field(default=False, description="§7.3b: modulate per-drive arbitration setpoints by developmental stage (graph size × cumulative genuine discharges) + per-drive discharge-success EWMA. Off ⇒ fixed absolute setpoints (byte-identical). Modulated setpoints are clamped to (threshold, max_pressure) so the cap still bites; NOT a pressure floor.")
+    drives_maturity_graph_full: int = Field(default=2000, gt=0, description="§7.3b: node count at which the graph-size half of the developmental-stage signal saturates (min(1, nodes/this)). Larger ⇒ the agent is treated as 'immature' (explore-biased) for longer as the graph grows.")
+    drives_maturity_discharge_full: int = Field(default=500, gt=0, description="§7.3b: cumulative genuine (outcome>0) discharges at which the learning half of the developmental-stage signal saturates (min(1, discharges/this)). Stage = graph_frac × discharge_frac, so a big graph with no genuine work — or vice versa — is NOT mature.")
+    drives_maturity_ewma_alpha: float = Field(default=0.1, ge=0.0, le=1.0, description="§7.3b: EWMA weight on the newest outcome_strength when tracking a drive's recent discharge success (higher ⇒ more reactive). Feeds the per-drive success term of the maturity schedule.")
+    drives_maturity_success_baseline: float = Field(default=0.7, ge=0.0, le=1.0, description="§7.3b: neutral discharge-success level. A drive's success EWMA above this earns extra setpoint headroom; below it (chronic honest-0 churn) pulls the setpoint down. Each drive's EWMA is seeded here so an undischarged drive starts neutral.")
+    drives_maturity_explore_gain: float = Field(default=0.5, ge=0.0, description="§7.3b: novelty's early-exploration boost — its setpoint is scaled by (1 + this×(1−stage)), so it is highest for a newborn (stage 0) and relaxes to the base as the agent matures (stage 1).")
+    drives_maturity_consolidate_gain: float = Field(default=0.4, ge=0.0, description="§7.3b: coherence/competence consolidation gain — their setpoints are scaled by (1 + this×stage), rising from the base for a newborn to the mature value as the graph matures and novelty genuinely discharges.")
+    drives_maturity_success_gain: float = Field(default=0.3, ge=0.0, description="§7.3b: magnitude of the per-drive success feedback — setpoint scaled by (1 + this×(success_ewma − baseline)), so genuine dischargers earn headroom and churners are throttled.")
     # 'reconcile' (coherence's real relief, replacing dreamstate) resolves a NAMED contradiction
     # by evidence-gated belief revision — never by generating hypotheses. These knobs govern when
     # the evidence is 'decisive' enough to revise the least-supported representation vs. honestly
