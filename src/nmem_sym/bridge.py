@@ -1439,6 +1439,17 @@ class SymbolBridge:
         if config.settings.drives_contract_competence:
             await self._safe("competence_projection", self._refresh_competence_projection())
 
+        # §7.3b: refresh the maturity graph-size cache on a slow cadence (≥60s). In the COMMON tick
+        # path (not the obligation-only meta-arbiter) and independent of dreamstate, so the
+        # developmental stage advances even for a shared-graph contributor with obligations disabled.
+        # Only when the schedule is on; fail-safe (_refresh_maturity_node_count keeps the last value).
+        if config.settings.drives_maturity_schedule:
+            import time as _t
+            _mono = _t.monotonic()
+            if _mono - self._maturity_count_refreshed_at >= 60.0:
+                self._maturity_count_refreshed_at = _mono
+                await self._safe("maturity_node_count", self._refresh_maturity_node_count())
+
         # Integration drive intake (Phase-1 WIRE): reconcile the external sensory grounding state
         # into cross-system integration pressure. Source-derived (reads the sensory DB nmem-sym
         # already reads), fail-open, and gated on sensory_context_enabled — same shape as the
@@ -1979,18 +1990,6 @@ class SymbolBridge:
         event_mode = config.settings.drives_wake_mode == "event"
         if event_mode:
             self._drives.settle_all(self._drives._clock())
-
-        # §7.3b: refresh the maturity graph-size cache on a slow cadence (≥60s), independent of
-        # dreamstate so a contributor's developmental stage still advances. Only when the schedule is
-        # on — no extra COUNT(*) otherwise. Fail-safe: _count_symbol_nodes keeps the last value.
-        if config.settings.drives_maturity_schedule:
-            import time as _t
-            _mono = _t.monotonic()
-            if _mono - self._maturity_count_refreshed_at >= 60.0:
-                self._maturity_count_refreshed_at = _mono
-                await self._safe(
-                    "maturity_node_count",
-                    self._refresh_maturity_node_count())
 
         # Rehydrate persisted obligations once (Phase 2b), before the first
         # arbitration can act on them.
@@ -4995,9 +4994,16 @@ class SymbolBridge:
 
     async def _refresh_maturity_node_count(self) -> None:
         """§7.3b: refresh the maturity schedule's graph-size cache from the live node count, on the
-        slow cadence driven by _run_meta_arbiter. Separate from the dreamstate baseline so a
-        shared-graph contributor (which never runs dreamstate) still sees its graph grow."""
-        self._maturity_node_count = await self._count_symbol_nodes()
+        slow cadence driven by tick_drives. Separate from the dreamstate baseline so a shared-graph
+        contributor (which never runs dreamstate) still sees its graph grow. On a transient query
+        error, PRESERVE the last good maturity count — do NOT fall back to _count_symbol_nodes()'s
+        dreamstate baseline (0 for a contributor), which would revert the developmental schedule."""
+        try:
+            self._maturity_node_count = int(await self._graph.pool.fetchval(
+                "SELECT count(*) FROM symbol_nodes WHERE NOT archived") or 0)
+        except Exception:  # noqa: BLE001
+            log.debug("maturity node-count refresh failed; keeping last value %d",
+                      self._maturity_node_count, exc_info=True)
 
     async def _count_symbol_nodes(self) -> int:
         """Current graph node count. Fail-safe to the last known value so a transient count error
