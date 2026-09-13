@@ -3667,8 +3667,17 @@ class SymbolBridge:
                 log.warning("SymbolBridge.drive_verify failed", exc_info=True)
 
         elif action == 'extract':
-            # Extract triples from unprocessed LTM entries
+            # §6.4 Law-6 split (Competence Phase-1): extract REACHES the vLLM generation seam
+            # (extract_triples_llm), and an LLM completion is never an observable source-state
+            # change — so it may only FEED. It runs the extractor (minting triples that re-enter as
+            # novelty/coherence intake) but reports a 0.0 outcome: competence is NOT discharged by
+            # generation. The competence loop discharges ONLY when the §6.4 projection verifies a
+            # capability's mean_task_success recovered above threshold (an authorized resolve — a
+            # VERIFIED source transition, I1), never on this feed. Off honest-discharge the value is
+            # ignored (legacy full discharge), so keep None there for byte-identity.
             ok = await self._safe("drive_extract", self._do_extraction(target))
+            if config.settings.drives_honest_discharge:
+                strength = 0.0
 
         elif action == 'improve_capability':
             # §6.4 competence contract: delegate the convergent action to the remedy arm (workaround →

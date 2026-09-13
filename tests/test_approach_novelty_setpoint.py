@@ -89,11 +89,15 @@ def test_arbitration_cap_is_max_pressure_off_and_setpoint_on(cap_flag):
     sp = config.settings.approach_novelty_setpoint
     cap_flag(False)
     assert acc._arbitration_cap("novelty", nov) == nov.params.max_pressure    # off → byte-identical
+    comp_cap_off = acc._arbitration_cap("competence", comp)
     cap_flag(True)
     assert acc._arbitration_cap("novelty", nov) == sp                          # novelty capped
-    # An UNCAPPED drive (competence has no setpoint) is unaffected by the novelty flag. NOTE:
-    # uncertainty is no longer a valid control here — Phase-1 gave it its own absolute setpoint.
-    assert acc._arbitration_cap("competence", comp) == comp.params.max_pressure
+    # The novelty flag affects ONLY novelty. Every always-on drive now carries its OWN absolute
+    # Phase-1 setpoint (competence/coherence/uncertainty/integration), so none is an "uncapped"
+    # control — the invariant is flag-INVARIANCE: competence's cap is its own setpoint regardless of
+    # the novelty flag.
+    assert acc._arbitration_cap("competence", comp) == comp_cap_off
+    assert acc._arbitration_cap("competence", comp) == config.settings.competence_setpoint
 
 
 def test_off_state_leaves_novelty_pinned_at_max(cap_flag):

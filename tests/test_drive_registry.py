@@ -158,10 +158,11 @@ def test_declared_passive_rate_matches_live_drives(all_drives_acc):
 # ── Setpoint resolution: the capped drives cap live from config; all others stay uncapped ──
 
 # Drives that carry an arbitration setpoint (§7.3a). novelty: Phase-0 (flag-gated).
-# communication + integration: Phase-1 Law-3 host-actuated open-loop caps. coherence + uncertainty:
-# Phase-1 flood caps (contradiction-concern / speculation-backlog). See drives-feed-discharge-map.md
-# §5. A per-drive session appends its drive here; every drive NOT listed must resolve to None.
-CAPPED_DRIVES = {"novelty", "communication", "coherence", "integration", "uncertainty"}
+# communication + integration: Phase-1 Law-3 host-actuated open-loop caps. coherence + uncertainty +
+# competence: Phase-1 flood caps (contradiction / speculation-backlog / capability). See
+# drives-feed-discharge-map.md §5. A per-drive session appends its drive here; every drive NOT
+# listed must resolve to None.
+CAPPED_DRIVES = {"novelty", "communication", "coherence", "integration", "uncertainty", "competence"}
 
 
 def test_setpoint_only_capped_drives_have_a_setpoint(monkeypatch):
@@ -171,11 +172,13 @@ def test_setpoint_only_capped_drives_have_a_setpoint(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "coherence_setpoint", 1.5)
     monkeypatch.setattr(sym_config.settings, "integration_setpoint", 0.85)
     monkeypatch.setattr(sym_config.settings, "uncertainty_setpoint", 1.5)
+    monkeypatch.setattr(sym_config.settings, "competence_setpoint", 2.0)
     assert reg.setpoint_for("novelty") == pytest.approx(1.2)
     assert reg.setpoint_for("communication") == pytest.approx(0.9)
     assert reg.setpoint_for("coherence") == pytest.approx(1.5)
     assert reg.setpoint_for("integration") == pytest.approx(0.85)
     assert reg.setpoint_for("uncertainty") == pytest.approx(1.5)
+    assert reg.setpoint_for("competence") == pytest.approx(2.0)
     for name in reg.DRIVE_REGISTRY:
         if name not in CAPPED_DRIVES:
             assert reg.setpoint_for(name) is None, name
@@ -211,7 +214,7 @@ def _expected_arbitration_cap(name, drive):
     """The expected `_arbitration_cap` value, reimplemented independently as the reference: each
     capped drive's live setpoint subject to the `threshold < sp < max_pressure` sanity gate, else
     max_pressure. novelty (Phase-0, flag-gated) + communication + integration (Law-3 host-actuated)
-    + coherence + uncertainty (Phase-1, §5); all others uncapped."""
+    + coherence + uncertainty + competence (Phase-1, §5); all others uncapped."""
     sp = None
     if name == "novelty" and sym_config.settings.novelty_concern_cap:
         sp = sym_config.settings.approach_novelty_setpoint
@@ -223,6 +226,8 @@ def _expected_arbitration_cap(name, drive):
         sp = sym_config.settings.integration_setpoint
     elif name == "uncertainty":
         sp = sym_config.settings.uncertainty_setpoint
+    elif name == "competence":
+        sp = sym_config.settings.competence_setpoint
     if sp is not None and drive.params.threshold < sp < drive.params.max_pressure:
         return sp
     return drive.params.max_pressure
@@ -332,9 +337,11 @@ EXPECTED_ECM = {   # event: (drive, kind, amount, ref_keys, label_keys)
                                  ('subject_label', 'object_label')),
     'hypothesis.disputed': ('coherence', 'hypothesis', 0.15, ('hypothesis_id',), ('description',)),
     'procedure.coverage_gap': ('novelty', 'region', 0.15, ('region',), ('region',)),
-    'self_model.capability_degraded': ('competence', 'capability', 0.15, ('capability',), ('capability',)),
+    # Phase-1 Competence D7 cleanup: self_model.limitation_discovered / capability_degraded no
+    # longer declare a `capability` concern here — they could never mint (emitter sends a
+    # `capabilities` LIST + `count`, not the scalar `capability` ref-key), and the verified concern
+    # intake is the envelope-free §6.4 projection. Their diffuse EPM deltas remain (above).
     'self_model.coverage_gap': ('novelty', 'region', 0.1, ('region',), ('region',)),
-    'self_model.limitation_discovered': ('competence', 'capability', 0.2, ('capability',), ('capability',)),
     'sensory.promoted': ('integration', 'sensory_cluster', 0.02, ('cluster_id',), ()),
     'temporal.prediction_overdue': ('uncertainty', 'prediction', 0.15, ('prediction_id',), ()),
     'temporal.speculation_backlog': ('uncertainty', 'speculation', 0.15,

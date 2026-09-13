@@ -1,9 +1,9 @@
 """Phase-0 step 4 — the OutcomePredicate seam (Law 1/6).
 
 The seam is the single typed place a drive declares WHAT committed-state transition authorizes
-its discharge. In Phase 0 it is CREATED but not wired into dispatch, and every spec's
-`outcome_predicates` is empty — so runtime is byte-identical. These tests pin: the identity
-default's meaning, clamping, the empty-in-Phase-0 invariant (no dispatch change), and the
+its discharge. It was CREATED in Phase 0 (empty ⇒ byte-identical) and wired into dispatch in
+Phase 0.5; Phase-1 per-drive sessions now home real predicates (see DRIVES_WITH_PREDICATES). These
+tests pin: the identity default's meaning, clamping, which drives register a predicate, and the
 accessor's "None ⇒ handler-reported strength" contract.
 """
 import pytest
@@ -64,6 +64,7 @@ PHASE1_HOMED_PREDICATES = {
     ("uncertainty", "prediction"),       # Uncertainty Phase-1: grounding-verdict predicate (Law 1/6)
     ("uncertainty", "speculation"),      #   "
     ("recall", "recall_query"),          # Recall Phase-1 (the reference loop): pure surface re-gate
+    ("competence", "capability"),        # Competence Phase-1: Law-6 capability feed-not-discharge belt
 }
 
 
@@ -75,15 +76,15 @@ def test_registered_predicates_are_exactly_the_homed_set():
 
 
 def test_accessor_returns_none_when_unregistered():
-    assert reg.outcome_predicate_for("competence", "capability") is None   # not yet homed
+    assert reg.outcome_predicate_for("competence", "not_a_kind") is None   # homed drive, wrong kind
     assert reg.outcome_predicate_for("no_such_drive", "whatever") is None
     assert reg.outcome_predicate_for("recall", "nonexistent_kind") is None
 
 
 def test_accessor_returns_the_homed_predicate():
-    """A homed pair resolves to its registered predicate (the recall reference loop)."""
-    pred = reg.outcome_predicate_for("recall", "recall_query")
-    assert pred is reg.RECALL_SURFACE_PREDICATE
+    """A homed pair resolves to its registered predicate."""
+    assert reg.outcome_predicate_for("recall", "recall_query") is reg.RECALL_SURFACE_PREDICATE
+    assert reg.outcome_predicate_for("competence", "capability") is reg.COMPETENCE_CAPABILITY_PREDICATE
 
 
 # ── authorize_discharge: the single dispatch consult point (Phase 0.5) ────────

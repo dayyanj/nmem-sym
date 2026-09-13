@@ -78,15 +78,13 @@ async def test_verify_reports_zero_without_escalating_to_dreamstate(honest_bridg
     dreamstate_spy.assert_not_awaited()      # no generative escalation
 
 
-# ── 3. The known Law-6 violation: legacy generic extract full-discharges ─────
+# ── 3. The Law-6 split (Competence Phase-1, LANDED): extract is a FEED, never a discharge ─
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="Competence Phase-1: split `extract` into an LLM feed + a deterministic "
-                   "capability-improvement predicate (Law 6). Until then generic extract "
-                   "full-discharges competence on generation alone. Remove this xfail when the "
-                   "split lands (it will XPASS and this strict marker will fail).")
 async def test_extract_must_not_full_discharge_on_generation(honest_bridge):
+    """Competence's `extract` reaches the vLLM generation seam yet must report 0.0: generation is a
+    FEED, and discharge is re-earned only by the §6.4 projection's verified mean_task_success
+    recovery (Law 6). Was a strict-xfail through Phase 0; the Competence Phase-1 split made it pass."""
     result = await honest_bridge._handle_drive_intent(_intent("extract", "competence"))
     honest_bridge._graph.extract.assert_awaited()   # the generation seam WAS exercised …
     assert result == 0.0                             # … yet with no committed-improvement predicate
@@ -96,14 +94,14 @@ async def test_extract_must_not_full_discharge_on_generation(honest_bridge):
 
 # ── Metadata self-consistency: the declared violation set is EXACT (codex) ────
 
-KNOWN_LLM_FEED_VIOLATIONS = {"competence"}   # extract, split by the Competence Phase-1 session
+KNOWN_LLM_FEED_VIOLATIONS = set()   # competence's `extract` split landed (Phase-1); none remain
 
 
 def test_llm_feed_violation_set_is_exactly_the_known_set():
     """A drive whose action reaches the LLM seam with no deterministic predicate is a Law-6
     violation. The computed set must EQUAL the tracked allowlist — so a newly-declared violation
     fails (not silently allowed) AND a stale exemption fails once its drive is fixed (codex). The
-    behavioural extract xfail above is the independent teeth."""
+    behavioural extract assertion above is the independent teeth."""
     computed = {name for name, spec in reg.DRIVE_REGISTRY.items()
                 if spec.llm_feed_action and not spec.has_outcome_predicate}
     assert computed == KNOWN_LLM_FEED_VIOLATIONS
