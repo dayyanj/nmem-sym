@@ -62,6 +62,21 @@ def _novelty_setpoint(_name: str) -> Optional[float]:
 NOVELTY_SETPOINT = SetpointResolver(_novelty_setpoint)
 
 
+def _communication_setpoint(_name: str) -> Optional[float]:
+    """Communication's live arbitration setpoint (Phase-1 Communication, §7.3a / Law 3). Read from
+    config on every call. communication is a HOST-ACTUATED open loop — its `communicate` handler is
+    a viz-only stub (reports 0.0) and the ONLY genuine relief is the host reporting a real response
+    via discharge_drive()/record_comms_response() (desire-to-communicate decision #2). With no
+    in-repo discharge, an uncapped communication drive fed by external sensor events could dominate
+    the arbiter on pressure it can't relieve itself; the cap (just above threshold) lets it signal
+    but never dominate. Returns the raw config value; `_arbitration_cap`'s `threshold < sp <
+    max_pressure` sanity gate treats a misconfigured setpoint ≥ max_pressure as uncapped."""
+    return config.settings.communication_setpoint
+
+
+COMMUNICATION_SETPOINT = SetpointResolver(_communication_setpoint)
+
+
 # ── Outcome-predicate seam (Law 1/6 / Phase-0 step 4) ────────────────────────
 # The single, typed place a drive declares WHAT observable source-state transition authorizes its
 # discharge — "the selector proposes; reality discharges" (Law 1), and specifically the Law-6
@@ -396,6 +411,8 @@ DRIVE_REGISTRY: dict[str, DriveSpec] = {
         relief_action="communicate",
         legacy_action="communicate",
         host_actuated=True,               # viz only; host produces speech (open loop by design, §5)
+        setpoint=COMMUNICATION_SETPOINT,  # Phase-1 Law 3: cap the host-actuated open loop just above
+                                          # threshold so it can signal but never dominate (§7.3a)
         optional_flag="communication_drive_enabled",
         feeds=_COMMUNICATION_FEEDS,
     ),
