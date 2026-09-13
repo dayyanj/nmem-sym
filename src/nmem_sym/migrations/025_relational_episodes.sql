@@ -25,3 +25,24 @@ CREATE TABLE IF NOT EXISTS symbol_relational_episodes (
     first_seen      TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
     PRIMARY KEY (owner_agent, counterpart_ref, relation, domain, turn_id)
 );
+
+-- BACKFILL (codex P1): on an existing deployment the ledger starts empty while beliefs
+-- already carry a historical episode_count from the additive era, and the events that
+-- produced them are already consumed (their turn_ids are unrecoverable). Because
+-- episode_count is now written ABSOLUTE from this ledger, the first post-upgrade event
+-- for such a belief would overwrite (say) 3 with the ledger's 0/1 and DEMOTE a grounded
+-- relationship to speculative. Seed the ledger with N synthetic instance rows per belief
+-- so the absolute count starts from the preserved historical value; a real future turn
+-- adds to it. Synthetic ids are namespaced ('__backfill__:{i}') so they can never collide
+-- with — nor be re-counted against — a real turn_id. Only seeds beliefs that have NO
+-- ledger rows yet, so it is idempotent and safe to re-run (and to mirror in _ensure_table).
+INSERT INTO symbol_relational_episodes (owner_agent, counterpart_ref, relation, domain, turn_id)
+SELECT re.owner_agent, re.counterpart_ref, re.relation, re.domain, '__backfill__:' || g
+FROM symbol_relational_edges re
+CROSS JOIN LATERAL generate_series(1, re.episode_count) AS g
+WHERE re.episode_count > 0
+  AND NOT EXISTS (
+      SELECT 1 FROM symbol_relational_episodes e
+      WHERE e.owner_agent = re.owner_agent AND e.counterpart_ref = re.counterpart_ref
+        AND e.relation = re.relation AND e.domain = re.domain)
+ON CONFLICT DO NOTHING;

@@ -9,10 +9,12 @@ from nmem_sym.owner_normalize import normalize_owner_scope, _rowcount, _TABLES
 
 
 class _FakePool:
-    def __init__(self, counts=None, missing=()):
+    def __init__(self, counts=None, missing=(), episodes_moved=0):
         self.counts = counts or {}
         self.missing = set(missing)
         self.updated: dict = {}
+        self.episodes_moved = episodes_moved     # legacy '' episode rows to be moved/deleted
+        self.episodes_inserted = False
 
     async def execute(self, sql, *a):
         s = sql.strip()
@@ -24,6 +26,14 @@ class _FakePool:
             if n:
                 self.updated[table] = a[0]     # owner written
             return f"UPDATE {n}"
+        # Episode ledger move-with-dedup (INSERT ... SELECT, then DELETE the originals).
+        if s.startswith("INSERT INTO symbol_relational_episodes"):
+            if "symbol_relational_episodes" in self.missing:
+                raise RuntimeError("relation symbol_relational_episodes does not exist")
+            self.episodes_inserted = True
+            return f"INSERT 0 {self.episodes_moved}"
+        if s.startswith("DELETE FROM symbol_relational_episodes"):
+            return f"DELETE {self.episodes_moved}"
         return "OK"
 
 
@@ -73,3 +83,21 @@ async def test_missing_or_colliding_table_is_skipped_not_fatal():
                      missing={"self_capability_scoped"})
     stats = await normalize_owner_scope(pool, "michelle")
     assert stats == {"symbol_goals": 3, "symbol_concerns": 1}   # others still processed, no raise
+
+
+@pytest.mark.asyncio
+async def test_episode_ledger_is_moved_with_dedup():
+    # The episode ledger (turn_id in the PK) must follow its belief via INSERT-on-conflict
+    # + DELETE, not a plain UPDATE — else post-normalization consolidation overwrites the
+    # moved belief's absolute episode_count without its history (codex P1).
+    pool = _FakePool(counts={"symbol_relational_edges": 2}, episodes_moved=5)
+    stats = await normalize_owner_scope(pool, "michelle")
+    assert pool.episodes_inserted is True
+    assert stats["symbol_relational_episodes"] == 5
+
+
+@pytest.mark.asyncio
+async def test_missing_episode_ledger_is_skipped_not_fatal():
+    pool = _FakePool(counts={"symbol_goals": 3}, missing={"symbol_relational_episodes"})
+    stats = await normalize_owner_scope(pool, "michelle")
+    assert stats == {"symbol_goals": 3}          # episode move skipped, no raise

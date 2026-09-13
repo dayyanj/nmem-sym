@@ -84,6 +84,24 @@ CREATE TABLE IF NOT EXISTS symbol_relational_episodes (
 );
 """
 
+# One-shot backfill (codex P1): seed N synthetic instance rows per pre-existing belief so
+# the ABSOLUTE episode_count starts from its historical value (the events that produced it
+# are already consumed and their turn_ids unrecoverable). Namespaced ids can't collide with
+# a real turn. Only seeds beliefs with NO ledger rows yet → idempotent, re-run safe. Mirrors
+# migration 025 for the lazy initializer.
+RELATIONAL_EPISODES_BACKFILL_SQL = """
+INSERT INTO symbol_relational_episodes (owner_agent, counterpart_ref, relation, domain, turn_id)
+SELECT re.owner_agent, re.counterpart_ref, re.relation, re.domain, '__backfill__:' || g
+FROM symbol_relational_edges re
+CROSS JOIN LATERAL generate_series(1, re.episode_count) AS g
+WHERE re.episode_count > 0
+  AND NOT EXISTS (
+      SELECT 1 FROM symbol_relational_episodes e
+      WHERE e.owner_agent = re.owner_agent AND e.counterpart_ref = re.counterpart_ref
+        AND e.relation = re.relation AND e.domain = re.domain)
+ON CONFLICT DO NOTHING;
+"""
+
 # Only these interaction-event source_kinds are consumed. Filtering BEFORE the claim
 # means unsupported events (obligation, future producers) are never consumed without a
 # derivation, nor left blocking the queue (codex #5). Must stay in sync with the relations
@@ -231,6 +249,10 @@ async def _ensure_table(pool_or_conn) -> bool:
         await pool_or_conn.execute(
             "ALTER TABLE symbol_relational_edges ADD COLUMN IF NOT EXISTS last_decayed TIMESTAMPTZ")
         await pool_or_conn.execute(RELATIONAL_EPISODES_TABLE_SQL)   # distinct-instance episode set
+        # Lazy-init parity with migration 025: seed synthetic episodes for pre-existing
+        # beliefs so the absolute episode_count doesn't demote them after upgrade (codex P1).
+        # Idempotent (only beliefs with NO ledger rows yet) — safe on every _ensure_table.
+        await pool_or_conn.execute(RELATIONAL_EPISODES_BACKFILL_SQL)
         _table_ready = True
     except Exception as e:  # noqa: BLE001
         log.warning("symbol_relational_edges table ensure failed: %s", e)
@@ -334,10 +356,19 @@ async def consolidate(pool, *, batch: int | None = None) -> dict:
                 # Deterministic key order → no A→B/B→A deadlocks under concurrency.
                 for key in sorted(groups):
                     b = groups[key]
-                    # Record this batch's DISTINCT instance turn_ids, then derive episode_count
-                    # as the cross-batch distinct count (idempotent) — so a multi-event instance
-                    # spanning batches counts ONCE (§13.5). Beliefs with no scalar turn_id
-                    # contribute no episodes (b.episode_count == 0) — same as before.
+                    # Serialize same-belief episode counting across concurrent consolidators
+                    # (SKIP LOCKED lets them claim different turns of one belief in parallel).
+                    # Without this, each txn's count excludes the other's uncommitted episode
+                    # rows and the absolute upsert would under-count episode_count (codex P2).
+                    # xact-scoped, released at commit; taken in the same sorted key order.
+                    await conn.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                        f"{b.owner_agent}\x1f{b.counterpart_ref}\x1f{b.relation}\x1f{b.domain}")
+                    # Record this batch's DISTINCT instance turn_ids — so a multi-event instance
+                    # spanning batches counts ONCE (§13.5). Then ALWAYS read the absolute
+                    # cross-batch distinct count from the ledger (never derive it from THIS
+                    # batch): a batch with no/turnless events must not erase a belief's
+                    # historical episodes (codex P2). episode_count is written ABSOLUTE.
                     if b._turns:
                         await conn.executemany(
                             "INSERT INTO symbol_relational_episodes "
@@ -345,12 +376,10 @@ async def consolidate(pool, *, batch: int | None = None) -> dict:
                             "VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING",
                             [(b.owner_agent, b.counterpart_ref, b.relation, b.domain, str(t))
                              for t in b._turns])
-                        ep = await conn.fetchval(
-                            "SELECT count(*) FROM symbol_relational_episodes "
-                            "WHERE owner_agent=$1 AND counterpart_ref=$2 AND relation=$3 AND domain=$4",
-                            b.owner_agent, b.counterpart_ref, b.relation, b.domain)
-                    else:
-                        ep = b.episode_count
+                    ep = await conn.fetchval(
+                        "SELECT count(*) FROM symbol_relational_episodes "
+                        "WHERE owner_agent=$1 AND counterpart_ref=$2 AND relation=$3 AND domain=$4",
+                        b.owner_agent, b.counterpart_ref, b.relation, b.domain)
                     await conn.execute(
                         _UPSERT_SQL,
                         b.owner_agent, b.counterpart_ref, b.relation, b.domain,

@@ -68,6 +68,30 @@ async def normalize_owner_scope(pool, owner: str) -> dict:
             failed.append(table)
             log.debug("owner-normalize: %s update raised (missing or unique collision)",
                       table, exc_info=True)
+    # Episode ledger (codex P1): its PK includes turn_id, so a plain owner UPDATE aborts
+    # on ANY turn collision between the ''-owned and owner-owned sets. Move-with-dedup —
+    # copy the legacy rows onto `owner` ignoring conflicts, then drop the originals — so
+    # historical episodes follow their belief (else post-normalization consolidation would
+    # overwrite the moved belief's absolute episode_count without its history).
+    try:
+        await pool.execute(
+            """
+            INSERT INTO symbol_relational_episodes
+                  (owner_agent, counterpart_ref, relation, domain, turn_id, first_seen)
+            SELECT $1, counterpart_ref, relation, domain, turn_id, first_seen
+            FROM symbol_relational_episodes
+            WHERE owner_agent = '' OR owner_agent IS NULL
+            ON CONFLICT DO NOTHING
+            """, owner)
+        deleted = await pool.execute(
+            "DELETE FROM symbol_relational_episodes WHERE owner_agent = '' OR owner_agent IS NULL")
+        n = _rowcount(deleted)
+        if n:
+            stats["symbol_relational_episodes"] = n
+    except Exception:  # noqa: BLE001 — missing table → skip
+        failed.append("symbol_relational_episodes")
+        log.debug("owner-normalize: symbol_relational_episodes move raised (missing table)",
+                  exc_info=True)
     if failed:
         # Not silent (codex): a collision means some ''-owned rows are genuine duplicates
         # of an existing effective-owner row and can't be folded; surface which.

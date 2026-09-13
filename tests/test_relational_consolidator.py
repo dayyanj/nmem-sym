@@ -240,6 +240,25 @@ async def test_consolidate_distinct_instances_across_batches_accumulate_episodes
 
 
 @pytest.mark.asyncio
+async def test_consolidate_turnless_batch_preserves_episodes(_con_on):
+    # A grounded belief that later gets a turnless (malformed turn_id) event must keep its
+    # historical episode_count — the absolute count is read from the ledger, never derived
+    # from a batch that happens to carry no usable turns (codex P2).
+    events = [_ev(ref="symbol_node:6", turn=f"t{i}", weight=0.5, valence=0.6, eid=i)
+              for i in range(3)]
+    pool = _FakePool(events)
+    await consolidate(pool)                             # grounds: 3 episodes, mass 1.5
+    b = pool.beliefs[("michelle", "symbol_node:6", "self_engages", "")]
+    assert b["episode_count"] == 3 and b["status"] == "grounded"
+    # a later event for the same belief whose turn_id is unusable (non-scalar)
+    pool.events.append(dict(_ev(ref="symbol_node:6", weight=0.5, valence=0.6, eid=99),
+                            source_ref={"turn_id": []}))
+    await consolidate(pool)
+    assert b["episode_count"] == 3                      # NOT reset to 0
+    assert b["status"] == "grounded"
+
+
+@pytest.mark.asyncio
 async def test_consolidate_rerun_after_consume_is_noop(_con_on):
     events = [_ev(turn=f"t{i}", eid=i) for i in range(3)]
     pool = _FakePool(events)
