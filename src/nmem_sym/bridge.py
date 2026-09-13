@@ -628,6 +628,10 @@ class SymbolBridge:
             self._concerns_loaded = False
             self._last_concern_flush = 0.0
             self._last_stamp_audit = 0.0   # Loop 2f: belief-fall audit debounce
+            # Integration drive intake (Phase-1): the in-repo sensory-grounding reconciler that
+            # feeds cross-system orphan events. Lazily built in tick_drives; inert unless the
+            # sensory DB is configured (sensory_context_enabled).
+            self._sensory_reconciler = None
 
             # Extrinsic motivation (0.9.0): the obligation ledger competes with
             # the intrinsic drives via a meta-arbiter in tick_drives.
@@ -1419,6 +1423,18 @@ class SymbolBridge:
         # unless the contract flag is on (and dormant until a weak capability is tracked).
         if config.settings.drives_contract_competence:
             await self._safe("competence_projection", self._refresh_competence_projection())
+
+        # Integration drive intake (Phase-1 WIRE): reconcile the external sensory grounding state
+        # into cross-system integration pressure. Source-derived (reads the sensory DB nmem-sym
+        # already reads), fail-open, and gated on sensory_context_enabled — same shape as the
+        # competence projection above; inert (byte-identical) for a non-embodied agent. Emits only
+        # on genuine grounding transitions, so a steady store adds no pressure.
+        if config.settings.sensory_context_enabled:
+            if self._sensory_reconciler is None:
+                from nmem_sym.integration import SensoryGroundingReconciler
+                self._sensory_reconciler = SensoryGroundingReconciler()
+            await self._safe("sensory_reconcile",
+                             self._sensory_reconciler.reconcile(self.feed_event))
 
         # Temporal awareness: check for silence, overdue predictions, staleness
         if self._temporal:

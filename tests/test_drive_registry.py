@@ -154,14 +154,22 @@ def test_declared_passive_rate_matches_live_drives(all_drives_acc):
         assert all_drives_acc.drives[name].passive_rate == pytest.approx(spec.passive_rate), name
 
 
-# ── Setpoint resolution: only novelty caps, and only when the flag is on ──────
+# ── Setpoint resolution: novelty + integration cap; everything else is uncapped ──
+# Phase-1 Integration (§7.3a / Law 3) adds an ABSOLUTE setpoint to the host-actuated `integration`
+# drive so it can't dominate arbitration on grounding pressure it can't in-repo relieve. Every OTHER
+# drive stays uncapped (setpoint None) — byte-identical to Phase 0.
 
-def test_setpoint_only_novelty_and_flag_gated(monkeypatch):
+_CAPPED_DRIVES = {"novelty", "integration"}
+
+
+def test_setpoint_only_capped_drives_and_flag_gated(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "novelty_concern_cap", True)
     monkeypatch.setattr(sym_config.settings, "approach_novelty_setpoint", 1.2)
+    monkeypatch.setattr(sym_config.settings, "integration_setpoint", 0.85)
     assert reg.setpoint_for("novelty") == pytest.approx(1.2)
+    assert reg.setpoint_for("integration") == pytest.approx(0.85)   # Phase-1 Integration cap
     for name in reg.DRIVE_REGISTRY:
-        if name != "novelty":
+        if name not in _CAPPED_DRIVES:
             assert reg.setpoint_for(name) is None, name
 
 
@@ -191,21 +199,29 @@ def test_relief_exports_preserved():
 
 # ── Step 3: _arbitration_cap generalization is byte-identical to the old formula ──
 
-def _old_arbitration_cap(name, drive):
-    """The pre-Phase-0 `_arbitration_cap` formula, reimplemented independently as the reference."""
+def _reference_arbitration_cap(name, drive):
+    """The expected `_arbitration_cap` formula, reimplemented independently as the reference.
+
+    Novelty's cap is the original Phase-0 byte-identity reference (unchanged). Phase-1 Integration
+    adds the `integration` cap (a live `integration_setpoint`), gated by the same
+    `threshold < sp < max_pressure` sanity condition. Every other drive is uncapped."""
     if name == "novelty" and sym_config.settings.novelty_concern_cap:
         sp = sym_config.settings.approach_novelty_setpoint
+        if drive.params.threshold < sp < drive.params.max_pressure:
+            return sp
+    if name == "integration":
+        sp = sym_config.settings.integration_setpoint
         if drive.params.threshold < sp < drive.params.max_pressure:
             return sp
     return drive.params.max_pressure
 
 
 @pytest.mark.parametrize("cap_on", [True, False])
-def test_arbitration_cap_matches_old_formula_for_every_drive(monkeypatch, cap_on, all_drives_acc):
+def test_arbitration_cap_matches_reference_formula_for_every_drive(monkeypatch, cap_on, all_drives_acc):
     monkeypatch.setattr(sym_config.settings, "novelty_concern_cap", cap_on)
     acc = all_drives_acc
     for name, drive in acc.drives.items():
-        assert acc._arbitration_cap(name, drive) == _old_arbitration_cap(name, drive), (name, cap_on)
+        assert acc._arbitration_cap(name, drive) == _reference_arbitration_cap(name, drive), (name, cap_on)
 
 
 @pytest.mark.parametrize("setpoint", [0.5, 0.7, 1.2, 3.0, 5.0])
@@ -217,7 +233,7 @@ def test_arbitration_cap_matches_old_formula_across_degenerate_setpoints(monkeyp
     monkeypatch.setattr(sym_config.settings, "approach_novelty_setpoint", setpoint)
     acc = DriveAccumulator()
     nov = acc.drives["novelty"]
-    assert acc._arbitration_cap("novelty", nov) == _old_arbitration_cap("novelty", nov)
+    assert acc._arbitration_cap("novelty", nov) == _reference_arbitration_cap("novelty", nov)
 
 
 def test_kind_relief_covers_every_mapped_kind():

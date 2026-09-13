@@ -74,11 +74,16 @@ async def test_host_can_discharge_the_open_loop(monkeypatch):
 def test_host_actuated_drive_effective_pressure_is_capped(request, name):
     """Exercise REAL arbitration (codex): push the drive's diffuse pressure to its max and assert
     the effective (`_total_pressure`) value is capped below max — so it can't dominate on pressure
-    it can't relieve. Today there is no cap (setpoint=None), so this fails → xfail(strict); the
-    Host-actuated Phase-1 session adds the cap, flipping this to XPASS (removing the marker)."""
-    request.node.add_marker(pytest.mark.xfail(strict=True, raises=AssertionError,
-        reason=f"Host-actuated Phase-1: {name} is not yet capped (setpoint=None); a cap would "
-               "change Phase-0 behaviour. Remove when the cap lands."))
+    it can't relieve.
+
+    Setpoint-aware (Phase-1): a host-actuated drive that now declares a `setpoint` (integration, per
+    §7.3a / Law 3) is genuinely capped → the assertion PASSES. One that is still uncapped
+    (setpoint=None — communication, awaiting its own Phase-1 session) still fails → `xfail(strict)`,
+    tracked. When communication's cap lands, its marker stops being added and this XPASSes."""
+    if reg.setpoint_for(name) is None:
+        request.node.add_marker(pytest.mark.xfail(strict=True, raises=AssertionError,
+            reason=f"Host-actuated Phase-1: {name} is not yet capped (setpoint=None); a cap would "
+                   "change Phase-0 behaviour. Remove when the cap lands."))
     acc = DriveAccumulator()
     drive = acc.drives.get(name)
     if drive is None:                      # optional drive not constructed — build a bare one

@@ -62,6 +62,19 @@ def _novelty_setpoint(_name: str) -> Optional[float]:
 NOVELTY_SETPOINT = SetpointResolver(_novelty_setpoint)
 
 
+def _integration_setpoint(_name: str) -> Optional[float]:
+    """Integration's live arbitration cap (§7.3a / Law 3): just above its firing threshold so the
+    host-actuated drive can SIGNAL (cross threshold, fire `ground_sensory`, be seen by the host)
+    yet never DOMINATE arbitration on external grounding pressure it cannot in-repo relieve. Read
+    live from config; the `threshold < sp < max_pressure` sanity gate in `_arbitration_cap` still
+    applies, so setting `integration_setpoint >= max_pressure` restores the legacy uncapped drive
+    (mirrors novelty's `approach_novelty_setpoint >= max` disable)."""
+    return config.settings.integration_setpoint
+
+
+INTEGRATION_SETPOINT = SetpointResolver(_integration_setpoint)
+
+
 # ── Outcome-predicate seam (Law 1/6 / Phase-0 step 4) ────────────────────────
 # The single, typed place a drive declares WHAT observable source-state transition authorizes its
 # discharge — "the selector proposes; reality discharges" (Law 1), and specifically the Law-6
@@ -119,6 +132,37 @@ class OutcomePredicate:
 IDENTITY_PREDICATE = OutcomePredicate(
     fn=lambda *, reported, **_ctx: reported,
     description="identity — authorize the handler-reported strength unchanged (Phase-0 default)",
+)
+
+
+# ── Integration: a grounding discharge needs a concrete groundable target (Law 1/2) ──
+# `integration` is host-actuated on the discharge side: `ground_sensory` is a 0.0 stub (bridge
+# does no grounding), and the ONLY real relief is the host reporting genuine grounding work via
+# `bridge.discharge_drive()` (or the resolving events `bridge.grounding_confirmed` / `sensory.
+# grounded` clearing the concern directly). The genuine source-state transition — "is the cluster
+# actually grounded now?" — lives in the sensory DB (I/O), so per the task it is observed on the
+# FEED side by `integration.SensoryGroundingReconciler`, NOT re-checked in this pure seam.
+#
+# What the seam DOES enforce, purely, is Law 2's eligible-target contract: a grounding discharge is
+# authorized only when the settling concern names a concrete groundable object (a truthy
+# `cluster_id` in its `target_ref`). A `link` / `sensory_cluster` concern minted from a real event
+# always carries that ref (its ConcernSpec ref_keys are `("cluster_id",)`), so this is byte-
+# identical for every genuine discharge; it structurally forbids a phantom full-discharge of a
+# malformed / target-less integration pressure (an open-loop defect, Law 3) even if a future host
+# over-reports. Pure (no I/O) — it reads only the already-available `concern`.
+def _authorize_grounding(*, reported, concern=None, **_ctx) -> float:
+    if concern is None:
+        return 0.0
+    ref = getattr(concern, "target_ref", None) or {}
+    return reported if ref.get("cluster_id") else 0.0
+
+
+GROUNDING_TARGET_PREDICATE = OutcomePredicate(
+    fn=_authorize_grounding,
+    description="integration grounding discharge is authorized only for a concern naming a concrete "
+                "groundable cluster (truthy target_ref['cluster_id']); else 0.0 (Law 1/2). The "
+                "verified 'is it grounded now' transition is observed on the feed side by the "
+                "sensory reconciler, not in this pure seam.",
 )
 
 
@@ -376,8 +420,19 @@ DRIVE_REGISTRY: dict[str, DriveSpec] = {
         passive_rate=0.0005,
         relief_action="ground_sensory",
         legacy_action="ground_sensory",
-        host_actuated=True,               # stub logs only; host must discharge (open loop, §5)
+        host_actuated=True,               # stub logs only; host must discharge (§5). Intake is WIRED
+                                          # in-repo by integration.SensoryGroundingReconciler
+                                          # (cross-system orphan detection); discharge stays host-
+                                          # actuated, so the setpoint caps it (Law 3) until an
+                                          # actuator lands — "awaiting actuator".
+        setpoint=INTEGRATION_SETPOINT,    # Phase-1: cap just above threshold (§7.3a / Law 3) so
+                                          # external grounding pressure can't dominate arbitration.
+        has_outcome_predicate=True,       # link/sensory_cluster grounding predicates (Law 1/2)
         kind_relief={"link": "ground_sensory", "sensory_cluster": "ground_sensory"},
+        outcome_predicates={
+            "link": GROUNDING_TARGET_PREDICATE,
+            "sensory_cluster": GROUNDING_TARGET_PREDICATE,
+        },
         feeds=_INTEGRATION_FEEDS,
     ),
     "communication": DriveSpec(
