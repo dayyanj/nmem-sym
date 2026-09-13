@@ -52,32 +52,38 @@ def test_predicate_can_gate_on_committed_state():
     assert p.evaluate(reported=1.0, improved=False) == 0.0
 
 
-# ── Seam wiring: only Phase-1-migrated drives register a predicate ────────────
-# Phase 0 left every spec's `outcome_predicates` empty (dispatch used the handler-reported strength
-# verbatim). Phase-1 sessions home real predicates one drive at a time. A per-drive session that
-# wires its predicate appends its (drive → target_kinds) here; every drive NOT listed stays empty
-# (dispatch uses the handler-reported strength verbatim → byte-identical). A newly-homed predicate
-# must be added here deliberately (this is the seam-wiring guard):
-#   • integration — link / sensory_cluster grounding-target predicate (Law 1/2)
-#   • uncertainty — prediction / speculation grounding-verdict predicate (Law 1/6)
-REGISTERED_PREDICATES = {
-    "integration": {"link", "sensory_cluster"},
-    "uncertainty": {"prediction", "speculation"},
+# ── Phase-1 invariant: only HOMED (drive, target_kind) pairs register a predicate ─────
+# The seam was empty in Phase 0 (byte-identical). Each Phase-1 per-drive session homes ITS OWN
+# predicate — so this allow-list grows append-only (one line per session), mirroring the LLM-guard's
+# `KNOWN_LLM_FEED_VIOLATIONS`. A predicate registered for a pair NOT in the set fails (an unhomed
+# drive slipped a predicate in without updating this guard); a pair in the set with NO predicate
+# fails (a home was reverted). Both directions keep the seam's wiring and this guard in lockstep.
+PHASE1_HOMED_PREDICATES = {
+    ("integration", "link"),             # Integration Phase-1: grounding-target predicate (Law 1/2)
+    ("integration", "sensory_cluster"),  #   "
+    ("uncertainty", "prediction"),       # Uncertainty Phase-1: grounding-verdict predicate (Law 1/6)
+    ("uncertainty", "speculation"),      #   "
+    ("recall", "recall_query"),          # Recall Phase-1 (the reference loop): pure surface re-gate
 }
 
 
-def test_only_known_phase1_predicates_are_registered():
-    """Each drive registers EXACTLY its known Phase-1 predicate target_kinds; every other drive
-    stays empty so dispatch is verbatim (byte-identical) for it. A stray predicate on an unexpected
-    drive — or a missing one — fails here."""
-    for name, spec in reg.DRIVE_REGISTRY.items():
-        assert set(spec.outcome_predicates) == REGISTERED_PREDICATES.get(name, set()), name
+def test_registered_predicates_are_exactly_the_homed_set():
+    registered = {(name, kind)
+                  for name, spec in reg.DRIVE_REGISTRY.items()
+                  for kind in spec.outcome_predicates}
+    assert registered == PHASE1_HOMED_PREDICATES
 
 
 def test_accessor_returns_none_when_unregistered():
-    assert reg.outcome_predicate_for("competence", "capability") is None
-    assert reg.outcome_predicate_for("recall", "recall_query") is None
+    assert reg.outcome_predicate_for("competence", "capability") is None   # not yet homed
     assert reg.outcome_predicate_for("no_such_drive", "whatever") is None
+    assert reg.outcome_predicate_for("recall", "nonexistent_kind") is None
+
+
+def test_accessor_returns_the_homed_predicate():
+    """A homed pair resolves to its registered predicate (the recall reference loop)."""
+    pred = reg.outcome_predicate_for("recall", "recall_query")
+    assert pred is reg.RECALL_SURFACE_PREDICATE
 
 
 # ── authorize_discharge: the single dispatch consult point (Phase 0.5) ────────
