@@ -52,20 +52,34 @@ def test_predicate_can_gate_on_committed_state():
     assert p.evaluate(reported=1.0, improved=False) == 0.0
 
 
-# ── Phase-0 invariant: the seam is UNWIRED (empty) for every drive ────────────
+# ── Phase-1 invariant: only HOMED (drive, target_kind) pairs register a predicate ─────
+# The seam was empty in Phase 0 (byte-identical). Each Phase-1 per-drive session homes ITS OWN
+# predicate — so this allow-list grows append-only (one line per session), mirroring the LLM-guard's
+# `KNOWN_LLM_FEED_VIOLATIONS`. A predicate registered for a pair NOT in the set fails (an unhomed
+# drive slipped a predicate in without updating this guard); a pair in the set with NO predicate
+# fails (a home was reverted). Both directions keep the seam's wiring and this guard in lockstep.
+PHASE1_HOMED_PREDICATES = {
+    ("recall", "recall_query"),   # Recall Phase-1 (the reference loop): pure surface re-gate
+}
 
-def test_no_predicate_registered_in_phase0():
-    """Byte-identity: no spec registers a predicate yet, so dispatch uses the handler-reported
-    strength verbatim. A Phase-1 session that homes a real predicate will (intentionally) fail
-    this — a signal to update the seam's wiring + this guard together."""
-    for name, spec in reg.DRIVE_REGISTRY.items():
-        assert spec.outcome_predicates == {}, f"{name} registered a predicate before dispatch wiring"
+
+def test_registered_predicates_are_exactly_the_homed_set():
+    registered = {(name, kind)
+                  for name, spec in reg.DRIVE_REGISTRY.items()
+                  for kind in spec.outcome_predicates}
+    assert registered == PHASE1_HOMED_PREDICATES
 
 
 def test_accessor_returns_none_when_unregistered():
-    assert reg.outcome_predicate_for("competence", "capability") is None
-    assert reg.outcome_predicate_for("recall", "recall_query") is None
+    assert reg.outcome_predicate_for("competence", "capability") is None   # not yet homed
     assert reg.outcome_predicate_for("no_such_drive", "whatever") is None
+    assert reg.outcome_predicate_for("recall", "nonexistent_kind") is None
+
+
+def test_accessor_returns_the_homed_predicate():
+    """A homed pair resolves to its registered predicate (the recall reference loop)."""
+    pred = reg.outcome_predicate_for("recall", "recall_query")
+    assert pred is reg.RECALL_SURFACE_PREDICATE
 
 
 # ── authorize_discharge: the single dispatch consult point (Phase 0.5) ────────

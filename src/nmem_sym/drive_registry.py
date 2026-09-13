@@ -79,14 +79,17 @@ NOVELTY_SETPOINT = SetpointResolver(_novelty_setpoint)
 # consult point once, up front). The identity predicate below documents the meaning of "no
 # predicate registered": authorize exactly the strength the handler reported.
 #
-# Two de-facto predicates already exist in the codebase (documented here, NOT yet homed in the
-# registry — that migration is Phase-1 per-drive work, tracked so the seam isn't mistaken for
-# unused):
+# Two de-facto predicates exist in the codebase. As Phase-1 per-drive sessions land, each is homed
+# in its spec's `outcome_predicates` (the pure re-gate) while the LIVE-state verdict stays in the
+# handler/bridge projection (Law-6 live-state rule):
 #   • competence/capability — the §6.4 contract PROJECTION discharges (authorized resolve) only
 #     when self_capability_stats.mean_task_success recovers above threshold (a verified source
-#     transition, not a handler boolean). See config.drives_contract_competence.
-#   • recall/recall_query   — §10 recall discharges only on a genuine surface
-#     (resolve_on_action → resolve(authorized=True)); a no-match is honest-0 + R4 backoff.
+#     transition, not a handler boolean). See config.drives_contract_competence. NOT yet homed
+#     (Competence Phase-1 session).
+#   • recall/recall_query   — HOMED (Recall Phase-1, the reference loop): the pure seam predicate
+#     `RECALL_SURFACE_PREDICATE` re-gates to full-discharge-only-on-a-complete-surface; the live
+#     ≥1-memory verdict is verified in bridge._do_recall (request_surface_receipt.result_count) and
+#     a no-match is honest-0 + R4 backoff. resolve_on_action → resolve(authorized=True) settles it.
 
 @dataclass(frozen=True)
 class OutcomePredicate:
@@ -119,6 +122,32 @@ class OutcomePredicate:
 IDENTITY_PREDICATE = OutcomePredicate(
     fn=lambda *, reported, **_ctx: reported,
     description="identity — authorize the handler-reported strength unchanged (Phase-0 default)",
+)
+
+
+# ── Recall: discharge only on a genuine COMPLETE surface (Law 1, the reference loop) ──
+# Recall is the reference closed loop (§5): its genuine discharge condition — did nmem surface ≥1
+# relevant MEMORY row? — requires LIVE nmem state (the typed `request_surface_receipt.result_count`),
+# so per the Law-6/live-state rule that verdict is computed in the HANDLER (`bridge._do_recall`, the
+# bridge-projection pattern), NOT in this pure seam: the handler reports 1.0 on a genuine surface and
+# 0.0 on a no_match / no-op (which then accrues the R4 backoff ledger + suspends the query). This
+# seam predicate is the pure re-gate the per-drive template asks for — the single declarative
+# statement, homed in the registry, of recall's discharge invariant: recall is BINARY, so only a
+# full surface (reported ≥ 1.0) authorizes discharge and anything less authorizes 0.0 (the concern
+# persists; R4 decides when to retry). No partial/proxy credit can ever slip through, even if a
+# future path reports a fractional strength for recall. Pure (no I/O); byte-identical today because
+# recall's reported strength is already exactly {0.0, 1.0}. This is the template other drives copy
+# for "the pure re-gate lives in the seam; the live-state verification lives in the handler."
+def _recall_surface_authority(*, reported, **_ctx) -> float:
+    return 1.0 if reported >= 1.0 else 0.0
+
+
+RECALL_SURFACE_PREDICATE = OutcomePredicate(
+    fn=_recall_surface_authority,
+    description="recall/recall_query — full discharge ONLY on a genuine complete surface "
+                "(reported≥1.0); no partial/proxy credit. The live ≥1-memory verdict is verified in "
+                "bridge._do_recall (request_surface_receipt.result_count); a no_match is honest-0 + "
+                "R4 backoff.",
 )
 
 
@@ -397,7 +426,10 @@ DRIVE_REGISTRY: dict[str, DriveSpec] = {
         relief_action="recall",
         legacy_action="recall",
         optional_flag="recall_drive_enabled",
+        has_outcome_predicate=True,        # homed below: the pure re-gate; live verdict in _do_recall
         kind_relief={"recall_query": "recall"},
+        outcome_predicates={"recall_query": RECALL_SURFACE_PREDICATE},  # Law-1 pure re-gate: full
+                                          # discharge only on a genuine complete surface (§5 template)
         backoff=BackoffPolicy("recall", "recall_backoff_base_seconds",
                               "recall_backoff_cap_seconds", "drives_contract_recall"),
     ),
