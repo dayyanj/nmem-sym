@@ -228,6 +228,65 @@ async def test_without_aging_the_out_competed_drive_starves(full_acc, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_all_closed_loop_capped_drives_rotate_under_contention(full_acc, monkeypatch):
+    """§9.3 end-to-end balance: with all four closed-loop CAPPED drives saturated at once, aging +
+    the relative setpoints must rotate attention so NONE starves and NONE monopolizes the whole run —
+    the anti-domination law generalized from pairwise to the full intrinsic set. (The relative SHARES
+    still reflect the setpoint hierarchy — competence's higher setpoint wins more often — which is the
+    intended relative priority, not starvation.)"""
+    from collections import Counter
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
+    acc = full_acc
+
+    async def noop(_i):
+        return 0.0
+    acc.on_intent(noop)
+    clk = [10_000.0]
+    monkeypatch.setattr(drives_mod.time, "monotonic", lambda: clk[0])
+    contenders = ["novelty", "coherence", "uncertainty", "competence"]
+    for n in contenders:
+        acc.drives[n].pressure = acc.drives[n].params.max_pressure  # each → capped at its setpoint
+
+    wins: Counter = Counter()
+    ROUNDS = 400
+    for _ in range(ROUNDS):
+        intents = await acc.tick(0.0)
+        if intents:
+            wins[intents[0].drive_name] += 1
+        clk[0] += 200.0  # past every cooldown → all contend every round
+    for n in contenders:
+        assert wins[n] > 0, f"{n} starved over {ROUNDS} rounds — aging must give every genuine need a turn: {dict(wins)}"
+    assert max(wins.values()) < ROUNDS * 0.8, f"a drive monopolized the run: {dict(wins)}"
+
+
+@pytest.mark.asyncio
+async def test_open_loop_never_out_competes_saturated_closed_loop(full_acc, monkeypatch):
+    """Law 3 end-to-end: integration/communication (open-loop, capped just above threshold, never
+    aged) SIGNAL but never win against saturated closed-loop drives — they can't monopolize attention
+    on pressure they cannot in-repo relieve."""
+    from collections import Counter
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
+    acc = full_acc
+
+    async def noop(_i):
+        return 0.0
+    acc.on_intent(noop)
+    clk = [10_000.0]
+    monkeypatch.setattr(drives_mod.time, "monotonic", lambda: clk[0])
+    for n in ("novelty", "coherence", "uncertainty", "competence", "integration", "communication"):
+        acc.drives[n].pressure = acc.drives[n].params.max_pressure
+
+    wins: Counter = Counter()
+    for _ in range(200):
+        intents = await acc.tick(0.0)
+        if intents:
+            wins[intents[0].drive_name] += 1
+        clk[0] += 200.0
+    assert wins["integration"] == 0 and wins["communication"] == 0, (
+        f"open-loop drives must not out-compete saturated closed-loop drives: {dict(wins)}")
+
+
+@pytest.mark.asyncio
 async def test_maxed_guilt_keeps_right_of_way_under_aging(full_acc, monkeypatch):
     """Right-of-way invariant (codex finding 1): NO amount of accrued aging can let a capped drive
     overtake a genuinely-maxed UNCAPPED guilt — guilt 'must be able to seize the wheel'. Guilt sits
