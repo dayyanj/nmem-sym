@@ -843,6 +843,30 @@ class DriveAccumulator:
             name, config.settings.drives_maturity_success_baseline)
         self._discharge_ewma[name] = a * o + (1.0 - a) * prev
 
+    def maturity_snapshot(self) -> dict:
+        """§7.3b: the persistable developmental signals — cumulative genuine-discharge count + the
+        per-drive discharge-success EWMA — so a restart doesn't reset a mature agent to newborn
+        (the graph size half persists as the graph itself; these in-memory tallies must be saved)."""
+        return {"genuine_discharges": self._genuine_discharges,
+                "discharge_ewma": dict(self._discharge_ewma)}
+
+    def restore_maturity(self, genuine_discharges, discharge_ewma) -> None:
+        """§7.3b: rehydrate the maturity signals from persistence (once, BEFORE arbitration). Only
+        currently-known drives are restored (a renamed/removed drive's stale EWMA is ignored);
+        drives absent from the snapshot keep their neutral baseline seed. Defensive against
+        malformed persisted values."""
+        try:
+            self._genuine_discharges = max(0, int(genuine_discharges))
+        except (TypeError, ValueError):
+            pass
+        if isinstance(discharge_ewma, dict):
+            for name in self._discharge_ewma:
+                if name in discharge_ewma:
+                    try:
+                        self._discharge_ewma[name] = float(discharge_ewma[name])
+                    except (TypeError, ValueError):
+                        pass
+
     def _actionable_pressure(self, name: str, drive: "Drive",
                              guard_timeout: float | None) -> float:
         """A6: diffuse pressure plus the drive's concern aggregate EXCLUDING guarded (in-flight)

@@ -1427,6 +1427,10 @@ class SymbolBridge:
         # first tick can act on them.
         await self._safe("concern_load", self._maybe_load_concerns())
 
+        # §7.3b: rehydrate the developmental-maturity signals once, before arbitration, so a restart
+        # doesn't reset a mature agent to newborn setpoints (inert unless the schedule is on).
+        await self._safe("maturity_load", self._maybe_load_maturity())
+
         # §10/R4: refresh the recall-backoff eligibility projection out-of-band (here, async), so
         # the synchronous seed_recall pump can consult it without touching the DB. One indexed query
         # per tick; fail-open. Inert unless the contract flag is on.
@@ -1500,6 +1504,9 @@ class SymbolBridge:
 
         # Persist native concerns on a debounced cadence (Phase 3 #3).
         await self._safe("concern_flush", self._maybe_flush_concerns())
+
+        # §7.3b: persist the developmental-maturity signals on the same debounced cadence.
+        await self._safe("maturity_flush", self._maybe_flush_maturity())
 
         # Emotional processing (if enabled)
         if self._emotion:
@@ -1813,6 +1820,70 @@ class SymbolBridge:
             log.debug("Curiosity resolve write-back failed for #%s: %s", sid, e)
 
     # ── Concern persistence (Phase 3 #3) ──────────────────────
+
+    _MATURITY_TABLE_SQL = (
+        "CREATE TABLE IF NOT EXISTS symbol_drive_maturity ("
+        " owner_agent text PRIMARY KEY,"
+        " genuine_discharges bigint NOT NULL DEFAULT 0,"
+        " discharge_ewma jsonb NOT NULL DEFAULT '{}'::jsonb,"
+        " updated_at double precision NOT NULL DEFAULT 0)")
+
+    async def _maybe_load_maturity(self) -> None:
+        """§7.3b: rehydrate the persisted developmental signals (cumulative genuine discharges +
+        per-drive success EWMA) once, BEFORE the first arbitration, so a restart doesn't drop a
+        mature agent back to stage 0 / newborn setpoints. Owner-scoped; fail-open."""
+        drives = self._drives
+        if (drives is None
+                or not config.settings.drives_maturity_schedule
+                or not config.settings.concern_persistence_enabled
+                or getattr(self, "_maturity_loaded", False)):
+            return
+        self._maturity_loaded = True  # attempt exactly once
+        import json
+        pool = self._graph.pool
+        try:
+            await pool.execute(self._MATURITY_TABLE_SQL)
+            row = await pool.fetchrow(
+                "SELECT genuine_discharges, discharge_ewma FROM symbol_drive_maturity "
+                "WHERE owner_agent = $1", self.effective_owner())
+        except Exception as e:  # noqa: BLE001
+            log.debug("Maturity load: setup/fetch failed: %s", e)
+            return
+        if row is None:
+            return
+        ewma = row["discharge_ewma"]
+        if isinstance(ewma, str):
+            ewma = json.loads(ewma)
+        drives.restore_maturity(row["genuine_discharges"], ewma)
+
+    async def _maybe_flush_maturity(self) -> None:
+        """§7.3b: debounced upsert of the developmental signals (on the concern-persist cadence)."""
+        drives = self._drives
+        if (drives is None
+                or not config.settings.drives_maturity_schedule
+                or not config.settings.concern_persistence_enabled):
+            return
+        import time as _time
+        now = _time.monotonic()
+        if now - getattr(self, "_last_maturity_flush", 0.0) < config.settings.concern_persist_interval:
+            return
+        self._last_maturity_flush = now
+        import json
+        snap = drives.maturity_snapshot()
+        try:
+            await self._graph.pool.execute(self._MATURITY_TABLE_SQL)
+            await self._graph.pool.execute(
+                "INSERT INTO symbol_drive_maturity"
+                " (owner_agent, genuine_discharges, discharge_ewma, updated_at)"
+                " VALUES ($1,$2,$3::jsonb,$4)"
+                " ON CONFLICT (owner_agent) DO UPDATE SET"
+                " genuine_discharges = EXCLUDED.genuine_discharges,"
+                " discharge_ewma = EXCLUDED.discharge_ewma,"
+                " updated_at = EXCLUDED.updated_at",
+                self.effective_owner(), int(snap["genuine_discharges"]),
+                json.dumps(snap["discharge_ewma"]), now)
+        except Exception as e:  # noqa: BLE001
+            log.debug("Maturity flush failed: %s", e)
 
     async def _maybe_load_concerns(self) -> None:
         """Rehydrate persisted native concerns once, with away-time decay and

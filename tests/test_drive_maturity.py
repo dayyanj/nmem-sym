@@ -208,6 +208,64 @@ async def test_pending_async_dispatch_not_sampled_as_failure(monkeypatch):
     assert acc._discharge_ewma["novelty"] > baseline
 
 
+@pytest.mark.asyncio
+async def test_aging_overcomes_maturity_raised_setpoint(monkeypatch):
+    """codex finding I — the two Phase-2 features together: a maturity-RAISED competence setpoint
+    (~2.8 at full maturity, above the old fixed 2.0) must still be overtakeable by a chronically
+    out-competed closed-loop drive. The aging bound is the right-of-way ceiling (via _rank_ceiling),
+    not the old 2.0, so maturity does not silently reintroduce starvation."""
+    import nmem_sym.drives as dmod
+    from collections import Counter
+    monkeypatch.setattr(sym_config.settings, "drives_maturity_schedule", True)
+    monkeypatch.setattr(sym_config.settings, "drives_maturity_success_gain", 0.0)  # isolate stage
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
+    monkeypatch.setattr(sym_config.settings, "drives_maturity_graph_full", 100)
+    monkeypatch.setattr(sym_config.settings, "drives_maturity_discharge_full", 100)
+    a = DriveAccumulator()
+    a.on_graph_size(lambda: 1000)      # saturate the graph half …
+    a._genuine_discharges = 1000       # … and the discharge half ⇒ stage 1 (mature)
+    comp = a.drives["competence"]
+    assert a._arbitration_cap("competence", comp) > 2.0, "maturity should raise competence's setpoint"
+
+    async def noop(_i):
+        return 0.0
+    a.on_intent(noop)
+    clk = [10_000.0]
+    monkeypatch.setattr(dmod.time, "monotonic", lambda: clk[0])
+    comp.pressure = 3.0
+    a.drives["uncertainty"].pressure = 1.2
+    wins: Counter = Counter()
+    for _ in range(40):
+        intents = await a.tick(0.0)
+        if intents:
+            wins[intents[0].drive_name] += 1
+        clk[0] += 100.0
+    assert wins["uncertainty"] > 0, (
+        f"aging must overcome the maturity-raised competence setpoint — no starvation: {dict(wins)}")
+
+
+def test_maturity_snapshot_restore_roundtrip(acc):
+    """codex finding II — the developmental signals survive a restart. snapshot()/restore_maturity()
+    round-trip the cumulative genuine-discharge count + per-drive EWMA; restore is defensive against
+    unknown drives and malformed values (a mature persisted graph must not revert to newborn)."""
+    acc._genuine_discharges = 42
+    acc._discharge_ewma["competence"] = 0.9
+    snap = acc.maturity_snapshot()
+
+    fresh = DriveAccumulator()
+    fresh.restore_maturity(snap["genuine_discharges"], snap["discharge_ewma"])
+    assert fresh._genuine_discharges == 42
+    assert fresh._discharge_ewma["competence"] == 0.9
+
+    # Unknown drive ignored; malformed values leave state unchanged (no crash).
+    fresh.restore_maturity(7, {"nonexistent_drive": 0.5})
+    assert fresh._genuine_discharges == 7
+    assert "nonexistent_drive" not in fresh._discharge_ewma
+    fresh.restore_maturity("bad", {"competence": "bad"})
+    assert fresh._genuine_discharges == 7                      # unchanged
+    assert fresh._discharge_ewma["competence"] == 0.9          # unchanged
+
+
 def test_maturity_never_uncaps_a_capped_drive(acc, monkeypatch):
     """Even with the maturity schedule on and extreme gains, a capped drive stays capped (< max) —
     the clamp keeps the sanity gate passing, so it never silently reverts to uncapped."""
