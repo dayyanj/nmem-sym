@@ -1990,7 +1990,8 @@ class SymbolBridge:
             for ev in ledger.tick(now):        # missed → grace → breach
                 await self._safe("obligation_event", self._emit_obligation_event(ev))
             obl_top = ledger.top(now)
-            obligation_wins = self._obligation_wins(obl_top, self._drives.peek_ready())
+            obligation_wins = self._obligation_wins(
+                obl_top, self._drives.peek_arbitration_bid())
         except Exception:
             self._stats.errors += 1
             log.warning("Meta-arbiter decision failed; using intrinsic", exc_info=True)

@@ -835,16 +835,21 @@ class DriveAccumulator:
 
     def _rank_ceiling(self) -> float:
         """The upper bound an aging BOOST may lift a drive's arbitration rank to: the smallest
-        ``max_pressure`` among the UNCAPPED drives (guilt/recall) — the tightest genuine-saturation
-        ceiling of a right-of-way drive. A capped drive never reaches its own ``max_pressure`` in
-        arbitration (it is clamped at its setpoint), so its ceiling is irrelevant here; the drives
-        that can genuinely saturate are the uncapped ones. Bounding the boost at this shared ceiling
-        means a genuinely-saturated uncapped competitor is never overtaken by aging — robust even if
-        callers configure UNEQUAL per-drive ``max_pressure`` (the aged drive's own ceiling would not
-        protect a lower-ceilinged uncapped competitor). Falls back to the global min when there is no
-        uncapped drive (e.g. guilt/recall both disabled)."""
+        ``max_pressure`` among the EFFECTIVELY-UNCAPPED drives (guilt/recall by design) — the
+        tightest genuine-saturation ceiling of a right-of-way drive. A capped drive never reaches its
+        own ``max_pressure`` in arbitration (it is clamped at its setpoint), so its ceiling is
+        irrelevant here; the drives that can genuinely saturate are the uncapped ones. Bounding the
+        boost at this shared ceiling means a genuinely-saturated uncapped competitor is never
+        overtaken by aging — robust even if callers configure UNEQUAL per-drive ``max_pressure`` (the
+        aged drive's own ceiling would not protect a lower-ceilinged uncapped competitor).
+
+        "Uncapped" is classified by the EFFECTIVE arbitration cap (``_arbitration_cap`` == its
+        ``max_pressure``), NOT by whether a setpoint is declared: a declared setpoint that fails the
+        ``threshold < sp < max_pressure`` sanity gate falls back to ``max_pressure``, leaving that
+        drive effectively uncapped (able to saturate to its max) and therefore in need of the same
+        protection. Falls back to the global min when nothing is uncapped."""
         uncapped = [d.params.max_pressure for n, d in self.drives.items()
-                    if drive_registry.setpoint_for(n) is None]
+                    if self._arbitration_cap(n, d) >= d.params.max_pressure]
         if uncapped:
             return min(uncapped)
         return min(d.params.max_pressure for d in self.drives.values())
@@ -1366,35 +1371,50 @@ class DriveAccumulator:
                 best_name, best_total = name, tp
         return best_name, best_total
 
-    def peek_ready(self) -> tuple[str, float] | None:
-        """The drive that WOULD win this tick and its ARBITRATION PRIORITY (aging-boosted rank),
-        among those over threshold and off cooldown — without firing it.
+    def _peek_winner(self) -> tuple[str, float, float] | None:
+        """Shared arbiter peek: the eligible drive with the highest ``(rank, genuine)`` key, as
+        ``(name, genuine_fire_pressure, rank)`` — or None if nothing is ready. Both ``peek_ready``
+        (introspection: surfaces genuine pressure) and ``peek_arbitration_bid`` (meta-arbiter:
+        surfaces the aging-boosted rank) select the SAME winner via this and differ only in which
+        value they return, so display and the obligation comparison never disagree on WHO wins.
 
-        Used by the extrinsic meta-arbiter (0.9.0) to weigh the top intrinsic drive against the top
-        obligation. The second element is the winner's RANK (genuine pressure + §7.3c aging boost),
-        NOT its raw pressure: when aging elevates a low-pressure but chronically-starved drive to
-        winner, its raw pressure would collapse the intrinsic side's bid and let an obligation
-        perpetually preempt it (and — with reset-on-preempt — wipe its credit, starving it forever).
-        The rank is always ≥ the highest genuine pressure among ready drives, so aging can never
-        LOWER the intrinsic bid; it stays bounded by the right-of-way ceiling and by
-        obligation_critical / self_care_floor, so it does not let aging run away over obligations.
-        This reads current pressures; the subsequent tick() re-applies passive/decay, so it is an
-        estimate, which is all the meta-arbiter needs.
-        """
+        Eligibility gates on the UN-boosted ``_fire_pressure`` (§7.3c: aging reorders, never creates
+        eligibility → no pressure floor); ranking uses the aging-boosted, ceiling-bounded key with a
+        genuine-pressure tie-break, matching tick() so the two agree on the winner. Reads current
+        pressures; the subsequent tick() re-applies passive/decay, so it is an estimate."""
         now = time.monotonic()
-        best_name = None
+        best = None
         best_key = (-1.0, -1.0)
         for name, drive in self.drives.items():
             tp = self._fire_pressure(name, drive)   # actionable (guard-aware) when engine on
-            # Eligibility gates on the UN-boosted pressure (§7.3c: aging reorders, never creates
-            # eligibility → no pressure floor); ranking uses the aging-boosted, ceiling-bounded key
-            # with a genuine-pressure tie-break, matching tick() so the two agree on the winner.
             if (tp >= drive.params.threshold
                     and (now - drive.last_triggered) >= drive.params.cooldown):
-                key = (self._arbitration_rank(name, drive), tp)
+                rank = self._arbitration_rank(name, drive)
+                key = (rank, tp)
                 if key > best_key:
-                    best_name, best_key = name, key
-        return (best_name, best_key[0]) if best_name is not None else None
+                    best, best_key = (name, tp, rank), key
+        return best
+
+    def peek_ready(self) -> tuple[str, float] | None:
+        """The drive that WOULD win this tick and its GENUINE pressure, among those over threshold
+        and off cooldown — without firing it. Introspection/display path: the pressure is the
+        winner's real ``_fire_pressure`` (consistent with the per-drive state), NOT the aging rank.
+        The meta-arbiter uses ``peek_arbitration_bid`` for the obligation comparison instead."""
+        w = self._peek_winner()
+        return (w[0], w[1]) if w is not None else None
+
+    def peek_arbitration_bid(self) -> tuple[str, float] | None:
+        """The (winner, ARBITRATION PRIORITY) the extrinsic meta-arbiter (0.9.0) weighs against the
+        top obligation. Same winner as ``peek_ready``; the second element is the winner's RANK
+        (genuine pressure + the §7.3c aging boost), NOT its raw pressure — otherwise, when aging
+        elevates a low-pressure but chronically-starved drive to winner, its raw pressure would
+        collapse the intrinsic side's bid and let an obligation perpetually preempt it (and, with
+        reset-on-preempt, wipe its credit — starving it forever). The rank is always ≥ the highest
+        genuine pressure among ready drives, so aging can never LOWER the intrinsic bid, and it stays
+        bounded by the right-of-way ceiling and by obligation_critical / self_care_floor, so aging
+        can't run away over obligations."""
+        w = self._peek_winner()
+        return (w[0], w[2]) if w is not None else None
 
     # ── Pressure-driven heartbeat (event-mode wake) ───────────
 

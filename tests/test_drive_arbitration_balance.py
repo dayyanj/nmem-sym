@@ -229,21 +229,44 @@ async def test_right_of_way_holds_with_unequal_max_pressure(full_acc, monkeypatc
         f"an aged high-ceiling capped drive must not overtake a saturated uncapped guilt: {dict(wins)}")
 
 
-def test_peek_ready_reports_boosted_rank_for_aged_winner(full_acc):
-    """Meta-arbiter bid (codex finding 4): peek_ready must report the winner's aging-boosted RANK,
-    not its raw pressure. When aging elevates a low-pressure but heavily-starved drive to winner,
-    reporting its raw 0.75 would collapse the intrinsic side's bid to the meta-arbiter (letting an
-    obligation preempt and — with reset-on-preempt — starve it forever). The reported priority must
-    reflect its true arbitration standing (> the dominator it just overtook)."""
+def test_meta_arbiter_bid_uses_boosted_rank_while_peek_ready_stays_genuine(full_acc):
+    """Meta-arbiter bid vs introspection (codex findings 4 + 6): when aging elevates a low-pressure
+    but heavily-starved drive to winner, the meta-arbiter must see its aging-boosted RANK (so an
+    obligation can't perpetually preempt and — with reset-on-preempt — starve it), while the
+    introspection/display path must still report the winner's GENUINE pressure (consistent with the
+    per-drive state). Same winner from both; different reported value."""
     acc = full_acc
     acc.drives["competence"].pressure = 3.0   # genuine dominant, capped at 2.0
     acc.drives["novelty"].pressure = 0.75     # low genuine, over its 0.7 threshold
     acc._starved_ticks["novelty"] = 100        # heavily aged → outranks competence
+
+    bid = acc.peek_arbitration_bid()
+    assert bid is not None and bid[0] == "novelty", bid
+    assert bid[1] > 2.0, f"meta-arbiter bid must be novelty's boosted rank, not 0.75: {bid}"
+
     peek = acc.peek_ready()
     assert peek is not None and peek[0] == "novelty", peek
-    assert peek[1] > 2.0, (
-        f"peek must report novelty's boosted rank (not its 0.75 raw pressure) so the meta-arbiter "
-        f"sees an intact intrinsic bid: got {peek}")
+    assert peek[1] == pytest.approx(0.75), (
+        f"introspection must report novelty's GENUINE pressure, not the aging rank: {peek}")
+
+
+@pytest.mark.asyncio
+async def test_right_of_way_holds_for_effectively_uncapped_drive(full_acc, monkeypatch):
+    """Right-of-way for an EFFECTIVELY-uncapped drive (codex finding 7): a drive whose declared
+    setpoint fails the ``threshold < sp < max_pressure`` sanity gate is uncapped in practice (falls
+    back to max_pressure) and can saturate — so it must be protected too. Set coherence's
+    max_pressure to 1.5 (its setpoint 1.5 now fails the gate ⇒ effectively uncapped at 1.5); a
+    saturated coherence must not be overtaken by an aged novelty, because the rank ceiling is
+    computed from the EFFECTIVE cap (1.5), not from ``setpoint is None``."""
+    acc = full_acc
+    acc.drives["coherence"].params.max_pressure = 1.5  # setpoint 1.5 now fails the gate → uncapped
+    # sanity: coherence is now effectively uncapped (cap == its max_pressure)
+    assert acc._arbitration_cap("coherence", acc.drives["coherence"]) == 1.5
+    wins = await _run_arbitration(
+        acc, monkeypatch, {"coherence": 1.5, "novelty": 1.1}, aging=True, rounds=60)
+    assert wins["coherence"] == 60, (
+        f"saturated effectively-uncapped coherence must keep right-of-way: {dict(wins)}")
+    assert "novelty" not in wins, f"aged novelty must not overtake saturated coherence: {dict(wins)}"
 
 
 @pytest.mark.asyncio
