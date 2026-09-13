@@ -1175,16 +1175,19 @@ class DriveAccumulator:
                 elif outcome_strength > 0.0:
                     winner_drive.relieve(outcome_strength=outcome_strength)
 
-        # §7.3c: advance the starvation ledger EVERY tick (not only when firing) so aging measures
-        # CONSECUTIVE competition. The winner (if any) resets to 0; a drive that was READY this tick
-        # but lost increments (its bounded boost grows); a drive that ISN'T ready — below threshold,
-        # cooling down, or an obligation preempted firing (allow_fire=False ⇒ winner_name None) —
-        # resets, so a resolved or paused need can't hoard stale priority and jump the queue when it
-        # next competes on fresh, modest pressure (the leak codex caught: credit surviving idle ticks).
+        # §7.3c: advance the starvation ledger EVERY tick so aging measures CONSECUTIVE INTRINSIC-
+        # ARBITRATION competition. Credit only accrues on a tick where the intrinsic arbiter actually
+        # RAN (allow_fire): the winner resets to 0; a drive that was READY but lost increments (its
+        # bounded boost grows). Everything else resets to 0 — a drive that isn't ready (below
+        # threshold, cooling down), AND every drive on an obligation-PREEMPTED tick (allow_fire=False:
+        # no intrinsic drive competed, so none may bank credit). This is what stops both leaks codex
+        # caught: a resolved/paused need can't hoard stale priority, and a drive that merely happened
+        # to be ready while an obligation held the wheel can't accrue unearned priority.
+        firing = allow_fire and bool(ready_names)
         for n in self.drives:
-            if n == winner_name:
+            if firing and n == winner_name:
                 self._starved_ticks[n] = 0
-            elif n in ready_names:
+            elif firing and n in ready_names:
                 self._starved_ticks[n] += 1
             else:
                 self._starved_ticks[n] = 0

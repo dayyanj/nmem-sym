@@ -251,3 +251,37 @@ async def test_starvation_credit_resets_when_drive_stops_competing(full_acc, mon
     assert intents and intents[0].drive_name == "competence", (
         "with reset credit, fresh sub-dominant pressure must lose to the genuine dominator "
         "(a leaked 5-tick boost would have wrongly handed uncertainty the win)")
+
+
+@pytest.mark.asyncio
+async def test_obligation_preempted_ticks_do_not_accrue_aging(full_acc, monkeypatch):
+    """Preempt-leak fix (codex finding 3): when the meta-arbiter preempts intrinsic firing for an
+    obligation (`tick(allow_fire=False)`), NO intrinsic drive competed, so none may bank starvation
+    credit. A drive that merely happened to be ready throughout the preemption must not accrue
+    unearned priority and then beat a genuine dominator once firing resumes."""
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
+    monkeypatch.setattr(sym_config.settings, "drives_aging_enabled", True)
+
+    async def noop_handler(_intent):
+        return 0.0
+
+    acc = full_acc
+    acc.on_intent(noop_handler)
+    clock = [10_000.0]
+    monkeypatch.setattr(drives_mod.time, "monotonic", lambda: clock[0])
+
+    # uncertainty is ready (1.2) the whole time; competence is the eventual genuine dominant.
+    acc.drives["uncertainty"].pressure = 1.2
+    acc.drives["competence"].pressure = 3.0  # capped 2.0
+
+    # 10 obligation-preempted ticks — the intrinsic arbiter never runs.
+    for _ in range(10):
+        intents = await acc.tick(0.0, allow_fire=False)
+        assert intents == []  # nothing fires under preemption
+        clock[0] += 100.0
+    assert acc._starved_ticks["uncertainty"] == 0, "preempted ticks must not accrue aging credit"
+
+    # Firing resumes: uncertainty (1.2) has NO unearned boost, so the dominant competence (2.0) wins.
+    intents = await acc.tick(0.0)
+    assert intents and intents[0].drive_name == "competence", (
+        "a drive that was merely ready during preemption must not jump the genuine dominator")
