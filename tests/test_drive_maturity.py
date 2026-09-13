@@ -244,6 +244,39 @@ async def test_aging_overcomes_maturity_raised_setpoint(monkeypatch):
         f"aging must overcome the maturity-raised competence setpoint — no starvation: {dict(wins)}")
 
 
+@pytest.mark.asyncio
+async def test_terminal_competence_remedy_recorded_as_churn(monkeypatch):
+    """codex finding Y: tick() skips competence/capability recording (deferred) and the projection
+    credits verified recovery, so a TERMINAL unsuccessful remedy ('capability_gap'/'not_worth_it') —
+    which launches no recovering work — must be recorded as churn HERE, or repeated un-remediable
+    attempts would never lower competence's success EWMA. Deferred work ('workaround') is NOT recorded
+    (its recovery is credited later at the projection)."""
+    from unittest.mock import AsyncMock
+    from tests.test_bridge import make_mock_graph
+    from nmem_sym.bridge import SymbolBridge
+    from nmem_sym.drives import Intent
+    from nmem_sym import remedy
+
+    bridge = SymbolBridge(make_mock_graph())
+    bridge._drives = DriveAccumulator()
+    monkeypatch.setattr(bridge, "_record_competence_attempt", AsyncMock(return_value=None))
+    baseline = sym_config.settings.drives_maturity_success_baseline
+    intent = Intent(drive_name="competence", action="improve_capability", pressure=1.5,
+                    context={"target": {"ref": {"capability": "sql_joins"}}})
+
+    # Deferred work (workaround): recovery is credited later at the projection → NOT recorded here.
+    monkeypatch.setattr(remedy, "apply_capability_remedy", AsyncMock(return_value="workaround"))
+    await bridge._do_improve_capability(intent)
+    assert bridge._drives._discharge_ewma["competence"] == baseline
+    assert bridge._drives._genuine_discharges == 0
+
+    # Terminal failure (capability_gap): no recovery will come → recorded as churn (EWMA drops).
+    monkeypatch.setattr(remedy, "apply_capability_remedy", AsyncMock(return_value="capability_gap"))
+    await bridge._do_improve_capability(intent)
+    assert bridge._drives._discharge_ewma["competence"] < baseline
+    assert bridge._drives._genuine_discharges == 0   # churn is not a genuine discharge
+
+
 def test_maturity_snapshot_restore_roundtrip(acc):
     """codex finding II — the developmental signals survive a restart. snapshot()/restore_maturity()
     round-trip the cumulative genuine-discharge count + per-drive EWMA; restore is defensive against

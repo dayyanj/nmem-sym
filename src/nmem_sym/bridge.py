@@ -1835,7 +1835,6 @@ class SymbolBridge:
         drives = self._drives
         if (drives is None
                 or not config.settings.drives_maturity_schedule
-                or not config.settings.concern_persistence_enabled
                 or getattr(self, "_maturity_loaded", False)):
             return
         self._maturity_loaded = True  # attempt exactly once
@@ -1857,11 +1856,13 @@ class SymbolBridge:
         drives.restore_maturity(row["genuine_discharges"], ewma)
 
     async def _maybe_flush_maturity(self) -> None:
-        """§7.3b: debounced upsert of the developmental signals (on the concern-persist cadence)."""
+        """§7.3b: debounced upsert of the developmental signals. Persisted INDEPENDENTLY of
+        concern_persistence_enabled — enabling the maturity schedule is sufficient — so developmental
+        progress survives restarts even when concern persistence is off (reusing only its cadence
+        interval, not its flag). Fail-open, so a no-DB agent silently no-ops."""
         drives = self._drives
         if (drives is None
-                or not config.settings.drives_maturity_schedule
-                or not config.settings.concern_persistence_enabled):
+                or not config.settings.drives_maturity_schedule):
             return
         import time as _time
         now = _time.monotonic()
@@ -4012,10 +4013,26 @@ class SymbolBridge:
         log.info("competence contract: improve '%s' (pressure=%.2f, benefit_floor=%.2f) → remedy: %s",
                  cap, intent.pressure, benefit, outcome)
         await viz_emit("competence.remedy", {"capability": cap, "outcome": outcome})
+        # §7.3b maturity: tick() skips competence/capability recording (its discharge is deferred),
+        # and the projection records the VERIFIED recovery as a success. But a TERMINAL unsuccessful
+        # remedy — 'not_worth_it' / 'capability_gap' — launches no recovering work and no later
+        # completion will arrive, so it must be recorded HERE as churn (0.0); otherwise repeated
+        # un-remediable attempts would never lower competence's success EWMA / setpoint. Deferred
+        # work ('workaround'/'acquisition') and non-attempts ('pending'/'error') are NOT recorded —
+        # a workaround that recovers is credited at the projection; one that doesn't is spaced by
+        # backoff.
+        if outcome in self._COMPETENCE_TERMINAL_FAILURE and self._drives is not None:
+            self._drives._record_discharge('competence', 0.0)
         # §6.4 backoff: the firing IS the attempt — space out re-attempts for a capability that keeps
         # failing to recover (the projection clears the ledger on verified recovery).
         await self._safe("competence_backoff_record", self._record_competence_attempt(cap, outcome))
         return True
+
+    # §7.3b: terminal unsuccessful remedy outcomes — the remedy evaluated the capability and will do
+    # no recovering work (no owned workaround + acquisition off/unavailable), so no later recovery
+    # will arrive. These are recorded as competence churn (0.0). Distinct from deferred work
+    # (workaround/acquisition → recovery credited at the projection) and non-attempts (pending/error).
+    _COMPETENCE_TERMINAL_FAILURE = frozenset({"not_worth_it", "capability_gap"})
 
     # Non-attempt outcomes (I5): a remedy already in flight ('pending') or an infra failure ('error')
     # did NOT launch a new attempt, so they never accrue futility — only an admission delay on an
