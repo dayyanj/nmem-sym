@@ -40,6 +40,7 @@ EXPECTED_PASSIVE_PRESSURES = {
 EXPECTED_HOST_ACTUATED = frozenset({"ground_sensory", "communicate"})
 EXPECTED_CONCERN_KIND_RELIEF = {
     "hypothesis": "reconcile", "edge_pair": "reconcile", "prediction": "verify",
+    "speculation": "verify",  # Phase-1 Uncertainty: reservoir → targeted verify
     "capability": "extract", "region": "explore", "link": "ground_sensory",
     "sensory_cluster": "ground_sensory", "recall_query": "recall",
     "curiosity_signal": "explore", "papered_over": "reckon",
@@ -157,10 +158,10 @@ def test_declared_passive_rate_matches_live_drives(all_drives_acc):
 # ── Setpoint resolution: the capped drives cap live from config; all others stay uncapped ──
 
 # Drives that carry an arbitration setpoint (§7.3a). novelty: Phase-0 (flag-gated).
-# communication + integration: Phase-1 Law-3 host-actuated open-loop caps. coherence: Phase-1 (the
-# contradiction-concern flood cap). See drives-feed-discharge-map.md §5. A per-drive session that
-# adds a cap appends its drive here; every drive NOT listed must resolve to None.
-CAPPED_DRIVES = {"novelty", "communication", "coherence", "integration"}
+# communication + integration: Phase-1 Law-3 host-actuated open-loop caps. coherence + uncertainty:
+# Phase-1 flood caps (contradiction-concern / speculation-backlog). See drives-feed-discharge-map.md
+# §5. A per-drive session appends its drive here; every drive NOT listed must resolve to None.
+CAPPED_DRIVES = {"novelty", "communication", "coherence", "integration", "uncertainty"}
 
 
 def test_setpoint_only_capped_drives_have_a_setpoint(monkeypatch):
@@ -169,10 +170,12 @@ def test_setpoint_only_capped_drives_have_a_setpoint(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "communication_setpoint", 0.9)
     monkeypatch.setattr(sym_config.settings, "coherence_setpoint", 1.5)
     monkeypatch.setattr(sym_config.settings, "integration_setpoint", 0.85)
+    monkeypatch.setattr(sym_config.settings, "uncertainty_setpoint", 1.5)
     assert reg.setpoint_for("novelty") == pytest.approx(1.2)
     assert reg.setpoint_for("communication") == pytest.approx(0.9)
     assert reg.setpoint_for("coherence") == pytest.approx(1.5)
     assert reg.setpoint_for("integration") == pytest.approx(0.85)
+    assert reg.setpoint_for("uncertainty") == pytest.approx(1.5)
     for name in reg.DRIVE_REGISTRY:
         if name not in CAPPED_DRIVES:
             assert reg.setpoint_for(name) is None, name
@@ -208,7 +211,7 @@ def _expected_arbitration_cap(name, drive):
     """The expected `_arbitration_cap` value, reimplemented independently as the reference: each
     capped drive's live setpoint subject to the `threshold < sp < max_pressure` sanity gate, else
     max_pressure. novelty (Phase-0, flag-gated) + communication + integration (Law-3 host-actuated)
-    + coherence (Phase-1, §5); all others uncapped."""
+    + coherence + uncertainty (Phase-1, §5); all others uncapped."""
     sp = None
     if name == "novelty" and sym_config.settings.novelty_concern_cap:
         sp = sym_config.settings.approach_novelty_setpoint
@@ -218,6 +221,8 @@ def _expected_arbitration_cap(name, drive):
         sp = sym_config.settings.coherence_setpoint
     elif name == "integration":
         sp = sym_config.settings.integration_setpoint
+    elif name == "uncertainty":
+        sp = sym_config.settings.uncertainty_setpoint
     if sp is not None and drive.params.threshold < sp < drive.params.max_pressure:
         return sp
     return drive.params.max_pressure
@@ -251,9 +256,9 @@ def test_kind_relief_covers_every_mapped_kind():
 
 # ── Step 6: BackoffPolicy handles name the existing drive_backoff config ──────
 
-def test_only_recall_and_competence_declare_backoff():
+def test_only_recall_competence_uncertainty_declare_backoff():
     have = {n for n, s in reg.DRIVE_REGISTRY.items() if s.backoff is not None}
-    assert have == {"recall", "competence"}
+    assert have == {"recall", "competence", "uncertainty"}
 
 
 @pytest.mark.parametrize("drive,action,base,cap,flag", [
@@ -261,6 +266,8 @@ def test_only_recall_and_competence_declare_backoff():
      "drives_contract_recall"),
     ("competence", "improve_capability", "competence_backoff_base_seconds",
      "competence_backoff_cap_seconds", "drives_contract_competence"),
+    ("uncertainty", "verify", "uncertainty_backoff_base_seconds",
+     "uncertainty_backoff_cap_seconds", "drives_contract_uncertainty"),
 ])
 def test_backoff_policy_names_real_config_and_resolves(drive, action, base, cap, flag):
     bp = reg.DRIVE_REGISTRY[drive].backoff
@@ -330,6 +337,8 @@ EXPECTED_ECM = {   # event: (drive, kind, amount, ref_keys, label_keys)
     'self_model.limitation_discovered': ('competence', 'capability', 0.2, ('capability',), ('capability',)),
     'sensory.promoted': ('integration', 'sensory_cluster', 0.02, ('cluster_id',), ()),
     'temporal.prediction_overdue': ('uncertainty', 'prediction', 0.15, ('prediction_id',), ()),
+    'temporal.speculation_backlog': ('uncertainty', 'speculation', 0.15,
+                                     ('hypothesis_id',), ('description',)),
 }
 EXPECTED_ECR = {
     'bridge.grounding_confirmed': ('integration', 'link', ('cluster_id',)),

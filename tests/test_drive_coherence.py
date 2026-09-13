@@ -193,9 +193,12 @@ def test_coherence_setpoint_still_lets_a_higher_pressure_drive_win(acc, monkeypa
     """No-starve: a drive with genuine pressure ABOVE coherence's setpoint out-competes a saturated
     coherence — the cap keeps coherence dominant-but-overtakeable, not starving."""
     monkeypatch.setattr(sym_config.settings, "coherence_setpoint", 1.5)
+    # Uncap uncertainty for this scenario so it is a clean uncapped competitor (its own Phase-1
+    # setpoint would otherwise cap it at 1.5 and tie coherence). >= max_pressure ⇒ no cap.
+    monkeypatch.setattr(sym_config.settings, "uncertainty_setpoint", 3.0)
     acc.concerns.reinforce("coherence", "hypothesis", {"hypothesis_id": 1}, 3.0, "sat",
                            acc.drives["coherence"].params.max_pressure)
-    acc.drives["uncertainty"].pressure = 1.8                  # uncertainty is uncapped (no setpoint)
+    acc.drives["uncertainty"].pressure = 1.8                  # uncapped here → genuine 1.8
     name, total = acc.dominant_drive()
     assert name == "uncertainty"                              # coherence (capped at 1.5) yields
     assert total == pytest.approx(1.8)

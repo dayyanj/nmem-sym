@@ -85,13 +85,15 @@ def _acc_with_pinned_novelty():
 
 def test_arbitration_cap_is_max_pressure_off_and_setpoint_on(cap_flag):
     acc = DriveAccumulator()
-    nov, unc = acc.drives["novelty"], acc.drives["uncertainty"]
+    nov, comp = acc.drives["novelty"], acc.drives["competence"]
     sp = config.settings.approach_novelty_setpoint
     cap_flag(False)
     assert acc._arbitration_cap("novelty", nov) == nov.params.max_pressure    # off → byte-identical
     cap_flag(True)
     assert acc._arbitration_cap("novelty", nov) == sp                          # novelty capped
-    assert acc._arbitration_cap("uncertainty", unc) == unc.params.max_pressure  # others unchanged
+    # An UNCAPPED drive (competence has no setpoint) is unaffected by the novelty flag. NOTE:
+    # uncertainty is no longer a valid control here — Phase-1 gave it its own absolute setpoint.
+    assert acc._arbitration_cap("competence", comp) == comp.params.max_pressure
 
 
 def test_off_state_leaves_novelty_pinned_at_max(cap_flag):

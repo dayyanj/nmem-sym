@@ -54,18 +54,24 @@ def test_predicate_can_gate_on_committed_state():
 
 # ── Seam wiring: only Phase-1-migrated drives register a predicate ────────────
 # Phase 0 left every spec's `outcome_predicates` empty (dispatch used the handler-reported strength
-# verbatim). Phase-1 sessions home real predicates one drive at a time; `integration` registers the
-# link/sensory_cluster grounding predicates (Law 1/2). Every drive NOT yet migrated must stay empty
-# (still byte-identical) — so a stray predicate on an unexpected drive fails here.
-_PREDICATE_MIGRATED = {"integration"}
+# verbatim). Phase-1 sessions home real predicates one drive at a time. A per-drive session that
+# wires its predicate appends its (drive → target_kinds) here; every drive NOT listed stays empty
+# (dispatch uses the handler-reported strength verbatim → byte-identical). A newly-homed predicate
+# must be added here deliberately (this is the seam-wiring guard):
+#   • integration — link / sensory_cluster grounding-target predicate (Law 1/2)
+#   • uncertainty — prediction / speculation grounding-verdict predicate (Law 1/6)
+REGISTERED_PREDICATES = {
+    "integration": {"link", "sensory_cluster"},
+    "uncertainty": {"prediction", "speculation"},
+}
 
 
-def test_only_migrated_drives_register_a_predicate():
+def test_only_known_phase1_predicates_are_registered():
+    """Each drive registers EXACTLY its known Phase-1 predicate target_kinds; every other drive
+    stays empty so dispatch is verbatim (byte-identical) for it. A stray predicate on an unexpected
+    drive — or a missing one — fails here."""
     for name, spec in reg.DRIVE_REGISTRY.items():
-        if name in _PREDICATE_MIGRATED:
-            assert spec.outcome_predicates, f"{name} should register its Phase-1 predicate"
-        else:
-            assert spec.outcome_predicates == {}, f"{name} registered a predicate before its wiring"
+        assert set(spec.outcome_predicates) == REGISTERED_PREDICATES.get(name, set()), name
 
 
 def test_accessor_returns_none_when_unregistered():

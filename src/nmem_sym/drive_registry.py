@@ -103,6 +103,19 @@ def _integration_setpoint(_name: str) -> Optional[float]:
 INTEGRATION_SETPOINT = SetpointResolver(_integration_setpoint)
 
 
+def _uncertainty_setpoint(_name: str) -> Optional[float]:
+    """Uncertainty's live arbitration setpoint (Phase-1 Uncertainty, §7.3a). Read from config on
+    every call so a Phase-2 maturity schedule can retune it like novelty. Caps uncertainty once the
+    speculation-backlog intake converts the standing hypothesis reservoir into many targeted
+    concerns — otherwise a backlog flood could re-pin its aggregate at max_pressure (§7.2 gap #1).
+    `_arbitration_cap` still applies the `threshold < sp < max_pressure` sanity gate, so a degenerate
+    value falls back to no cap."""
+    return config.settings.uncertainty_setpoint
+
+
+UNCERTAINTY_SETPOINT = SetpointResolver(_uncertainty_setpoint)
+
+
 # ── Outcome-predicate seam (Law 1/6 / Phase-0 step 4) ────────────────────────
 # The single, typed place a drive declares WHAT observable source-state transition authorizes its
 # discharge — "the selector proposes; reality discharges" (Law 1), and specifically the Law-6
@@ -191,6 +204,30 @@ GROUNDING_TARGET_PREDICATE = OutcomePredicate(
                 "groundable cluster (truthy target_ref['cluster_id']); else 0.0 (Law 1/2). The "
                 "verified 'is it grounded now' transition is observed on the feed side by the "
                 "sensory reconciler, not in this pure seam.",
+)
+
+
+def _grounding_verdict(*, reported: float, **_ctx) -> float:
+    """Phase-1 Uncertainty (Law 1/6) — discharge is authorized ONLY by a committed grounding verdict.
+
+    The `verify` handler is a bridge PROJECTION (competence §6.4 pattern): it reads committed DB
+    state and reports 1.0 iff its target reached a deterministic terminal transition — a prediction
+    resolved (confirmed/refuted/expired), or a speculative hypothesis grounded/disputed — and 0.0
+    otherwise (grounding ran, nothing committed). It may also FEED via LLM abduction (generate
+    candidate explanations); that generation is never itself a source-state change (Law 6).
+
+    This pure seam RE-GATES that already-available signal into a BINARY verdict: a genuine terminal
+    transition (`reported ≥ 1.0`) authorizes full discharge; ANYTHING less — a partial float, or a
+    stray non-verdict completion that some future handler edit might report — is floored to 0.0.
+    Uncertainty has no legitimate partial discharge (a single target either grounded or it did not),
+    so this structurally forbids a generation-driven partial phantom from ever quieting the drive."""
+    return 1.0 if reported >= 1.0 else 0.0
+
+
+GROUNDING_VERDICT_PREDICATE = OutcomePredicate(
+    fn=_grounding_verdict,
+    description="uncertainty — authorize discharge only on a committed grounding verdict "
+                "(prediction resolved / hypothesis grounded|disputed); generation never discharges (Law 6)",
 )
 
 
@@ -350,6 +387,14 @@ _UNCERTAINTY_FEEDS = (
     EventFeed("temporal.silence", delta=0.1),
     EventFeed("temporal.prediction_overdue", delta=0.15,
               concern=ConcernSpec("uncertainty", "prediction", 0.15, ("prediction_id",), ())),
+    # Phase-1 intake (§8.4): the temporal speculation-backlog sweep converts the standing
+    # low-confidence hypothesis reservoir into TARGETED `speculation` concerns (keyed on
+    # hypothesis_id) so diffuse verify becomes targeted verify. Concern-only (delta=None) — the
+    # reservoir must NOT also add un-dischargeable diffuse pressure. Minted only when
+    # uncertainty_speculation_backlog is on (the sweep is the sole emitter of this event).
+    EventFeed("temporal.speculation_backlog",
+              concern=ConcernSpec("uncertainty", "speculation", 0.15,
+                                  ("hypothesis_id",), ("description",))),
     EventFeed("goal.created", delta=-0.05),
     EventFeed("goal.abandoned", delta=-0.05),
 )
@@ -441,9 +486,26 @@ DRIVE_REGISTRY: dict[str, DriveSpec] = {
         passive_rate=0.001,
         relief_action="verify",
         legacy_action="verify",
+        setpoint=UNCERTAINTY_SETPOINT,    # Phase-1: cap the speculation-backlog flood (§7.2 gap #1)
         llm_feed_action=True,             # abductive rechallenge can generate; BUT discharge is
         has_outcome_predicate=True,       # gated on the deterministic grounding verdict (Law-6 OK)
-        kind_relief={"prediction": "verify"},
+        # `speculation`: a low-confidence speculative hypothesis surfaced from the reservoir by the
+        # backlog sweep → verify (deterministic grounding). `prediction`: an overdue prediction →
+        # verify (ground it). Both route to the same handler; the target_kind selects the branch.
+        kind_relief={"prediction": "verify", "speculation": "verify"},
+        # Law 1/6: discharge for BOTH verify targets is authorized only by a committed grounding
+        # verdict the handler surfaces (a prediction resolved / a hypothesis grounded|disputed),
+        # never by the LLM abductive FEED. The pure seam re-gates the handler's already-computed
+        # signal into a binary verdict (see GROUNDING_VERDICT_PREDICATE).
+        outcome_predicates={
+            "prediction": GROUNDING_VERDICT_PREDICATE,
+            "speculation": GROUNDING_VERDICT_PREDICATE,
+        },
+        # Law 5: a verify that grounds nothing for its target (prediction still pending / no evidence
+        # to transition a speculative hypothesis) accrues exponential backoff and suspends that
+        # target's firing; a genuine verdict clears the ledger. Gated by drives_contract_uncertainty.
+        backoff=BackoffPolicy("verify", "uncertainty_backoff_base_seconds",
+                              "uncertainty_backoff_cap_seconds", "drives_contract_uncertainty"),
         feeds=_UNCERTAINTY_FEEDS,
     ),
     "competence": DriveSpec(
