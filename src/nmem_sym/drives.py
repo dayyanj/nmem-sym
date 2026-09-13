@@ -834,12 +834,20 @@ class DriveAccumulator:
                    config.settings.drives_aging_rate * starved)
 
     def _arbitration_rank(self, name: str, drive: "Drive") -> float:
-        """The winner-take-all SORT/SELECT key: genuine fire pressure + the §7.3c aging boost.
+        """The winner-take-all SORT/SELECT key: genuine fire pressure + the §7.3c aging boost,
+        CLAMPED at ``max_pressure``.
 
         Used by BOTH tick() and peek_ready() so scheduling and arbitration agree on the ordering.
         The boost is a fairness tie-breaker among already-eligible drives, so the FIRED intent still
-        reports the genuine ``_fire_pressure`` (``winner_total``), not this ranked value."""
-        return self._fire_pressure(name, drive) + self._aging_boost(name, drive)
+        reports the genuine ``_fire_pressure`` (``winner_total``), not this ranked value.
+
+        The clamp is the RIGHT-OF-WAY invariant: no amount of accrued aging can lift a drive's
+        arbitration standing beyond a fully-saturated drive's, so a genuinely-maxed UNCAPPED drive
+        (guilt — it 'must be able to seize the wheel'; recall) is never overtaken by an aged capped
+        drive. At the ceiling the arbiter breaks ties by genuine ``_fire_pressure`` (see tick() /
+        peek_ready()), so the maxed drive — higher genuine pressure — still wins."""
+        boosted = self._fire_pressure(name, drive) + self._aging_boost(name, drive)
+        return min(boosted, drive.params.max_pressure)
 
     # ── Tick (called periodically) ────────────────────────
 
@@ -891,27 +899,21 @@ class DriveAccumulator:
             if fire_totals[name] >= drive.params.threshold
             and (now - drive.last_triggered) >= drive.params.cooldown
         ]
+        ready_names = {n for n, _ in ready_drives}
+        winner_name: str | None = None
 
         if allow_fire and ready_drives:
-            # Arbiter: highest ARBITRATION RANK wins (winner-take-all). Rank = actionable pressure +
-            # the §7.3c bounded aging boost, so a chronically out-competed CLOSED-LOOP drive
-            # eventually outranks a dominator; the boost is 0 without accrued starvation, so this is
-            # byte-identical to sorting on fire_totals alone in the common (unstarved) case.
-            ready_drives.sort(key=lambda x: self._arbitration_rank(x[0], x[1]), reverse=True)
+            # Arbiter: highest ARBITRATION RANK wins (winner-take-all), ties broken by GENUINE
+            # pressure. Rank = actionable pressure + the §7.3c bounded aging boost, clamped at
+            # max_pressure, so a chronically out-competed CLOSED-LOOP drive eventually outranks a
+            # dominator while a genuinely-maxed drive keeps right-of-way (the tie-break: at the
+            # max_pressure ceiling the higher genuine pressure wins). The boost is 0 without accrued
+            # starvation, so this is byte-identical to sorting on fire_totals alone in that case.
+            ready_drives.sort(
+                key=lambda x: (self._arbitration_rank(x[0], x[1]), fire_totals[x[0]]),
+                reverse=True)
             winner_name, winner_drive = ready_drives[0]
             winner_total = fire_totals[winner_name]   # report GENUINE pressure, not the aging rank
-
-            # §7.3c: advance the starvation ledger. The winner resets to 0; every OTHER drive that
-            # was READY this tick but lost increments (its boost grows, bounded by drives_aging_cap);
-            # a drive not ready this tick resets (starvation accrues only while genuinely competing).
-            ready_names = {n for n, _ in ready_drives}
-            for n in self.drives:
-                if n == winner_name:
-                    self._starved_ticks[n] = 0
-                elif n in ready_names:
-                    self._starved_ticks[n] += 1
-                else:
-                    self._starved_ticks[n] = 0
 
             # The in-flight guard (exclude_guarded_timeout) skips a concern whose action is
             # already running, so it is neither re-selected nor re-dispatched while acting.
@@ -1173,6 +1175,20 @@ class DriveAccumulator:
                 elif outcome_strength > 0.0:
                     winner_drive.relieve(outcome_strength=outcome_strength)
 
+        # §7.3c: advance the starvation ledger EVERY tick (not only when firing) so aging measures
+        # CONSECUTIVE competition. The winner (if any) resets to 0; a drive that was READY this tick
+        # but lost increments (its bounded boost grows); a drive that ISN'T ready — below threshold,
+        # cooling down, or an obligation preempted firing (allow_fire=False ⇒ winner_name None) —
+        # resets, so a resolved or paused need can't hoard stale priority and jump the queue when it
+        # next competes on fresh, modest pressure (the leak codex caught: credit surviving idle ticks).
+        for n in self.drives:
+            if n == winner_name:
+                self._starved_ticks[n] = 0
+            elif n in ready_names:
+                self._starved_ticks[n] += 1
+            else:
+                self._starved_ticks[n] = 0
+
         # Periodic viz emit (every 5s) so the brain display shows drive state
         now = time.monotonic()
         if now - self._last_viz_emit >= 5.0:
@@ -1337,16 +1353,18 @@ class DriveAccumulator:
         it is an estimate, which is all the meta-arbiter needs.
         """
         now = time.monotonic()
-        best_name, best_total, best_rank = None, 0.0, -1.0
+        best_name, best_total = None, 0.0
+        best_key = (-1.0, -1.0)
         for name, drive in self.drives.items():
             tp = self._fire_pressure(name, drive)   # actionable (guard-aware) when engine on
             # Eligibility gates on the UN-boosted pressure (§7.3c: aging reorders, never creates
-            # eligibility → no pressure floor); ranking uses the aging-boosted key, matching tick().
+            # eligibility → no pressure floor); ranking uses the aging-boosted, max_pressure-clamped
+            # key with a genuine-pressure tie-break, matching tick() so the two agree on the winner.
             if (tp >= drive.params.threshold
                     and (now - drive.last_triggered) >= drive.params.cooldown):
-                rank = tp + self._aging_boost(name, drive)
-                if rank > best_rank:
-                    best_name, best_total, best_rank = name, tp, rank
+                key = (self._arbitration_rank(name, drive), tp)
+                if key > best_key:
+                    best_name, best_total, best_key = name, tp, key
         return (best_name, best_total) if best_name is not None else None
 
     # ── Pressure-driven heartbeat (event-mode wake) ───────────

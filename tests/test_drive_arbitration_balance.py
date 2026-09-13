@@ -149,10 +149,11 @@ def test_aging_boost_grows_by_rate_then_saturates_at_cap(full_acc, monkeypatch):
 # rounds is the accrued starvation ledger. The two tests are a matched pair: aging OFF ⇒ the starved
 # drive never wins (the pathology); aging ON ⇒ it wins within a bounded number of rounds.
 
-async def _run_starvation(acc, monkeypatch, *, aging: bool, rounds: int):
-    """Pin competence (capped 2.0) dominant over uncertainty (genuine 1.2, over its 0.9 threshold),
-    run `rounds` real ticks with an honest no-op handler + a clock past every cooldown, and return
-    the per-drive win Counter. No drive discharges (handler → 0.0), so pressures hold steady."""
+async def _run_arbitration(acc, monkeypatch, pressures, *, aging: bool, rounds: int):
+    """Pin each named drive's diffuse pressure, run `rounds` real ticks with an honest no-op handler
+    (returns 0.0 ⇒ nothing discharges ⇒ pressures hold steady) under a clock past every cooldown,
+    and return the per-drive win Counter. The only thing that changes across rounds is the accrued
+    starvation ledger — so these runs isolate the §7.3c aging dynamic."""
     from collections import Counter
 
     monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)  # honor handler's 0.0
@@ -165,15 +166,15 @@ async def _run_starvation(acc, monkeypatch, *, aging: bool, rounds: int):
 
     clock = [10_000.0]
     monkeypatch.setattr(drives_mod.time, "monotonic", lambda: clock[0])
-    acc.drives["competence"].pressure = acc.drives["competence"].params.max_pressure  # → cap 2.0
-    acc.drives["uncertainty"].pressure = 1.2  # genuine need, below competence's 2.0
+    for name, pressure in pressures.items():
+        acc.drives[name].pressure = pressure
 
     wins: Counter = Counter()
     for _ in range(rounds):
         intents = await acc.tick(0.0)
         if intents:
             wins[intents[0].drive_name] += 1
-        clock[0] += 100.0  # > every drive's cooldown (max ~120s? use a large step) → both eligible
+        clock[0] += 100.0  # > every drive's cooldown → the pinned competitors are eligible each round
     return wins
 
 
@@ -181,7 +182,8 @@ async def _run_starvation(acc, monkeypatch, *, aging: bool, rounds: int):
 async def test_out_competed_closed_loop_drive_eventually_wins(full_acc, monkeypatch):
     """§7.3c: with aging ON, a chronically out-competed CLOSED-LOOP drive (uncertainty) must win a
     turn within a bounded number of rounds despite a persistent dominant (competence)."""
-    wins = await _run_starvation(full_acc, monkeypatch, aging=True, rounds=60)
+    wins = await _run_arbitration(
+        full_acc, monkeypatch, {"competence": 3.0, "uncertainty": 1.2}, aging=True, rounds=60)
     assert wins["competence"] > 0, "competence should still win most rounds (it dominates)"
     assert wins["uncertainty"] > 0, (
         f"uncertainty must get a turn under bounded aging — no starvation: {dict(wins)}")
@@ -191,7 +193,61 @@ async def test_out_competed_closed_loop_drive_eventually_wins(full_acc, monkeypa
 async def test_without_aging_the_out_competed_drive_starves(full_acc, monkeypatch):
     """The matched control: with aging OFF, pure winner-take-all starves uncertainty for the whole
     run — proving the aging boost (not some incidental dynamic) is what buys the turn above."""
-    wins = await _run_starvation(full_acc, monkeypatch, aging=False, rounds=60)
+    wins = await _run_arbitration(
+        full_acc, monkeypatch, {"competence": 3.0, "uncertainty": 1.2}, aging=False, rounds=60)
     assert wins["uncertainty"] == 0, (
         f"without aging the out-competed drive must starve (pure winner-take-all): {dict(wins)}")
     assert wins["competence"] == 60, f"competence should win every round with aging off: {dict(wins)}"
+
+
+@pytest.mark.asyncio
+async def test_maxed_guilt_keeps_right_of_way_under_aging(full_acc, monkeypatch):
+    """Right-of-way invariant (codex finding 1): NO amount of accrued aging can let a capped drive
+    overtake a genuinely-maxed UNCAPPED guilt — guilt 'must be able to seize the wheel'. Guilt sits
+    at max (3.0) and wins every tick, so competence (capped 2.0) accrues starvation credit round
+    after round; the max_pressure rank clamp + genuine-pressure tie-break must keep guilt winning
+    EVERY tick regardless. (The bug: an unclamped boost let competence reach rank 3.05 > 3.0.)"""
+    wins = await _run_arbitration(
+        full_acc, monkeypatch, {"guilt": 3.0, "competence": 3.0}, aging=True, rounds=60)
+    assert wins["guilt"] == 60, f"maxed guilt must keep right-of-way every tick: {dict(wins)}"
+    assert "competence" not in wins, (
+        f"an aged capped drive must never overtake a maxed guilt: {dict(wins)}")
+
+
+@pytest.mark.asyncio
+async def test_starvation_credit_resets_when_drive_stops_competing(full_acc, monkeypatch):
+    """Credit-leak fix (codex finding 2): starvation credit must NOT survive ticks where a drive
+    isn't competing. A drive that loses a few rounds, then drops below threshold (need resolved or
+    paused), then returns on fresh MODEST pressure must not carry its old boost and jump ahead of a
+    genuine dominator — aging measures CONSECUTIVE competition, not lifetime credit."""
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
+    monkeypatch.setattr(sym_config.settings, "drives_aging_enabled", True)
+
+    async def noop_handler(_intent):
+        return 0.0
+
+    acc = full_acc
+    acc.on_intent(noop_handler)
+    clock = [10_000.0]
+    monkeypatch.setattr(drives_mod.time, "monotonic", lambda: clock[0])
+    acc.drives["competence"].pressure = 3.0  # dominant (capped 2.0) throughout
+
+    # Phase 1 — uncertainty competes and loses 5 rounds → accrues starvation credit.
+    acc.drives["uncertainty"].pressure = 1.2
+    for _ in range(5):
+        await acc.tick(0.0)
+        clock[0] += 100.0
+    assert acc._starved_ticks["uncertainty"] == 5
+
+    # Phase 2 — its need resolves: pressure falls below its 0.9 threshold for one tick.
+    acc.drives["uncertainty"].pressure = 0.0
+    await acc.tick(0.0)
+    clock[0] += 100.0
+    assert acc._starved_ticks["uncertainty"] == 0, "credit must reset the tick it stops competing"
+
+    # Phase 3 — fresh MODEST pressure, genuinely below competence: it must NOT win on stale credit.
+    acc.drives["uncertainty"].pressure = 1.3
+    intents = await acc.tick(0.0)
+    assert intents and intents[0].drive_name == "competence", (
+        "with reset credit, fresh sub-dominant pressure must lose to the genuine dominator "
+        "(a leaked 5-tick boost would have wrongly handed uncertainty the win)")
