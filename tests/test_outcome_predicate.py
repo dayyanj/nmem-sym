@@ -52,14 +52,20 @@ def test_predicate_can_gate_on_committed_state():
     assert p.evaluate(reported=1.0, improved=False) == 0.0
 
 
-# ── Phase-0 invariant: the seam is UNWIRED (empty) for every drive ────────────
+# ── Seam wiring: only Phase-1-migrated drives register a predicate ────────────
+# Phase 0 left every spec's `outcome_predicates` empty (dispatch used the handler-reported strength
+# verbatim). Phase-1 sessions home real predicates one drive at a time; `integration` registers the
+# link/sensory_cluster grounding predicates (Law 1/2). Every drive NOT yet migrated must stay empty
+# (still byte-identical) — so a stray predicate on an unexpected drive fails here.
+_PREDICATE_MIGRATED = {"integration"}
 
-def test_no_predicate_registered_in_phase0():
-    """Byte-identity: no spec registers a predicate yet, so dispatch uses the handler-reported
-    strength verbatim. A Phase-1 session that homes a real predicate will (intentionally) fail
-    this — a signal to update the seam's wiring + this guard together."""
+
+def test_only_migrated_drives_register_a_predicate():
     for name, spec in reg.DRIVE_REGISTRY.items():
-        assert spec.outcome_predicates == {}, f"{name} registered a predicate before dispatch wiring"
+        if name in _PREDICATE_MIGRATED:
+            assert spec.outcome_predicates, f"{name} should register its Phase-1 predicate"
+        else:
+            assert spec.outcome_predicates == {}, f"{name} registered a predicate before its wiring"
 
 
 def test_accessor_returns_none_when_unregistered():

@@ -81,8 +81,8 @@ def test_host_actuated_drive_effective_pressure_is_capped(request, name):
     as `xfail(strict)` per still-uncapped drive. Once its Phase-1 session lands the cap
     (`setpoint_for` → a value), the marker no longer applies and the assertion must hold GREEN —
     proving the cap really bounds arbitration. So the xfail is gated on "still uncapped", letting the
-    per-drive sessions flip in independently (communication capped here; integration flips when its
-    session lands) without editing each other's cases."""
+    per-drive sessions flip in independently (communication + integration both capped as of
+    Phase 1) without editing each other's cases."""
     if reg.setpoint_for(name) is None:      # still uncapped → the tracked Phase-1 gap
         request.node.add_marker(pytest.mark.xfail(strict=True, raises=AssertionError,
             reason=f"Host-actuated Phase-1: {name} is not yet capped (setpoint=None); a cap would "

@@ -157,10 +157,10 @@ def test_declared_passive_rate_matches_live_drives(all_drives_acc):
 # ── Setpoint resolution: the capped drives cap live from config; all others stay uncapped ──
 
 # Drives that carry an arbitration setpoint (§7.3a). novelty: Phase-0 (flag-gated).
-# communication: Phase-1 Law-3 host-actuated open-loop cap. coherence: Phase-1 (the
+# communication + integration: Phase-1 Law-3 host-actuated open-loop caps. coherence: Phase-1 (the
 # contradiction-concern flood cap). See drives-feed-discharge-map.md §5. A per-drive session that
 # adds a cap appends its drive here; every drive NOT listed must resolve to None.
-CAPPED_DRIVES = {"novelty", "communication", "coherence"}
+CAPPED_DRIVES = {"novelty", "communication", "coherence", "integration"}
 
 
 def test_setpoint_only_capped_drives_have_a_setpoint(monkeypatch):
@@ -168,9 +168,11 @@ def test_setpoint_only_capped_drives_have_a_setpoint(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "approach_novelty_setpoint", 1.2)
     monkeypatch.setattr(sym_config.settings, "communication_setpoint", 0.9)
     monkeypatch.setattr(sym_config.settings, "coherence_setpoint", 1.5)
+    monkeypatch.setattr(sym_config.settings, "integration_setpoint", 0.85)
     assert reg.setpoint_for("novelty") == pytest.approx(1.2)
     assert reg.setpoint_for("communication") == pytest.approx(0.9)
     assert reg.setpoint_for("coherence") == pytest.approx(1.5)
+    assert reg.setpoint_for("integration") == pytest.approx(0.85)
     for name in reg.DRIVE_REGISTRY:
         if name not in CAPPED_DRIVES:
             assert reg.setpoint_for(name) is None, name
@@ -205,8 +207,8 @@ def test_relief_exports_preserved():
 def _expected_arbitration_cap(name, drive):
     """The expected `_arbitration_cap` value, reimplemented independently as the reference: each
     capped drive's live setpoint subject to the `threshold < sp < max_pressure` sanity gate, else
-    max_pressure. novelty (Phase-0, flag-gated) + communication (Law-3 host-actuated) + coherence
-    (Phase-1, §5); all others uncapped."""
+    max_pressure. novelty (Phase-0, flag-gated) + communication + integration (Law-3 host-actuated)
+    + coherence (Phase-1, §5); all others uncapped."""
     sp = None
     if name == "novelty" and sym_config.settings.novelty_concern_cap:
         sp = sym_config.settings.approach_novelty_setpoint
@@ -214,6 +216,8 @@ def _expected_arbitration_cap(name, drive):
         sp = sym_config.settings.communication_setpoint
     elif name == "coherence":
         sp = sym_config.settings.coherence_setpoint
+    elif name == "integration":
+        sp = sym_config.settings.integration_setpoint
     if sp is not None and drive.params.threshold < sp < drive.params.max_pressure:
         return sp
     return drive.params.max_pressure
