@@ -3611,8 +3611,26 @@ class SymbolBridge:
             ok = await self._safe("drive_dreamstate", self._do_dreamstate(target))
 
         elif action == 'explore':
-            # Run activation with exploration params on underexplored regions
-            ok = await self._safe("drive_explore", self._do_exploration(target))
+            # Run activation with exploration params on underexplored regions.
+            # _do_exploration returns an honest outcome_strength (0.0 when there was
+            # nothing to explore — a diffuse fire on an empty/fully-activated graph
+            # activated no node, so novelty isn't falsely discharged for a no-op, Law 1)
+            # or None to mean "genuine activation → fully handled". A real failure raises
+            # → deferred relief (the accumulator keeps the pressure). Mirror the verify
+            # branch's inline crash-isolation so the honest 0.0 can reach `strength`
+            # (self._safe discards the return value).
+            try:
+                er = await self._do_exploration(target)
+                ok = True
+                if config.settings.drives_honest_discharge and er is not None:
+                    strength = max(0.0, min(1.0, float(er)))
+            except Exception:
+                ok = False
+                self._stats.errors += 1
+                self._stats.errors_by_subsystem["drive_explore"] = (
+                    self._stats.errors_by_subsystem.get("drive_explore", 0) + 1)
+                self._stats.last_error_at = datetime.now(timezone.utc)
+                log.warning("SymbolBridge.drive_explore failed", exc_info=True)
 
         elif action == 'verify':
             # Ground speculative hypotheses / overdue predictions. _do_verification returns an
@@ -3898,12 +3916,23 @@ class SymbolBridge:
         if retry is not None:
             self._competence_backoff_suspended[cap] = retry
 
-    async def _do_exploration(self, target: dict | None = None) -> None:
+    async def _do_exploration(self, target: dict | None = None) -> float | None:
         """Drive-triggered exploration.
 
         If the intent targets a specific region/node (0.8.0), activate *that*
         instead of a random under-explored sample — the pressure that fired
         came from that region, so that is what we explore.
+
+        Returns an honest outcome_strength (Law 1 — "the selector proposes; reality
+        discharges"): ``None`` means genuine activation happened (fully handled → the
+        caller votes 1.0 under honest discharge), while ``0.0`` means there was nothing
+        to explore — a diffuse fire on an empty / fully-activated graph activated no
+        node, so novelty must NOT be discharged for a no-op (it keeps its pressure and
+        re-fires once real intake arrives). This honest signal is computed HERE, from
+        live graph state, not in the outcome-predicate seam (the seam is pure) — the
+        bridge-projection pattern for a judgement that needs the graph. Exploration is
+        deterministic graph activation (embedding + traversal, no LLM generation), so it
+        is Law-6-clean: no generation ever authorises this discharge.
         """
         pool = self._graph.pool
 
@@ -3933,7 +3962,7 @@ class SymbolBridge:
                 await self._graph.activate(str(label))
                 self._stats.explorations_run += 1
                 self._stats.last_exploration_at = datetime.now(timezone.utc)
-                return
+                return None            # genuine activation of the named region
 
         # Fallback: least-activated nodes (untargeted / diffuse novelty)
         rows = await pool.fetch("""
@@ -3945,9 +3974,16 @@ class SymbolBridge:
         for row in rows:
             log.debug("Drive explore: activating underexplored '%s'", row['label'])
             await self._graph.activate(row['label'])
+        if not rows:
+            # Nothing under-explored to activate (empty / fully-activated graph) — an
+            # honest no-op. Report 0.0 so diffuse novelty isn't falsely discharged for
+            # doing nothing (Law 1); the pressure persists until real intake arrives.
+            log.debug("Drive exploration: no under-explored nodes — honest no-op (0.0)")
+            return 0.0
         self._stats.explorations_run += 1
         self._stats.last_exploration_at = datetime.now(timezone.utc)
         log.info("Drive exploration: activated %d underexplored nodes", len(rows))
+        return None                    # genuine activation of under-explored nodes
 
     # ── A6 reconcile — coherence's real relief (replaces dreamstate) ─────────
 

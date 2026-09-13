@@ -339,10 +339,19 @@ DRIVE_REGISTRY: dict[str, DriveSpec] = {
         name="novelty",
         params_kwargs=dict(threshold=0.7, decay_rate=0.004, satisfaction=0.4, cooldown=45),
         passive_rate=0.002,
-        relief_action="explore",
-        legacy_action="explore",
-        setpoint=NOVELTY_SETPOINT,        # the one drive with an arbitration cap today
+        relief_action="explore",          # deterministic graph activation — no LLM generation,
+        legacy_action="explore",          # so llm_feed_action stays False (Law-6 clean).
+        # ABSOLUTE setpoint (§7.3a): novelty's newborn-prior cap — dominant early
+        # (setpoint > threshold) but overtakeable by a drive with real pressure above it.
+        # This is the ONLY drive with a cap today. Its value is the newborn prior; the
+        # RELATIVE balance against the other drives (and a maturity schedule) is Phase 2,
+        # deliberately NOT tuned here.
+        setpoint=NOVELTY_SETPOINT,
         kind_relief={"region": "explore", "curiosity_signal": "explore"},
+        # No outcome_predicates: explore's honest-0-on-no-op needs LIVE graph state
+        # ("did any node actually activate?"), so it is computed in the handler
+        # (bridge._do_exploration, the projection pattern) and passed through the seam
+        # unchanged (identity) — the pure seam is the wrong home for a graph read.
         feeds=_NOVELTY_FEEDS,
     ),
     "uncertainty": DriveSpec(
