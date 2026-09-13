@@ -81,6 +81,11 @@ _DEFAULT_ON = {
     #  prediction_deadline_resolution: overdue predictions resolve on their deadline so the bound
     #    uncertainty concern can discharge (closes the pressure-out loop).
     "novelty_concern_cap", "prediction_deadline_resolution",
+    # Drive-homeostasis Phase-1 Coherence — GRADUATED default-on 2026-09-13: feeds coherence's
+    # named-contradiction concern intake (extraction.contradiction / hypothesis.disputed) now that
+    # coherence has an arbitration setpoint cap and both discharge paths (reconcile + reckon) are
+    # verified. See config.drive_event_envelope + _design/drives-feed-discharge-map.md §5.
+    "drive_event_envelope",
 }
 
 

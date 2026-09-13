@@ -15,6 +15,7 @@ import json
 import pytest
 from unittest.mock import MagicMock
 
+from nmem_sym import config as sym_config
 from nmem_sym import mcp_tools
 from nmem_sym.drives import DriveAccumulator
 from nmem_sym.bridge import SymbolBridge
@@ -39,7 +40,10 @@ def test_bridge_dominant_and_peek_delegate():
     b._drives.drives["coherence"].pressure = 2.0
     name, total = b.dominant_drive()
     assert name == "coherence"
-    assert total >= 2.0
+    # Phase-1 Coherence: coherence now carries an arbitration setpoint (drives-feed-discharge-map
+    # §5 / config.coherence_setpoint), so dominant_drive — which reports the ARBITRATION total via
+    # `_total_pressure` (as it already did for novelty) — caps coherence's 2.0 at the setpoint.
+    assert total == pytest.approx(sym_config.settings.coherence_setpoint)
     ready = b.peek_ready()
     assert ready is not None and ready[0] == "coherence"
 
