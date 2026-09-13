@@ -614,6 +614,22 @@ class SymSettings(BaseSettings):
         return self
 
     @model_validator(mode="after")
+    def _maturity_schedule_requires_honest_discharge(self) -> "SymSettings":
+        """§7.3b: the maturity schedule's discharge-success signals (cumulative genuine discharges +
+        per-drive success EWMA) are only meaningful under honest discharge. With it OFF, tick()
+        converts every non-raising handler — including an explicit 0.0 no-op — into full success, so
+        no-op actions would inflate the genuine-discharge count and earn setpoint headroom instead of
+        being throttled as churn. Coerce honest discharge ON (with a warning) so the signal is real."""
+        if self.drives_maturity_schedule and not self.drives_honest_discharge:
+            import warnings
+            warnings.warn(
+                "drives_maturity_schedule requires drives_honest_discharge — its discharge-success "
+                "signal is outcome-gated; enabling drives_honest_discharge automatically.",
+                stacklevel=2)
+            self.drives_honest_discharge = True
+        return self
+
+    @model_validator(mode="after")
     def _omission_guilt_requires_affective_integrity(self) -> "SymSettings":
         """Loop 2e: omission guilt is minted as an A7 `papered_over` concern and reckoned by the
         same machinery, so it needs the whole affective-integrity stack. Coerce it on HERE — this

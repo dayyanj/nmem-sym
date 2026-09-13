@@ -1210,7 +1210,17 @@ class DriveAccumulator:
                 winner_name,
                 top_concern.target_kind if top_concern is not None else None,
                 outcome_strength, concern=top_concern)
-            self._record_discharge(winner_name, outcome_strength)   # §7.3b maturity signals
+            # §7.3b: fold the SETTLED outcome into the maturity signals — but NOT a DEFERRED
+            # settlement, which would be a spurious failure (0) sample that biases the drive's
+            # success EWMA down. Skip (a) a pending async/outward dispatch (the host reports the real
+            # outcome later via discharge(), so counting 0 now double-samples), and (b) a predicate-
+            # DEFERRED discharge — reported>0 but the Law-1/6 predicate authorized 0 (e.g. competence
+            # capability: the verified recovery is recorded at the projection's authorized resolve,
+            # not here). A genuine no-op (reported==0) still records as churn.
+            _pending_async = async_action and reported_strength < 1.0
+            _predicate_deferred = reported_strength > 0.0 and outcome_strength == 0.0
+            if not _pending_async and not _predicate_deferred:
+                self._record_discharge(winner_name, outcome_strength)
 
             # A6: release the in-flight guard BEFORE settlement, so a concern whose work is DONE
             # this tick evicts/resolves normally, while a genuinely-pending async concern stays

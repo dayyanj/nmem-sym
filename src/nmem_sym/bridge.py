@@ -307,6 +307,12 @@ class SymbolBridge:
         # 0 at boot so an accreted graph triggers one dreamstate soon after start (processing the
         # backlog), then tracks growth since. ANY dreamstate resets it (see _do_dreamstate).
         self._last_dream_node_count = 0
+        # §7.3b: a graph node count for the maturity schedule, refreshed on its OWN cadence (below,
+        # in _run_meta_arbiter) — NOT tied to dreamstate. _last_dream_node_count only advances after a
+        # dreamstate, which a shared-graph CONTRIBUTOR (non-keeper) never runs, so it would pin the
+        # developmental stage at 0 forever; this cache is refreshed regardless of keeper status.
+        self._maturity_node_count = 0
+        self._maturity_count_refreshed_at = 0.0   # time.monotonic() of last refresh (0 = never)
         self._post_dreamstate_hooks: list[tuple[str, Any, str | None]] = []
         self._prediction_plugin: Any = None  # set by PredictionPlugin.register_dreamstate
         self._drives: DriveAccumulator | None = None
@@ -622,9 +628,10 @@ class SymbolBridge:
             self._drives.on_concern_resolved(self._on_concern_resolved)
             # Loop 2e: share the emotion-adjusted conscience with the perception-time damping gate.
             self._drives.on_conscience(self._effective_conscience)
-            # §7.3b: feed the cached graph node count as the graph half of the developmental-stage
-            # signal for the maturity setpoint schedule (inert unless drives_maturity_schedule is on).
-            self._drives.on_graph_size(lambda: self._last_dream_node_count)
+            # §7.3b: feed a dreamstate-independent cached node count as the graph half of the
+            # developmental-stage signal (refreshed on its own cadence in _run_meta_arbiter; inert
+            # unless drives_maturity_schedule is on).
+            self._drives.on_graph_size(lambda: self._maturity_node_count)
             self._last_curiosity_sync = 0.0
             # Concern persistence (Phase 3 #3): load once on first tick, flush
             # on a debounced cadence thereafter.
@@ -1388,6 +1395,11 @@ class SymbolBridge:
             cap = (c.target_ref or {}).get('capability')
             if cap is not None and cap in measured and measured[cap] >= thr:
                 drives.concerns.resolve(c.key, authorized=True)   # VERIFIED recovery (I1; row cleared above)
+                # §7.3b: the verified capability recovery IS competence's genuine discharge — the
+                # capability predicate forces the tick()/discharge() outcome to 0 (feed-not-discharge,
+                # Law 6), so without recording it here the maturity signal would never see competence
+                # succeed and would classify it as chronically churning. Record the recovery.
+                drives._record_discharge('competence', 1.0)
                 continue
             retry = susp.get(cap)
             if retry is not None:
@@ -1967,6 +1979,18 @@ class SymbolBridge:
         event_mode = config.settings.drives_wake_mode == "event"
         if event_mode:
             self._drives.settle_all(self._drives._clock())
+
+        # §7.3b: refresh the maturity graph-size cache on a slow cadence (≥60s), independent of
+        # dreamstate so a contributor's developmental stage still advances. Only when the schedule is
+        # on — no extra COUNT(*) otherwise. Fail-safe: _count_symbol_nodes keeps the last value.
+        if config.settings.drives_maturity_schedule:
+            import time as _t
+            _mono = _t.monotonic()
+            if _mono - self._maturity_count_refreshed_at >= 60.0:
+                self._maturity_count_refreshed_at = _mono
+                await self._safe(
+                    "maturity_node_count",
+                    self._refresh_maturity_node_count())
 
         # Rehydrate persisted obligations once (Phase 2b), before the first
         # arbitration can act on them.
@@ -4968,6 +4992,12 @@ class SymbolBridge:
         per-cycle delta."""
         emitted = await self._do_dreamstate()
         return {"ran": emitted is not None, "curiosity_signals_emitted": emitted or 0}
+
+    async def _refresh_maturity_node_count(self) -> None:
+        """§7.3b: refresh the maturity schedule's graph-size cache from the live node count, on the
+        slow cadence driven by _run_meta_arbiter. Separate from the dreamstate baseline so a
+        shared-graph contributor (which never runs dreamstate) still sees its graph grow."""
+        self._maturity_node_count = await self._count_symbol_nodes()
 
     async def _count_symbol_nodes(self) -> int:
         """Current graph node count. Fail-safe to the last known value so a transient count error

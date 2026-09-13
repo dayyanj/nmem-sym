@@ -172,6 +172,42 @@ def test_arbitration_cap_reflects_maturity_when_enabled(acc, monkeypatch):
     assert comp_mature > comp_newborn                                  # competence consolidated
 
 
+def test_enabling_maturity_coerces_honest_discharge(recwarn):
+    """codex finding A: the maturity discharge-success signal is meaningless unless honest discharge
+    is on (else tick() turns every non-raising handler, including a 0.0 no-op, into full success).
+    Enabling the schedule must coerce honest discharge ON."""
+    s = sym_config.SymSettings(drives_maturity_schedule=True, drives_honest_discharge=False)
+    assert s.drives_honest_discharge is True
+
+
+@pytest.mark.asyncio
+async def test_pending_async_dispatch_not_sampled_as_failure(monkeypatch):
+    """codex finding D: an async/outward dispatch returns 0 while host work is pending; the host
+    reports the real outcome later via discharge(). Recording the pending 0 would double-sample
+    (failure then success) and bias the drive's success EWMA below baseline for a drive that always
+    succeeds. The pending dispatch must NOT be sampled; only the settled completion counts."""
+    import nmem_sym.drives as dmod
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
+    monkeypatch.setattr(sym_config.settings, "drives_outward_actions", ["explore"])  # novelty → async
+    baseline = sym_config.settings.drives_maturity_success_baseline
+    acc = DriveAccumulator()
+
+    async def host_dispatch(_intent):
+        return 0.0                       # dispatch acknowledges; real work is pending on the host
+
+    acc.on_intent(host_dispatch)
+    clk = [10_000.0]
+    monkeypatch.setattr(dmod.time, "monotonic", lambda: clk[0])
+    acc.drives["novelty"].pressure = 2.0
+    await acc.tick(0.0)
+    assert acc._genuine_discharges == 0, "pending async dispatch must not count as a genuine discharge"
+    assert acc._discharge_ewma["novelty"] == baseline, "pending dispatch must not sample the EWMA"
+
+    await acc.discharge("novelty", outcome_strength=1.0)   # host reports genuine completion
+    assert acc._genuine_discharges == 1
+    assert acc._discharge_ewma["novelty"] > baseline
+
+
 def test_maturity_never_uncaps_a_capped_drive(acc, monkeypatch):
     """Even with the maturity schedule on and extreme gains, a capped drive stays capped (< max) —
     the clamp keeps the sanity gate passing, so it never silently reverts to uncapped."""
