@@ -142,9 +142,10 @@ async def test_owner_scoped_when_agent_id_given(_lesson, monkeypatch):
     assert args2 == (20,)
 
 
-async def test_unparseable_episode_still_stamped(monkeypatch):
-    """A distillation that yields nothing must still stamp the episode so a persistently
-    unparseable one is retired, not re-distilled (and re-charged) every cycle."""
+async def test_undistillable_episode_not_stamped_retries(monkeypatch):
+    """A distillation that yields nothing (transient LLM error / unparseable) must NOT stamp —
+    a transient failure must not permanently retire the episode (codex P2); it retries a later
+    cycle (bounded by postmortem_max_per_cycle)."""
     async def none_distill(*a, **k):
         return None
     monkeypatch.setattr(postmortem, "_distill_one", none_distill)
@@ -155,4 +156,4 @@ async def test_unparseable_episode_still_stamped(monkeypatch):
     out = await postmortem.distill_failures(
         pool, _Emb(), backends=["http://x"], model="m", mode="active")
     assert out["distilled"] == 0
-    assert _stamped(pool)
+    assert not _stamped(pool)          # NOT retired — retry next cycle

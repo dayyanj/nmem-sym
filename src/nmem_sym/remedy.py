@@ -57,6 +57,12 @@ async def apply_remedy(
     """Act on ``remedy`` for ``goal_id``. Returns a short outcome tag. Never raises."""
     if not config.settings.postmortem_remedy_goals:
         return "disabled"
+    # Defense-in-depth (codex P1): a governance/policy block is NEVER a capability gap to
+    # acquire around — regardless of the `remedy` passed. Stage A forces failure_class=
+    # policy_blocked; guard again here so a direct caller can't reach workaround/acquisition
+    # by passing remedy='capability_gap' with a governance class.
+    if failure_class == "policy_blocked":
+        return "surfaced"
     if goal_id is None:
         return "no_goal"          # drive-sourced episode — no goal to mutate
     try:
@@ -90,12 +96,17 @@ async def _goal_status(pool, goal_id, agent_id: str) -> str | None:
 
 async def _abandon(pool, goal_id, agent_id: str) -> str:
     """Abandon ONLY a goal that already failed its plain retries — the retry exhaustion is the
-    corroboration, so one 'goal_ill_posed' classification can't prematurely kill a live goal."""
-    status = await _goal_status(pool, goal_id, agent_id)
-    if status is None:
-        return "goal_gone"
-    if status != "failed":
-        return "abandon_deferred"     # still retrying — let it exhaust first
+    corroboration, so one 'goal_ill_posed' classification can't prematurely kill a live goal.
+    ATOMIC (codex P2, no TOCTOU): flip status in one UPDATE gated on status='failed' so a
+    concurrent reopen can't be clobbered; then re-affirm via resolve_goal (idempotent — already
+    'abandoned', and a reopen requires 'failed', so nothing can intervene) for its viz + parent
+    progress propagation."""
+    row = await pool.fetchrow(
+        "UPDATE symbol_goals SET status='abandoned', resolved_at=NOW(), updated_at=NOW() "
+        "WHERE id=$1 AND status='failed' AND ($2::text='' OR owner_agent=$2) RETURNING id",
+        goal_id, agent_id or "")
+    if row is None:
+        return "abandon_deferred"     # gone, not-failed, or concurrently changed
     from .goals import resolve_goal
     await resolve_goal(pool, goal_id, "abandoned",
                        owner_agent=(agent_id or None), credit_procedures=False)
@@ -176,8 +187,8 @@ async def _maybe_workaround(
         return "capability_gap"
     cap_name = (proposal.get("capability") or "").strip()
     new_obj = (proposal.get("objective") or "").strip() or objective
-    if cap_name and cap_name not in caps.split(", "):
-        return "capability_gap"       # LLM named a capability the agent doesn't own → not a workaround
+    if not cap_name or cap_name not in caps.split(", "):
+        return "capability_gap"       # empty (codex P2) or unowned capability → not a real workaround
     from .goals import create_goal
     sub = await create_goal(
         pool, embedder, objective=new_obj, priority=0.5, parent_id=goal_id,
@@ -242,10 +253,12 @@ async def _acquire_capability(
     emit the chain as INERT acquisition sub-goals (plan_state='awaiting_approval'). Nothing here
     executes an acquisition — that rides the autonomy gate + allowlist (Phase C.2). Re-emit
     guarded (a goal with a live acquisition child doesn't re-emit)."""
-    # Re-emit guard.
+    # Re-emit guard (codex P2): only a LIVE acquisition child suppresses re-emission — a
+    # terminal (achieved/failed/abandoned) child must NOT permanently block a fresh attempt.
     existing = await pool.fetchval(
         "SELECT 1 FROM symbol_goals WHERE parent_id=$1 AND source_type='acquisition' "
-        "AND status <> 'abandoned' AND ($2::text='' OR owner_agent=$2) LIMIT 1",
+        "AND status IN ('pending','active','decomposed','pursuing') "
+        "AND ($2::text='' OR owner_agent=$2) LIMIT 1",
         goal_id, agent_id or "")
     if existing:
         return "acquisition_pending"
@@ -338,7 +351,8 @@ async def apply_capability_remedy(
         # Re-emit guard: a live acquisition/workaround already targeting this capability.
         existing = await pool.fetchval(
             "SELECT 1 FROM symbol_goals WHERE source_type IN ('acquisition','workaround') "
-            "AND status <> 'abandoned' AND ($2::text='' OR owner_agent=$2) "
+            "AND status IN ('pending','active','decomposed','pursuing') "
+            "AND ($2::text='' OR owner_agent=$2) "
             "AND (source_ref->>'for_capability' = $1 OR source_ref->>'capability' = $1) LIMIT 1",
             cap, agent_id or "")
         if existing:

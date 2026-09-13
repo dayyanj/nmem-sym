@@ -65,6 +65,8 @@ INSERT INTO symbol_failures
      signature_embedding, attempted_strategy, reason_failed, recovery_action,
      preventative_rule, failure_class, episode_id, remedy, seen_count, updated_at)
 VALUES ($1, $2, $3, $4, $5, $6::vector, $7, $8, $9, $10, $11, $12, $13, 1, NOW())
+-- $14 = seen-count increment on CONFLICT: 1 for a real recurrence (raw outcome path), 0 when
+-- Stage A merely ENRICHES the row the outcome path already counted (no double-count, codex P2).
 ON CONFLICT (agent_id, situation_key) DO UPDATE SET
     failure_signature   = EXCLUDED.failure_signature,
     signature_embedding = EXCLUDED.signature_embedding,
@@ -90,7 +92,7 @@ ON CONFLICT (agent_id, situation_key) DO UPDATE SET
     remedy              = CASE WHEN EXCLUDED.remedy <> ''
                                THEN EXCLUDED.remedy
                                ELSE symbol_failures.remedy END,
-    seen_count          = symbol_failures.seen_count + 1,
+    seen_count          = symbol_failures.seen_count + $14,
     updated_at          = NOW()
 """
 
@@ -181,6 +183,7 @@ async def record_failure(
     failure_class: str = "",
     episode_id: int | None = None,
     remedy: str = "",
+    bump_seen: bool = True,
     agent_id: str = "",
 ) -> bool:
     """Distil one failure into ``symbol_failures`` (one row per situation; a recurrence
@@ -200,7 +203,7 @@ async def record_failure(
             _UPSERT_SQL, agent_id, _situation_key(action_type, goal_id), action_type,
             goal_id, failure_signature, emb, attempted_strategy or action_type,
             reason_failed, recovery_action, preventative_rule, failure_class, episode_id,
-            remedy)
+            remedy, 1 if bump_seen else 0)
         return True
     except Exception as e:  # noqa: BLE001 — a failed failure-write must never break acting
         log.debug("record_failure failed (non-fatal): %s", e)

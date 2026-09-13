@@ -236,54 +236,64 @@ async def distill_failures(
                 pool, embedder, situation, agent_id=agent_id, limit=3)
             lesson = await _distill_one(
                 ep, analogous, backends=backends, model=model, timeout_s=timeout_s)
-            if lesson is not None:
-                distilled += 1
-                # SAFETY (structural, not LLM-trusted): a governance block is never a
-                # capability gap — force policy_blocked so no remedy stage acquires around it.
-                if ep.get("block_kind") == "governance":
-                    lesson["failure_class"] = "policy_blocked"
-                # Phase B.1: classify the remedy (observe-only; not acted on here).
-                remedy = REMEDY_FOR_CLASS.get(lesson["failure_class"], "")
-                if mode == "active":
-                    ok = await record_failure(
-                        pool, embedder,
-                        action_type=ep.get("action_type") or "",
-                        goal_id=ep.get("goal_id"),
-                        failure_signature=situation,
-                        attempted_strategy=ep.get("attempted_strategy") or ep.get("action_type") or "",
-                        reason_failed=lesson["reason_failed"],
-                        recovery_action=lesson["recovery_action"],
-                        preventative_rule=lesson["preventative_rule"],
-                        failure_class=lesson["failure_class"],
-                        episode_id=ep.get("id"),
-                        remedy=remedy,
-                        agent_id=agent_id)
-                    if ok:
-                        written += 1
-                    # Phase B.2: act on the remedy (mutate the goal). Self-gates on
-                    # postmortem_remedy_goals; best-effort (never breaks the pass).
-                    if config.settings.postmortem_remedy_goals and remedy:
-                        from . import remedy as remedy_mod
-                        act = await remedy_mod.apply_remedy(
-                            pool, embedder, backends=backends, model=model,
-                            agent_id=agent_id, goal_id=ep.get("goal_id"),
-                            action_type=ep.get("action_type") or "",
-                            failure_class=lesson["failure_class"], remedy=remedy,
-                            lesson=lesson, timeout_s=timeout_s)
-                        log.info("postmortem[remedy] goal=%s remedy=%s -> %s",
-                                 ep.get("goal_id"), remedy, act)
-                else:  # canary
-                    log.info("postmortem[canary] ep=%s class=%s remedy=%s reason=%s recover=%s",
-                             ep.get("id"), lesson["failure_class"], remedy,
-                             lesson["reason_failed"][:120], lesson["recovery_action"][:120])
-        except Exception as e:  # noqa: BLE001 — one bad episode must not wedge the pass
-            log.warning("postmortem: distillation failed for episode %s: %s", ep.get("id"), e)
-        # Stamp regardless (success, canary, or skip) so a persistently-unparseable
-        # episode is retired rather than re-distilled every cycle.
+        except Exception as e:  # noqa: BLE001 — transient distill error
+            log.warning("postmortem: distill failed for episode %s: %s", ep.get("id"), e)
+            continue                     # DON'T stamp (codex P2) — retry a later cycle
+        if lesson is None:
+            continue                     # couldn't distil (transient/unparseable) — retry later
+        distilled += 1
+        # SAFETY (structural, not LLM-trusted): a governance block is never a capability gap —
+        # force policy_blocked so no remedy stage acquires around it.
+        if ep.get("block_kind") == "governance":
+            lesson["failure_class"] = "policy_blocked"
+        remedy = REMEDY_FOR_CLASS.get(lesson["failure_class"], "")   # Phase B.1 classification
+        persisted = (mode == "canary")   # canary "persists" by observing (log below)
         try:
-            await pool.execute(_STAMP_SQL, ep.get("id"))
-        except Exception as e:  # noqa: BLE001
-            log.debug("postmortem: stamp failed for episode %s: %s", ep.get("id"), e)
+            if mode == "active":
+                ok = await record_failure(
+                    pool, embedder,
+                    action_type=ep.get("action_type") or "",
+                    goal_id=ep.get("goal_id"),
+                    failure_signature=situation,
+                    attempted_strategy=ep.get("attempted_strategy") or ep.get("action_type") or "",
+                    reason_failed=lesson["reason_failed"],
+                    recovery_action=lesson["recovery_action"],
+                    preventative_rule=lesson["preventative_rule"],
+                    failure_class=lesson["failure_class"],
+                    episode_id=ep.get("id"),
+                    remedy=remedy,
+                    # This ENRICHES the row the outcome path already recorded for this situation —
+                    # don't double-count the occurrence (codex P2).
+                    bump_seen=False,
+                    agent_id=agent_id)
+                if ok:
+                    written += 1
+                    persisted = True
+                # Phase B.2: act on the remedy (mutate the goal). Best-effort; a remedy failure
+                # does not block stamping (the lesson persisted).
+                if config.settings.postmortem_remedy_goals and remedy:
+                    from . import remedy as remedy_mod
+                    act = await remedy_mod.apply_remedy(
+                        pool, embedder, backends=backends, model=model,
+                        agent_id=agent_id, goal_id=ep.get("goal_id"),
+                        action_type=ep.get("action_type") or "",
+                        failure_class=lesson["failure_class"], remedy=remedy,
+                        lesson=lesson, timeout_s=timeout_s)
+                    log.info("postmortem[remedy] goal=%s remedy=%s -> %s",
+                             ep.get("goal_id"), remedy, act)
+            else:  # canary
+                log.info("postmortem[canary] ep=%s class=%s remedy=%s reason=%s recover=%s",
+                         ep.get("id"), lesson["failure_class"], remedy,
+                         lesson["reason_failed"][:120], lesson["recovery_action"][:120])
+        except Exception as e:  # noqa: BLE001 — one bad episode must not wedge the pass
+            log.warning("postmortem: processing failed for episode %s: %s", ep.get("id"), e)
+        # Stamp ONLY if the lesson actually persisted (active write ok) or was observed (canary) —
+        # a transient write/LLM failure must not permanently retire the episode (codex P2).
+        if persisted:
+            try:
+                await pool.execute(_STAMP_SQL, ep.get("id"))
+            except Exception as e:  # noqa: BLE001
+                log.debug("postmortem: stamp failed for episode %s: %s", ep.get("id"), e)
 
     if considered:
         log.info("postmortem[%s]: %d considered, %d distilled, %d written",

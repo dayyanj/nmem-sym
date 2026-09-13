@@ -24,6 +24,8 @@ class _Pool:
         self.execs = []
 
     async def fetchrow(self, sql, *a):
+        if "SET status='abandoned'" in sql:        # atomic guarded abandon (WHERE status='failed')
+            return {"id": 1} if self._status == "failed" else None
         if "SELECT status FROM symbol_goals" in sql:
             return {"status": self._status} if self._status else None
         if "status = 'pending'" in sql:            # _REOPEN_SQL
@@ -82,8 +84,9 @@ async def test_abandon_deferred_when_still_active(monkeypatch):
     assert await _call(_Pool(status="active"), "abandon") == "abandon_deferred"
 
 
-async def test_abandon_goal_gone():
-    assert await _call(_Pool(status=None), "abandon") == "goal_gone"
+async def test_abandon_goal_gone_or_not_failed_defers():
+    # Atomic guard: a gone or non-failed goal doesn't match the WHERE status='failed' UPDATE.
+    assert await _call(_Pool(status=None), "abandon") == "abandon_deferred"
 
 
 # ── retry_differently ────────────────────────────────────────────
@@ -407,3 +410,14 @@ async def test_competence_acquisition_emits_inert_goal_agnostic(_acq, monkeypatc
     out = await _cap_call(_KPool(benefit=8.0))
     assert out.startswith("acquisition_emitted:vision-api")
     assert made[0] == ("awaiting_approval", None, "acquisition")   # inert + goal-agnostic
+
+
+async def test_policy_blocked_never_routes_to_acquisition():
+    """codex P1: a governance/policy block must NOT reach workaround/acquisition even if a
+    caller passes remedy='capability_gap' — failure_class='policy_blocked' short-circuits to
+    surfaced (never acquire around a guardrail)."""
+    out = await remedy.apply_remedy(
+        _Pool(), _Emb(), backends=["http://x"], model="m", agent_id="michelle",
+        goal_id=1, action_type="send_email", failure_class="policy_blocked",
+        remedy="capability_gap", lesson={})
+    assert out == "surfaced"
