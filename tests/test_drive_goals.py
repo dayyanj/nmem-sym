@@ -338,6 +338,11 @@ def _competence_bridge(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
     monkeypatch.setattr(sym_config.settings, "self_model_limitation_threshold", 0.3)
     monkeypatch.setattr(sym_config.settings, "competence_min_samples", 3)
+    # §6.4 inc.3: the projection now consults the backoff ledger — default to no suspensions / a no-op
+    # clear so the projection-shape tests stay focused (the backoff tests below override these).
+    monkeypatch.setattr(_bo, "load_suspensions", AsyncMock(return_value={}))
+    monkeypatch.setattr(_bo, "active_targets", AsyncMock(return_value=set()))
+    monkeypatch.setattr(_bo, "clear", AsyncMock())
     b = SymbolBridge(make_mock_graph())
     b._drives = DriveAccumulator()
     return b
@@ -414,6 +419,7 @@ async def test_do_improve_capability_delegates_to_remedy(monkeypatch):
         seen.update(capability=capability, reason=reason, benefit_floor=benefit_floor)
         return "workaround:" + capability
     monkeypatch.setattr(remedy, "apply_capability_remedy", fake_remedy)
+    monkeypatch.setattr(_bo, "record_no_match", AsyncMock(return_value={}))  # inc.3: isolate the delegation
     intent = Intent(drive_name="competence", action="improve_capability", pressure=0.9,
                     context={"target": {"ref": {"capability": "decompose"}}})
     assert await b._do_improve_capability(intent) is True
@@ -434,6 +440,95 @@ async def test_improve_capability_intent_skips_redundant_goal(monkeypatch):
                     context={"target": {"key": "competence:capability:x", "ref": {"capability": "x"}}})
     await b._maybe_create_goal_from_intent(intent)
     cgfi.assert_not_awaited()                               # remedy emits its own goals; no sandbox dup
+
+
+# ── §6.4 competence contract inc.3: remedy-attempt backoff (R4 analogue) ──────
+
+@pytest.mark.asyncio
+async def test_improve_capability_records_backoff_attempt(monkeypatch):
+    """The firing IS the attempt: a real remedy response accrues exponential futility (record_no_match)
+    and stamps the in-memory suspension so the concern stops re-firing until next_retry_at."""
+    from nmem_sym.drives import Intent
+    import nmem_sym.remedy as remedy
+    b = SymbolBridge(make_mock_graph())
+    monkeypatch.setattr(remedy, "apply_capability_remedy", AsyncMock(return_value="workaround:other"))
+    rec = AsyncMock(return_value={"next_retry_at": 9e12}); na = AsyncMock()
+    monkeypatch.setattr(_bo, "record_no_match", rec)
+    monkeypatch.setattr(_bo, "record_non_attempt", na)
+    intent = Intent(drive_name="competence", action="improve_capability", pressure=0.9,
+                    context={"target": {"ref": {"capability": "decompose"}}})
+    await b._do_improve_capability(intent)
+    rec.assert_awaited_once()
+    na.assert_not_awaited()
+    assert b._competence_backoff_suspended["decompose"] == 9e12
+
+
+@pytest.mark.asyncio
+async def test_improve_capability_non_attempt_no_futility(monkeypatch):
+    """I5: 'pending' (a remedy already in flight) never accrues futility — only an admission delay on
+    an existing row (record_non_attempt), and it does NOT suspend from nothing."""
+    from nmem_sym.drives import Intent
+    import nmem_sym.remedy as remedy
+    b = SymbolBridge(make_mock_graph())
+    monkeypatch.setattr(remedy, "apply_capability_remedy", AsyncMock(return_value="pending"))
+    rec = AsyncMock(); na = AsyncMock()
+    monkeypatch.setattr(_bo, "record_no_match", rec)
+    monkeypatch.setattr(_bo, "record_non_attempt", na)
+    intent = Intent(drive_name="competence", action="improve_capability", pressure=0.9,
+                    context={"target": {"ref": {"capability": "decompose"}}})
+    await b._do_improve_capability(intent)
+    rec.assert_not_awaited()                               # no futility for a non-attempt (I5)
+    na.assert_awaited_once()
+    assert b._competence_backoff_suspended == {}
+
+
+@pytest.mark.asyncio
+async def test_competence_projection_suspends_and_reopens(monkeypatch):
+    """A backed-off capability's concern is STAMPED suspended_until (excluded from firing, preserved —
+    not resolved); when the ledger no longer suspends it, the stamp clears → firing-eligible again."""
+    b = _competence_bridge(monkeypatch)
+    b._graph.pool.fetch = AsyncMock(return_value=[{"capability": "decompose", "mean_task_success": 0.1}])
+    await b._refresh_competence_projection()
+    assert _cap_concern(b, "decompose") is not None
+    # ledger now suspends this capability → projection stamps suspended_until (preserved, not resolved)
+    monkeypatch.setattr(_bo, "load_suspensions", AsyncMock(return_value={"decompose": 9e12}))
+    await b._refresh_competence_projection()
+    assert _cap_concern(b, "decompose").suspended_until == 9e12
+    # backoff expired (no longer suspended) → stamp cleared → firing-eligible again
+    monkeypatch.setattr(_bo, "load_suspensions", AsyncMock(return_value={}))
+    await b._refresh_competence_projection()
+    assert _cap_concern(b, "decompose").suspended_until == 0.0
+
+
+@pytest.mark.asyncio
+async def test_competence_recovery_clears_backoff_row(monkeypatch):
+    """A verified recovery discharges the concern AND clears its ledger row (a real recovery
+    transition — so a future re-weakening starts backoff fresh, not mid-exponent)."""
+    b = _competence_bridge(monkeypatch)
+    b._graph.pool.fetch = AsyncMock(return_value=[{"capability": "decompose", "mean_task_success": 0.1}])
+    await b._refresh_competence_projection()
+    clr = AsyncMock(); monkeypatch.setattr(_bo, "clear", clr)
+    # the recovered capability still has a ledger row → source-driven clear fires (even if no concern)
+    monkeypatch.setattr(_bo, "active_targets", AsyncMock(return_value={"decompose"}))
+    b._graph.pool.fetch = AsyncMock(return_value=[{"capability": "decompose", "mean_task_success": 0.9}])
+    await b._refresh_competence_projection()
+    assert _cap_concern(b, "decompose") is None            # discharged (I1 verified recovery)
+    clr.assert_awaited_once()                              # ledger row cleared
+
+
+@pytest.mark.asyncio
+async def test_competence_backoff_cleared_on_recovery_without_concern(monkeypatch):
+    """codex astra P2: after a restart, a capability that already measures healthy has NO weak concern
+    re-minted, yet its stale backoff row must still be cleared (driven by the source measurements) so a
+    later re-weakening starts the exponent fresh."""
+    b = _competence_bridge(monkeypatch)
+    clr = AsyncMock(); monkeypatch.setattr(_bo, "clear", clr)
+    monkeypatch.setattr(_bo, "active_targets", AsyncMock(return_value={"decompose"}))
+    # healthy measurement, no prior concern in memory (fresh process)
+    b._graph.pool.fetch = AsyncMock(return_value=[{"capability": "decompose", "mean_task_success": 0.9}])
+    await b._refresh_competence_projection()
+    assert _cap_concern(b, "decompose") is None            # no weak concern minted
+    clr.assert_awaited_once()                              # but the stale ledger row IS cleared
 
 
 @pytest.mark.asyncio

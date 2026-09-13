@@ -142,6 +142,19 @@ async def is_suspended(
     return retry > t
 
 
+async def active_targets(pool, *, owner: str | None, drive: str) -> set:
+    """Every ``target_fingerprint`` with a ledger row for this owner+drive, REGARDLESS of retry clock.
+    Unlike ``load_suspensions`` (only currently-suspended rows), this also surfaces stale/elapsed rows —
+    so a caller can clear the row of a target that has RECOVERED even when no live suspension or
+    in-memory concern exists (e.g. after a restart), letting a later re-occurrence start backoff fresh
+    rather than inheriting the old failure exponent (codex astra)."""
+    rows = await pool.fetch(
+        "SELECT target_fingerprint FROM drive_backoff WHERE owner = $1 AND drive = $2",
+        _norm_owner(owner), drive,
+    )
+    return {r["target_fingerprint"] for r in rows}
+
+
 async def load_suspensions(
     pool, *, owner: str | None, drive: str, corpus_revision: int | None = None,
     now: datetime | None = None,

@@ -286,6 +286,11 @@ class SymbolBridge:
         # without awaiting the async ledger (design §8.4/§9.1). The refresh also stamps each backed-off
         # recall concern's suspended_until from the value. Empty + unused unless the flag is on.
         self._recall_backoff_suspended: dict = {}
+        # §6.4 competence-drive contract backoff: in-memory {capability: next_retry_at} suspension
+        # projection, refreshed in _refresh_competence_projection. Mirrors _recall_backoff_suspended —
+        # a weak capability whose remedy attempts keep failing is SUSPENDED (firing excluded, concern
+        # preserved, I1) on an exponential retry clock; recovery clears it. Unused unless the flag is on.
+        self._competence_backoff_suspended: dict = {}
         # A5 DRIVES_GOAL_LLM_ENRICH: host-registered grounding (objectives + world
         # entities) for goal-objective enrichment. Set via set_goal_enrichment_context.
         self._goal_enrich_ctx: dict | None = None
@@ -1349,11 +1354,41 @@ class SymbolBridge:
                 # remedy action) "succeeding" would clear the concern without the capability
                 # actually improving, and the next projection re-mints it (churn). Standing need.
                 cc.resolve_on_action = False
+        # §6.4 backoff: reload the suspension projection (retry-clock only — deliberately NOT
+        # corpus-reopen: for competence a capability's OWN sample advancing while still weak is exactly
+        # when NOT to reopen) and apply it to the contract concerns, mirroring _refresh_recall_backoff.
+        # A recovered capability is discharged AND its ledger row cleared (a real recovery transition).
+        susp = await drive_backoff.load_suspensions(
+            self._graph.pool, owner=owner, drive='competence')
+        self._competence_backoff_suspended = susp
+        # Clear the ledger row of any capability that has RECOVERED (measured >= thr), driven by the
+        # SOURCE measurements rather than the in-memory concerns — so a capability that came back healthy
+        # while the process was down (no weak concern re-minted) still gets its stale row cleared, and a
+        # later re-weakening starts the exponent fresh, not mid-backoff (codex astra P2). active_targets
+        # surfaces stale/elapsed rows that load_suspensions omits; the intersection is usually empty.
+        recovered = {cap for cap, rate in measured.items() if rate >= thr}
+        if recovered:
+            backed = await drive_backoff.active_targets(
+                self._graph.pool, owner=owner, drive='competence')
+            for cap in (recovered & backed):
+                await self._safe("competence_backoff_clear", drive_backoff.clear(
+                    self._graph.pool, owner=owner, drive='competence', action='improve_capability',
+                    target_kind='capability', target_fingerprint=cap))
+                susp.pop(cap, None)
         for c in list(drives.concerns.all()):
-            if c.drive == 'competence' and c.target_kind == 'capability' and c.is_contract:
-                cap = (c.target_ref or {}).get('capability')
-                if cap is not None and cap in measured and measured[cap] >= thr:
-                    drives.concerns.resolve(c.key, authorized=True)   # VERIFIED recovery (I1)
+            if not (c.drive == 'competence' and c.target_kind == 'capability' and c.is_contract):
+                continue
+            cap = (c.target_ref or {}).get('capability')
+            if cap is not None and cap in measured and measured[cap] >= thr:
+                drives.concerns.resolve(c.key, authorized=True)   # VERIFIED recovery (I1; row cleared above)
+                continue
+            retry = susp.get(cap)
+            if retry is not None:
+                # Stamp suspended_until (wall-clock epoch) — preserved, excluded from firing, never
+                # decay-evicted until this instant; then firing-eligible again (R5 isolation + R4).
+                c.suspended_until = retry.timestamp() if hasattr(retry, "timestamp") else float(retry)
+            elif c.suspended_until:
+                c.suspended_until = 0.0   # backoff expired → firing-eligible again
 
     async def tick_drives(self, dt: float) -> list:
         """Advance drives by dt seconds. Returns any intents that fired.
@@ -3820,7 +3855,43 @@ class SymbolBridge:
         log.info("competence contract: improve '%s' (pressure=%.2f, benefit_floor=%.2f) → remedy: %s",
                  cap, intent.pressure, benefit, outcome)
         await viz_emit("competence.remedy", {"capability": cap, "outcome": outcome})
+        # §6.4 backoff: the firing IS the attempt — space out re-attempts for a capability that keeps
+        # failing to recover (the projection clears the ledger on verified recovery).
+        await self._safe("competence_backoff_record", self._record_competence_attempt(cap, outcome))
         return True
+
+    # Non-attempt outcomes (I5): a remedy already in flight ('pending') or an infra failure ('error')
+    # did NOT launch a new attempt, so they never accrue futility — only an admission delay on an
+    # existing row. Everything else (workaround/acquisition/not_worth_it/capability_gap/disabled) is a
+    # genuine remedy RESPONSE whose re-attempt should back off exponentially.
+    #   CAVEAT (codex astra, coordinated with the remedy owner): 'capability_gap' is treated here as a
+    #   real evaluated response (no owned workaround + acquisition off/none → back off, else an
+    #   un-remediable weak capability would re-run the workaround LLM every cooldown forever). This is
+    #   correct ONLY while remedy surfaces a transient LLM outage as 'error' (→ non-attempt above), not
+    #   collapsed into 'capability_gap'. This side is forward-compatible: the moment
+    #   apply_capability_remedy returns 'error' on an infra failure, it lands in _COMPETENCE_NON_ATTEMPT
+    #   automatically — no change here. See _design/competence-contract-infra-error-handoff.md.
+    _COMPETENCE_NON_ATTEMPT = frozenset({"pending", "error", "no_capability", "no_goal"})
+
+    async def _record_competence_attempt(self, cap: str, outcome: str | None) -> None:
+        """§6.4 backoff ledger write for one improve_capability attempt (fail-open). Mirrors the recall
+        settlement trichotomy: a real remedy response accrues exponential futility + suspends firing;
+        a non-attempt gets an admission delay on an existing row only (I5 — never mint futility for a
+        target we did not actually act on)."""
+        owner = self.effective_owner()
+        base = int(config.settings.competence_backoff_base_seconds)
+        cap_s = int(config.settings.competence_backoff_cap_seconds)
+        key = dict(owner=owner, drive='competence', action='improve_capability',
+                   target_kind='capability', target_fingerprint=cap)
+        if outcome is None or outcome in self._COMPETENCE_NON_ATTEMPT:
+            await drive_backoff.record_non_attempt(
+                self._graph.pool, **key, outcome=(outcome or "unavailable"), base_seconds=base)
+            return
+        row = await drive_backoff.record_no_match(
+            self._graph.pool, **key, corpus_revision=0, base_seconds=base, cap_seconds=cap_s)
+        retry = row.get("next_retry_at") if isinstance(row, dict) else None
+        if retry is not None:
+            self._competence_backoff_suspended[cap] = retry
 
     async def _do_exploration(self, target: dict | None = None) -> None:
         """Drive-triggered exploration.
