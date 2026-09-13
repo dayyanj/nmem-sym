@@ -39,6 +39,17 @@ CAPABILITY_GAP = "capability_gap"
 ABANDON = "abandon"
 RESPECT_POLICY = "respect_policy"
 
+
+class RemedyLLMUnavailable(Exception):
+    """A remedy-path LLM call failed at transport/parse level (timeout, connection, HTTP error, or a
+    malformed/non-object response) — i.e. NO usable answer came back. This is NOT a substantive
+    'no workaround / no plan' result, so a caller must surface it as ``error`` (a non-attempt), NEVER
+    record it as a ``capability_gap``. Both ``apply_remedy`` and ``apply_capability_remedy`` wrap their
+    body in ``except Exception → "error"``, so raising this from the LLM helpers routes a transient
+    outage to ``error``. That matters for the §6.4 competence drive: its backoff treats ``error`` as a
+    non-attempt (I5) and ``capability_gap`` as a real attempt, so misclassifying an LLM blip as a gap
+    would accrue exponential futility and suppress a capability's improvement for hours."""
+
 _WORKAROUND_SCHEMA = {
     "type": "object",
     "properties": {
@@ -427,7 +438,7 @@ async def _worth_it(pool, agent_id: str, cap: str, chain: list,
     return (cost > 0 and (float(benefit) / cost) >= ceiling), float(benefit), float(cost)
 
 
-async def _acquire_llm(objective, lesson, *, backends, model, timeout_s) -> dict | None:
+async def _acquire_llm(objective, lesson, *, backends, model, timeout_s) -> dict:
     import httpx
     system = (
         "An action failed because the agent lacks a capability, and no owned tool works around it. "
@@ -458,13 +469,18 @@ async def _acquire_llm(objective, lesson, *, backends, model, timeout_s) -> dict
             if content.startswith("json"):
                 content = content[4:]
         data = json.loads(content)
-        return data if isinstance(data, dict) else None
-    except Exception as e:  # noqa: BLE001 — fail-open to "no plan" (→ recorded capability_gap)
+        if not isinstance(data, dict):
+            raise RemedyLLMUnavailable("acquisition response was not a JSON object")
+        return data
+    except RemedyLLMUnavailable:
+        raise
+    except Exception as e:  # noqa: BLE001 — transport/parse failure is NOT a real gap (I5): surface
+        # it so the caller returns "error" (a non-attempt), never a capability_gap from a blip.
         log.warning("acquisition LLM call failed for %r: %s", objective[:60], e)
-        return None
+        raise RemedyLLMUnavailable(str(e)) from e
 
 
-async def _workaround_llm(objective, lesson, caps, *, backends, model, timeout_s) -> dict | None:
+async def _workaround_llm(objective, lesson, caps, *, backends, model, timeout_s) -> dict:
     import httpx
     system = (
         "An action failed because a capability seemed missing. Decide if the agent can achieve "
@@ -494,7 +510,12 @@ async def _workaround_llm(objective, lesson, caps, *, backends, model, timeout_s
             if content.startswith("json"):
                 content = content[4:]
         data = json.loads(content)
-        return data if isinstance(data, dict) else None
-    except Exception as e:  # noqa: BLE001 — fail-open to "no workaround" (→ capability_gap)
+        if not isinstance(data, dict):
+            raise RemedyLLMUnavailable("workaround response was not a JSON object")
+        return data
+    except RemedyLLMUnavailable:
+        raise
+    except Exception as e:  # noqa: BLE001 — transport/parse failure is NOT a "no workaround" answer
+        # (I5): surface it so the caller returns "error" (a non-attempt), never a capability_gap.
         log.warning("workaround LLM call failed for goal objective %r: %s", objective[:60], e)
-        return None
+        raise RemedyLLMUnavailable(str(e)) from e

@@ -421,3 +421,77 @@ async def test_policy_blocked_never_routes_to_acquisition():
         goal_id=1, action_type="send_email", failure_class="policy_blocked",
         remedy="capability_gap", lesson={})
     assert out == "surfaced"
+
+
+# ── Infra-error distinction (I5): an LLM outage is NOT a capability_gap ──────────
+# A transient transport/parse failure in a remedy LLM call must surface as "error" (a non-attempt),
+# never a recorded capability_gap — else the §6.4 competence backoff (which treats capability_gap as a
+# real attempt) accrues exponential futility from an LLM blip and suppresses improvement for hours.
+
+async def test_competence_llm_failure_is_error_not_gap(monkeypatch):
+    async def descs(*a, **k):
+        return [{"name": "query_db"}]
+    monkeypatch.setattr(planning, "live_descriptors", descs)
+    async def boom(*a, **k):
+        raise remedy.RemedyLLMUnavailable("read timeout")
+    monkeypatch.setattr(remedy, "_workaround_llm", boom)
+    assert await _cap_call(_KPool()) == "error"          # NOT "capability_gap"
+
+
+async def test_capability_gap_llm_failure_is_error(monkeypatch):
+    """Goal path: a workaround-LLM outage → error, not a recorded capability_gap."""
+    async def descs(*a, **k):
+        return [{"name": "query_db"}]
+    monkeypatch.setattr(planning, "live_descriptors", descs)
+    async def boom(*a, **k):
+        raise remedy.RemedyLLMUnavailable("connection refused")
+    monkeypatch.setattr(remedy, "_workaround_llm", boom)
+    out = await _call(_Pool(status="failed", obj="find X"), "capability_gap",
+                      failure_class="external_precondition", lesson={"reason_failed": "x"})
+    assert out == "error"
+
+
+class _FakeResp:
+    def __init__(self, content):
+        self._c = content
+    def raise_for_status(self):
+        pass
+    def json(self):
+        return {"choices": [{"message": {"content": self._c}}]}
+
+
+def _fake_httpx(monkeypatch, *, raises=None, content=None):
+    import httpx
+    class _Client:
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *a):
+            return False
+        async def post(self, *a, **k):
+            if raises is not None:
+                raise raises
+            return _FakeResp(content)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: _Client())
+
+
+async def test_workaround_llm_raises_on_transport_failure(monkeypatch):
+    import httpx
+    _fake_httpx(monkeypatch, raises=httpx.ConnectError("backend down"))
+    with pytest.raises(remedy.RemedyLLMUnavailable):
+        await remedy._workaround_llm("obj", {}, "query_db",
+                                     backends=["http://x"], model="m", timeout_s=1)
+
+
+async def test_acquire_llm_raises_on_non_object_response(monkeypatch):
+    # a valid-JSON but non-object response ([1,2,3]) is not a usable answer → raise, not None→gap
+    _fake_httpx(monkeypatch, content="[1, 2, 3]")
+    with pytest.raises(remedy.RemedyLLMUnavailable):
+        await remedy._acquire_llm("obj", {}, backends=["http://x"], model="m", timeout_s=1)
+
+
+async def test_workaround_llm_returns_valid_dict(monkeypatch):
+    # a genuine "no workaround" answer is a valid dict (→ caller yields capability_gap), NOT a raise
+    _fake_httpx(monkeypatch, content='{"has_workaround": false}')
+    out = await remedy._workaround_llm("obj", {}, "query_db",
+                                       backends=["http://x"], model="m", timeout_s=1)
+    assert out == {"has_workaround": False}
