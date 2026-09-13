@@ -676,3 +676,37 @@ CREATE TABLE IF NOT EXISTS drive_backoff (
     UNIQUE (owner, drive, action, target_kind, target_fingerprint)
 );
 CREATE INDEX IF NOT EXISTS idx_drive_backoff_retry ON drive_backoff (owner, drive, next_retry_at) WHERE next_retry_at IS NOT NULL;
+
+-- ============================================================
+-- Self-capability statistics (migration 026). Coarse per-action self-model
+-- (self_capability_stats) + venture+domain-scoped competence (self_capability_scoped, §12.9).
+-- Previously lazy-created by capability.py; now migration-tracked. Kept in sync with
+-- capability.py (SELF_CAPABILITY_TABLE_SQL / SELF_CAPABILITY_SCOPED_TABLE_SQL) and migration 026.
+-- ============================================================
+CREATE TABLE IF NOT EXISTS self_capability_stats (
+    id                BIGSERIAL PRIMARY KEY,
+    agent_id          TEXT NOT NULL DEFAULT '',
+    capability        TEXT NOT NULL,               -- coarse self-assessment unit: the action_type
+    success_count     INT NOT NULL DEFAULT 0,
+    failure_count     INT NOT NULL DEFAULT 0,
+    sample_size       INT NOT NULL DEFAULT 0,
+    mean_task_success FLOAT NOT NULL DEFAULT 0.0,
+    best_strategy     TEXT NOT NULL DEFAULT '',    -- distilled later (may be empty)
+    failure_modes     TEXT NOT NULL DEFAULT '',    -- distilled later (may be empty)
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (agent_id, capability)
+);
+
+CREATE TABLE IF NOT EXISTS self_capability_scoped (
+    id                BIGSERIAL PRIMARY KEY,
+    agent_id          TEXT NOT NULL DEFAULT '',
+    venture           TEXT NOT NULL DEFAULT '',    -- tenant partition: tenant-A | tenant-B | client-X
+    domain            TEXT NOT NULL DEFAULT '',    -- area within the venture: architecture | outreach | ...
+    capability        TEXT NOT NULL DEFAULT '',    -- action_type; '' = domain-level aggregate
+    success_count     INT NOT NULL DEFAULT 0,
+    failure_count     INT NOT NULL DEFAULT 0,
+    sample_size       INT NOT NULL DEFAULT 0,
+    mean_task_success FLOAT NOT NULL DEFAULT 0.0,
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (agent_id, venture, domain, capability)
+);
