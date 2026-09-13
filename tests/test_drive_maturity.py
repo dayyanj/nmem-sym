@@ -270,8 +270,10 @@ async def test_terminal_competence_remedy_recorded_as_churn(monkeypatch):
     assert bridge._drives._discharge_ewma["competence"] == baseline
     assert bridge._drives._genuine_discharges == 0
 
-    # Terminal failure (capability_gap): no recovery will come → recorded as churn (EWMA drops).
-    monkeypatch.setattr(remedy, "apply_capability_remedy", AsyncMock(return_value="capability_gap"))
+    # Terminal failure (SUFFIXED 'not_worth_it:<cap>', the real return shape): matched on the tag
+    # prefix → recorded as churn (EWMA drops). Regression for the suffix-miss codex caught.
+    monkeypatch.setattr(remedy, "apply_capability_remedy",
+                        AsyncMock(return_value="not_worth_it:sql_joins"))
     await bridge._do_improve_capability(intent)
     assert bridge._drives._discharge_ewma["competence"] < baseline
     assert bridge._drives._genuine_discharges == 0   # churn is not a genuine discharge

@@ -4021,7 +4021,8 @@ class SymbolBridge:
         # work ('workaround'/'acquisition') and non-attempts ('pending'/'error') are NOT recorded —
         # a workaround that recovers is credited at the projection; one that doesn't is spaced by
         # backoff.
-        if outcome in self._COMPETENCE_TERMINAL_FAILURE and self._drives is not None:
+        if (outcome or "").split(":", 1)[0] in self._COMPETENCE_TERMINAL_FAILURE \
+                and self._drives is not None:
             self._drives._record_discharge('competence', 0.0)
         # §6.4 backoff: the firing IS the attempt — space out re-attempts for a capability that keeps
         # failing to recover (the projection clears the ledger on verified recovery).
@@ -4032,6 +4033,8 @@ class SymbolBridge:
     # no recovering work (no owned workaround + acquisition off/unavailable), so no later recovery
     # will arrive. These are recorded as competence churn (0.0). Distinct from deferred work
     # (workaround/acquisition → recovery credited at the projection) and non-attempts (pending/error).
+    # Matched on the tag PREFIX (before ':') since apply_capability_remedy suffixes some tags with the
+    # capability, e.g. 'not_worth_it:<capability>'.
     _COMPETENCE_TERMINAL_FAILURE = frozenset({"not_worth_it", "capability_gap"})
 
     # Non-attempt outcomes (I5): a remedy already in flight ('pending') or an infra failure ('error')
