@@ -58,6 +58,7 @@ def e2e(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
     monkeypatch.setattr(sym_config.settings, "drives_relief_engine", True)
     monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
+    monkeypatch.setattr(sym_config.settings, "self_capability_enabled", True)
     monkeypatch.setattr(sym_config.settings, "self_model_limitation_threshold", 0.3)
     monkeypatch.setattr(sym_config.settings, "competence_min_samples", 3)
     # External I/O edges — the ONLY things mocked. Defaults: no prior suspensions / rows.
@@ -141,3 +142,28 @@ async def test_llm_outage_fires_but_is_non_attempt(e2e, monkeypatch):
     rec.assert_not_awaited()
     # the need honestly persists — nothing discharged it (deferred-outward; no verified recovery)
     assert _cap_concern(b, "decompose") is not None
+
+
+async def test_projection_skipped_without_relief_engine(e2e, monkeypatch):
+    """codex astra / graduation guard: the is_contract → improve_capability route exists ONLY under the
+    relief engine (select_relief_action). With the engine OFF the static DRIVE_ACTIONS map would route
+    competence to legacy 'extract' — no _do_improve_capability, no backoff → an unbounded extract loop.
+    So with drives_contract_competence default-on, tick_drives must SKIP the projection when the engine
+    is off (no standing concerns minted → legacy diffuse competence, byte-identical). The projection is
+    likewise skipped without self_capability_enabled (its source table is created lazily by capability
+    tracking) — the fixture sets it on, so this test isolates the relief-engine gate."""
+    from unittest.mock import AsyncMock
+    b = e2e
+    _set_caps(b, {"decompose": 0.08, "plan_multistep": 0.08})
+    spy = AsyncMock()
+    monkeypatch.setattr(b, "_refresh_competence_projection", spy)
+
+    # engine OFF → projection NOT run (even though the contract flag is on + weak caps present)
+    monkeypatch.setattr(sym_config.settings, "drives_relief_engine", False)
+    await b.tick_drives(0.1)
+    spy.assert_not_awaited()
+
+    # engine ON → projection runs
+    monkeypatch.setattr(sym_config.settings, "drives_relief_engine", True)
+    await b.tick_drives(0.1)
+    spy.assert_awaited()

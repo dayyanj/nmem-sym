@@ -1345,14 +1345,24 @@ class SymbolBridge:
             return
         thr = config.settings.self_model_limitation_threshold
         owner = self.effective_owner()
-        rows = await self._graph.pool.fetch(
-            """
-            SELECT capability, mean_task_success
-            FROM self_capability_stats
-            WHERE sample_size >= $2 AND ($1 = '' OR agent_id = $1)
-            """,
-            owner, int(config.settings.competence_min_samples),
-        )
+        try:
+            rows = await self._graph.pool.fetch(
+                """
+                SELECT capability, mean_task_success
+                FROM self_capability_stats
+                WHERE sample_size >= $2 AND ($1 = '' OR agent_id = $1)
+                """,
+                owner, int(config.settings.competence_min_samples),
+            )
+        except Exception as e:  # noqa: BLE001
+            # self_capability_stats is created LAZILY by record_capability_outcome, so on a fresh DB
+            # (capability tracking enabled but no outcome recorded yet) the table may not exist. Treat
+            # its absence as "no tracked capabilities" → dormant, WITHOUT churning the error counter
+            # every tick (codex astra). Only undefined_table (42P01) is swallowed; real errors re-raise
+            # to the _safe wrapper as before.
+            if getattr(e, "sqlstate", None) == "42P01":
+                return
+            raise
         measured = {r["capability"]: float(r["mean_task_success"]) for r in rows}
         drive = drives.drives.get('competence')
         max_p = drive.params.max_pressure if drive is not None else 3.0
@@ -1440,7 +1450,19 @@ class SymbolBridge:
         # §6.4 competence contract: re-derive the capability standing-pressure projection from the
         # live source (self_capability_stats). Source-derived (no event/envelope); fail-open. Inert
         # unless the contract flag is on (and dormant until a weak capability is tracked).
-        if config.settings.drives_contract_competence:
+        # ALSO gated on drives_relief_engine (codex astra): the contract's is_contract concern reaches
+        # improve_capability → remedy + backoff ONLY through select_relief_action, which tick() uses
+        # only when the engine is on. With the engine OFF the static DRIVE_ACTIONS map routes
+        # competence to legacy 'extract' — which never reaches _do_improve_capability /
+        # _record_competence_attempt, so a minted contract concern would re-fire every cooldown with
+        # NO backoff (an unbounded extract loop). So don't mint standing concerns without the routing
+        # substrate: no engine → legacy diffuse competence (byte-identical), no contract.
+        # AND gated on self_capability_enabled (codex astra): the projection's SOURCE table
+        # (self_capability_stats) is created LAZILY by record_capability_outcome, so with capability
+        # tracking off the direct SELECT would fail every tick (warning tracebacks + error-counter
+        # increments) instead of being dormant. No tracking → no source → skip: truly dormant.
+        if (config.settings.drives_contract_competence and config.settings.drives_relief_engine
+                and config.settings.self_capability_enabled):
             await self._safe("competence_projection", self._refresh_competence_projection())
 
         # §7.3b: refresh the maturity graph-size cache on a slow cadence (≥60s). In the COMMON tick

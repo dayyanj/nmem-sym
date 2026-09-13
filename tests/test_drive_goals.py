@@ -391,6 +391,31 @@ async def test_competence_projection_ignores_healthy_capability(monkeypatch):
     assert _cap_concern(b, "pursue_knowledge") is None
 
 
+@pytest.mark.asyncio
+async def test_competence_projection_dormant_on_missing_source_table(monkeypatch):
+    """codex astra: self_capability_stats is created lazily, so on a fresh DB the projection's SELECT
+    can hit undefined_table (42P01). That must be DORMANT (no mint, no raise, no error-counter churn),
+    not a per-tick traceback — now that the contract is default-on."""
+    class _UndefinedTable(Exception):
+        sqlstate = "42P01"
+    b = _competence_bridge(monkeypatch)
+    b._graph.pool.fetch = AsyncMock(side_effect=_UndefinedTable("relation does not exist"))
+    await b._refresh_competence_projection()               # must not raise
+    assert _cap_concern(b, "decompose") is None            # nothing minted → dormant
+
+
+@pytest.mark.asyncio
+async def test_competence_projection_reraises_real_db_error(monkeypatch):
+    """A NON-undefined-table DB error (e.g. connection failure) must still propagate (to _safe) — the
+    missing-table swallow is scoped to 42P01 only, never a blanket except."""
+    class _ConnBoom(Exception):
+        sqlstate = "08006"                                 # connection_failure, not undefined_table
+    b = _competence_bridge(monkeypatch)
+    b._graph.pool.fetch = AsyncMock(side_effect=_ConnBoom("conn lost"))
+    with pytest.raises(_ConnBoom):
+        await b._refresh_competence_projection()
+
+
 # ── §6.4 competence contract inc.2: action delegation to remedy ──────────────
 
 def test_competence_contract_routes_to_improve_capability():

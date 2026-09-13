@@ -91,6 +91,12 @@ _DEFAULT_ON = {
     # eligibility-gated on un-boosted pressure ⇒ NOT a pressure floor; open-loop drives never aged),
     # and the boost is 0 without accrued starvation, so an unstarved arbiter is byte-identical.
     "drives_aging_enabled",
+    # Drive-homeostasis §6.4 competence contract — GRADUATED default-on 2026-09-13: proven via
+    # tests/test_competence_contract_e2e.py (full lifecycle through the real arbiter/dispatch) + a
+    # live forced-weak-capability trial on michelle. DORMANT unless self_capability_enabled feeds
+    # self_capability_stats AND a capability is weak; the remedy action arm additionally needs
+    # postmortem_remedy_goals (else improve_capability → 'disabled', backoff-bounded). Safe default.
+    "drives_contract_competence",
 }
 
 
