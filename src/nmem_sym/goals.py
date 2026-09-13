@@ -177,6 +177,37 @@ class GoalStats:
 # ── Goal lifecycle ─────────────────────────────────────────
 
 
+def matched_ventures(objective: str) -> list[str]:
+    """§12.9 P1-3: DISTINCT canonical ventures NAMED in the objective, in registry order.
+    Word-boundary, case-insensitive; returns the registry's canonical spelling. Empty registry
+    or scope-source off → []. The caller decides: exactly one → scope; zero/multiple → ambiguous."""
+    s = config.settings
+    if not getattr(s, "metacog_scope_source_enabled", False):
+        return []
+    out: list[str] = []
+    for v in (getattr(s, "metacog_scope_ventures", "") or "").split(","):
+        v = v.strip()
+        if v and v not in out and re.search(r"(?<!\w)" + re.escape(v) + r"(?!\w)",
+                                            objective or "", re.IGNORECASE):
+            out.append(v)
+    return out
+
+
+def resolve_goal_scope(objective: str, parent_venture: str | None = None) -> dict | None:
+    """§12.9 P1-3/P2-6: deterministic venture (+ fixed domain='general') for a goal, or None
+    (→ coarse-only, no fabrication). Top-level: EXACTLY ONE match → scope. Sub-goal (parent_venture
+    set), conservative: names none → inherit parent; names exactly the parent → retain; a DIFFERENT
+    single venture or MULTIPLE → withhold (conflict). Domain fixed 'general' (venture-level; §12.9 P1-4)."""
+    ms = matched_ventures(objective)
+    if len(ms) == 1:
+        if parent_venture is None or ms[0] == parent_venture:
+            return {"venture": ms[0], "domain": "general"}
+        return None                                   # single but DIFFERENT from parent → conflict
+    if not ms and parent_venture is not None:
+        return {"venture": parent_venture, "domain": "general", "scope_inherited": True}
+    return None                                       # zero (top-level) or multiple → ambiguous
+
+
 async def create_goal(
     pool,
     embedder,
@@ -215,6 +246,26 @@ async def create_goal(
                     depth, config.settings.goal_max_depth, objective[:80])
         return -1
 
+    # §12.9 Piece 2 — inferred venture scope for scoped-competence accrual. Flag-gated + fail-open;
+    # an explicit source_ref['venture'] (host-set) wins. Copies the caller dict (P2-9): adds no field
+    # and runs no scope query when the flag is off → byte-identical.
+    sref = dict(source_ref or {})
+    if (getattr(config.settings, "metacog_scope_source_enabled", False)
+            and "venture" not in sref):
+        parent_venture = None
+        if parent_id is not None:
+            try:
+                psr = await pool.fetchval(
+                    "SELECT source_ref FROM symbol_goals WHERE id = $1", parent_id)
+                if psr:
+                    psr = json.loads(psr) if isinstance(psr, str) else psr
+                    parent_venture = (psr or {}).get("venture")
+            except Exception as e:  # noqa: BLE001 — scope inference is best-effort
+                log.debug("goal scope: parent lookup failed (fail-open): %s", e)
+        scope = resolve_goal_scope(objective, parent_venture)
+        if scope:
+            sref.update(scope)
+
     row = await pool.fetchrow("""
         INSERT INTO symbol_goals
             (objective, objective_embedding, priority, parent_id, depth,
@@ -228,7 +279,7 @@ async def create_goal(
         parent_id,
         depth,
         source_type,
-        json.dumps(source_ref or {}),
+        json.dumps(sref),
         deadline,
         owner_agent,
     )

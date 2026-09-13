@@ -1226,3 +1226,92 @@ class TestAmbientActivationCanary:
         d, m = await bridge._ambient_directive(
             {"kind": "node", "ref": {"curiosity_signal_id": 7, "node_label": "x"}})
         assert d is None and m == {}
+
+
+# ── §12.9 Piece 2: scope source (venture registry + eligibility + idempotency) ──
+from nmem_sym.goals import matched_ventures, resolve_goal_scope as _resolve_scope
+
+
+def _scope_on(monkeypatch, ventures="Spwig,CocosBotanica,DJ-AI"):
+    monkeypatch.setattr(sym_config.settings, "metacog_scope_source_enabled", True, raising=False)
+    monkeypatch.setattr(sym_config.settings, "metacog_scope_ventures", ventures, raising=False)
+
+
+class TestScopeSource:
+    def test_matched_ventures_exactly_one_multiple_none(self, monkeypatch):
+        _scope_on(monkeypatch)
+        assert matched_ventures("Map the Spwig technical architecture") == ["Spwig"]
+        assert matched_ventures("about spwig stuff") == ["Spwig"]            # case-insensitive→canonical
+        assert matched_ventures("map DJ-AI profile") == ["DJ-AI"]            # hyphen boundary
+        assert matched_ventures("Spwig and CocosBotanica intersection") == ["Spwig", "CocosBotanica"]
+        assert matched_ventures("nothing relevant") == []
+        assert matched_ventures("Spwiggy widget") == []                     # substring must NOT match
+
+    def test_matched_ventures_off_by_default(self, monkeypatch):
+        monkeypatch.setattr(sym_config.settings, "metacog_scope_source_enabled", False, raising=False)
+        monkeypatch.setattr(sym_config.settings, "metacog_scope_ventures", "Spwig", raising=False)
+        assert matched_ventures("Spwig") == []
+
+    def test_resolve_goal_scope_rules(self, monkeypatch):
+        _scope_on(monkeypatch)
+        assert _resolve_scope("Spwig arch") == {"venture": "Spwig", "domain": "general"}
+        assert _resolve_scope("Spwig and CocosBotanica") is None            # multiple → ambiguous
+        assert _resolve_scope("nothing") is None
+        # inheritance: child names none + parent → inherit (flagged)
+        assert _resolve_scope("Establish: node", parent_venture="Spwig") == {
+            "venture": "Spwig", "domain": "general", "scope_inherited": True}
+        # child names PARENT → retain
+        assert _resolve_scope("Spwig task", parent_venture="Spwig") == {"venture": "Spwig", "domain": "general"}
+        # child names a DIFFERENT single venture → conflict → withhold
+        assert _resolve_scope("CocosBotanica task", parent_venture="Spwig") is None
+
+    @pytest.mark.asyncio
+    async def test_scoped_eligibility_and_idempotency(self, monkeypatch):
+        monkeypatch.setattr(sym_config.settings, "metacog_scoped_competence_enabled", True, raising=False)
+        bridge = SymbolBridge(make_mock_graph())
+        spy = AsyncMock(return_value=True)
+        monkeypatch.setattr(bridge, "_record_scoped_capability_from_outcome", spy)
+        common = dict(action_type="x", source="s", venture="Spwig", domain="general")
+        # eligible ran-success → credited once
+        await bridge.record_action_outcome(status="success", outcome_status="success", proposal_id="p1", **common)
+        assert spy.await_count == 1
+        # duplicate DELIVERY (same proposal_id) → not re-credited
+        await bridge.record_action_outcome(status="success", outcome_status="success", proposal_id="p1", **common)
+        assert spy.await_count == 1 and bridge._scope_counters["duplicate"] == 1
+        # BLOCKED (never ran, coarse status flattened to failure) → ineligible → not credited
+        await bridge.record_action_outcome(status="failure", outcome_status="blocked", proposal_id="p2", **common)
+        assert spy.await_count == 1 and bridge._scope_counters["ineligible"] == 1
+        # ERROR (raised|unknown) → ineligible
+        await bridge.record_action_outcome(status="failure", outcome_status="error", proposal_id="p3", **common)
+        assert spy.await_count == 1 and bridge._scope_counters["ineligible"] == 2
+        # a genuine re-pursuit = NEW proposal_id → a real new sample
+        await bridge.record_action_outcome(status="failure", outcome_status="failure", proposal_id="p4", **common)
+        assert spy.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_scope_resolved_from_goal_id(self, monkeypatch):
+        monkeypatch.setattr(sym_config.settings, "metacog_scoped_competence_enabled", True, raising=False)
+        monkeypatch.setattr(sym_config.settings, "metacog_scope_source_enabled", True, raising=False)
+        bridge = SymbolBridge(make_mock_graph())
+        monkeypatch.setattr(bridge, "_resolve_goal_scope", AsyncMock(return_value=("Spwig", "general")))
+        spy = AsyncMock(return_value=True)
+        monkeypatch.setattr(bridge, "_record_scoped_capability_from_outcome", spy)
+        # no explicit venture/domain → resolved from goal_id
+        await bridge.record_action_outcome(status="success", outcome_status="success",
+                                           proposal_id="g1", goal_id=42, action_type="x", source="s")
+        bridge._resolve_goal_scope.assert_awaited_once_with(42)
+        assert spy.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_scope_source_off_no_resolution(self, monkeypatch):
+        monkeypatch.setattr(sym_config.settings, "metacog_scoped_competence_enabled", True, raising=False)
+        monkeypatch.setattr(sym_config.settings, "metacog_scope_source_enabled", False, raising=False)
+        bridge = SymbolBridge(make_mock_graph())
+        res = AsyncMock(return_value=("Spwig", "general"))
+        monkeypatch.setattr(bridge, "_resolve_goal_scope", res)
+        spy = AsyncMock(return_value=True)
+        monkeypatch.setattr(bridge, "_record_scoped_capability_from_outcome", spy)
+        await bridge.record_action_outcome(status="success", outcome_status="success",
+                                           proposal_id="g2", goal_id=42, action_type="x", source="s")
+        res.assert_not_awaited()          # scope-source off → no goal_id resolution
+        assert spy.await_count == 0        # no scope → coarse-only

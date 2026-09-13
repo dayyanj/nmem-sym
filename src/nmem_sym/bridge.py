@@ -3049,13 +3049,37 @@ class SymbolBridge:
         # gated 'blocked') into per-capability stats. Flag-gated + best-effort.
         if config.settings.self_capability_enabled and status in ("success", "failure", "error"):
             await self._record_capability_from_outcome(kwargs)
-        # Scoped self-model (Phase 3 / 2c): fold the SAME real attempt into the
-        # (agent, venture, domain, capability='') domain-level aggregate the metacog reader
-        # looks up — only when scope is known. Separate summary from the coarse write above,
-        # not a double count (different key). Flag-gated + best-effort.
-        if (config.settings.metacog_scoped_competence_enabled
-                and status in ("success", "failure", "error") and venture and domain):
-            await self._record_scoped_capability_from_outcome(kwargs, venture, domain)
+        # §12.9 Piece 2: when the caller didn't pass explicit scope, RESOLVE it from the goal
+        # (the sink passes goal_id). Flag-gated (metacog_scope_source_enabled); explicit host scope
+        # already won (venture/domain popped above). Fail-open → (None, None) = coarse-only.
+        if (venture is None and domain is None and kwargs.get("goal_id") is not None
+                and getattr(config.settings, "metacog_scope_source_enabled", False)):
+            venture, domain = await self._resolve_goal_scope(kwargs["goal_id"])
+        # Scoped self-model (Phase 3 / 2c): fold ELIGIBLE real-execution attempts into the
+        # (agent, venture, domain, capability='') aggregate the metacog reader looks up. Separate
+        # summary from the coarse write (different key, not a double count). ELIGIBILITY (§12.9 P1-2):
+        # the sink maps blocked/error → coarse status='failure', so gate on the executor's TRUE
+        # outcome_status — only success|failure (it RAN) counts; blocked (never ran) / error
+        # (raised|unknown) are NOT incompetence. IDEMPOTENT per execution (proposal_id) so duplicate
+        # DELIVERY ≠ double-count; a genuine re-pursuit is a new proposal_id = a real new sample (P2-5).
+        # Observable counters (§12.9 P2-8). Flag-gated + best-effort.
+        if config.settings.metacog_scoped_competence_enabled and venture and domain:
+            counters = getattr(self, "_scope_counters", None)
+            if counters is None:
+                counters = self._scope_counters = {
+                    "scoped_ok": 0, "failed": 0, "ineligible": 0, "duplicate": 0}
+                self._scoped_credited = set()
+            eff_status = kwargs.get("outcome_status") or status   # true outcome wins; else coarse
+            pid = kwargs.get("proposal_id")
+            if eff_status not in ("success", "failure"):
+                counters["ineligible"] += 1
+            elif pid is not None and pid in self._scoped_credited:
+                counters["duplicate"] += 1
+            else:
+                ok = await self._record_scoped_capability_from_outcome(kwargs, venture, domain)
+                if pid is not None:
+                    self._scoped_credited.add(pid)
+                counters["scoped_ok" if ok else "failed"] += 1
         # Typed world-model (Slice D+, Gap 4a): accumulate the observed transition
         # S(source) → A(action_type) → S'(status). Flag-gated + best-effort.
         if config.settings.world_model_enabled and status:
@@ -3186,21 +3210,41 @@ class SymbolBridge:
             success=(kwargs.get("status") == "success"), task_success=ts,
             agent_id=self.effective_owner())
 
+    async def _resolve_goal_scope(self, goal_id) -> tuple[str | None, str | None]:
+        """§12.9 Piece 2: read a goal's inferred (venture, domain) from its source_ref. The sink
+        passes goal_id on every goal-pursuit outcome, so scope travels via the goal — no proposal
+        carrier / cross-repo change needed. Fail-open → (None, None) = coarse-only."""
+        try:
+            sr = await self._graph.pool.fetchval(
+                "SELECT source_ref FROM symbol_goals WHERE id = $1", goal_id)
+            if not sr:
+                return None, None
+            import json as _json
+            sr = _json.loads(sr) if isinstance(sr, str) else sr
+            return (sr or {}).get("venture"), (sr or {}).get("domain")
+        except Exception as e:  # noqa: BLE001
+            log.debug("_resolve_goal_scope failed (fail-open): %s", e)
+            return None, None
+
     async def _record_scoped_capability_from_outcome(self, kwargs: dict, venture: str,
-                                                     domain: str) -> None:
+                                                     domain: str) -> bool:
         """Fold a real outcome into the (agent, venture, domain, capability='') scoped stats —
         the domain-level aggregate ``gather_signals``/``assess_scoped_capability`` do an
         exact-match lookup on. Writes ``capability=''`` + the canonical ``effective_owner``
         (matching the reader), NOT the coarse writer's ``capability=action_type``
-        (§12.3 #2 — those rows are invisible to the reader). Best-effort;
-        ``record_scoped_capability_outcome`` is flag-gated and never raises."""
+        (§12.3 #2 — those rows are invisible to the reader). Returns the writer's success so the
+        caller can count scoped-ok vs failed (§12.9 P2-8). Best-effort; never raises."""
         util = kwargs.get("utility") or {}
         ts = util.get("task_success") if isinstance(util, dict) else None
-        from .capability import record_scoped_capability_outcome
-        await record_scoped_capability_outcome(
-            self._graph.pool, venture=venture, domain=domain, capability="",
-            success=(kwargs.get("status") == "success"), task_success=ts,
-            agent_id=self.effective_owner())
+        try:
+            from .capability import record_scoped_capability_outcome
+            return bool(await record_scoped_capability_outcome(
+                self._graph.pool, venture=venture, domain=domain, capability="",
+                success=(kwargs.get("status") == "success"), task_success=ts,
+                agent_id=self.effective_owner()))
+        except Exception as e:  # noqa: BLE001
+            log.debug("_record_scoped_capability_from_outcome failed (fail-open): %s", e)
+            return False
 
     async def _record_failure_from_outcome(self, kwargs: dict) -> None:
         """Build a failure signature from a failing outcome and distil it into
