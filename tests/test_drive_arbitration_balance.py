@@ -83,6 +83,28 @@ def test_capped_drive_is_overtaken_by_genuine_higher_pressure(full_acc, capped):
         f"{capped} (cap={cap}) must be overtaken by {overtaker}, got {winner}")
 
 
+# ── Piece-1 decision: the baseline relative priority is intentional (locked) ──────────────────
+
+def test_relative_setpoint_priority_ordering_is_intentional(full_acc):
+    """Phase-2 piece-1 decision (kept as-is; the maturity schedule re-weights this dynamically when
+    on): the maturity-OFF BASELINE relative priority among the capped drives is INTENTIONAL, not the
+    incidental by-product of independent Phase-1 tuning — so lock it, making any future change
+    deliberate. competence > coherence == uncertainty > novelty, and BOTH open-loop drives
+    (integration, communication) sit strictly below every closed-loop capped drive so they can signal
+    but never out-rank genuine in-repo needs (Law 3)."""
+    acc = full_acc
+    sp = {n: acc._arbitration_cap(n, acc.drives[n]) for n in (
+        "competence", "coherence", "uncertainty", "novelty", "communication", "integration")}
+    # closed-loop capped hierarchy
+    assert sp["competence"] > sp["coherence"] and sp["competence"] > sp["uncertainty"]
+    assert sp["coherence"] == pytest.approx(sp["uncertainty"])
+    assert sp["coherence"] > sp["novelty"] and sp["uncertainty"] > sp["novelty"]
+    # open-loop drives below every closed-loop capped drive (signal-not-dominate baseline)
+    closed_loop_min = min(sp["competence"], sp["coherence"], sp["uncertainty"], sp["novelty"])
+    assert sp["communication"] < closed_loop_min
+    assert sp["integration"] < closed_loop_min
+
+
 # ── C. Open-loop drives signal but never dominate (Law 3) ─────────────────────────────────────
 
 @pytest.mark.parametrize("open_loop", ["integration", "communication"])
