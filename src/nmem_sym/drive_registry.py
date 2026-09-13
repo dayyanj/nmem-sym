@@ -401,6 +401,32 @@ DRIVE_REGISTRY: dict[str, DriveSpec] = {
         backoff=BackoffPolicy("recall", "recall_backoff_base_seconds",
                               "recall_backoff_cap_seconds", "drives_contract_recall"),
     ),
+    # A7 guilt — the conscience. Phase-1 (Reference): an ALREADY-CLOSED accumulate-until-reckon
+    # loop, standardized + regression-locked (tests/test_drive_guilt.py). Its whole loop is
+    # deliberately event-free and lives outside the shared event maps:
+    #   • INTAKE (Law 2): NO `feeds` — guilt is never minted by an event/on_event delta. It accrues
+    #     ONLY from self-deception, as a `papered_over` concern: COMMISSION (bridge `_self_deceive`,
+    #     inside the live `_do_reconcile` dispatch) and OMISSION (drives `_mature_omission_guilt` /
+    #     `mature_omission_from_stamp`, inside the live `on_event` damping path). Both are live
+    #     channels; there is intentionally no `EVENT_CONCERN_MAP`/`EVENT_PRESSURE_MAP` row for guilt.
+    #   • DISCHARGE (Laws 1/4/6): `reckon` → bridge `_do_reckon` FACES the original contradiction by
+    #     evidence-gated re-reconcile on EXISTING rows + the clawback restore — deterministic and
+    #     LLM-FREE (never reaches the vLLM seam), so Law 6 is trivially met (nothing to re-earn).
+    #   • OUTCOME PREDICATE: intentionally EMPTY. The genuine discharge authority is DB-dependent
+    #     (did the re-reconcile resolve/accept, was the clawback residual RETAINED) and therefore
+    #     lives IN `_do_reckon` — which honestly reports 0.0 on a no-op (nothing to face) or a
+    #     non-retained clawback, and 1.0 only on genuine facing. Per §9.2 that DB judgment must NOT
+    #     be pushed into the pure seam; the seam correctly passes the handler-reported strength
+    #     through verbatim (every reachable consult here is target_kind='papered_over' with a real
+    #     concern, so a seam predicate could only be identity). `_do_reckon` IS the predicate.
+    #   • SETPOINT: intentionally None (uncapped). This is the deliberate ABSOLUTE decision, not a
+    #     deferral: the conscience must be able to seize the wheel in proportion to accumulated debt
+    #     (the §15.4 ferment-liveness invariant guarantees a lone guilt eventually crosses threshold
+    #     and is reckoned). Capping guilt's arbitration total would let the agent out-compete its own
+    #     guilt and permanently escape the clawback — defeating A7. Cross-drive balance is Phase 2.
+    #   • BACKOFF: None. Guilt has no external target that can be "not now"; a failed reckon (clawback
+    #     unretained) simply RETAINS the durable, festering concern and re-fires after cooldown — the
+    #     Law-5 persistence is the durable ferment ledger itself, not a target-keyed no-match ledger.
     "guilt": DriveSpec(
         name="guilt",
         params_kwargs=dict(threshold=0.6, decay_rate=0.0002, satisfaction=0.5, cooldown=90),
@@ -409,6 +435,7 @@ DRIVE_REGISTRY: dict[str, DriveSpec] = {
         legacy_action="reckon",
         optional_flag="drives_affective_integrity",
         kind_relief={"papered_over": "reckon"},
+        # setpoint=None, outcome_predicates={}, backoff=None — all deliberate (see the block above).
     ),
 }
 
