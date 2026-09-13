@@ -218,6 +218,7 @@ async def create_goal(
     parent_id: int | None = None,
     deadline=None,
     owner_agent: str | None = None,
+    plan_state: str = "none",
 ) -> int:
     """Create a new goal.
 
@@ -269,8 +270,8 @@ async def create_goal(
     row = await pool.fetchrow("""
         INSERT INTO symbol_goals
             (objective, objective_embedding, priority, parent_id, depth,
-             source_type, source_ref, deadline, owner_agent)
-        VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9)
+             source_type, source_ref, deadline, owner_agent, plan_state)
+        VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10)
         RETURNING id
     """,
         objective,
@@ -282,6 +283,7 @@ async def create_goal(
         json.dumps(sref),
         deadline,
         owner_agent,
+        plan_state or "none",
     )
 
     goal_id = row["id"]

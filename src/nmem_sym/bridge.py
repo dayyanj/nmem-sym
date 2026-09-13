@@ -3057,6 +3057,11 @@ class SymbolBridge:
         # outcome path (§12.1 #1). Popped here; used only for the scoped competence write.
         venture = kwargs.pop("venture", None)
         domain = kwargs.pop("domain", None)
+        # Owner scoping: label the episode with the acting agent so a shared-graph post-mortem
+        # (Stage A) only distils its own failures. Populated ONLY when the post-mortem is on (its
+        # sole consumer) → row-content byte-identical when off (codex P2). Explicit caller wins.
+        if config.settings.postmortem_mode != "off":
+            kwargs.setdefault("owner_agent", self.effective_owner())
         from .episodes import EPISODES_TABLE_SQL, record_action_outcome
         if not getattr(self, "_episodes_ready", False):
             try:
@@ -4869,6 +4874,13 @@ class SymbolBridge:
         # the coherence→dreamstate drive path is the pressure-driven trigger without a
         # second sweep here.
 
+        # Stage A failure post-mortem: distil undistilled failing episodes into
+        # symbol_failures lessons (why it failed / how to recover / how to avoid).
+        # Graph-independent, gain-budgeted, best-effort. Flag-gated at the call site
+        # (off = byte-identical — the step is never entered).
+        if config.settings.postmortem_mode != "off":
+            await self._safe("postmortem_distillation", self._run_postmortem_distillation())
+
         # 0.6.0 Stage A: dual-write journal entries for new hypotheses,
         # then refresh consolidation tier on the existing pending set.
         # Both are best-effort — failures don't impact the cycle.
@@ -4904,6 +4916,38 @@ class SymbolBridge:
         # ANY dreamstate resets the backlog tracker → the next backlog trigger counts only NEW growth.
         self._last_dream_node_count = await self._count_symbol_nodes()
         return emitted
+
+    async def _run_postmortem_distillation(self) -> None:
+        """Stage A: run the failure post-mortem distiller over undistilled failing episodes
+        (postmortem.distill_failures). Graph-independent + best-effort + gain-budgeted (skips
+        low-yield cycles). Self-gating: no-op unless postmortem_mode is canary/active and a
+        backend + embedder are available."""
+        if config.settings.postmortem_mode == "off":
+            return
+        backends = getattr(self._graph, "vllm_backends", None) or config.settings.vllm_backends
+        model = getattr(self._graph, "vllm_model", None) or config.settings.vllm_model
+        embedder = (getattr(self._graph, "embedder", None)
+                    or getattr(self._graph, "_embedder", None))
+        if not backends or embedder is None:
+            return
+        try:
+            timeout_s = getattr(self._config, "llm_reasoning_timeout_ms", 8000) / 1000
+        except Exception:  # noqa: BLE001
+            timeout_s = 8.0
+        from nmem_sym import postmortem
+        from nmem_sym.gain_budget import record_op_outcome, should_run_op
+        # Owner-scope the gain-budget key (codex P2): distillation is owner-scoped, so a
+        # low-yield agent must not suppress another agent's pending failures on a shared graph.
+        op = f"postmortem_distillation:{self.effective_owner()}"
+        if await should_run_op(self._graph.pool, op):
+            result = await postmortem.distill_failures(
+                self._graph.pool, embedder, backends=backends, model=model,
+                agent_id=self.effective_owner(), mode=config.settings.postmortem_mode,
+                timeout_s=timeout_s)
+            await record_op_outcome(self._graph.pool, op,
+                                    ran=True, yield_count=float(result.get("distilled", 0)))
+        else:
+            await record_op_outcome(self._graph.pool, op, ran=False)
 
     async def _goal_relevance(self, text: str) -> float:
         """business_impact for a curiosity signal = how relevant it is to the agent's STANDING

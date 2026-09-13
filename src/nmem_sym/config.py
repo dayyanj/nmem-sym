@@ -250,7 +250,14 @@ class SymSettings(BaseSettings):
     consolidation_enabled: bool = Field(default=False, description="Sweep episodes into a per-situation consolidated-pattern ledger.")
     failure_memory_enabled: bool = Field(default=False, description="Distil failing outcomes into symbol_failures and surface analogous prior failures.")
     postmortem_mode: str = Field(default="off", description="Stage A failure post-mortem distiller: over undistilled failing episodes, an LLM fills symbol_failures.reason_failed(root cause)/recovery_action/preventative_rule/failure_class and stamps symbol_episodes.postmortem_at. 'off' | 'canary' (distil + log, write nothing) | 'active' (write). Runs as a graph-independent, gain-budgeted dreamstate step. Off = byte-identical.")
-    postmortem_max_per_cycle: int = Field(default=20, description="Max failing episodes Stage A distils per dreamstate cycle (bounds LLM cost).")
+    postmortem_max_per_cycle: int = Field(default=20, ge=1, description="Max failing episodes Stage A distils per dreamstate cycle (bounds LLM cost). Must be >=1 (a negative LIMIT errors the query).")
+    postmortem_remedy_goals: bool = Field(default=False, description="Phase B.2: ACT on the classified remedy by mutating goals — abandon a failed goal_ill_posed goal, reopen a failed wrong_strategy goal for a lesson-informed re-plan, or emit a workaround sub-goal bound to an alternative OWNED capability. Requires+coerces postmortem_mode='active' + goals_enabled. Off = classify+record only (Phase B.1), no goal mutation.")
+    postmortem_replan_max: int = Field(default=2, ge=0, description="Max lesson-informed re-plans of a failed goal (retry_differently) before it stays failed — bounds the distill->reopen->fail->distill loop.")
+    capability_acquisition_enabled: bool = Field(default=False, description="Phase C: when a capability_gap has no workaround, reason the missing capability + its prerequisite chain into ACQUISITION sub-goals (e.g. linkedin-session -> account -> email), worth-it gated (Stage D). Emitted INERT at plan_state='awaiting_approval' (surfaced for approval) — never auto-run unless the class is on capability_acquisition_allowlist AND auto_execute is on. Requires+coerces postmortem_remedy_goals. Off = capability_gap is recorded only (deferred).")
+    capability_acquisition_allowlist: str = Field(default="", description="Comma-separated capability CLASSES the agent may propose AND (with auto_execute) obtain autonomously. EMPTY (default) = nothing proposable is auto-executable → every acquisition lands awaiting_approval. Curate deliberately per class; identity/account/payment classes are simply never added.")
+    capability_acquisition_auto_execute: bool = Field(default=False, description="Whether an ALLOWLISTED acquisition class skips per-instance approval. Even on, a chain auto-executes only if its class is allowlisted AND all leaf actuators are <= MUTATING AND no step spends money AND it passed Stage D; anything else stays awaiting_approval.")
+    capability_acquisition_max_depth: int = Field(default=2, ge=0, description="Max prerequisite-recursion depth for an acquisition chain (linkedin->account->email terminates).")
+    capability_acquisition_cost_ceiling: float = Field(default=1.0, ge=0.0, description="Stage D worth-it threshold: acquire only if priority-weighted benefit (active goals needing the capability) / cost (chain depth x risk) >= this. Higher = more conservative (a single low-priority goal won't justify a deep chain).")
     self_capability_enabled: bool = Field(default=False, description="Accrue per-capability success stats with a metacognitive stance.")
     strategy_memory_enabled: bool = Field(default=False, description="Promote recurring procedure edge-type shapes into portable strategies.")
 
@@ -604,6 +611,45 @@ class SymSettings(BaseSettings):
                 "distilled lessons into symbol_failures (record_failure no-ops otherwise); "
                 "enabling failure_memory_enabled.", stacklevel=2)
             self.failure_memory_enabled = True
+        return self
+
+    @model_validator(mode="after")
+    def _remedy_goals_requires_active_and_goals(self) -> "SymSettings":
+        """Phase B.2 mutates goals from distilled lessons, so it needs the distiller WRITING
+        (active) and the goal subsystem live. Coerce both on (with the active→failure_memory
+        coercion applied here too, since the mode validator above already ran)."""
+        if self.postmortem_remedy_goals:
+            if self.postmortem_mode != "active":
+                import warnings
+                warnings.warn(
+                    "postmortem_remedy_goals requires postmortem_mode='active' — remedies act on "
+                    "distilled lessons; enabling active mode.", stacklevel=2)
+                self.postmortem_mode = "active"
+                self.failure_memory_enabled = True
+            if not self.goals_enabled:
+                import warnings
+                warnings.warn(
+                    "postmortem_remedy_goals requires goals_enabled — remedies mutate goals; "
+                    "enabling goals_enabled.", stacklevel=2)
+                self.goals_enabled = True
+        return self
+
+    @model_validator(mode="after")
+    def _acquisition_requires_remedy_goals(self) -> "SymSettings":
+        """Phase C is triggered from the remedy layer (a capability_gap with no workaround), so it
+        needs Phase B.2 acting. Coerce it on (which in turn coerces active + goals). Also guard the
+        one safety invariant: auto_execute with a NON-empty allowlist is the only way anything runs
+        without approval — an empty allowlist (default) means auto_execute is inert, which is fine."""
+        if self.capability_acquisition_enabled and not self.postmortem_remedy_goals:
+            import warnings
+            warnings.warn(
+                "capability_acquisition_enabled requires postmortem_remedy_goals — acquisition is a "
+                "capability_gap remedy; enabling postmortem_remedy_goals.", stacklevel=2)
+            self.postmortem_remedy_goals = True
+            if self.postmortem_mode != "active":
+                self.postmortem_mode = "active"
+                self.failure_memory_enabled = True
+            self.goals_enabled = True
         return self
 
     @model_validator(mode="after")
