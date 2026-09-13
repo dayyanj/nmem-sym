@@ -3315,6 +3315,11 @@ class SymbolBridge:
         symbol_goals table may be absent, so it would be an orphan row."""
         if not config.settings.drives_create_goals or not config.settings.goals_enabled:
             return
+        # §6.4 competence contract: an 'improve_capability' intent's work IS the remedy arm, which
+        # emits its own workaround/acquisition sub-goals — do NOT also spawn a redundant sandbox
+        # drive_intent goal for it. (Only competence-contract concerns ever fire this action.)
+        if getattr(intent, "action", None) == 'improve_capability':
+            return
         # NOTE: the original §10/R1 recall goal-creation gate is OVERTURNED. Verify-first showed
         # recall goals are PRODUCTIVE (~80% verified yield — the sandbox can do the research
         # objectives), so gating them discards findings; the real pathology is OVERPRODUCTION via
@@ -3547,6 +3552,15 @@ class SymbolBridge:
             # Extract triples from unprocessed LTM entries
             ok = await self._safe("drive_extract", self._do_extraction(target))
 
+        elif action == 'improve_capability':
+            # §6.4 competence contract: delegate the convergent action to the remedy arm (workaround →
+            # acquisition, the concurrent session's apply_capability_remedy). Deferred-outward: the
+            # remedy emits its own sub-goals and the capability improves (or not) LATER, so this
+            # ALWAYS reports strength 0.0 — the competence concern discharges only when the projection
+            # verifies mean_task_success recovery (I1), never on this dispatch.
+            ok = await self._safe("drive_improve_capability", self._do_improve_capability(intent))
+            strength = 0.0
+
         elif action == 'ground_sensory':
             # Trigger sensory cluster grounding
             ok = await self._safe("drive_ground", self._do_sensory_grounding(target))
@@ -3736,6 +3750,33 @@ class SymbolBridge:
         await self._safe("recall_backoff_nonattempt", drive_backoff.record_non_attempt(
             self._graph.pool, **key, outcome=(effective or "unavailable"), base_seconds=base))
         return False
+
+    async def _do_improve_capability(self, intent) -> bool:
+        """§6.4 competence contract ACTION: delegate improving a weak capability to the remedy arm
+        (``remedy.apply_capability_remedy`` — workaround first, then acquisition). The drive owns the
+        4-tuple's pressure/outcome/backoff; this owns only the convergent ACTION and returns what it
+        did. Deferred-outward (remedy emits sub-goals; the capability improves LATER, verified by the
+        competence projection's recovery discharge — I1), so the caller reports strength 0.0. The
+        benefit_floor maps the concern's standing pressure → remedy's worth-it gate (the workaround
+        arm fires regardless; the floor only buys acquisition for an untagged capability). remedy is
+        best-effort (never raises), and this whole call is _safe-wrapped at the dispatch."""
+        tgt = (intent.context or {}).get('target') or {}
+        ref = tgt.get('ref') or {}
+        cap = (ref.get('capability') or tgt.get('capability') or "").strip()
+        if not cap:
+            return False
+        backends = getattr(self._graph, "vllm_backends", None) or config.settings.vllm_backends
+        model = getattr(self._graph, "vllm_model", None) or config.settings.vllm_model
+        benefit = float(intent.pressure) * float(config.settings.competence_benefit_scale)
+        from nmem_sym import remedy
+        outcome = await remedy.apply_capability_remedy(
+            self._graph.pool, self._graph._embedder, backends=backends, model=model,
+            agent_id=self.effective_owner(), capability=cap, reason="competence",
+            benefit_floor=benefit)
+        log.info("competence contract: improve '%s' (pressure=%.2f, benefit_floor=%.2f) → remedy: %s",
+                 cap, intent.pressure, benefit, outcome)
+        await viz_emit("competence.remedy", {"capability": cap, "outcome": outcome})
+        return True
 
     async def _do_exploration(self, target: dict | None = None) -> None:
         """Drive-triggered exploration.

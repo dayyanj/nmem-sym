@@ -386,6 +386,56 @@ async def test_competence_projection_ignores_healthy_capability(monkeypatch):
     assert _cap_concern(b, "pursue_knowledge") is None
 
 
+# ── §6.4 competence contract inc.2: action delegation to remedy ──────────────
+
+def test_competence_contract_routes_to_improve_capability():
+    """A CONTRACT competence/capability concern routes to improve_capability (remedy); a non-contract
+    one keeps the legacy EXTRACT route (byte-identical off)."""
+    from nmem_sym.relief import select_relief_action
+    from nmem_sym.concerns import Concern
+    c = Concern(drive="competence", target_kind="capability",
+                target_ref={"capability": "decompose"}, description="weak")
+    c.is_contract = True
+    assert select_relief_action("competence", c).action == "improve_capability"
+    c.is_contract = False
+    assert select_relief_action("competence", c).action == "extract"
+
+
+@pytest.mark.asyncio
+async def test_do_improve_capability_delegates_to_remedy(monkeypatch):
+    from nmem_sym.drives import Intent
+    import nmem_sym.remedy as remedy
+    monkeypatch.setattr(sym_config.settings, "competence_benefit_scale", 2.0)
+    b = SymbolBridge(make_mock_graph())
+    seen = {}
+
+    async def fake_remedy(pool, embedder, *, backends, model, agent_id, capability,
+                          reason="competence", benefit_floor=0.0, timeout_s=8.0):
+        seen.update(capability=capability, reason=reason, benefit_floor=benefit_floor)
+        return "workaround:" + capability
+    monkeypatch.setattr(remedy, "apply_capability_remedy", fake_remedy)
+    intent = Intent(drive_name="competence", action="improve_capability", pressure=0.9,
+                    context={"target": {"ref": {"capability": "decompose"}}})
+    assert await b._do_improve_capability(intent) is True
+    assert seen["capability"] == "decompose" and seen["reason"] == "competence"
+    assert abs(seen["benefit_floor"] - 1.8) < 1e-6          # pressure 0.9 * scale 2.0
+
+
+@pytest.mark.asyncio
+async def test_improve_capability_intent_skips_redundant_goal(monkeypatch):
+    from nmem_sym.drives import Intent
+    import nmem_sym.goals as goals
+    monkeypatch.setattr(sym_config.settings, "drives_create_goals", True)
+    monkeypatch.setattr(sym_config.settings, "goals_enabled", True)
+    cgfi = AsyncMock()
+    monkeypatch.setattr(goals, "create_goal_from_intent", cgfi)
+    b = SymbolBridge(make_mock_graph())
+    intent = Intent(drive_name="competence", action="improve_capability", pressure=0.9,
+                    context={"target": {"key": "competence:capability:x", "ref": {"capability": "x"}}})
+    await b._maybe_create_goal_from_intent(intent)
+    cgfi.assert_not_awaited()                               # remedy emits its own goals; no sandbox dup
+
+
 @pytest.mark.asyncio
 async def test_do_recall_flag_off_uses_legacy_bool(monkeypatch):
     b = SymbolBridge(make_mock_graph())

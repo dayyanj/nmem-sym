@@ -43,9 +43,13 @@ COMMUNICATE = "communicate"      # produce speech / reach a peer (existing, host
 RECALL = "recall"               # ask nmem to surface memory/skills for a query (existing)
 DEFER = "defer"                 # NEW — no good action now; the pressure honestly persists
 RECKON = "reckon"               # A7 — face a papered-over contradiction (guilt's only honest relief)
+IMPROVE_CAPABILITY = "improve_capability"  # §6.4 competence contract — improve a weak capability via
+                                # remedy (workaround → acquisition); deferred-outward, discharges only
+                                # on VERIFIED recovery (the competence projection), not on the action.
 
 RELIEF_ACTIONS: frozenset[str] = frozenset({
     RECONCILE, SEEK_EXPLORE, VERIFY, EXTRACT, GROUND_SENSORY, COMMUNICATE, RECALL, DEFER, RECKON,
+    IMPROVE_CAPABILITY,
 })
 
 
@@ -104,6 +108,15 @@ def select_relief_action(drive_name: str, concern: "Concern | None") -> ReliefDe
     for a diffuse firing. Always returns a concrete, real action — never a stub, never
     dreamstate.
     """
+    # 0) §6.4 competence contract: a CONTRACT competence/capability concern routes to the convergent
+    # remedy action (workaround→acquisition), NOT the legacy EXTRACT. is_contract is only set by the
+    # competence projection (flag-gated), so this is implicitly gated — byte-identical when off.
+    if (concern is not None and getattr(concern, "is_contract", False)
+            and drive_name == "competence" and concern.target_kind == "capability"):
+        return ReliefDecision(
+            IMPROVE_CAPABILITY,
+            rationale="competence contract: weak capability → improve via remedy (workaround/acquisition)",
+        )
     # 1) Object-bound: the concern's kind is the strongest signal.
     if concern is not None:
         kind = concern.target_kind
