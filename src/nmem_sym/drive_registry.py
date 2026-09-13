@@ -70,12 +70,14 @@ NOVELTY_SETPOINT = SetpointResolver(_novelty_setpoint)
 # discharge condition differs by target (hypothesis→grounded/refuted, prediction→resolved,
 # capability→success-rate-up, …).
 #
-# PHASE-0 CONTRACT: the seam EXISTS but is not wired into dispatch, and every spec's
-# `outcome_predicates` is EMPTY, so runtime is byte-identical (the accumulator's existing
-# handler-reported-strength path is used verbatim). Each Phase-1 per-drive session fills in its
-# drive's real predicate here — this is the one file that change touches. The identity predicate
-# below is the documented default meaning of "no predicate registered": authorize exactly the
-# strength the handler reported.
+# PHASE-0/0.5 CONTRACT: the seam is WIRED into dispatch — the accumulator consults
+# `authorize_discharge` at the single point it finalizes outcome_strength (drives.py tick() and
+# discharge()) — but every spec's `outcome_predicates` is EMPTY, so `authorize_discharge` returns
+# the handler-reported strength verbatim and runtime is byte-identical. A Phase-1 per-drive session
+# enables its predicate by adding an entry to ITS OWN spec's `outcome_predicates`; it never edits
+# the dispatch/settlement code, so the sessions can't collide there (the reason Phase 0.5 wired the
+# consult point once, up front). The identity predicate below documents the meaning of "no
+# predicate registered": authorize exactly the strength the handler reported.
 #
 # Two de-facto predicates already exist in the codebase (documented here, NOT yet homed in the
 # registry — that migration is Phase-1 per-drive work, tracked so the seam isn't mistaken for
@@ -436,6 +438,27 @@ def outcome_predicate_for(name: str, target_kind: str) -> Optional[OutcomePredic
     if s is None:
         return None
     return s.outcome_predicates.get(target_kind)
+
+
+def authorize_discharge(drive: str, target_kind: Optional[str], reported: float, **ctx) -> float:
+    """The SINGLE dispatch consult point for the Law-1/6 seam.
+
+    Apply the registered `(drive, target_kind)` predicate to a handler-`reported` strength →
+    the AUTHORIZED outcome_strength. When no predicate is registered — Phase 0: always, since every
+    spec's `outcome_predicates` is empty; and any diffuse firing, where `target_kind is None` — the
+    reported strength is returned VERBATIM (byte-identical).
+
+    The accumulator calls this once, at the point it finalizes `outcome_strength`, so a Phase-1
+    per-drive session enables its deterministic predicate by adding an entry to *its own spec's*
+    `outcome_predicates` — it never edits the dispatch/settlement code, which is what stops the
+    sessions from colliding on drives.py. A predicate needing committed DB state receives whatever
+    the caller passes in `ctx` (today: the `concern`); a predicate that must read the graph/DB
+    belongs in the bridge projection pattern (see competence §6.4), not here.
+    """
+    pred = outcome_predicate_for(drive, target_kind) if target_kind is not None else None
+    if pred is None:
+        return reported
+    return pred.evaluate(reported=reported, drive=drive, target_kind=target_kind, **ctx)
 
 
 def discharge_actions() -> set[str]:

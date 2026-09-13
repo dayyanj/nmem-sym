@@ -8,8 +8,11 @@ accessor's "None ⇒ handler-reported strength" contract.
 """
 import pytest
 
+from nmem_sym import config as sym_config
 from nmem_sym import drive_registry as reg
 from nmem_sym.drive_registry import OutcomePredicate, IDENTITY_PREDICATE
+from nmem_sym.drives import DriveAccumulator
+from nmem_sym.concerns import concern_key
 
 
 # ── Identity default: authorize exactly what the handler reported ─────────────
@@ -63,3 +66,77 @@ def test_accessor_returns_none_when_unregistered():
     assert reg.outcome_predicate_for("competence", "capability") is None
     assert reg.outcome_predicate_for("recall", "recall_query") is None
     assert reg.outcome_predicate_for("no_such_drive", "whatever") is None
+
+
+# ── authorize_discharge: the single dispatch consult point (Phase 0.5) ────────
+
+def test_authorize_discharge_verbatim_without_predicate():
+    """Phase-0/diffuse: no predicate (or target_kind=None) ⇒ the reported strength verbatim."""
+    assert reg.authorize_discharge("coherence", "hypothesis", 0.6) == 0.6
+    assert reg.authorize_discharge("coherence", None, 0.6) == 0.6
+    assert reg.authorize_discharge("no_such_drive", "x", 0.6) == 0.6
+
+
+def test_authorize_discharge_applies_registered_predicate(monkeypatch):
+    veto = OutcomePredicate(fn=lambda *, reported, **_: 0.0)
+    monkeypatch.setitem(reg.DRIVE_REGISTRY["coherence"].outcome_predicates, "hypothesis", veto)
+    assert reg.authorize_discharge("coherence", "hypothesis", 1.0) == 0.0
+    # a DIFFERENT kind on the same drive is unaffected
+    assert reg.authorize_discharge("coherence", "edge_pair", 1.0) == 1.0
+
+
+@pytest.mark.asyncio
+async def test_registered_predicate_regates_real_dispatch(monkeypatch):
+    """The payoff: registering a predicate in a spec's `outcome_predicates` re-gates ACTUAL
+    settlement in tick() — no edit to drives.py. Here a veto predicate for coherence/hypothesis
+    turns a handler's full 1.0 into 0.0, so the start payment is refunded and the concern returns
+    to its original pressure (re-fires), instead of the byte-identical 0.5 relief a full outcome
+    would give (cf. test_relief_engine.test_start_payment_on_success_totals_full_satisfaction)."""
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
+    monkeypatch.setattr(sym_config.settings, "drives_relief_engine", True)
+    veto = OutcomePredicate(fn=lambda *, reported, **_: 0.0)
+    monkeypatch.setitem(reg.DRIVE_REGISTRY["coherence"].outcome_predicates, "hypothesis", veto)
+
+    acc = DriveAccumulator()
+    acc.concerns.reinforce("coherence", "hypothesis", {"hypothesis_id": 1}, 1.0, "h1", 3.0)
+    key = concern_key("coherence", "hypothesis", {"hypothesis_id": 1})
+
+    async def full(_intent):
+        return 1.0                       # handler claims full success …
+
+    acc.on_intent(full)
+    await acc.tick(dt=0.0)
+
+    c = acc.concerns.get(key)
+    assert c is not None
+    assert c.pressure == pytest.approx(1.0)   # … but the predicate vetoed → nothing discharged
+
+
+@pytest.mark.asyncio
+async def test_predicate_lowering_completion_does_not_strand_async_guard(monkeypatch):
+    """A predicate that lowers a genuine async COMPLETION (handler reported 1.0) to a partial
+    authorized strength must still RELEASE the in-flight guard — guard release keys on the reported
+    completion, not the authorized amount (codex). Otherwise finished outward work looks pending
+    forever. Relief still reflects the authorized (partial) value."""
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
+    monkeypatch.setattr(sym_config.settings, "drives_relief_engine", True)
+    monkeypatch.setattr(sym_config.settings, "drives_outward_actions", ["explore"])  # async
+    partial = OutcomePredicate(fn=lambda *, reported, **_: 0.3)
+    monkeypatch.setitem(reg.DRIVE_REGISTRY["novelty"].outcome_predicates, "region", partial)
+
+    acc = DriveAccumulator()
+    acc.concerns.reinforce("novelty", "region", {"region": "x"}, 1.0, "gap", 3.0)
+    key = concern_key("novelty", "region", {"region": "x"})
+
+    async def completed(_intent):
+        return 1.0                        # the outward action genuinely completed
+
+    acc.on_intent(completed)
+    await acc.tick(dt=0.0)
+
+    c = acc.concerns.get(key)
+    assert c is not None
+    assert c.acting is False                        # guard RELEASED (completion reported), not stranded
+    assert c.pressure == pytest.approx(1.0 - 0.4 * 0.3)   # relief uses the authorized 0.3

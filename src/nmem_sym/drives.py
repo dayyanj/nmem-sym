@@ -701,6 +701,13 @@ class DriveAccumulator:
                 return True
         else:
             target_concern = self.concerns.top(drive_name) if self.concerns is not None else None
+        # Law 1/6 seam (Phase 0.5): re-gate the host-reported strength through any registered
+        # (drive, target_kind) predicate — verbatim in Phase 0 (byte-identical). Kept in lockstep
+        # with tick()'s consult so the internal and host settlement paths honour the same authority.
+        outcome_strength = drive_registry.authorize_discharge(
+            drive_name,
+            target_concern.target_kind if target_concern is not None else None,
+            outcome_strength, concern=target_concern)
         if target_concern is not None:
             # Concern-backed: relieve/resolve the concern so _total_pressure actually
             # drops (mirrors the winner-drive concern branch in tick()).
@@ -1024,6 +1031,24 @@ class DriveAccumulator:
             else:
                 outcome_strength = 0.0
 
+            # Law 1/6 discharge-authority seam — the SINGLE dispatch consult point (Phase 0.5). A
+            # registered (drive, target_kind) predicate may re-gate the handler-reported strength
+            # against committed source-state before RELIEF/RESOLVE settle. With none registered
+            # (Phase 0, every spec's outcome_predicates empty) it returns the reported strength
+            # verbatim → byte-identical. Wired ONCE here so a Phase-1 per-drive session enables its
+            # predicate in its spec, not by editing this settlement code (the anti-collision goal).
+            # `reported_strength` is kept SEPARATE and drives the async guard-release below: guard
+            # release means "did the actor finish its outward work?" (a completion signal), which is
+            # what the handler REPORTED — not how much cognition a predicate verified. Otherwise a
+            # predicate that lowers a genuine 1.0 completion to <1.0 would make finished async work
+            # look pending and strand its in-flight guard (codex). Today reported == authorized, so
+            # this split is byte-identical.
+            reported_strength = outcome_strength
+            outcome_strength = drive_registry.authorize_discharge(
+                winner_name,
+                top_concern.target_kind if top_concern is not None else None,
+                outcome_strength, concern=top_concern)
+
             # A6: release the in-flight guard BEFORE settlement, so a concern whose work is DONE
             # this tick evicts/resolves normally, while a genuinely-pending async concern stays
             # guarded and is thereby protected from settlement/decay eviction (relieve()/decay_all
@@ -1035,7 +1060,7 @@ class DriveAccumulator:
             # discharge()/timeout), blocking a duplicate dispatch.
             if (engine and top_concern is not None and self.concerns is not None
                     and action != 'defer'):
-                pending_host_work = async_action and outcome_strength < 1.0
+                pending_host_work = async_action and reported_strength < 1.0
                 if not pending_host_work:
                     self.concerns.clear_acting(top_concern.key)
 
