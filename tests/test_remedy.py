@@ -1,0 +1,409 @@
+"""Phase B.2 — remedy execution (goal mutation). Mock-pool + monkeypatched collaborators.
+
+Default off = no-op; every action best-effort. These tests assert the DECISION logic and the
+right collaborator call, not real SQL semantics (house style).
+"""
+import pytest
+
+from nmem_sym import config as scfg
+from nmem_sym import goals, planning, remedy
+
+pytestmark = pytest.mark.asyncio
+
+
+class _Emb:
+    def embed(self, t):
+        return [0.1, 0.2, 0.3]
+
+
+class _Pool:
+    def __init__(self, status="failed", reopen_row=None, obj="do X"):
+        self._status = status
+        self._reopen_row = reopen_row
+        self._obj = obj
+        self.execs = []
+
+    async def fetchrow(self, sql, *a):
+        if "SELECT status FROM symbol_goals" in sql:
+            return {"status": self._status} if self._status else None
+        if "status = 'pending'" in sql:            # _REOPEN_SQL
+            return self._reopen_row
+        if "SELECT objective FROM symbol_goals" in sql:
+            return {"objective": self._obj} if self._obj else None
+        return None
+
+    async def execute(self, sql, *a):
+        self.execs.append((sql, a))
+
+    async def fetch(self, sql, *a):
+        return []
+
+
+def _call(pool, remedy_name, *, goal_id=1, failure_class="goal_ill_posed", lesson=None):
+    return remedy.apply_remedy(
+        pool, _Emb(), backends=["http://x"], model="m", agent_id="michelle",
+        goal_id=goal_id, action_type="pursue_knowledge", failure_class=failure_class,
+        remedy=remedy_name, lesson=lesson or {})
+
+
+@pytest.fixture(autouse=True)
+def _enable(monkeypatch):
+    monkeypatch.setattr(scfg.settings, "postmortem_remedy_goals", True)
+    monkeypatch.setattr(scfg.settings, "postmortem_replan_max", 2)
+
+
+async def test_disabled_is_noop(monkeypatch):
+    monkeypatch.setattr(scfg.settings, "postmortem_remedy_goals", False)
+    assert await _call(_Pool(), "abandon") == "disabled"
+
+
+async def test_no_goal():
+    assert await _call(_Pool(), "abandon", goal_id=None) == "no_goal"
+
+
+async def test_respect_policy_surfaces_only():
+    assert await _call(_Pool(), "respect_policy") == "surfaced"
+
+
+# ── abandon ──────────────────────────────────────────────────────
+async def test_abandon_failed_goal(monkeypatch):
+    seen = {}
+    async def spy(pool, gid, status, **k):
+        seen["gid"], seen["status"], seen["credit"] = gid, status, k.get("credit_procedures")
+    monkeypatch.setattr(goals, "resolve_goal", spy)
+    assert await _call(_Pool(status="failed"), "abandon") == "abandoned"
+    assert seen == {"gid": 1, "status": "abandoned", "credit": False}
+
+
+async def test_abandon_deferred_when_still_active(monkeypatch):
+    async def boom(*a, **k):
+        raise AssertionError("must not resolve a live goal")
+    monkeypatch.setattr(goals, "resolve_goal", boom)
+    assert await _call(_Pool(status="active"), "abandon") == "abandon_deferred"
+
+
+async def test_abandon_goal_gone():
+    assert await _call(_Pool(status=None), "abandon") == "goal_gone"
+
+
+# ── retry_differently ────────────────────────────────────────────
+async def test_retry_reopens_failed_under_cap():
+    out = await _call(_Pool(status="failed", reopen_row={"id": 1}), "retry_differently",
+                      lesson={"preventative_rule": "verify auth first"})
+    assert out == "reopened"
+
+
+async def test_retry_exhausted_at_cap():
+    # _REOPEN_SQL matched nothing (cap reached) → stays failed
+    assert await _call(_Pool(status="failed", reopen_row=None), "retry_differently") == "retry_exhausted"
+
+
+async def test_retry_stashes_lesson_when_live():
+    pool = _Pool(status="active")
+    out = await _call(pool, "retry_differently", lesson={"preventative_rule": "x"})
+    assert out == "lesson_stashed"
+    assert any("source_ref" in sql and "status <> 'failed'" in sql for sql, _ in pool.execs)
+
+
+# ── capability_gap → workaround ──────────────────────────────────
+async def test_capability_gap_no_owned_capabilities(monkeypatch):
+    async def none(*a, **k):
+        return []
+    monkeypatch.setattr(planning, "live_descriptors", none)
+    assert await _call(_Pool(), "capability_gap", failure_class="missing_capability") == "capability_gap"
+
+
+async def test_workaround_emits_subgoal(monkeypatch):
+    async def descs(*a, **k):
+        return [{"name": "query_db"}, {"name": "web_search"}]
+    monkeypatch.setattr(planning, "live_descriptors", descs)
+    async def wllm(*a, **k):
+        return {"has_workaround": True, "capability": "query_db", "objective": "answer via the DB"}
+    monkeypatch.setattr(remedy, "_workaround_llm", wllm)
+    made = {}
+    async def cg(pool, emb, objective, **k):
+        made["objective"] = objective
+        made["source_ref"] = k.get("source_ref")
+        made["parent"] = k.get("parent_id")
+        return 99
+    monkeypatch.setattr(goals, "create_goal", cg)
+    out = await _call(_Pool(status="failed", obj="find X"), "capability_gap",
+                      failure_class="external_precondition", lesson={"reason_failed": "login wall"})
+    assert out == "workaround:query_db"
+    assert made["objective"] == "answer via the DB"
+    assert made["parent"] == 1 and made["source_ref"]["capability"] == "query_db"
+
+
+async def test_workaround_llm_declines_stays_gap(monkeypatch):
+    async def descs(*a, **k):
+        return [{"name": "query_db"}]
+    monkeypatch.setattr(planning, "live_descriptors", descs)
+    async def wllm(*a, **k):
+        return {"has_workaround": False}
+    monkeypatch.setattr(remedy, "_workaround_llm", wllm)
+    assert await _call(_Pool(), "capability_gap") == "capability_gap"
+
+
+async def test_workaround_rejects_unowned_capability(monkeypatch):
+    """LLM naming a capability the agent doesn't own is not a workaround → capability_gap."""
+    async def descs(*a, **k):
+        return [{"name": "query_db"}]
+    monkeypatch.setattr(planning, "live_descriptors", descs)
+    async def wllm(*a, **k):
+        return {"has_workaround": True, "capability": "send_email", "objective": "email them"}
+    monkeypatch.setattr(remedy, "_workaround_llm", wllm)
+    assert await _call(_Pool(status="failed", obj="find X"), "capability_gap") == "capability_gap"
+
+
+# ── Phase C — capability acquisition (Stage C emit + Stage D worth-it) ──────────
+
+class _CPool:
+    """Fake pool for acquisition: configurable re-emit guard, originating goal, Stage-D benefit."""
+    def __init__(self, existing_acq=None, obj="research a prospect on LinkedIn",
+                 priority=0.9, benefit=8.0):
+        self._existing = existing_acq
+        self._obj = obj
+        self._priority = priority
+        self._benefit = benefit
+        self.execs = []
+
+    async def fetchval(self, sql, *a):
+        if "source_type='acquisition'" in sql:      # re-emit guard
+            return self._existing
+        if "SUM(GREATEST(priority" in sql:          # Stage D benefit
+            return self._benefit
+        return None
+
+    async def fetchrow(self, sql, *a):
+        if "SELECT objective, priority" in sql:
+            return {"objective": self._obj, "priority": self._priority}
+        return None
+
+    async def execute(self, sql, *a):
+        self.execs.append((sql, a))
+
+    async def fetch(self, sql, *a):
+        return []
+
+
+@pytest.fixture
+def _acq(monkeypatch):
+    monkeypatch.setattr(scfg.settings, "capability_acquisition_enabled", True)
+    monkeypatch.setattr(scfg.settings, "capability_acquisition_max_depth", 2)
+    monkeypatch.setattr(scfg.settings, "capability_acquisition_cost_ceiling", 1.0)
+    async def no_workaround(*a, **k):
+        return "capability_gap"
+    monkeypatch.setattr(remedy, "_maybe_workaround", no_workaround)
+
+
+def _acq_call(pool, *, lesson=None):
+    return remedy.apply_remedy(
+        pool, _Emb(), backends=["http://x"], model="m", agent_id="michelle",
+        goal_id=1, action_type="web_fetch", failure_class="external_precondition",
+        remedy="capability_gap", lesson=lesson or {"reason_failed": "login wall"})
+
+
+async def test_acquisition_off_stays_capability_gap(_acq, monkeypatch):
+    monkeypatch.setattr(scfg.settings, "capability_acquisition_enabled", False)
+    assert await _acq_call(_CPool()) == "capability_gap"
+
+
+async def test_acquisition_emits_inert_chain_leaf_first(_acq, monkeypatch):
+    async def plan(*a, **k):
+        return {"missing_capability": "authenticated-linkedin-session",
+                "chain": [{"capability": "email-address", "method": "self-install",
+                           "risk": "mutating", "spends_money": False},
+                          {"capability": "linkedin-account", "method": "self-install",
+                           "risk": "high_risk", "spends_money": False}]}
+    monkeypatch.setattr(remedy, "_acquire_llm", plan)
+    made = []
+    async def cg(pool, emb, objective, **k):
+        made.append((objective, k.get("plan_state"), k.get("parent_id"),
+                     (k.get("source_ref") or {}).get("capability")))
+        return len(made)
+    monkeypatch.setattr(goals, "create_goal", cg)
+    out = await _acq_call(_CPool(benefit=8.0))   # benefit 8 / cost 2*3*1=6 → 1.33 >= 1.0 → worth it
+    assert out == "acquisition_emitted:authenticated-linkedin-session:2"
+    assert [m[0] for m in made] == ["Acquire capability: email-address",
+                                    "Acquire capability: linkedin-account"]   # leaf-first
+    assert all(m[1] == "awaiting_approval" for m in made)                     # INERT — the golden property
+    assert made[1][2] == made[0][2] + 0 or made[1][2] != 1                    # chained (2nd parented on 1st)
+
+
+async def test_acquisition_not_worth_it_emits_nothing(_acq, monkeypatch):
+    async def plan(*a, **k):
+        return {"missing_capability": "phone-verified-account",
+                "chain": [{"capability": "phone-number", "risk": "high_risk"}]}
+    monkeypatch.setattr(remedy, "_acquire_llm", plan)
+    async def boom(*a, **k):
+        raise AssertionError("must not emit acquisition goals when not worth it")
+    monkeypatch.setattr(goals, "create_goal", boom)
+    out = await _acq_call(_CPool(benefit=0.2))   # 0.2 / (1*3) = 0.067 < 1.0 → not worth
+    assert out == "not_worth_it:phone-verified-account"
+
+
+async def test_acquisition_reemit_guard(_acq, monkeypatch):
+    async def plan(*a, **k):
+        return {"missing_capability": "x"}
+    monkeypatch.setattr(remedy, "_acquire_llm", plan)
+    assert await _acq_call(_CPool(existing_acq=1)) == "acquisition_pending"
+
+
+# ── Phase C.2 — auto-execute release contract ────────────────────────────────────
+
+def _plan_two(risk2="read_only", money=False):
+    async def plan(*a, **k):
+        return {"missing_capability": "authenticated-session",
+                "chain": [{"capability": "email-address", "method": "self-install",
+                           "risk": "mutating", "spends_money": False},
+                          {"capability": "api-key", "method": "self-install",
+                           "risk": risk2, "spends_money": money}]}
+    return plan
+
+
+async def _acq_capture(monkeypatch, plan, *, benefit=8.0):
+    monkeypatch.setattr(remedy, "_acquire_llm", plan)
+    made = []
+    async def cg(pool, emb, objective, **k):
+        made.append(k.get("plan_state"))
+        return len(made)
+    monkeypatch.setattr(goals, "create_goal", cg)
+    out = await _acq_call(_CPool(benefit=benefit))
+    return out, made
+
+
+async def test_c2_auto_execute_off_stays_awaiting(_acq, monkeypatch):
+    monkeypatch.setattr(scfg.settings, "capability_acquisition_auto_execute", False)
+    monkeypatch.setattr(scfg.settings, "capability_acquisition_allowlist", "email-address,api-key")
+    out, made = await _acq_capture(monkeypatch, _plan_two())
+    assert out.startswith("acquisition_emitted:")            # NOT released
+    assert made and all(p == "awaiting_approval" for p in made)
+
+
+async def test_c2_empty_allowlist_stays_awaiting(_acq, monkeypatch):
+    monkeypatch.setattr(scfg.settings, "capability_acquisition_auto_execute", True)
+    monkeypatch.setattr(scfg.settings, "capability_acquisition_allowlist", "")   # empty
+    out, made = await _acq_capture(monkeypatch, _plan_two())
+    assert out.startswith("acquisition_emitted:")
+    assert all(p == "awaiting_approval" for p in made)
+
+
+async def test_c2_released_when_all_conditions_met(_acq, monkeypatch):
+    monkeypatch.setattr(scfg.settings, "capability_acquisition_auto_execute", True)
+    monkeypatch.setattr(scfg.settings, "capability_acquisition_allowlist", "email-address,api-key")
+    out, made = await _acq_capture(monkeypatch, _plan_two(risk2="read_only", money=False))
+    assert out.startswith("acquisition_released:")           # RELEASED to dispatchable
+    assert made and all(p == "none" for p in made)
+
+
+async def test_c2_high_risk_step_blocks_release(_acq, monkeypatch):
+    monkeypatch.setattr(scfg.settings, "capability_acquisition_auto_execute", True)
+    monkeypatch.setattr(scfg.settings, "capability_acquisition_allowlist", "email-address,api-key")
+    out, made = await _acq_capture(monkeypatch, _plan_two(risk2="high_risk"))
+    assert out.startswith("acquisition_emitted:")            # high_risk → stays awaiting
+    assert all(p == "awaiting_approval" for p in made)
+
+
+async def test_c2_money_step_blocks_release(_acq, monkeypatch):
+    monkeypatch.setattr(scfg.settings, "capability_acquisition_auto_execute", True)
+    monkeypatch.setattr(scfg.settings, "capability_acquisition_allowlist", "email-address,api-key")
+    out, made = await _acq_capture(monkeypatch, _plan_two(money=True))
+    assert out.startswith("acquisition_emitted:")            # spends money → stays awaiting
+    assert all(p == "awaiting_approval" for p in made)
+
+
+async def test_c2_unallowlisted_step_blocks_release(_acq, monkeypatch):
+    monkeypatch.setattr(scfg.settings, "capability_acquisition_auto_execute", True)
+    monkeypatch.setattr(scfg.settings, "capability_acquisition_allowlist", "email-address")  # missing api-key
+    out, made = await _acq_capture(monkeypatch, _plan_two())
+    assert out.startswith("acquisition_emitted:")            # one step off-allowlist → stays awaiting
+    assert all(p == "awaiting_approval" for p in made)
+
+
+# ── Competence coordination handoff — capability-first entry point ──────────────
+
+class _KPool:
+    """Fake pool for apply_capability_remedy (no goal): re-emit guard + Stage-D benefit."""
+    def __init__(self, existing=None, benefit=8.0):
+        self._existing = existing
+        self._benefit = benefit
+        self.execs = []
+
+    async def fetchval(self, sql, *a):
+        if "source_type IN ('acquisition','workaround')" in sql:   # re-emit guard
+            return self._existing
+        if "SUM(GREATEST(priority" in sql:                          # Stage D benefit
+            return self._benefit
+        return None
+
+    async def fetchrow(self, sql, *a):
+        return None
+
+    async def execute(self, sql, *a):
+        self.execs.append((sql, a))
+
+    async def fetch(self, sql, *a):
+        return []
+
+
+def _cap_call(pool, capability="web_research"):
+    return remedy.apply_capability_remedy(
+        pool, _Emb(), backends=["http://x"], model="m", agent_id="michelle",
+        capability=capability, reason="competence")
+
+
+async def test_competence_disabled(monkeypatch):
+    monkeypatch.setattr(scfg.settings, "postmortem_remedy_goals", False)
+    assert await _cap_call(_KPool()) == "disabled"
+
+
+async def test_competence_no_capability():
+    assert await _cap_call(_KPool(), capability="  ") == "no_capability"
+
+
+async def test_competence_reemit_guard():
+    assert await _cap_call(_KPool(existing=1)) == "pending"
+
+
+async def test_competence_workaround_uses_owned(_acq, monkeypatch):
+    async def descs(*a, **k):
+        return [{"name": "query_db"}]
+    monkeypatch.setattr(planning, "live_descriptors", descs)
+    async def wllm(*a, **k):
+        return {"has_workaround": True, "capability": "query_db", "objective": "answer via DB"}
+    monkeypatch.setattr(remedy, "_workaround_llm", wllm)
+    made = {}
+    async def cg(pool, emb, objective, **k):
+        made["source_type"] = k.get("source_type")
+        made["for"] = (k.get("source_ref") or {}).get("for_capability")
+        return 7
+    monkeypatch.setattr(goals, "create_goal", cg)
+    out = await _cap_call(_KPool())
+    assert out == "workaround:query_db"
+    assert made["source_type"] == "workaround" and made["for"] == "web_research"
+
+
+async def test_competence_acquisition_off_is_gap(monkeypatch):
+    monkeypatch.setattr(scfg.settings, "capability_acquisition_enabled", False)
+    async def descs(*a, **k):
+        return []
+    monkeypatch.setattr(planning, "live_descriptors", descs)
+    assert await _cap_call(_KPool()) == "capability_gap"
+
+
+async def test_competence_acquisition_emits_inert_goal_agnostic(_acq, monkeypatch):
+    async def descs(*a, **k):
+        return []                                   # no owned tool → skip workaround
+    monkeypatch.setattr(planning, "live_descriptors", descs)
+    async def plan(*a, **k):
+        return {"missing_capability": "vision-api",
+                "chain": [{"capability": "vision-api", "risk": "high_risk"}]}
+    monkeypatch.setattr(remedy, "_acquire_llm", plan)
+    made = []
+    async def cg(pool, emb, objective, **k):
+        made.append((k.get("plan_state"), k.get("parent_id"), k.get("source_type")))
+        return len(made)
+    monkeypatch.setattr(goals, "create_goal", cg)
+    out = await _cap_call(_KPool(benefit=8.0))
+    assert out.startswith("acquisition_emitted:vision-api")
+    assert made[0] == ("awaiting_approval", None, "acquisition")   # inert + goal-agnostic

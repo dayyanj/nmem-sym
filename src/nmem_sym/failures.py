@@ -47,6 +47,14 @@ CREATE TABLE IF NOT EXISTS symbol_failures (
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (agent_id, situation_key)
 );
+-- Stage A (post-mortem distillation): the LLM-assigned remedy class + the episode that
+-- occasioned the distilled lesson. Additive nullable/defaulted → no behaviour change.
+ALTER TABLE symbol_failures ADD COLUMN IF NOT EXISTS failure_class TEXT NOT NULL DEFAULT '';
+ALTER TABLE symbol_failures ADD COLUMN IF NOT EXISTS episode_id    BIGINT;
+-- Phase B.1 (remedy classification, observe-only): the recommended remedy derived from
+-- failure_class (retry_differently | workaround | capability_gap | abandon | respect_policy).
+-- RECORDED but NOT acted on until Phase B.2 (goal mutation, separately gated). Additive.
+ALTER TABLE symbol_failures ADD COLUMN IF NOT EXISTS remedy        TEXT NOT NULL DEFAULT '';
 """
 
 # Preserve a previously-distilled recovery_action / preventative_rule when a plain
@@ -55,26 +63,40 @@ _UPSERT_SQL = """
 INSERT INTO symbol_failures
     (agent_id, situation_key, action_type, goal_id, failure_signature,
      signature_embedding, attempted_strategy, reason_failed, recovery_action,
-     preventative_rule, seen_count, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6::vector, $7, $8, $9, $10, 1, NOW())
+     preventative_rule, failure_class, episode_id, remedy, seen_count, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6::vector, $7, $8, $9, $10, $11, $12, $13, 1, NOW())
 ON CONFLICT (agent_id, situation_key) DO UPDATE SET
     failure_signature   = EXCLUDED.failure_signature,
     signature_embedding = EXCLUDED.signature_embedding,
     attempted_strategy  = EXCLUDED.attempted_strategy,
-    reason_failed       = EXCLUDED.reason_failed,
+    -- Preserve a DISTILLED root cause against a later RAW re-failure: if the stored row
+    -- was distilled (has a recovery_action) and this update is raw (supplies none), keep
+    -- the distilled reason; otherwise take the incoming reason (a fresh distillation, or a
+    -- raw refresh of a not-yet-distilled row). Mirrors the recovery/preventative preserve.
+    reason_failed       = CASE WHEN symbol_failures.recovery_action <> ''
+                                AND EXCLUDED.recovery_action = ''
+                               THEN symbol_failures.reason_failed
+                               ELSE EXCLUDED.reason_failed END,
     recovery_action     = CASE WHEN EXCLUDED.recovery_action <> ''
                                THEN EXCLUDED.recovery_action
                                ELSE symbol_failures.recovery_action END,
     preventative_rule   = CASE WHEN EXCLUDED.preventative_rule <> ''
                                THEN EXCLUDED.preventative_rule
                                ELSE symbol_failures.preventative_rule END,
+    failure_class       = CASE WHEN EXCLUDED.failure_class <> ''
+                               THEN EXCLUDED.failure_class
+                               ELSE symbol_failures.failure_class END,
+    episode_id          = COALESCE(EXCLUDED.episode_id, symbol_failures.episode_id),
+    remedy              = CASE WHEN EXCLUDED.remedy <> ''
+                               THEN EXCLUDED.remedy
+                               ELSE symbol_failures.remedy END,
     seen_count          = symbol_failures.seen_count + 1,
     updated_at          = NOW()
 """
 
 _FETCH_COLS = ("id, agent_id, situation_key, action_type, goal_id, failure_signature, "
                "attempted_strategy, reason_failed, recovery_action, preventative_rule, "
-               "seen_count")
+               "failure_class, remedy, seen_count")
 
 _FIND_SQL = f"""
 SELECT {_FETCH_COLS}, 1 - (signature_embedding <=> $2::vector) AS similarity
@@ -97,6 +119,8 @@ class Failure:
     recovery_action: str
     preventative_rule: str
     seen_count: int
+    failure_class: str = ""
+    remedy: str = ""
     similarity: float = 0.0
 
 
@@ -137,6 +161,8 @@ def _row_to_failure(row) -> Failure:
         recovery_action=row["recovery_action"] or "",
         preventative_rule=row["preventative_rule"] or "",
         seen_count=row["seen_count"],
+        failure_class=(row["failure_class"] if "failure_class" in row else "") or "",
+        remedy=(row["remedy"] if "remedy" in row else "") or "",
         similarity=float(row["similarity"]) if "similarity" in row and row["similarity"] is not None else 0.0,
     )
 
@@ -152,6 +178,9 @@ async def record_failure(
     reason_failed: str = "",
     recovery_action: str = "",
     preventative_rule: str = "",
+    failure_class: str = "",
+    episode_id: int | None = None,
+    remedy: str = "",
     agent_id: str = "",
 ) -> bool:
     """Distil one failure into ``symbol_failures`` (one row per situation; a recurrence
@@ -170,7 +199,8 @@ async def record_failure(
         await pool.execute(
             _UPSERT_SQL, agent_id, _situation_key(action_type, goal_id), action_type,
             goal_id, failure_signature, emb, attempted_strategy or action_type,
-            reason_failed, recovery_action, preventative_rule)
+            reason_failed, recovery_action, preventative_rule, failure_class, episode_id,
+            remedy)
         return True
     except Exception as e:  # noqa: BLE001 — a failed failure-write must never break acting
         log.debug("record_failure failed (non-fatal): %s", e)

@@ -149,3 +149,22 @@ async def test_bridge_record_failure_from_outcome_builds_signature(monkeypatch):
     assert captured["action_type"] == "code_fix" and captured["goal_id"] == 3
     assert captured["failure_signature"] == "code_fix for goal 3: tests failed"
     assert captured["reason_failed"] == "tests failed"
+
+
+@pytest.mark.asyncio
+async def test_record_failure_forwards_class_and_episode_id(monkeypatch):
+    """Stage A distillation forwards failure_class + episode_id to the upsert (args[10], [11])."""
+    monkeypatch.setattr(fcfg.settings, "failure_memory_enabled", True)
+    pool = _Pool()
+    ok = await record_failure(
+        pool, _Emb(), action_type="linkedin_lookup", goal_id=7,
+        failure_signature="linkedin_lookup for goal 7: login required",
+        reason_failed="needs auth", recovery_action="obtain a session",
+        preventative_rule="linkedin needs login",
+        failure_class="external_precondition", episode_id=42)
+    assert ok is True
+    args = [c for c in pool.execs if "INSERT INTO symbol_failures" in c[0]][0][1]
+    assert args[8] == "obtain a session"        # recovery_action
+    assert args[9] == "linkedin needs login"    # preventative_rule
+    assert args[10] == "external_precondition"  # failure_class
+    assert args[11] == 42                        # episode_id

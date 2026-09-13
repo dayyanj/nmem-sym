@@ -1,0 +1,486 @@
+"""Phase B.2 — remedy execution (mutates goals).
+
+Stage A distils a failure and classifies a remedy (Phase B.1, recorded in
+``symbol_failures.remedy``). This module ACTS on that remedy by mutating the goal the
+failure was about:
+
+- ``abandon``          — a goal_ill_posed goal that has already exhausted its plain retries
+  (``status='failed'``) is resolved ``abandoned`` (honest termination; the lesson persists
+  in symbol_failures). Guarded on ``status='failed'`` so a single classification can't kill
+  a goal still legitimately retrying.
+- ``retry_differently``— a failed goal is REOPENED for a lesson-informed re-plan
+  (``status='pending'``, ``plan_state='assessing'``, ``attempts=0``, ``resolved_at=NULL``)
+  with the distilled preventative_rule/recovery_action stashed in ``source_ref.postmortem``
+  so the planner sees it. Bounded by ``postmortem_replan_max`` (a re-plan counter in
+  source_ref) so distill→reopen→fail→distill can't loop. A goal that isn't terminal yet just
+  gets the lesson stashed (its existing planned-store retries continue).
+- ``capability_gap``   — first try a WORKAROUND: an LLM checks whether an alternative OWNED
+  capability could achieve the objective; if so, emit a workaround sub-goal bound to it.
+  Otherwise it stays a capability_gap (deferred to Phase C acquisition — no acquisition here).
+- ``respect_policy``   — a governance denial: surface only, NEVER mutate toward acquiring
+  around the guardrail.
+
+Gated by ``NMEM_SYM_POSTMORTEM_REMEDY_GOALS`` (default off; coerces active + goals_enabled).
+Best-effort: every action swallows its own errors and returns a short outcome string; a
+remedy failure never breaks the distillation pass.
+"""
+from __future__ import annotations
+
+import json
+import logging
+
+from nmem_sym import config
+
+log = logging.getLogger(__name__)
+
+RETRY = "retry_differently"
+WORKAROUND = "workaround"
+CAPABILITY_GAP = "capability_gap"
+ABANDON = "abandon"
+RESPECT_POLICY = "respect_policy"
+
+_WORKAROUND_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "has_workaround": {"type": "boolean"},
+        "capability": {"type": "string"},
+        "objective": {"type": "string"},
+    },
+    "required": ["has_workaround"],
+}
+
+
+async def apply_remedy(
+    pool, embedder, *, backends, model, agent_id: str, goal_id, action_type: str,
+    failure_class: str, remedy: str, lesson: dict, timeout_s: float = 8.0,
+) -> str:
+    """Act on ``remedy`` for ``goal_id``. Returns a short outcome tag. Never raises."""
+    if not config.settings.postmortem_remedy_goals:
+        return "disabled"
+    if goal_id is None:
+        return "no_goal"          # drive-sourced episode — no goal to mutate
+    try:
+        if remedy == ABANDON:
+            return await _abandon(pool, goal_id, agent_id)
+        if remedy == RETRY:
+            return await _retry_differently(pool, goal_id, agent_id, lesson)
+        if remedy == CAPABILITY_GAP:
+            wa = await _maybe_workaround(
+                pool, embedder, backends=backends, model=model, agent_id=agent_id,
+                goal_id=goal_id, lesson=lesson, timeout_s=timeout_s)
+            # No owned workaround → Phase C: reason the acquisition chain (worth-it gated,
+            # inert). Self-gates on capability_acquisition_enabled (off → recorded gap only).
+            if wa == "capability_gap" and config.settings.capability_acquisition_enabled:
+                return await _acquire_capability(
+                    pool, embedder, backends=backends, model=model, agent_id=agent_id,
+                    goal_id=goal_id, lesson=lesson, timeout_s=timeout_s)
+            return wa
+        return "surfaced" if remedy == RESPECT_POLICY else "noop"
+    except Exception as e:  # noqa: BLE001 — a remedy must never break the distillation pass
+        log.warning("apply_remedy(%s) failed for goal %s: %s", remedy, goal_id, e)
+        return "error"
+
+
+async def _goal_status(pool, goal_id, agent_id: str) -> str | None:
+    row = await pool.fetchrow(
+        "SELECT status FROM symbol_goals WHERE id=$1 AND ($2::text='' OR owner_agent=$2)",
+        goal_id, agent_id or "")
+    return row["status"] if row else None
+
+
+async def _abandon(pool, goal_id, agent_id: str) -> str:
+    """Abandon ONLY a goal that already failed its plain retries — the retry exhaustion is the
+    corroboration, so one 'goal_ill_posed' classification can't prematurely kill a live goal."""
+    status = await _goal_status(pool, goal_id, agent_id)
+    if status is None:
+        return "goal_gone"
+    if status != "failed":
+        return "abandon_deferred"     # still retrying — let it exhaust first
+    from .goals import resolve_goal
+    await resolve_goal(pool, goal_id, "abandoned",
+                       owner_agent=(agent_id or None), credit_procedures=False)
+    log.info("remedy: abandoned goal %s (goal_ill_posed, retries exhausted)", goal_id)
+    return "abandoned"
+
+
+# Merge a re-plan counter + the distilled lesson into source_ref.postmortem, atomically, and
+# reopen the goal — only while under the re-plan cap and only for a FAILED goal.
+# LANE-PRESERVING (B.3): a drive-dispatched goal (plan_state 'none') reopens back to 'none' so it
+# re-enters the SAME dispatchable lane it was pursued in; a planned goal (plan_state 'failed', i.e.
+# it was 'executing') reopens to 'assessing' for a re-plan. Forcing everything to 'assessing' would
+# strand drive goals in a planning lane they may have no registry for.
+_REOPEN_SQL = """
+UPDATE symbol_goals
+SET status = 'pending',
+    plan_state = CASE WHEN plan_state = 'none' THEN 'none' ELSE 'assessing' END,
+    attempts = 0, resolved_at = NULL,
+    source_ref = COALESCE(source_ref, '{}'::jsonb) || jsonb_build_object(
+        'postmortem', COALESCE(source_ref->'postmortem', '{}'::jsonb) || jsonb_build_object(
+            'replan_count', COALESCE((source_ref->'postmortem'->>'replan_count')::int, 0) + 1,
+            'preventative_rule', $3::text, 'recovery_action', $4::text)),
+    updated_at = NOW()
+WHERE id = $1 AND ($2::text = '' OR owner_agent = $2) AND status = 'failed'
+  AND COALESCE((source_ref->'postmortem'->>'replan_count')::int, 0) < $5
+RETURNING id
+"""
+
+# Non-terminal goal: just stash the lesson so the planner's NEXT attempt sees it (no reopen).
+_STASH_LESSON_SQL = """
+UPDATE symbol_goals
+SET source_ref = COALESCE(source_ref, '{}'::jsonb) || jsonb_build_object(
+        'postmortem', COALESCE(source_ref->'postmortem', '{}'::jsonb) || jsonb_build_object(
+            'preventative_rule', $3::text, 'recovery_action', $4::text)),
+    updated_at = NOW()
+WHERE id = $1 AND ($2::text = '' OR owner_agent = $2) AND status <> 'failed'
+RETURNING id
+"""
+
+
+async def _retry_differently(pool, goal_id, agent_id: str, lesson: dict) -> str:
+    status = await _goal_status(pool, goal_id, agent_id)
+    if status is None:
+        return "goal_gone"
+    prev = lesson.get("preventative_rule", "") or ""
+    rec = lesson.get("recovery_action", "") or ""
+    cap = int(config.settings.postmortem_replan_max)
+    if status == "failed":
+        row = await pool.fetchrow(_REOPEN_SQL, goal_id, agent_id or "", prev, rec, cap)
+        if row is not None:
+            log.info("remedy: reopened failed goal %s for lesson-informed re-plan", goal_id)
+            return "reopened"
+        return "retry_exhausted"      # failed AND at the re-plan cap → stays failed
+    await pool.execute(_STASH_LESSON_SQL, goal_id, agent_id or "", prev, rec)
+    return "lesson_stashed"           # still live — its existing retries carry the lesson
+
+
+async def _maybe_workaround(
+    pool, embedder, *, backends, model, agent_id: str, goal_id, lesson: dict,
+    timeout_s: float,
+) -> str:
+    """Try to sidestep a capability gap with an alternative OWNED capability (LLM-judged).
+    Emits a workaround sub-goal if one exists; else leaves it a capability_gap (Phase C)."""
+    from .planning import live_descriptors
+    descriptors = await live_descriptors(pool, agent_id or None)
+    if not descriptors:
+        return "capability_gap"       # nothing owned to work around with → real gap
+    grow = await pool.fetchrow(
+        "SELECT objective FROM symbol_goals WHERE id=$1 AND ($2::text='' OR owner_agent=$2)",
+        goal_id, agent_id or "")
+    if grow is None:
+        return "goal_gone"
+    objective = grow["objective"]
+    caps = ", ".join(str(d.get("name") or "") for d in descriptors if d.get("name"))
+    proposal = await _workaround_llm(
+        objective, lesson, caps, backends=backends, model=model, timeout_s=timeout_s)
+    if not proposal or not proposal.get("has_workaround"):
+        return "capability_gap"
+    cap_name = (proposal.get("capability") or "").strip()
+    new_obj = (proposal.get("objective") or "").strip() or objective
+    if cap_name and cap_name not in caps.split(", "):
+        return "capability_gap"       # LLM named a capability the agent doesn't own → not a workaround
+    from .goals import create_goal
+    sub = await create_goal(
+        pool, embedder, objective=new_obj, priority=0.5, parent_id=goal_id,
+        source_type="workaround",
+        source_ref={"capability": cap_name, "from_goal": goal_id,
+                    "reason": lesson.get("reason_failed", "")[:200]},
+        owner_agent=(agent_id or None))
+    if sub == -1:
+        return "workaround_depth_capped"
+    log.info("remedy: workaround sub-goal %s for goal %s via owned capability '%s'",
+             sub, goal_id, cap_name)
+    return f"workaround:{cap_name}"
+
+
+# ── Phase C — capability acquisition (Stage C emit + Stage D worth-it) ───────────
+
+_ACQUIRE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "missing_capability": {"type": "string"},
+        "chain": {"type": "array", "items": {"type": "object", "properties": {
+            "capability": {"type": "string"},
+            "method": {"type": "string", "enum": ["compose", "learn", "request-owner", "self-install"]},
+            "risk": {"type": "string", "enum": ["read_only", "mutating", "high_risk"]},
+            "spends_money": {"type": "boolean"},
+        }, "required": ["capability"]}},
+    },
+    "required": ["missing_capability"],
+}
+
+_RISK_FACTOR = {"high_risk": 3.0, "mutating": 2.0, "read_only": 1.0}
+
+
+def _auto_execute_ok(steps: list) -> bool:
+    """Phase C.2 auto-execute contract (§8) — a chain may release to a dispatchable state
+    (skipping per-instance approval) ONLY if ALL hold: auto_execute is on, the allowlist is
+    non-empty, EVERY step's capability is on it, EVERY step is <= MUTATING (no high_risk), and
+    NO step spends money. Fail any → the whole chain stays awaiting_approval. Chain-level, not
+    per-step: you never auto-run half a chain that ends in a gated step. NOTE even a released
+    goal's actual actuator still rides the autonomy gate (READ_ONLY default) — this is the
+    FIRST of two gates, not the only one."""
+    if not config.settings.capability_acquisition_auto_execute:
+        return False
+    allow = {x.strip() for x in (config.settings.capability_acquisition_allowlist or "").split(",")
+             if x.strip()}
+    if not allow:
+        return False
+    for s in steps:
+        if (s.get("capability") or "").strip() not in allow:
+            return False
+        if (s.get("risk") or "high_risk") not in ("read_only", "mutating"):
+            return False
+        if s.get("spends_money"):
+            return False
+    return True
+
+
+async def _acquire_capability(
+    pool, embedder, *, backends, model, agent_id: str, goal_id, lesson: dict, timeout_s: float,
+) -> str:
+    """Stage C+D: name the missing capability + its prerequisite chain, worth-it gate it, and
+    emit the chain as INERT acquisition sub-goals (plan_state='awaiting_approval'). Nothing here
+    executes an acquisition — that rides the autonomy gate + allowlist (Phase C.2). Re-emit
+    guarded (a goal with a live acquisition child doesn't re-emit)."""
+    # Re-emit guard.
+    existing = await pool.fetchval(
+        "SELECT 1 FROM symbol_goals WHERE parent_id=$1 AND source_type='acquisition' "
+        "AND status <> 'abandoned' AND ($2::text='' OR owner_agent=$2) LIMIT 1",
+        goal_id, agent_id or "")
+    if existing:
+        return "acquisition_pending"
+    grow = await pool.fetchrow(
+        "SELECT objective, priority FROM symbol_goals WHERE id=$1 AND ($2::text='' OR owner_agent=$2)",
+        goal_id, agent_id or "")
+    if grow is None:
+        return "goal_gone"
+    plan = await _acquire_llm(grow["objective"], lesson, backends=backends, model=model,
+                             timeout_s=timeout_s)
+    if not plan or not (plan.get("missing_capability") or "").strip():
+        return "capability_gap"
+    cap = plan["missing_capability"].strip()
+    chain = [c for c in (plan.get("chain") or [])
+             if isinstance(c, dict) and (c.get("capability") or "").strip()]
+    chain = chain[:int(config.settings.capability_acquisition_max_depth)]
+    # Tag the originating goal so the Stage-D benefit count can see it (source_ref merge).
+    await pool.execute(
+        "UPDATE symbol_goals SET source_ref = COALESCE(source_ref,'{}'::jsonb) || "
+        "jsonb_build_object('capability_needed', $3::text), updated_at=NOW() "
+        "WHERE id=$1 AND ($2::text='' OR owner_agent=$2)", goal_id, agent_id or "", cap)
+    worth, benefit, cost = await _worth_it(pool, agent_id, cap, chain)
+    if not worth:
+        log.info("remedy: capability %r NOT worth acquiring (benefit=%.2f / cost=%.2f < %.2f) for goal %s",
+                 cap, benefit, cost, float(config.settings.capability_acquisition_cost_ceiling), goal_id)
+        return f"not_worth_it:{cap}"
+    return await _emit_acquisition_chain(
+        pool, embedder, agent_id, cap, chain, priority=(grow["priority"] or 0.5),
+        parent_id=goal_id, reason="capability_gap", benefit=benefit, cost=cost)
+
+
+async def _emit_acquisition_chain(
+    pool, embedder, agent_id: str, cap: str, chain: list, *, priority: float,
+    parent_id, reason: str, benefit: float = 0.0, cost: float = 0.0,
+) -> str:
+    """Emit an acquisition chain as goals, applying the C.2 auto-execute contract to pick the
+    plan_state (released → 'none', else 'awaiting_approval'). Shared by the goal-failure path
+    (_acquire_capability, parent_id=goal) and the competence path (apply_capability_remedy,
+    parent_id=None)."""
+    from .goals import create_goal
+    steps = chain or [{"capability": cap, "method": "request-owner", "risk": "high_risk"}]
+    released = _auto_execute_ok(steps)
+    ps = "none" if released else "awaiting_approval"
+    parent, emitted = parent_id, 0
+    for step in steps:
+        c = step["capability"].strip()
+        sub = await create_goal(
+            pool, embedder, objective=f"Acquire capability: {c}",
+            priority=priority, parent_id=parent, source_type="acquisition",
+            source_ref={"capability": c, "method": step.get("method", "request-owner"),
+                        "for_capability": cap, "risk": step.get("risk", "high_risk"),
+                        "spends_money": bool(step.get("spends_money", False)),
+                        "from_goal": parent_id, "reason": reason, "auto_executed": released},
+            owner_agent=(agent_id or None), plan_state=ps)
+        if sub == -1:                                   # goal_max_depth hit
+            break
+        parent, emitted = sub, emitted + 1
+    tag = "released" if released else "emitted"
+    log.info("remedy: %s %d acquisition goal(s) for %r (plan_state=%s; reason=%s; benefit=%.2f/cost=%.2f) — parent %s",
+             tag, emitted, cap, ps, reason, benefit, cost, parent_id)
+    return f"acquisition_{tag}:{cap}:{emitted}"
+
+
+async def apply_capability_remedy(
+    pool, embedder, *, backends, model, agent_id: str, capability: str,
+    reason: str = "competence", benefit_floor: float = 0.0, timeout_s: float = 8.0,
+) -> str:
+    """Capability-first remedy entry point (competence-drive coordination handoff, 2026-09-13).
+
+    The failure-triggered ``apply_remedy`` acts on a FAILED GOAL. This acts on a NAMED CAPABILITY
+    (e.g. a competence concern for a weak/low-success capability): improve it WITHOUT a triggering
+    goal failure — workaround first (an owned alternative), then acquisition (a prerequisite chain,
+    worth-it gated, inert). The drive owns pressure/outcome/backoff (their 4-tuple §2); this owns
+    only the convergent ACTION and returns what it did.
+
+    Returns a short outcome tag from the shared vocabulary:
+      ``disabled`` | ``pending`` (a live acquisition/workaround for this capability already exists) |
+      ``workaround:<cap>`` | ``acquisition_emitted:<cap>:<n>`` | ``acquisition_released:<cap>:<n>`` |
+      ``not_worth_it:<cap>`` | ``capability_gap`` (no workaround, acquisition off/none) | ``error``.
+
+    SAFETY: identical gates to the goal path — worth-it (Stage D), the C.2 auto-execute contract,
+    and the autonomy gate on any actual actuator. Emits are goal-agnostic (parent_id=None) and
+    tagged ``source_ref.reason``. Best-effort; never raises into the drive loop."""
+    if not config.settings.postmortem_remedy_goals:
+        return "disabled"
+    cap = (capability or "").strip()
+    if not cap:
+        return "no_capability"
+    try:
+        # Re-emit guard: a live acquisition/workaround already targeting this capability.
+        existing = await pool.fetchval(
+            "SELECT 1 FROM symbol_goals WHERE source_type IN ('acquisition','workaround') "
+            "AND status <> 'abandoned' AND ($2::text='' OR owner_agent=$2) "
+            "AND (source_ref->>'for_capability' = $1 OR source_ref->>'capability' = $1) LIMIT 1",
+            cap, agent_id or "")
+        if existing:
+            return "pending"
+        objective = f"reliably perform the '{cap}' capability"
+        lesson = {"reason_failed": f"the '{cap}' capability is unreliable (low success rate); "
+                                   f"triggered by {reason}"}
+        # 1) Workaround: an owned alternative that does this capability's job.
+        from .planning import live_descriptors
+        descriptors = await live_descriptors(pool, agent_id or None)
+        if descriptors:
+            caps = ", ".join(str(d.get("name") or "") for d in descriptors if d.get("name"))
+            wa = await _workaround_llm(objective, lesson, caps, backends=backends,
+                                       model=model, timeout_s=timeout_s)
+            if wa and wa.get("has_workaround"):
+                alt = (wa.get("capability") or "").strip()
+                if alt and alt in caps.split(", "):
+                    from .goals import create_goal
+                    sub = await create_goal(
+                        pool, embedder, objective=(wa.get("objective") or objective).strip(),
+                        priority=0.5, source_type="workaround",
+                        source_ref={"capability": alt, "for_capability": cap, "reason": reason},
+                        owner_agent=(agent_id or None))
+                    if sub != -1:
+                        log.info("remedy[competence]: workaround for %r via owned %r (goal %s)",
+                                 cap, alt, sub)
+                        return f"workaround:{alt}"
+        # 2) Acquisition (if enabled + worth it), inert unless the C.2 contract releases it.
+        if not config.settings.capability_acquisition_enabled:
+            return "capability_gap"
+        plan = await _acquire_llm(objective, lesson, backends=backends, model=model,
+                                  timeout_s=timeout_s)
+        if not plan or not (plan.get("missing_capability") or "").strip():
+            return "capability_gap"
+        acq = plan["missing_capability"].strip()
+        chain = [c for c in (plan.get("chain") or [])
+                 if isinstance(c, dict) and (c.get("capability") or "").strip()]
+        chain = chain[:int(config.settings.capability_acquisition_max_depth)]
+        worth, benefit, cost = await _worth_it(pool, agent_id, acq, chain, benefit_floor=benefit_floor)
+        if not worth:
+            log.info("remedy[competence]: %r NOT worth acquiring (benefit=%.2f/cost=%.2f) for %r",
+                     acq, benefit, cost, cap)
+            return f"not_worth_it:{acq}"
+        return await _emit_acquisition_chain(
+            pool, embedder, agent_id, acq, chain, priority=0.5, parent_id=None,
+            reason=reason, benefit=benefit, cost=cost)
+    except Exception as e:  # noqa: BLE001 — never break the drive loop
+        log.warning("apply_capability_remedy(%r) failed: %s", cap, e)
+        return "error"
+
+
+async def _worth_it(pool, agent_id: str, cap: str, chain: list,
+                    benefit_floor: float = 0.0) -> tuple[bool, float, float]:
+    """Stage D: priority-weighted benefit (active goals needing this capability) vs cost
+    (chain depth x max risk x money). Never over-counts benefit (a lower bound), so it never
+    over-justifies acquisition. ``benefit_floor`` lets a NON-goal caller (the competence drive,
+    whose benefit signal is drive-side — mean_task_success/usage, not goal tags) inject its own
+    benefit so acquisition can be justified without a goal-portfolio; the goal count still wins
+    when higher."""
+    from .goals import ACTIVE_STATUSES
+    counted = await pool.fetchval(
+        "SELECT COALESCE(SUM(GREATEST(priority, 0.1)), 0) FROM symbol_goals "
+        "WHERE status = ANY($1::text[]) AND source_ref->>'capability_needed' = $2 "
+        "AND ($3::text='' OR owner_agent=$3)",
+        list(ACTIVE_STATUSES) + ["failed"], cap, agent_id or "") or 0.0
+    benefit = max(float(counted), float(benefit_floor))
+    depth = max(1, len(chain))
+    risk = max((_RISK_FACTOR.get(c.get("risk") or "high_risk", 3.0) for c in chain), default=3.0)
+    money = 2.0 if any(c.get("spends_money") for c in chain) else 1.0
+    cost = depth * risk * money
+    ceiling = float(config.settings.capability_acquisition_cost_ceiling)
+    return (cost > 0 and (float(benefit) / cost) >= ceiling), float(benefit), float(cost)
+
+
+async def _acquire_llm(objective, lesson, *, backends, model, timeout_s) -> dict | None:
+    import httpx
+    system = (
+        "An action failed because the agent lacks a capability, and no owned tool works around it. "
+        "Name the ONE missing capability, and the ordered PREREQUISITE CHAIN to obtain it — "
+        "leaf-first (the deepest prerequisite the agent would need FIRST). Example: to get an "
+        "authenticated-linkedin-session you first need a linkedin-account, which first needs an "
+        "email-address. For each step give a method (compose|learn|request-owner|self-install), a "
+        "risk (read_only|mutating|high_risk), and whether it spends_money. Be conservative and "
+        "honest; keep the chain short. Output JSON only.")
+    user = (f"Objective: {objective}\nWhy it failed (no workaround exists): "
+            f"{lesson.get('reason_failed','')}\nName the missing capability + prerequisite chain.")
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.post(
+                f"{backends[0]}/chat/completions",
+                json={"model": model,
+                      "messages": [{"role": "system", "content": system},
+                                   {"role": "user", "content": user}],
+                      "temperature": 0.2, "max_tokens": 400,
+                      "chat_template_kwargs": {"enable_thinking": False},
+                      "response_format": {"type": "json_schema", "json_schema": {
+                          "name": "acquisition_plan", "schema": _ACQUIRE_SCHEMA}}},
+                timeout=timeout_s)
+            resp.raise_for_status()
+        content = resp.json()["choices"][0]["message"].get("content", "").strip()
+        if content.startswith("```"):
+            content = content.strip("`")
+            if content.startswith("json"):
+                content = content[4:]
+        data = json.loads(content)
+        return data if isinstance(data, dict) else None
+    except Exception as e:  # noqa: BLE001 — fail-open to "no plan" (→ recorded capability_gap)
+        log.warning("acquisition LLM call failed for %r: %s", objective[:60], e)
+        return None
+
+
+async def _workaround_llm(objective, lesson, caps, *, backends, model, timeout_s) -> dict | None:
+    import httpx
+    system = (
+        "An action failed because a capability seemed missing. Decide if the agent can achieve "
+        "the SAME objective a different way using ONLY the capabilities it already owns (listed). "
+        "Only answer has_workaround=true if a listed capability genuinely applies — do NOT invent "
+        "capabilities or assume acquiring new ones. If true, name the exact listed capability and "
+        "a concrete objective for it. Output JSON only.")
+    user = (f"Objective: {objective}\nWhy the last attempt failed: "
+            f"{lesson.get('reason_failed','')}\nCapabilities the agent OWNS: {caps or '(none)'}\n"
+            "Is there a workaround using only those?")
+    try:
+        async with httpx.AsyncClient() as client:
+            resp = await client.post(
+                f"{backends[0]}/chat/completions",
+                json={"model": model,
+                      "messages": [{"role": "system", "content": system},
+                                   {"role": "user", "content": user}],
+                      "temperature": 0.2, "max_tokens": 300,
+                      "chat_template_kwargs": {"enable_thinking": False},
+                      "response_format": {"type": "json_schema", "json_schema": {
+                          "name": "workaround", "schema": _WORKAROUND_SCHEMA}}},
+                timeout=timeout_s)
+            resp.raise_for_status()
+        content = resp.json()["choices"][0]["message"].get("content", "").strip()
+        if content.startswith("```"):
+            content = content.strip("`")
+            if content.startswith("json"):
+                content = content[4:]
+        data = json.loads(content)
+        return data if isinstance(data, dict) else None
+    except Exception as e:  # noqa: BLE001 — fail-open to "no workaround" (→ capability_gap)
+        log.warning("workaround LLM call failed for goal objective %r: %s", objective[:60], e)
+        return None
