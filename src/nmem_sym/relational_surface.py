@@ -244,6 +244,83 @@ async def directive_for(pool, *, owner_agent: str) -> RelationalDirective:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Per-counterpart deference read (Phase 6-B) — the standing-authority lookup.
+#
+# The surface above answers "what is my cognition oriented around?" (a ranked stance).
+# This answers a narrower, per-turn question the obligation gate needs: "how much do I
+# defer to THIS specific counterpart?" — so an ask from an authority the agent has
+# grounded self_defers_to evidence for can land as a HIGHER-authority obligation than a
+# stranger's (nmem chat-style Phase 6-B). It is a direct, addressed read (not the
+# activation-projected stance): the requester is definitionally present — they just asked.
+#
+# Discipline mirrors the stance reads: GROUNDED-only (a speculative bond confers no
+# standing), valence is reported so the consumer can refuse to lift on a FRAUGHT bond
+# (§14.4 — you don't grant more authority to someone whose judgement you keep blocking),
+# and it is fail-open → a stranger, NEVER an exception into the gate.
+# ─────────────────────────────────────────────────────────────────────────────
+
+_DEFERENCE_RELATION = "self_defers_to"
+
+
+@dataclass(frozen=True)
+class Deference:
+    """The agent's grounded standing deference toward one counterpart. ``strength`` ∈ [0,1]
+    (saturating in evidence mass), ``valence`` ∈ [-1,1] (the warmth of the bond), ``grounded``
+    is False for a stranger / ungrounded / read-error (the fail-open default). ``counterpart_ref``
+    is the ref that actually matched, for provenance."""
+    strength: float
+    valence: float
+    grounded: bool
+    counterpart_ref: str
+
+
+_NO_DEFERENCE = Deference(strength=0.0, valence=0.0, grounded=False, counterpart_ref="")
+
+
+async def deference_for(pool, *, owner_agent: str, counterpart_refs) -> Deference:
+    """The strongest GROUNDED ``self_defers_to`` edge the agent holds toward any of
+    ``counterpart_refs`` (a person may be addressable under several refs — see the Phase 6-A
+    person-alias convergence; Phase 6-B passes the single ``authority:{id}`` ref). Grounded-only
+    and finite-safe. Absent / ungrounded / read error → ``_NO_DEFERENCE`` (a stranger), never
+    raises — the obligation gate must degrade to the stranger default, not fail the turn."""
+    refs = [str(r) for r in (counterpart_refs or []) if r]
+    if not refs:
+        return _NO_DEFERENCE
+    try:
+        from nmem_sym.relational_consolidator import _ensure_table, strength_of, valence_of
+        if not await _ensure_table(pool):
+            return _NO_DEFERENCE
+        rows = await pool.fetch(
+            """
+            SELECT re.counterpart_ref, re.evidence_mass, re.sum_weighted_valence
+            FROM symbol_relational_edges re
+            WHERE re.owner_agent = $1 AND re.relation = $2
+              AND re.status = 'grounded' AND re.valid_until IS NULL
+              AND re.counterpart_ref = ANY($3::text[])
+            ORDER BY re.evidence_mass DESC, re.counterpart_ref
+            LIMIT 1
+            """,
+            owner_agent, _DEFERENCE_RELATION, refs,
+        )
+    except Exception:  # noqa: BLE001
+        log.debug("deference_for failed (non-fatal)", exc_info=True)
+        return _NO_DEFERENCE
+    if not rows:
+        return _NO_DEFERENCE
+    r = rows[0]
+    # Validate the RAW evidence before deriving: strength_of/valence_of clamp their inputs, so a
+    # non-finite stored value (NaN mass/swv) would otherwise pass through as max warm deference
+    # instead of the stranger default (codex P2). Check the raw fields, then derive.
+    mass, swv = r["evidence_mass"], r["sum_weighted_valence"]
+    if not (isinstance(mass, (int, float)) and isinstance(swv, (int, float))
+            and math.isfinite(mass) and math.isfinite(swv)):
+        return _NO_DEFERENCE
+    s = strength_of(mass)
+    v = valence_of(swv, mass)
+    return Deference(strength=s, valence=v, grounded=True, counterpart_ref=r["counterpart_ref"])
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Situated surfacing (design §14.8) — the relational self is CONTEXT-CONDITIONED.
 #
 # You do not carry your whole relational self into every moment: you relate to your

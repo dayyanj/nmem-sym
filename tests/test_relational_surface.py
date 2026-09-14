@@ -373,3 +373,91 @@ async def test_self_role_rollup_empty_is_none(_surf_on):
 async def test_self_role_rollup_off_is_none(monkeypatch):
     monkeypatch.setattr(cfg.settings, "relational_surfacing_enabled", False)
     assert await relational_self_narrative(_RollupPool([]), owner_agent="m") is None
+
+
+# ── per-counterpart deference read (Phase 6-B) ─────────────────────────────
+
+class _DeferPool:
+    """Fake pool for deference_for: honours the self_defers_to + grounded + ANY(refs) query,
+    returning the (single, strongest) row whose ref is in the queried candidate set."""
+    def __init__(self, rows): self._rows = rows
+    async def execute(self, *a): return None
+    async def fetch(self, sql, *a):
+        assert "self_defers_to" not in sql          # relation is a bound param, not inlined
+        assert "re.relation = $2" in sql and "status = 'grounded'" in sql
+        assert "counterpart_ref = ANY" in sql
+        owner, relation, refs = a[0], a[1], set(a[2])
+        assert relation == "self_defers_to"
+        hit = [r for r in self._rows if r["counterpart_ref"] in refs]
+        hit.sort(key=lambda r: -r["evidence_mass"])
+        return hit[:1]
+
+
+@pytest.fixture
+def _table_ready(monkeypatch):
+    monkeypatch.setattr(rc, "_table_ready", True)   # skip DDL on the fake
+
+
+@pytest.mark.asyncio
+async def test_deference_grounded_warm(_table_ready):
+    # A grounded, warm self_defers_to edge → strength/valence derived, grounded True.
+    rows = [{"counterpart_ref": "authority:dayyan", "evidence_mass": 4.0,
+             "sum_weighted_valence": 3.0}]
+    d = await rs.deference_for(_DeferPool(rows), owner_agent="michelle",
+                               counterpart_refs=["authority:dayyan"])
+    assert d.grounded is True
+    assert d.strength == 1.0                          # min(1, 4.0/k_mass) — k_mass<=4 here
+    assert d.valence == pytest.approx(0.75)           # 3.0/4.0
+    assert d.counterpart_ref == "authority:dayyan"
+
+
+@pytest.mark.asyncio
+async def test_deference_absent_is_stranger(_table_ready):
+    d = await rs.deference_for(_DeferPool([]), owner_agent="m",
+                               counterpart_refs=["authority:nobody"])
+    assert d is rs._NO_DEFERENCE
+    assert d.grounded is False and d.strength == 0.0
+
+
+@pytest.mark.asyncio
+async def test_deference_no_refs_short_circuits(_table_ready):
+    class _NoQuery(_DeferPool):
+        async def fetch(self, *a): raise AssertionError("must not query with no refs")
+    d = await rs.deference_for(_NoQuery([]), owner_agent="m", counterpart_refs=[])
+    assert d is rs._NO_DEFERENCE
+
+
+@pytest.mark.asyncio
+async def test_deference_read_error_is_stranger(_table_ready):
+    class _BoomPool:
+        async def execute(self, *a): return None
+        async def fetch(self, *a): raise RuntimeError("db down")
+    d = await rs.deference_for(_BoomPool(), owner_agent="m",
+                               counterpart_refs=["authority:x"])
+    assert d is rs._NO_DEFERENCE                       # fail-open, never raises
+
+
+@pytest.mark.asyncio
+async def test_deference_picks_strongest_among_refs(_table_ready):
+    # A person addressable under two refs → the strongest grounded edge wins (Phase 6-A alias
+    # union relies on this: the read is handed multiple candidate refs).
+    rows = [{"counterpart_ref": "authority:dj", "evidence_mass": 2.0, "sum_weighted_valence": 1.0},
+            {"counterpart_ref": "person:7", "evidence_mass": 6.0, "sum_weighted_valence": 5.0}]
+    d = await rs.deference_for(_DeferPool(rows), owner_agent="m",
+                               counterpart_refs=["authority:dj", "person:7"])
+    assert d.counterpart_ref == "person:7"            # higher evidence_mass
+
+
+@pytest.mark.asyncio
+async def test_deference_nonfinite_evidence_is_stranger(_table_ready):
+    # A stored edge with NaN/Inf evidence must NOT pass through as max warm deference:
+    # strength_of/valence_of clamp their inputs, so the raw fields are validated first (codex P2).
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        rows = [{"counterpart_ref": "authority:x", "evidence_mass": 4.0, "sum_weighted_valence": bad}]
+        d = await rs.deference_for(_DeferPool(rows), owner_agent="m",
+                                   counterpart_refs=["authority:x"])
+        assert d is rs._NO_DEFERENCE, bad
+        rows2 = [{"counterpart_ref": "authority:x", "evidence_mass": bad, "sum_weighted_valence": 1.0}]
+        d2 = await rs.deference_for(_DeferPool(rows2), owner_agent="m",
+                                    counterpart_refs=["authority:x"])
+        assert d2 is rs._NO_DEFERENCE, bad

@@ -224,7 +224,14 @@ class ObligationLedger:
         # already contains duplicate names (load order isn't guaranteed).
         matches = [r for r in self._requestors.values() if r.name == name]
         if matches:
-            return min(matches, key=lambda r: r.id)
+            r = min(matches, key=lambda r: r.id)
+            # Authority is the requestor's STANDING weight and can change over time — e.g. as the
+            # agent's learned deference toward them re-grounds (nmem chat-style Phase 6-B). Update
+            # it in place on re-registration so a subsequent impose() snapshots the CURRENT
+            # standing; the reliability track record (fulfilled/missed) is preserved. Idempotent
+            # when unchanged (the pre-Phase-6 flat 0.5 → 0.5 no-op).
+            r.authority = max(0.0, min(1.0, authority))
+            return r
         r = Requestor(id=self._next_req_id, name=name,
                       authority=max(0.0, min(1.0, authority)))
         self._requestors[r.id] = r

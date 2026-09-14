@@ -171,13 +171,14 @@ def test_abandon_has_no_reliability_cost():
 # ── top() arbiter helper ────────────────────────────────────────
 
 def test_register_requestor_dedups_by_name():
-    """Repeated commitments from the same requestor share one requestor (and
-    thus one reliability track record)."""
+    """Repeated commitments from the same requestor share one requestor (and thus one
+    reliability track record). Re-registration UPDATES the standing authority to the latest
+    value (Phase 6-B: deference re-grounds over time) rather than freezing the first."""
     L = _ledger()
     a = L.register_requestor("founder", authority=1.0)
-    b = L.register_requestor("founder", authority=0.5)   # same name
+    b = L.register_requestor("founder", authority=0.5)   # same name, new standing
     assert a.id == b.id
-    assert a.authority == 1.0                             # first registration wins
+    assert b.authority == 0.5                             # latest standing wins (a is b)
 
 
 def test_register_requestor_dedup_is_deterministic_with_legacy_duplicates():
@@ -219,3 +220,33 @@ def test_top_returns_highest_pressure_live_obligation():
     top = L.top(NOW)
     assert top is not None and top[0].id == near.id
     assert L.live_count() == 2
+
+
+# ── Standing (authority) re-registration — Phase 6-B deference propagation ───
+
+def test_reregister_updates_authority_preserving_track_record():
+    # Authority is the requestor's STANDING and can change as learned deference re-grounds:
+    # re-registering by name UPDATES it in place (so a later impose snapshots the new value),
+    # while the reliability track record is preserved and no duplicate requestor is created.
+    L = _ledger()
+    r0 = L.register_requestor("dayyan", authority=0.5)          # first contact, ungrounded
+    r0.obligations_fulfilled, r0.obligations_missed = 3, 1      # accrued track record
+    early = L.impose(r0.id, "a", deadline=NOW + timedelta(hours=1), now=NOW)
+    assert early.authority_weight == pytest.approx(0.5)
+
+    r1 = L.register_requestor("dayyan", authority=0.875)        # deference later grounds
+    assert r1.id == r0.id                                       # same requestor (dedup)
+    assert r1.authority == pytest.approx(0.875)                 # standing updated in place
+    assert (r1.obligations_fulfilled, r1.obligations_missed) == (3, 1)   # track record kept
+    assert len([r for r in L._requestors.values() if r.name == "dayyan"]) == 1  # no dup
+
+    late = L.impose(r1.id, "b", deadline=NOW + timedelta(hours=1), now=NOW)
+    assert late.authority_weight == pytest.approx(0.875)        # new obligation binds harder
+    assert early.authority_weight == pytest.approx(0.5)         # the earlier snapshot is frozen
+
+
+def test_reregister_clamps_authority():
+    L = _ledger()
+    L.register_requestor("x", authority=0.5)
+    assert L.register_requestor("x", authority=9.0).authority == 1.0
+    assert L.register_requestor("x", authority=-9.0).authority == 0.0
