@@ -853,6 +853,11 @@ class DreamstateScheduler:
                 ground_stats = await auto_ground_hypotheses(
                     self._pool, self._embedder,
                     event_emitter=drive_emit,
+                    # Enhancement #1/#2: thread LLM access so the grounder can
+                    # LLM-judge candidate evidence (no-op unless
+                    # hypothesis_grounding_llm_enabled).
+                    vllm_backends=self._vllm_backends,
+                    vllm_model=self._vllm_model,
                 )
                 stats.hypotheses_grounded = ground_stats.confirmed
                 stats.hypotheses_disputed = ground_stats.disputed

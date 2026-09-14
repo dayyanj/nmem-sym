@@ -4917,7 +4917,10 @@ class SymbolBridge:
             embedder = getattr(self._graph, "_embedder", None)
             stats = await auto_ground_hypotheses(
                 self._graph.pool, embedder, event_emitter=drive_emit,
-                hypothesis_ids=[int(hyp_id)])
+                hypothesis_ids=[int(hyp_id)],
+                # Enhancement #1/#2: LLM-judged grounding (no-op unless enabled).
+                vllm_backends=getattr(self._graph, "vllm_backends", None),
+                vllm_model=getattr(self._graph, "vllm_model", None))
         except Exception as e:  # noqa: BLE001 — a verify must never crash the drive loop
             log.warning("Drive verify hypothesis #%s grounding failed: %s", hyp_id, e)
             return 0.0

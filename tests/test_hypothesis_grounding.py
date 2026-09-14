@@ -285,11 +285,14 @@ class TestAutoGround:
         assert stats.disputed == 0
         assert stats.accumulated_confirming == 3
         assert stats.ltp_edges_applied == 2
-        # Two execute calls: (1) evidence count update, (2) status='grounded'
-        # via update_hypothesis_status.
-        updates = [c for c in pool.execute_calls
-                   if "UPDATE symbol_hypotheses" in c[0]]
-        assert any(u[1][1] == "grounded" for u in updates), (
+        # Execute calls include: evidence-count update, status='grounded' via
+        # update_hypothesis_status, and the fair-rotation last_grounding_check_at
+        # stamp (migration 029). Filter to the status transition specifically —
+        # the rotation stamp is an UPDATE symbol_hypotheses too but carries a
+        # single arg, so match on the SET clause rather than any UPDATE.
+        status_updates = [c for c in pool.execute_calls
+                          if "SET status = $2" in c[0]]
+        assert any(u[1][1] == "grounded" for u in status_updates), (
             "status must transition to 'grounded' after threshold met"
         )
         assert ltp_calls == [[100, 101]]
@@ -369,10 +372,44 @@ class TestAutoGround:
         assert stats.checked == 1
         assert stats.confirmed == 0
         assert stats.skipped_no_evidence == 1
-        # Critically: no status update issued
-        updates = [c for c in pool.execute_calls
-                   if "UPDATE symbol_hypotheses" in c[0]]
-        assert not updates, "auto-grounder must NOT auto-refute on absence"
+        # Critically: no status transition issued. (The row still gets a
+        # last_grounding_check_at rotation stamp — an UPDATE symbol_hypotheses —
+        # so match on the status SET clause specifically, not any UPDATE.)
+        status_updates = [c for c in pool.execute_calls
+                          if "SET status = $2" in c[0]]
+        assert not status_updates, "auto-grounder must NOT auto-refute on absence"
+
+    @pytest.mark.asyncio
+    async def test_no_evidence_pass_stamps_rotation(self, monkeypatch):
+        """Migration 029 anti-starvation: a no-evidence pass must still stamp
+        last_grounding_check_at on EVERY row it pulled, so the next sweep (which
+        orders by that column, NULLS FIRST) rotates to different rows instead of
+        re-checking the same un-groundable oldest batch forever. This is the fix
+        for the head-of-line blocking observed live on Michelle 2026-09-14."""
+        pool = FakePool()
+        pool.pending_rows = [
+            {"id": 42, "description": "h1", "path_edges": [100],
+             "path_nodes": [50, 51], "created_at": "2026-06-01",
+             "test_predicate": None, "evidence_confirming": 0,
+             "evidence_refuting": 0, "hypothesis_type": "path_bridge"},
+            {"id": 43, "description": "h2", "path_edges": [101],
+             "path_nodes": [52, 53], "created_at": "2026-06-01",
+             "test_predicate": None, "evidence_confirming": 0,
+             "evidence_refuting": 0, "hypothesis_type": "path_bridge"},
+        ]
+        pool.ltm_matches = []  # no evidence for anyone
+
+        embedder = MagicMock()
+        embedder.embed = MagicMock(return_value=[0.1] * 384)
+
+        stats = await hypothesis.auto_ground_hypotheses(pool, embedder)
+        assert stats.checked == 2
+        assert stats.skipped_no_evidence == 2
+        stamps = [c for c in pool.execute_calls
+                  if "last_grounding_check_at = NOW()" in c[0]]
+        assert len(stamps) == 1, "one batched rotation stamp per pass"
+        # Both un-groundable rows are stamped so neither can wedge the queue head.
+        assert set(stamps[0][1][0]) == {42, 43}
 
     @pytest.mark.asyncio
     async def test_skips_empty_description(self, monkeypatch):
@@ -520,3 +557,195 @@ class TestAutoGround:
         # First row raised, second should still process
         assert stats.checked == 2
         assert ltp_calls == [[101]]
+
+
+# ──────────────────────────────────────────────────────────────
+# Enhancement #1/#2 — LLM-judged grounding tier
+# ──────────────────────────────────────────────────────────────
+
+
+class TestLLMJudgedGrounding:
+    """The two-tier LLM judge on ltm_observation predicates (mirrors the
+    prediction plugin). OFF by default (embedding-only, byte-identical); when
+    on, casts a wide net and lets the LLM classify confirms/refutes/irrelevant,
+    bounded by a per-pass budget."""
+
+    def _pred_row(self, hid=42):
+        return {
+            "id": hid,
+            "description": "metformin lowers fasting glucose",
+            "path_edges": [100, 101],
+            "path_nodes": [50, 51],
+            "created_at": "2026-06-01",
+            "test_predicate": {
+                "kind": "ltm_observation",
+                "anchors": ["metformin", "glucose"],
+                "watch_for": "metformin lowers glucose",
+                "polarity": "confirms",
+                "ltm_query_hint": "metformin glucose",
+            },
+            "evidence_confirming": 0,
+            "evidence_refuting": 0,
+            "hypothesis_type": "path_bridge",
+        }
+
+    def _embedder(self):
+        embedder = MagicMock()
+        embedder.embed = MagicMock(return_value=[0.1] * 384)
+        return embedder
+
+    @pytest.mark.asyncio
+    async def test_disabled_never_calls_llm(self, monkeypatch):
+        """Flag explicitly off → the judge is never invoked; embedding path runs.
+        (The default is ON as of 2026-09-14, but the off-path must stay exact.)"""
+        monkeypatch.setattr(config.settings, "hypothesis_grounding_llm_enabled", False)
+        called = False
+        async def spy(*a, **k):
+            nonlocal called
+            called = True
+            return ([], [])
+        monkeypatch.setattr(hypothesis, "_llm_judge_hypothesis_evidence", spy)
+
+        pool = FakePool()
+        pool.pending_rows = [self._pred_row()]
+        pool.ltm_matches = [{"id": 700, "content": "x", "metadata": None}]
+        await hypothesis.auto_ground_hypotheses(
+            pool, self._embedder(),
+            vllm_backends=["http://b"], vllm_model="m",
+        )
+        assert called is False
+
+    @pytest.mark.asyncio
+    async def test_llm_confirms_and_refutes_partitioned(self, monkeypatch):
+        """Enabled → per-candidate verdicts feed evidence_confirming /
+        evidence_refuting; 3 confirms crosses the threshold → grounded."""
+        monkeypatch.setattr(config.settings, "hypothesis_grounding_llm_enabled", True)
+
+        async def judge(budget, *, hypothesis, watch_for, candidates):
+            # 3 confirm, 1 refute
+            conf = [c["id"] for c in candidates if c["id"] != 999]
+            refu = [c["id"] for c in candidates if c["id"] == 999]
+            return conf, refu
+        monkeypatch.setattr(hypothesis, "_llm_judge_hypothesis_evidence", judge)
+
+        async def fake_ltp(pool_arg, edge_ids, strength=None):
+            pass
+        import nmem_sym.plasticity as plasticity
+        monkeypatch.setattr(plasticity, "apply_ltp", fake_ltp)
+
+        pool = FakePool()
+        pool.pending_rows = [self._pred_row()]
+        pool.ltm_matches = [
+            {"id": 700, "content": "lowered glucose", "metadata": None},
+            {"id": 701, "content": "glucose fell", "metadata": None},
+            {"id": 702, "content": "hba1c improved", "metadata": None},
+            {"id": 999, "content": "no effect seen", "metadata": None},
+        ]
+        stats = await hypothesis.auto_ground_hypotheses(
+            pool, self._embedder(),
+            vllm_backends=["http://b"], vllm_model="m",
+        )
+        assert stats.accumulated_confirming == 3
+        assert stats.accumulated_refuting == 1
+        assert stats.confirmed == 1  # 3 confirms ≥ threshold, refute (1) < 3
+
+    @pytest.mark.asyncio
+    async def test_llm_failure_falls_back_to_embedding(self, monkeypatch):
+        """Judge returns None (LLM error) → embedding-only path runs and still
+        counts the matches as confirming."""
+        monkeypatch.setattr(config.settings, "hypothesis_grounding_llm_enabled", True)
+        async def judge_fail(*a, **k):
+            return None
+        monkeypatch.setattr(hypothesis, "_llm_judge_hypothesis_evidence", judge_fail)
+
+        pool = FakePool()
+        pool.pending_rows = [self._pred_row()]
+        pool.ltm_matches = [{"id": 700, "content": "c", "metadata": None}]
+        stats = await hypothesis.auto_ground_hypotheses(
+            pool, self._embedder(),
+            vllm_backends=["http://b"], vllm_model="m",
+        )
+        # Embedding path counted the single match as confirming (below threshold).
+        assert stats.accumulated_confirming == 1
+        assert stats.confirmed == 0
+
+    @pytest.mark.asyncio
+    async def test_budget_caps_llm_calls_per_pass(self, monkeypatch):
+        """#2: at most hypothesis_grounding_llm_max_per_cycle judge calls; the
+        rest fall through to embedding-only."""
+        monkeypatch.setattr(config.settings, "hypothesis_grounding_llm_enabled", True)
+        monkeypatch.setattr(config.settings, "hypothesis_grounding_llm_max_per_cycle", 1)
+        calls = 0
+        async def judge(budget, *, hypothesis, watch_for, candidates):
+            nonlocal calls
+            calls += 1
+            return [], []  # all irrelevant
+        monkeypatch.setattr(hypothesis, "_llm_judge_hypothesis_evidence", judge)
+
+        pool = FakePool()
+        pool.pending_rows = [self._pred_row(1), self._pred_row(2), self._pred_row(3)]
+        pool.ltm_matches = [{"id": 700, "content": "c", "metadata": None}]
+        await hypothesis.auto_ground_hypotheses(
+            pool, self._embedder(),
+            vllm_backends=["http://b"], vllm_model="m",
+        )
+        assert calls == 1, "budget of 1 must cap judge calls at 1 for the pass"
+
+
+class TestLLMJudgeParsing:
+    """Direct tests of _llm_judge_hypothesis_evidence: response parsing,
+    index→id mapping, and the metadata.supports=false hard override."""
+
+    class _FakeResp:
+        def __init__(self, content):
+            self._content = content
+        def raise_for_status(self):
+            pass
+        def json(self):
+            return {"choices": [{"message": {"content": self._content}}]}
+
+    class _FakeClient:
+        def __init__(self, content):
+            self._content = content
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *a):
+            return False
+        async def post(self, *a, **k):
+            return TestLLMJudgeParsing._FakeResp(self._content)
+
+    def _patch_http(self, monkeypatch, content):
+        monkeypatch.setattr(
+            hypothesis.httpx, "AsyncClient",
+            lambda *a, **k: TestLLMJudgeParsing._FakeClient(content),
+        )
+
+    @pytest.mark.asyncio
+    async def test_partitions_by_verdict_and_maps_index_to_id(self, monkeypatch):
+        content = json.dumps({"judgments": [
+            {"index": 1, "verdict": "confirms"},
+            {"index": 2, "verdict": "refutes"},
+            {"index": 3, "verdict": "irrelevant"},
+        ]})
+        self._patch_http(monkeypatch, content)
+        budget = hypothesis._LLMGroundingBudget(backends=["http://b"], model="m", remaining=5)
+        candidates = [
+            {"id": 700, "content": "a", "metadata": None},
+            {"id": 701, "content": "b", "metadata": None},
+            {"id": 702, "content": "c", "metadata": None},
+        ]
+        conf, refu = await hypothesis._llm_judge_hypothesis_evidence(
+            budget, hypothesis="h", watch_for="w", candidates=candidates)
+        assert conf == [700]
+        assert refu == [701]  # 702 irrelevant → neither
+
+    @pytest.mark.asyncio
+    async def test_supports_false_tag_overrides_llm_confirms(self, monkeypatch):
+        content = json.dumps({"judgments": [{"index": 1, "verdict": "confirms"}]})
+        self._patch_http(monkeypatch, content)
+        budget = hypothesis._LLMGroundingBudget(backends=["http://b"], model="m", remaining=5)
+        candidates = [{"id": 700, "content": "a", "metadata": {"supports": False}}]
+        conf, refu = await hypothesis._llm_judge_hypothesis_evidence(
+            budget, hypothesis="h", watch_for="w", candidates=candidates)
+        assert conf == []
+        assert refu == [700], "explicit supports=false must beat the LLM verdict"

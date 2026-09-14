@@ -902,6 +902,8 @@ async def auto_ground_hypotheses(
     ttl_hours: int | None = None,
     event_emitter=None,
     hypothesis_ids: list[int] | None = None,
+    vllm_backends: list[str] | None = None,
+    vllm_model: str | None = None,
 ) -> HypothesisGroundingStats:
     """Two-outcome accumulating watcher closing the hypothesis loop.
 
@@ -944,6 +946,19 @@ async def auto_ground_hypotheses(
     refute_threshold = config.settings.hypothesis_refutation_threshold
     stats = HypothesisGroundingStats()
 
+    # Enhancement #1/#2: build the LLM-judge budget for this pass. None (→
+    # embedding-only, byte-identical) unless the feature is enabled AND the
+    # caller threaded LLM access through. Budget is per-pass (#2) and shared
+    # across all rows via the per-row loop.
+    llm_ctx: "_LLMGroundingBudget | None" = None
+    backends = vllm_backends or config.settings.vllm_backends
+    model = vllm_model or config.settings.vllm_model
+    if config.settings.hypothesis_grounding_llm_enabled and backends and model:
+        llm_ctx = _LLMGroundingBudget(
+            backends=list(backends), model=model,
+            remaining=config.settings.hypothesis_grounding_llm_max_per_cycle,
+        )
+
     _cols = ("id, description, path_edges, path_nodes, created_at, test_predicate, "
              "evidence_confirming, evidence_refuting, evidence_ids, hypothesis_type")
     try:
@@ -966,7 +981,7 @@ async def auto_ground_hypotheses(
                 WHERE status = 'speculative'
                   AND created_at < NOW() - make_interval(hours => $1)
                   AND created_at > NOW() - make_interval(hours => $2)
-                ORDER BY created_at ASC
+                ORDER BY last_grounding_check_at ASC NULLS FIRST, created_at ASC
                 LIMIT 100
                 """,
                 min_age, ttl,
@@ -993,6 +1008,7 @@ async def auto_ground_hypotheses(
                 confirming_count, refuting_count, new_evidence_ids = (
                     await _check_via_predicate(
                         pool, embedder, row, predicate, sim, seen_ids,
+                        llm_ctx=llm_ctx,
                     )
                 )
             else:
@@ -1098,6 +1114,27 @@ async def auto_ground_hypotheses(
                         row.get("id"), e)
             continue
 
+    # Fair-rotation stamp: mark EVERY row pulled this pass as checked-now —
+    # evidence found or not, and even if the per-row body threw above. The
+    # periodic sweep orders by last_grounding_check_at (NULLS FIRST), so
+    # stamping the whole batch guarantees the next pass rotates to different
+    # rows instead of re-checking the same un-groundable oldest batch forever
+    # (the head-of-line starvation this column was added to fix, migration 029).
+    # One batched UPDATE rather than per-row so a 100-row no-evidence pass
+    # doesn't add 100 writes.
+    checked_ids = [r["id"] for r in pending]
+    if checked_ids:
+        try:
+            await pool.execute(
+                "UPDATE symbol_hypotheses SET last_grounding_check_at = NOW() "
+                "WHERE id = ANY($1::bigint[])",
+                checked_ids,
+            )
+        except Exception as e:
+            # Non-fatal: the pass still did its grounding work; a failed stamp
+            # only means this batch isn't de-prioritised next cycle.
+            log.warning("auto_ground_hypotheses: rotation stamp failed: %s", e)
+
     if stats.checked:
         log.info(
             "Hypothesis auto-grounding: %d checked, %d grounded, %d disputed, "
@@ -1148,8 +1185,170 @@ def _coerce_predicate(raw) -> dict:
     return {}
 
 
+# ── Enhancement #1/#2: LLM-judged grounding tier (mirrors prediction plugin) ──
+#
+# The embedding-only path counts any LTM row above the cosine gate as CONFIRMING
+# (unless it carries an explicit metadata.supports=false tag). Cosine similarity
+# is topical, not entailment — a memory "X does NOT raise Y" is highly similar to
+# watch_for "X raises Y" yet should REFUTE. It also under-yields: abstract claims
+# rarely clear the strict 0.6 gate (the prediction plugin hit the same wall and
+# added exactly this judge — see prediction._llm_judge_grounding).
+#
+# When hypothesis_grounding_llm_enabled (default ON — see the config field for the
+# Michelle A/B that justified the default), _check_ltm_observation casts a WIDE net
+# (loose candidate floor) and lets the LLM classify each candidate memory as
+# confirms / refutes / irrelevant, per-candidate so it plugs into the existing
+# accumulation + threshold + dedupe machinery unchanged. Cost is bounded by a
+# per-pass budget (#2). Disabled, or on any judge failure, or where no vLLM
+# backend is wired → the embedding-only path runs (the pre-2026-09-14 behaviour).
+
+_GROUNDING_JUDGE_PROMPT = """\
+You are grounding a speculative hypothesis against the agent's memory, using ONLY \
+memory entries recorded AFTER the hypothesis was formed.
+
+HYPOTHESIS
+  {hypothesis}
+{watch_line}
+CANDIDATE MEMORY ENTRIES (most similar first):
+{evidence}
+
+For EACH numbered memory, judge how it bears on the hypothesis:
+- "confirms":    the memory is evidence the hypothesis is TRUE.
+- "refutes":     the memory is evidence the hypothesis is FALSE (or the opposite holds).
+- "irrelevant":  the memory is merely on a similar topic and establishes neither.
+
+Be strict — use "confirms"/"refutes" ONLY when the memory clearly supports that verdict.
+
+Respond with ONLY JSON:
+{{"judgments": [{{"index": <1-based memory number>, "verdict": "confirms"|"refutes"|"irrelevant"}}]}}"""
+
+_GROUNDING_JUDGE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "judgments": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "index": {"type": "integer"},
+                    "verdict": {
+                        "type": "string",
+                        "enum": ["confirms", "refutes", "irrelevant"],
+                    },
+                },
+                "required": ["index", "verdict"],
+            },
+        },
+    },
+    "required": ["judgments"],
+}
+
+
+@dataclass
+class _LLMGroundingBudget:
+    """Carries LLM access + the per-pass call budget (#2) through the per-row
+    grounding loop. `remaining` is decremented on each judge call; when it hits
+    0 the remaining rows fall through to the embedding-only path."""
+    backends: list[str]
+    model: str
+    remaining: int
+
+
+async def _llm_judge_hypothesis_evidence(
+    budget: _LLMGroundingBudget,
+    *,
+    hypothesis: str,
+    watch_for: str,
+    candidates: list,
+) -> tuple[list[int], list[int]] | None:
+    """LLM classifies each candidate memory as confirms/refutes/irrelevant.
+
+    Returns (confirming_ids, refuting_ids) or None on failure (caller then
+    falls back to the embedding-only path). An explicit metadata.supports=false
+    tag hard-overrides the LLM to refuting — an operator/agent assertion beats a
+    model judgment.
+    """
+    if not budget.backends or not candidates:
+        return None
+    evidence = "\n".join(
+        f"{i}. {str(c.get('content', ''))[:300]}" for i, c in enumerate(candidates, 1)
+    )
+    watch_line = f"  Expected confirming observation: {watch_for}\n" if watch_for else ""
+    prompt = _GROUNDING_JUDGE_PROMPT.format(
+        hypothesis=hypothesis, watch_line=watch_line, evidence=evidence,
+    )
+    try:
+        async with httpx.AsyncClient() as client:
+            async with viz_llm("hypothesis", REGION_PARIETAL, model=budget.model):
+                resp = await client.post(
+                    f"{budget.backends[0]}/chat/completions",
+                    json={
+                        "model": budget.model,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0.1,
+                        "max_tokens": 256,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": {
+                                "name": "hypothesis_grounding_judgment",
+                                "schema": _GROUNDING_JUDGE_SCHEMA,
+                            },
+                        },
+                    },
+                    timeout=60.0,
+                )
+                resp.raise_for_status()
+        content = resp.json()["choices"][0]["message"].get("content", "").strip()
+        if content.startswith("```"):
+            content = content.strip("`")
+            if content.startswith("json"):
+                content = content[4:]
+        judgments = json.loads(content).get("judgments") or []
+    except Exception as e:
+        log.warning("  Hypothesis LLM grounding judge failed: %s", e)
+        return None
+
+    confirming_ids: list[int] = []
+    refuting_ids: list[int] = []
+    by_index = {i: c for i, c in enumerate(candidates, 1)}
+    seen_local: set[int] = set()
+    for j in judgments:
+        try:
+            idx = int(j.get("index"))
+        except (TypeError, ValueError):
+            continue
+        cand = by_index.get(idx)
+        if cand is None or cand["id"] in seen_local:
+            continue
+        seen_local.add(cand["id"])
+        # Explicit refutation tag wins over the model verdict.
+        if _supports_is_false(cand.get("metadata")):
+            refuting_ids.append(cand["id"])
+            continue
+        verdict = str(j.get("verdict") or "").lower()
+        if verdict == "confirms":
+            confirming_ids.append(cand["id"])
+        elif verdict == "refutes":
+            refuting_ids.append(cand["id"])
+        # "irrelevant" → counted as neither (the whole point of the judge)
+    return confirming_ids, refuting_ids
+
+
+def _supports_is_false(metadata) -> bool:
+    """True when an LTM row carries an explicit metadata.supports=false tag
+    (written via observe_hypothesis_evidence(supports=False))."""
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except Exception:
+            return False
+    return isinstance(metadata, dict) and metadata.get("supports") is False
+
+
 async def _check_via_predicate(
     pool, embedder, row, predicate: dict, sim: float, seen_ids: set[int],
+    llm_ctx: "_LLMGroundingBudget | None" = None,
 ) -> tuple[int, int, list[int]]:
     """Dispatch by predicate.kind. Returns (confirming, refuting,
     new_ids). new_ids excludes anything in seen_ids — codex P1 dedupe."""
@@ -1159,6 +1358,7 @@ async def _check_via_predicate(
     if kind == "ltm_observation":
         return await _check_ltm_observation(
             pool, embedder, row, predicate, sim, polarity, seen_ids,
+            llm_ctx=llm_ctx,
         )
     if kind == "edge_appearance":
         return await _check_edge_appearance(pool, row, predicate, polarity, seen_ids)
@@ -1172,10 +1372,18 @@ async def _check_via_predicate(
 
 async def _check_ltm_observation(
     pool, embedder, row, predicate: dict, sim: float, polarity: str,
-    seen_ids: set[int],
+    seen_ids: set[int], *, llm_ctx: "_LLMGroundingBudget | None" = None,
 ) -> tuple[int, int, list[int]]:
     """Embed the watch_for phrase, search LTM, count by polarity.
 
+    Two tiers (enhancement #1): when an llm_ctx with remaining budget is
+    provided, first cast a WIDE net at the loose candidate floor and let the
+    LLM classify each candidate as confirms/refutes/irrelevant — this yields
+    on abstract claims the strict cosine gate misses AND separates confirming
+    from refuting/on-topic. If the LLM tier doesn't run (budget spent, no loose
+    candidates, disabled) or fails, fall through to the embedding-only path.
+
+    Embedding-only path (default + fallback):
     polarity='confirms' (the default): matches count as confirming.
     polarity='refutes' (for hypotheses framed as negations like "X
     does NOT cause Y"): matches count as refuting — the watch_for
@@ -1191,6 +1399,48 @@ async def _check_ltm_observation(
         return 0, 0, []
     emb = embedder.embed(query_text)
 
+    # ── Tier 1: LLM judge (enhancement #1/#2) ──
+    if llm_ctx is not None and llm_ctx.remaining > 0:
+        try:
+            candidates = await pool.fetch(
+                """
+                SELECT id, content, metadata,
+                       1 - (embedding <=> $1::vector) AS similarity
+                FROM nmem_long_term_memory
+                WHERE created_at > $2
+                  AND embedding IS NOT NULL
+                  AND 1 - (embedding <=> $1::vector) > $3
+                ORDER BY similarity DESC
+                LIMIT 6
+                """,
+                json.dumps(emb), _naive(row["created_at"]),
+                config.settings.hypothesis_grounding_llm_candidate_similarity,
+            )
+        except Exception as e:
+            log.warning("  LLM-grounding candidate fetch failed: %s", e)
+            candidates = []
+        candidates = [c for c in candidates if c["id"] not in seen_ids]
+        if candidates:
+            # Spend one budget unit whether or not the judge succeeds — a
+            # failing model shouldn't be retried against every row in the pass.
+            llm_ctx.remaining -= 1
+            judged = await _llm_judge_hypothesis_evidence(
+                llm_ctx,
+                hypothesis=row["description"] or query_text,
+                watch_for=predicate.get("watch_for") or "",
+                candidates=candidates,
+            )
+            if judged is not None:
+                confirming_ids, refuting_ids = judged
+                # Same per-pass cap as the embedding path so one batch can't
+                # over-shoot the threshold in a single cycle.
+                confirming_ids = confirming_ids[:3]
+                refuting_ids = refuting_ids[:3]
+                return (len(confirming_ids), len(refuting_ids),
+                        confirming_ids + refuting_ids)
+            # judged is None → LLM error; fall through to embedding-only.
+
+    # ── Tier 2: embedding-only (default + fallback) ──
     # Confirming/refuting partition runs in one query — fetch matches,
     # then partition by metadata.supports flag.
     matches = await pool.fetch(

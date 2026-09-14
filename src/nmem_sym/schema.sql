@@ -165,9 +165,19 @@ CREATE TABLE IF NOT EXISTS symbol_hypotheses (
     journal_consolidation_tier TEXT,
     surprise_source            JSONB,
 
+    -- Fair-rotation grounding queue (also in migrations/029). NULL = never
+    -- examined by the auto-grounder; the periodic sweep orders by this column
+    -- (NULLS FIRST) so no un-groundable oldest batch can wedge the head of the
+    -- queue and starve newer hypotheses (observed live on Michelle 2026-09-14).
+    last_grounding_check_at TIMESTAMPTZ,
+
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     evaluated_at    TIMESTAMPTZ
 );
+
+CREATE INDEX IF NOT EXISTS idx_hypotheses_grounding_queue
+    ON symbol_hypotheses (last_grounding_check_at ASC NULLS FIRST, created_at ASC)
+    WHERE status = 'speculative';
 
 CREATE INDEX IF NOT EXISTS idx_hypotheses_surprise
     ON symbol_hypotheses (surprise_level)
