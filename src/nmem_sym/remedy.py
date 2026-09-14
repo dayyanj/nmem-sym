@@ -286,7 +286,8 @@ async def _acquire_capability(
     # Phase C.3: collapse near-duplicate names so the Stage-D benefit aggregates across a recurring
     # need (no-op unless capability_acquisition_canonicalize). Used for the tag, benefit, and emit.
     from . import capability_canon
-    cap = await capability_canon.canonicalize(pool, embedder, cap, agent_id=agent_id)
+    cap = await capability_canon.canonicalize(pool, embedder, cap, agent_id=agent_id,
+                                              backends=backends, model=model, timeout_s=timeout_s)
     chain = [c for c in (plan.get("chain") or [])
              if isinstance(c, dict) and (c.get("capability") or "").strip()]
     chain = chain[:int(config.settings.capability_acquisition_max_depth)]
@@ -404,7 +405,8 @@ async def apply_capability_remedy(
             return "capability_gap"
         acq = plan["missing_capability"].strip()
         from . import capability_canon                     # Phase C.3: canonicalize (no-op unless on)
-        acq = await capability_canon.canonicalize(pool, embedder, acq, agent_id=agent_id)
+        acq = await capability_canon.canonicalize(pool, embedder, acq, agent_id=agent_id,
+                                                  backends=backends, model=model, timeout_s=timeout_s)
         chain = [c for c in (plan.get("chain") or [])
                  if isinstance(c, dict) and (c.get("capability") or "").strip()]
         chain = chain[:int(config.settings.capability_acquisition_max_depth)]
