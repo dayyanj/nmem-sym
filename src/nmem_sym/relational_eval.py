@@ -253,14 +253,16 @@ def _bootstrap_diff_ci(active, off, *, n_boot=2000, seed=12345, alpha=0.05):
 
 async def ab_outcome_report(
     pool, *, owner_agent: str, window_days: int = 14, min_per_arm: int = 20,
-    n_boot: int = 2000, seed: int = 12345,
+    n_boot: int = 2000, seed: int = 12345, outcome_source: str | None = "goal",
 ) -> dict:
-    """Compare the relational actuator's arms on goal-credited outcomes (live A/B, §14.4).
+    """Compare the relational actuator's arms on credited outcomes (live A/B, §14.4).
 
-    Joins `relational_ab_arm` (per-firing arm) to `symbol_surfacing_ledger.outcome`
-    (goal-credited, by turn_id), aggregating to ONE outcome per turn (mean over that turn's
-    credited ledger rows) so a turn counts once. Reports per-arm n + mean, the mean
-    difference (active − off) with a bootstrap 95% CI, and a verdict:
+    Joins `relational_ab_arm` (per-firing arm) to `symbol_surfacing_ledger.outcome` by
+    turn_id, aggregating to ONE outcome per turn (mean over that turn's credited ledger rows)
+    so a turn counts once. ``outcome_source`` restricts to one credit source (default 'goal' —
+    record_surfacing_outcome also writes affect/confirm/prediction, and mixing them would let
+    non-goal feedback drive a "goal" verdict, codex); pass None to pool ALL sources. Reports
+    per-arm n + mean, the mean difference (active − off) with a bootstrap 95% CI, and a verdict:
       active_better (CI low > 0) | off_better (CI high < 0) | inconclusive | insufficient_data.
     Read-only; safe to call live at any time to check accrual/result."""
     try:
@@ -272,10 +274,11 @@ async def ab_outcome_report(
               ON l.turn_id = a.turn_id AND l.agent_id = a.owner_agent
             WHERE a.owner_agent = $1
               AND l.outcome IS NOT NULL
+              AND ($3::text IS NULL OR l.outcome_source = $3)
               AND a.created_at > NOW() - ($2 || ' days')::interval
             GROUP BY a.arm, a.turn_id
             """,
-            owner_agent, str(int(window_days)),
+            owner_agent, str(int(window_days)), outcome_source,
         )
     except Exception:  # noqa: BLE001
         log.warning("ab_outcome_report: read failed", exc_info=True)

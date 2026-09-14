@@ -5920,10 +5920,19 @@ class SymbolBridge:
     @staticmethod
     def _relational_ab_arm(turn_id):
         """LIVE A/B arm for one augment_search firing, or None when the eval is off / no
-        turn_id. Deterministic + balanced: a stable SHA-1 hash of turn_id → 'active' (even)
-        or 'off' (odd), ~50/50. Deterministic so the same turn always maps to the same arm
-        (reproducible; the recorded arm and the join stay consistent even across a restart)."""
+        turn_id / the actuator isn't in production mode. Deterministic + balanced: a stable
+        SHA-1 hash of turn_id → 'active' (even) or 'off' (odd), ~50/50. Deterministic so the
+        same turn always maps to the same arm (reproducible; the recorded arm and the join
+        stay consistent even across a restart).
+
+        Gated on global mode == 'active' (codex): the arms must compare REAL active vs off.
+        If global mode is off/canary, situated_directive_for() returns a disabled (empty-boost)
+        directive, so an 'active' arm would measure truncation-WITHOUT-boost — a different
+        intervention than production active. So the A/B only runs where the actuator is live."""
         if not turn_id or not getattr(config.settings, "relational_ab_eval_enabled", False):
+            return None
+        from nmem_sym import relational_surface as rs
+        if rs.mode() != "active":
             return None
         import hashlib
         h = int(hashlib.sha1(str(turn_id).encode("utf-8")).hexdigest(), 16)
@@ -5931,8 +5940,12 @@ class SymbolBridge:
 
     async def _record_relational_ab_arm(self, turn_id, arm, agent_id=None):
         """Record this firing's A/B arm (owner, turn_id, arm) so analysis can join it to the
-        surfacing-ledger outcome by turn_id. Best-effort; idempotent on (owner, turn_id)."""
-        owner = agent_id or self.effective_owner()
+        surfacing-ledger outcome by turn_id. Best-effort; idempotent on (owner, turn_id).
+
+        Owner key MUST match _write_surfacing_ledger's exactly — an explicit ``agent_id=''``
+        is preserved (NOT folded onto effective_owner), else the report's (owner,turn_id) join
+        would drop those outcomes (codex)."""
+        owner = agent_id if agent_id is not None else self.effective_owner()
         pool = self._graph.pool
         await pool.execute(RELATIONAL_AB_ARM_TABLE_SQL)   # lazy ensure (cheap, IF NOT EXISTS)
         await pool.execute(

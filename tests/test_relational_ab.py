@@ -27,6 +27,8 @@ def test_arm_none_without_turn_id(monkeypatch):
 
 def test_arm_is_deterministic_and_valued(monkeypatch):
     monkeypatch.setattr(cfg.settings, "relational_ab_eval_enabled", True, raising=False)
+    monkeypatch.setattr(cfg.settings, "relational_surfacing_enabled", True, raising=False)
+    monkeypatch.setattr(cfg.settings, "relational_surfacing_mode", "active", raising=False)
     a1 = SymbolBridge._relational_ab_arm("turn-abc")
     a2 = SymbolBridge._relational_ab_arm("turn-abc")
     assert a1 == a2 and a1 in ("active", "off")        # same turn → same arm, always valid
@@ -34,9 +36,21 @@ def test_arm_is_deterministic_and_valued(monkeypatch):
 
 def test_arm_is_balanced(monkeypatch):
     monkeypatch.setattr(cfg.settings, "relational_ab_eval_enabled", True, raising=False)
+    monkeypatch.setattr(cfg.settings, "relational_surfacing_enabled", True, raising=False)
+    monkeypatch.setattr(cfg.settings, "relational_surfacing_mode", "active", raising=False)
     arms = [SymbolBridge._relational_ab_arm(f"turn-{i}") for i in range(1000)]
     n_active = arms.count("active")
     assert 400 < n_active < 600                         # ~50/50 over 1000 hashed ids
+
+
+def test_arm_none_when_global_mode_not_active(monkeypatch):
+    # The A/B only runs where the actuator is in production ('active') — else the 'active' arm
+    # would measure truncation-without-boost (situated_directive_for is mode-gated). (codex)
+    monkeypatch.setattr(cfg.settings, "relational_ab_eval_enabled", True, raising=False)
+    monkeypatch.setattr(cfg.settings, "relational_surfacing_mode", "canary", raising=False)
+    assert SymbolBridge._relational_ab_arm("turn-abc") is None
+    monkeypatch.setattr(cfg.settings, "relational_surfacing_enabled", False, raising=False)
+    assert SymbolBridge._relational_ab_arm("turn-abc") is None
 
 
 # ── bootstrap CI ────────────────────────────────────────────────────────────
