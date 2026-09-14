@@ -1228,42 +1228,58 @@ class TestAmbientActivationCanary:
         assert d is None and m == {}
 
 
-# ── §12.9 Piece 2: scope source (venture registry + eligibility + idempotency) ──
-from nmem_sym.goals import matched_ventures, resolve_goal_scope as _resolve_scope
+# ── §12.x: organic graph-anchored scope (node anchor + eligibility + idempotency + merge) ──
+import nmem_sym.activation as _sym_activation
+from nmem_sym.goals import resolve_goal_scope_node
+from nmem_sym.capability import merge_scoped_capability
 
 
-def _scope_on(monkeypatch, ventures="Spwig,CocosBotanica,DJ-AI"):
+def _scope_on(monkeypatch, min_score=0.5):
     monkeypatch.setattr(sym_config.settings, "metacog_scope_source_enabled", True, raising=False)
-    monkeypatch.setattr(sym_config.settings, "metacog_scope_ventures", ventures, raising=False)
+    monkeypatch.setattr(sym_config.settings, "metacog_scope_min_score", min_score, raising=False)
 
 
 class TestScopeSource:
-    def test_matched_ventures_exactly_one_multiple_none(self, monkeypatch):
+    @pytest.mark.asyncio
+    async def test_anchor_picks_top_entity_above_floor(self, monkeypatch):
         _scope_on(monkeypatch)
-        assert matched_ventures("Map the Spwig technical architecture") == ["Spwig"]
-        assert matched_ventures("about spwig stuff") == ["Spwig"]            # case-insensitive→canonical
-        assert matched_ventures("map DJ-AI profile") == ["DJ-AI"]            # hyphen boundary
-        assert matched_ventures("Spwig and CocosBotanica intersection") == ["Spwig", "CocosBotanica"]
-        assert matched_ventures("nothing relevant") == []
-        assert matched_ventures("Spwiggy widget") == []                     # substring must NOT match
+        monkeypatch.setattr(_sym_activation, "find_seed_nodes", AsyncMock(return_value=[
+            {"id": 7, "label": "Spwig", "node_type": "entity", "similarity": 0.82},
+        ]))
+        assert await resolve_goal_scope_node(object(), [0.1]) == {"scope_node_id": 7, "scope_label": "Spwig"}
 
-    def test_matched_ventures_off_by_default(self, monkeypatch):
+    @pytest.mark.asyncio
+    async def test_anchor_skips_non_entity_and_below_floor(self, monkeypatch):
+        _scope_on(monkeypatch, min_score=0.5)
+        # a high-scoring EVENT is skipped; the first entity/concept above the floor wins
+        monkeypatch.setattr(_sym_activation, "find_seed_nodes", AsyncMock(return_value=[
+            {"id": 1, "label": "did-a-thing", "node_type": "event", "similarity": 0.9},
+            {"id": 2, "label": "architecture", "node_type": "concept", "similarity": 0.61},
+        ]))
+        assert await resolve_goal_scope_node(object(), [0.1]) == {"scope_node_id": 2, "scope_label": "architecture"}
+
+    @pytest.mark.asyncio
+    async def test_anchor_none_when_all_below_floor(self, monkeypatch):
+        _scope_on(monkeypatch, min_score=0.5)
+        monkeypatch.setattr(_sym_activation, "find_seed_nodes", AsyncMock(return_value=[
+            {"id": 3, "label": "weak", "node_type": "entity", "similarity": 0.2},
+        ]))
+        assert await resolve_goal_scope_node(object(), [0.1]) is None        # young/ambiguous → coarse
+
+    @pytest.mark.asyncio
+    async def test_anchor_inherits_parent_when_unresolved(self, monkeypatch):
+        _scope_on(monkeypatch, min_score=0.5)
+        monkeypatch.setattr(_sym_activation, "find_seed_nodes", AsyncMock(return_value=[]))
+        assert await resolve_goal_scope_node(object(), [0.1], parent_scope_node_id=9) == {
+            "scope_node_id": 9, "scope_inherited": True}
+
+    @pytest.mark.asyncio
+    async def test_anchor_off_by_default(self, monkeypatch):
         monkeypatch.setattr(sym_config.settings, "metacog_scope_source_enabled", False, raising=False)
-        monkeypatch.setattr(sym_config.settings, "metacog_scope_ventures", "Spwig", raising=False)
-        assert matched_ventures("Spwig") == []
-
-    def test_resolve_goal_scope_rules(self, monkeypatch):
-        _scope_on(monkeypatch)
-        assert _resolve_scope("Spwig arch") == {"venture": "Spwig", "domain": "general"}
-        assert _resolve_scope("Spwig and CocosBotanica") is None            # multiple → ambiguous
-        assert _resolve_scope("nothing") is None
-        # inheritance: child names none + parent → inherit (flagged)
-        assert _resolve_scope("Establish: node", parent_venture="Spwig") == {
-            "venture": "Spwig", "domain": "general", "scope_inherited": True}
-        # child names PARENT → retain
-        assert _resolve_scope("Spwig task", parent_venture="Spwig") == {"venture": "Spwig", "domain": "general"}
-        # child names a DIFFERENT single venture → conflict → withhold
-        assert _resolve_scope("CocosBotanica task", parent_venture="Spwig") is None
+        seed = AsyncMock(return_value=[{"id": 7, "label": "Spwig", "node_type": "entity", "similarity": 0.9}])
+        monkeypatch.setattr(_sym_activation, "find_seed_nodes", seed)
+        assert await resolve_goal_scope_node(object(), [0.1]) is None
+        seed.assert_not_awaited()                                            # flag off → no seed query
 
     @pytest.mark.asyncio
     async def test_scoped_eligibility_and_idempotency(self, monkeypatch):
@@ -1271,7 +1287,7 @@ class TestScopeSource:
         bridge = SymbolBridge(make_mock_graph())
         spy = AsyncMock(return_value=True)
         monkeypatch.setattr(bridge, "_record_scoped_capability_from_outcome", spy)
-        common = dict(action_type="x", source="s", venture="Spwig", domain="general")
+        common = dict(action_type="x", source="s", scope_node_id=7)          # explicit host scope (a node id)
         # eligible ran-success → credited once
         await bridge.record_action_outcome(status="success", outcome_status="success", proposal_id="p1", **common)
         assert spy.await_count == 1
@@ -1293,10 +1309,10 @@ class TestScopeSource:
         monkeypatch.setattr(sym_config.settings, "metacog_scoped_competence_enabled", True, raising=False)
         monkeypatch.setattr(sym_config.settings, "metacog_scope_source_enabled", True, raising=False)
         bridge = SymbolBridge(make_mock_graph())
-        monkeypatch.setattr(bridge, "_resolve_goal_scope", AsyncMock(return_value=("Spwig", "general")))
+        monkeypatch.setattr(bridge, "_resolve_goal_scope", AsyncMock(return_value=7))
         spy = AsyncMock(return_value=True)
         monkeypatch.setattr(bridge, "_record_scoped_capability_from_outcome", spy)
-        # no explicit venture/domain → resolved from goal_id
+        # no explicit scope → resolved (to a node id) from goal_id
         await bridge.record_action_outcome(status="success", outcome_status="success",
                                            proposal_id="g1", goal_id=42, action_type="x", source="s")
         bridge._resolve_goal_scope.assert_awaited_once_with(42)
@@ -1307,7 +1323,7 @@ class TestScopeSource:
         monkeypatch.setattr(sym_config.settings, "metacog_scoped_competence_enabled", True, raising=False)
         monkeypatch.setattr(sym_config.settings, "metacog_scope_source_enabled", False, raising=False)
         bridge = SymbolBridge(make_mock_graph())
-        res = AsyncMock(return_value=("Spwig", "general"))
+        res = AsyncMock(return_value=7)
         monkeypatch.setattr(bridge, "_resolve_goal_scope", res)
         spy = AsyncMock(return_value=True)
         monkeypatch.setattr(bridge, "_record_scoped_capability_from_outcome", spy)
@@ -1315,3 +1331,28 @@ class TestScopeSource:
                                            proposal_id="g2", goal_id=42, action_type="x", source="s")
         res.assert_not_awaited()          # scope-source off → no goal_id resolution
         assert spy.await_count == 0        # no scope → coarse-only
+
+    @pytest.mark.asyncio
+    async def test_follow_merged_node_chases_to_survivor(self, monkeypatch):
+        bridge = SymbolBridge(make_mock_graph())
+        # node 7 archived → merged_into 9; node 9 live → itself
+        bridge._graph.pool.fetchrow = AsyncMock(side_effect=[
+            {"archived": True, "merged_into": "9"},
+            {"archived": False, "merged_into": None},
+        ])
+        assert await bridge._follow_merged_node(7) == 9
+        # a live node returns itself with a single lookup
+        bridge._graph.pool.fetchrow = AsyncMock(return_value={"archived": False, "merged_into": None})
+        assert await bridge._follow_merged_node(5) == 5
+
+    @pytest.mark.asyncio
+    async def test_merge_scoped_capability_gating(self, monkeypatch):
+        pool = AsyncMock()
+        pool.execute = AsyncMock()
+        monkeypatch.setattr(sym_config.settings, "metacog_scoped_competence_enabled", False, raising=False)
+        assert await merge_scoped_capability(pool, 5, 9) is False            # disabled → no-op
+        pool.execute.assert_not_awaited()
+        monkeypatch.setattr(sym_config.settings, "metacog_scoped_competence_enabled", True, raising=False)
+        assert await merge_scoped_capability(pool, 5, 5) is False            # same node → no-op
+        assert await merge_scoped_capability(pool, 5, 9) is True             # atomic fold+delete (1 CTE)
+        assert pool.execute.await_count == 1

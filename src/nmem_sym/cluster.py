@@ -159,11 +159,25 @@ async def merge_nodes(pool: asyncpg.Pool, keep_id: int, remove_id: int, dry_run:
         """,
         keep_id, remove_id,
     )
-    # Archive removed node
+    # Archive removed node (unchanged — the mandatory step; byte-identical when the feature is off)
     await pool.execute(
         "UPDATE symbol_nodes SET archived = TRUE, updated_at = NOW() WHERE id = $1",
         remove_id,
     )
+    # §12.x: competence CONSOLIDATES with the graph. Gated on the scoped-competence flag and fully
+    # guarded (its own statement, off the mandatory archive) so it can NEVER abort the merge and is
+    # byte-identical when off. (1) stamp merged_into so scope resolvers follow the absorbed node to
+    # the survivor; (2) fold its scoped-competence rows into keep_id (additive, atomic).
+    if config.settings.metacog_scoped_competence_enabled:
+        try:
+            await pool.execute(
+                "UPDATE symbol_nodes SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), "
+                "'{merged_into}', to_jsonb($2::bigint)) WHERE id = $1",
+                remove_id, keep_id)
+            from nmem_sym.capability import merge_scoped_capability
+            await merge_scoped_capability(pool, keep_id, remove_id)
+        except Exception as e:  # noqa: BLE001
+            log.debug("merge_nodes: competence consolidation failed (non-fatal): %s", e)
     await viz_emit("cluster.merged", {"kept_id": keep_id, "merged_id": remove_id})
 
 

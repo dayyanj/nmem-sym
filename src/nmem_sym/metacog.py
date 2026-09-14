@@ -82,8 +82,7 @@ class ControlContext:
     """The decision-point context a host supplies (design §4.3). All fields optional
     so the in-stack path can build a minimal context."""
     agent_id: str = ""
-    venture: str | None = None
-    domain: str | None = None
+    scope_node_id: int | None = None   # §12.x: the LEARNED node the decision is about (organic scope)
     task: str = ""
     stakes: float = 0.5              # task stakes — NOT requester authority (codex B5)
     deadline: float | None = None
@@ -340,21 +339,22 @@ async def gather_signals(pool, ctx: ControlContext, *, live_concerns=None,
                          novelty_pressure=None) -> SelfSignals:
     """Populate SelfSignals from existing tables, fail-open. Never raises.
 
-    Reads venture+domain-scoped competence (capability.assess_scoped_capability) and
-    live drive pressure (uncertainty/coherence + named-contradiction, from
-    symbol_concerns). Prediction signals (ambiguity_ratio, predicted_success,
-    recent_surprise) are wired in a later step and stay ``None`` (neutral) until then.
+    Reads node-scoped competence (capability.assess_scoped_capability) for the LEARNED node the
+    decision is about, plus live drive pressure (uncertainty/coherence + named-contradiction, from
+    symbol_concerns). Prediction signals (ambiguity_ratio, predicted_success, recent_surprise) are
+    wired in a later step and stay ``None`` (neutral) until then.
 
-    Competence is scoped-only (step 1.5, started fresh): it needs BOTH ctx.venture and
-    ctx.domain. The activation gate, which has neither, gets None here and runs on drive
-    pressure alone; the host-task path (step 2) supplies venture/domain."""
+    Competence is scoped-only (§12.x): it needs ``ctx.scope_node_id`` (the learned node). The
+    activation gate, which has none, gets None here and runs on drive pressure alone; a host-task
+    path supplies the scope node. NOTE: no live consumer supplies scope_node_id yet — the
+    reader→controller wiring (Piece 3) is deferred; this read path is dormant until then."""
     stance = success_rate = evidence = None
     known = None
-    if ctx.venture and ctx.domain:
+    if ctx.scope_node_id:
         try:
             from nmem_sym.capability import assess_scoped_capability
             stat = await assess_scoped_capability(
-                pool, venture=ctx.venture, domain=ctx.domain, agent_id=ctx.agent_id)
+                pool, scope_node_id=ctx.scope_node_id, agent_id=ctx.agent_id)
             if stat is not None:
                 stance = stat.stance
                 success_rate = stat.success_rate

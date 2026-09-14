@@ -78,8 +78,9 @@ _FETCH_COLS = ("agent_id, capability, success_count, failure_count, sample_size,
 class CapabilityStat:
     """A capability's accrued stats plus derived metacognitive assessment.
 
-    ``venture``/``domain`` are populated only for scoped stats
-    (self_capability_scoped); they stay '' for the coarse per-action stats."""
+    ``scope_node_id``/``scope_label`` are populated only for scoped stats
+    (self_capability_scoped, keyed by the learned graph node a goal is about); they
+    stay None/'' for the coarse per-action stats."""
     capability: str
     success_count: int
     failure_count: int
@@ -87,8 +88,8 @@ class CapabilityStat:
     mean_task_success: float
     best_strategy: str = ""
     failure_modes: str = ""
-    venture: str = ""
-    domain: str = ""
+    scope_node_id: int | None = None   # learned symbol_nodes.id this scoped stat is about (None = coarse)
+    scope_label: str = ""              # node normalized_label at write time (debug only; may drift)
 
     @property
     def success_rate(self) -> float:
@@ -238,48 +239,78 @@ SELF_CAPABILITY_SCOPED_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS self_capability_scoped (
     id                BIGSERIAL PRIMARY KEY,
     agent_id          TEXT NOT NULL DEFAULT '',
-    venture           TEXT NOT NULL DEFAULT '',    -- tenant partition: tenant-A | tenant-B | client-X
-    domain            TEXT NOT NULL DEFAULT '',    -- area within the venture: architecture | outreach | ...
-    capability        TEXT NOT NULL DEFAULT '',    -- action_type; '' = domain-level aggregate
+    scope_node_id     BIGINT NOT NULL,             -- the learned symbol_nodes.id the goal is about
+    scope_label       TEXT NOT NULL DEFAULT '',    -- node normalized_label at write time (debug; may drift)
+    capability        TEXT NOT NULL DEFAULT '',    -- action_type; '' = node-level aggregate
     success_count     INT NOT NULL DEFAULT 0,
     failure_count     INT NOT NULL DEFAULT 0,
     sample_size       INT NOT NULL DEFAULT 0,
-    mean_task_success FLOAT NOT NULL DEFAULT 0.0,
+    sum_task_success  FLOAT NOT NULL DEFAULT 0.0,  -- ADDITIVE sufficient stat; mean = sum/sample_size
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE (agent_id, venture, domain, capability)
+    UNIQUE (agent_id, scope_node_id, capability)
 );
+CREATE INDEX IF NOT EXISTS idx_self_capability_scoped_node ON self_capability_scoped (scope_node_id);
 """
 
+# Additive upsert: success/failure/sample counts AND sum_task_success all accumulate, so two rows
+# are mergeable exactly (order-insensitive) when the graph merges their nodes. The mean is DERIVED
+# on read (sum_task_success / sample_size), never stored — mirrors relational_consolidator's
+# sum_weighted_valence design.
 _SCOPED_UPSERT_SQL = """
 INSERT INTO self_capability_scoped
-    (agent_id, venture, domain, capability, success_count, failure_count, sample_size,
-     mean_task_success, updated_at)
+    (agent_id, scope_node_id, scope_label, capability, success_count, failure_count, sample_size,
+     sum_task_success, updated_at)
 VALUES ($1, $2, $3, $4, $5, $6, 1, $7, NOW())
-ON CONFLICT (agent_id, venture, domain, capability) DO UPDATE SET
+ON CONFLICT (agent_id, scope_node_id, capability) DO UPDATE SET
     success_count = self_capability_scoped.success_count + EXCLUDED.success_count,
     failure_count = self_capability_scoped.failure_count + EXCLUDED.failure_count,
-    mean_task_success = (
-        (self_capability_scoped.mean_task_success * self_capability_scoped.sample_size
-         + EXCLUDED.mean_task_success)
-        / (self_capability_scoped.sample_size + 1)
-    ),
     sample_size = self_capability_scoped.sample_size + 1,
+    sum_task_success = self_capability_scoped.sum_task_success + EXCLUDED.sum_task_success,
+    scope_label = EXCLUDED.scope_label,
     updated_at = NOW()
 """
 
-_SCOPED_FETCH_COLS = ("venture, domain, capability, success_count, failure_count, "
-                      "sample_size, mean_task_success")
+# Fold one node's scoped rows into another (used when the graph merges the two nodes). ATOMIC:
+# a data-modifying CTE DELETEs the absorbed node's rows and feeds them straight into the INSERT in
+# ONE statement/snapshot — no fold-then-delete split (so a mid-way failure can't leave both copies →
+# double-count) and the DELETE locks the source rows (so a concurrent write can't be dropped
+# unfolded). Additive on all sufficient stats; move-with-dedup so a UNIQUE-key collision folds
+# instead of aborting (the owner_normalize.py:87-105 pattern).
+_SCOPED_MERGE_SQL = """
+WITH moved AS (
+    DELETE FROM self_capability_scoped WHERE scope_node_id = $2
+    RETURNING agent_id, scope_label, capability, success_count, failure_count, sample_size,
+              sum_task_success
+)
+INSERT INTO self_capability_scoped
+    (agent_id, scope_node_id, scope_label, capability, success_count, failure_count, sample_size,
+     sum_task_success, updated_at)
+SELECT agent_id, $1, scope_label, capability, success_count, failure_count, sample_size,
+       sum_task_success, NOW()
+FROM moved
+ON CONFLICT (agent_id, scope_node_id, capability) DO UPDATE SET
+    success_count = self_capability_scoped.success_count + EXCLUDED.success_count,
+    failure_count = self_capability_scoped.failure_count + EXCLUDED.failure_count,
+    sample_size = self_capability_scoped.sample_size + EXCLUDED.sample_size,
+    sum_task_success = self_capability_scoped.sum_task_success + EXCLUDED.sum_task_success,
+    updated_at = NOW()
+"""
+
+_SCOPED_FETCH_COLS = ("scope_node_id, scope_label, capability, success_count, failure_count, "
+                      "sample_size, sum_task_success")
 
 
 def _scoped_row_to_stat(row) -> CapabilityStat:
+    n = row["sample_size"] or 0
+    mean = (float(row["sum_task_success"]) / n) if n else 0.0
     return CapabilityStat(
         capability=row["capability"],
         success_count=row["success_count"],
         failure_count=row["failure_count"],
         sample_size=row["sample_size"],
-        mean_task_success=float(row["mean_task_success"]),
-        venture=row["venture"],
-        domain=row["domain"],
+        mean_task_success=mean,
+        scope_node_id=row["scope_node_id"],
+        scope_label=row["scope_label"],
     )
 
 
@@ -299,27 +330,28 @@ async def _ensure_scoped_table(pool) -> bool:
 async def record_scoped_capability_outcome(
     pool,
     *,
-    venture: str,
-    domain: str,
+    scope_node_id: int,
+    scope_label: str = "",
     capability: str = "",
     success: bool,
     task_success: float | None = None,
     agent_id: str = "",
 ) -> bool:
-    """Fold one outcome into the (agent, venture, domain, capability) scoped stats.
-    No-op unless ``METACOG_SCOPED_COMPETENCE_ENABLED``; best-effort, never raises.
+    """Fold one outcome into the (agent, scope_node_id, capability) scoped stats — the competence
+    the agent has accrued on the LEARNED graph node a goal was about. No-op unless
+    ``METACOG_SCOPED_COMPETENCE_ENABLED``; best-effort, never raises.
 
-    Requires a venture AND a domain (the scope is meaningless without both); a bare
-    ``capability`` records the domain-level aggregate (capability='')."""
+    Requires a ``scope_node_id`` (the scope is meaningless without a node); a bare ``capability``
+    records the node-level aggregate (capability='')."""
     if not getattr(config.settings, "metacog_scoped_competence_enabled", False):
         return False
-    if not (venture and domain):
+    if not scope_node_id:
         return False
     if not await _ensure_scoped_table(pool):
         return False
     ts = (task_success if task_success is not None else 1.0) if success else 0.0
     try:
-        await pool.execute(_SCOPED_UPSERT_SQL, agent_id, venture, domain, capability,
+        await pool.execute(_SCOPED_UPSERT_SQL, agent_id, scope_node_id, scope_label or "", capability,
                            1 if success else 0, 0 if success else 1, float(ts))
         return True
     except Exception as e:  # noqa: BLE001
@@ -328,21 +360,40 @@ async def record_scoped_capability_outcome(
 
 
 async def assess_scoped_capability(
-    pool, *, venture: str, domain: str, capability: str = "", agent_id: str = "",
+    pool, *, scope_node_id: int, capability: str = "", agent_id: str = "",
 ) -> CapabilityStat | None:
-    """Read one scoped competence cell (+ derived stance/confidence/known). Returns None
-    if disabled, unknown, or on error. Best-effort. `capability=''` reads the domain-level
-    aggregate."""
+    """Read one scoped competence cell (+ derived stance/confidence/known) for a learned node.
+    Returns None if disabled, unknown, or on error. Best-effort. `capability=''` reads the
+    node-level aggregate."""
     if not getattr(config.settings, "metacog_scoped_competence_enabled", False):
         return None
-    if not (venture and domain):
+    if not scope_node_id:
         return None
     try:
         row = await pool.fetchrow(
             f"SELECT {_SCOPED_FETCH_COLS} FROM self_capability_scoped "
-            "WHERE agent_id = $1 AND venture = $2 AND domain = $3 AND capability = $4",
-            agent_id, venture, domain, capability)
+            "WHERE agent_id = $1 AND scope_node_id = $2 AND capability = $3",
+            agent_id, scope_node_id, capability)
         return _scoped_row_to_stat(row) if row else None
     except Exception as e:  # noqa: BLE001
         log.debug("assess_scoped_capability failed (fail-open to None): %s", e)
         return None
+
+
+async def merge_scoped_capability(pool, keep_id: int, remove_id: int) -> bool:
+    """Fold the scoped-competence rows of ``remove_id`` into ``keep_id`` — called when the graph
+    merges the two learned nodes (cluster.merge_nodes), so the agent's competence on a concept
+    CONSOLIDATES when it decides two nodes are the same thing. Additive on all sufficient stats
+    (counts + sum_task_success), so it is exact and order-insensitive. Move-with-dedup: a
+    same-(agent,capability) collision folds; the absorbed rows are then deleted. Best-effort;
+    no-op unless scoped competence is enabled."""
+    if not getattr(config.settings, "metacog_scoped_competence_enabled", False):
+        return False
+    if not keep_id or not remove_id or keep_id == remove_id:
+        return False
+    try:
+        await pool.execute(_SCOPED_MERGE_SQL, keep_id, remove_id)   # atomic fold+delete (one CTE)
+        return True
+    except Exception as e:  # noqa: BLE001
+        log.debug("merge_scoped_capability failed (non-fatal): %s", e)
+        return False

@@ -191,11 +191,11 @@ def _concerns_producer_on(monkeypatch):
         monkeypatch.setattr(ccfg.settings, flag, True, raising=False)
 
 
-def _scoped_row(venture="acme", domain="architecture", capability="",
-                succ=8, fail=2, samples=10, mts=0.8):
-    return {"venture": venture, "domain": domain, "capability": capability,
+def _scoped_row(node_id=7, label="spwig", capability="",
+                succ=8, fail=2, samples=10, sum_ts=8.0):
+    return {"scope_node_id": node_id, "scope_label": label, "capability": capability,
             "success_count": succ, "failure_count": fail, "sample_size": samples,
-            "mean_task_success": mts}
+            "sum_task_success": sum_ts}
 
 
 @pytest.mark.asyncio
@@ -203,17 +203,17 @@ async def test_gather_signals_reads_scoped_competence(monkeypatch):
     monkeypatch.setattr(ccfg.settings, "metacog_scoped_competence_enabled", True, raising=False)
     sig = await gather_signals(
         _Pool(row=_scoped_row()),
-        ControlContext(venture="acme", domain="architecture"))
+        ControlContext(scope_node_id=7))
     assert sig.stance == "strong"
     assert sig.known is True
     assert sig.evidence == pytest.approx(0.5)     # 10 / CONFIDENT_N(20)
 
 
 @pytest.mark.asyncio
-async def test_gather_signals_skips_competence_without_venture_and_domain(monkeypatch):
+async def test_gather_signals_skips_competence_without_scope_node(monkeypatch):
     monkeypatch.setattr(ccfg.settings, "metacog_scoped_competence_enabled", True, raising=False)
-    # domain but no venture → scope incomplete → competence stays None
-    sig = await gather_signals(_Pool(row=_scoped_row()), ControlContext(domain="architecture"))
+    # no scope_node_id → competence stays None (the activation gate has no learned node)
+    sig = await gather_signals(_Pool(row=_scoped_row()), ControlContext())
     assert sig.stance is None
 
 
@@ -260,7 +260,7 @@ async def test_gather_signals_no_domain_no_concerns_is_neutral(monkeypatch):
 async def test_gather_signals_failopen_on_competence_error(monkeypatch):
     monkeypatch.setattr(ccfg.settings, "metacog_scoped_competence_enabled", True, raising=False)
     sig = await gather_signals(
-        _Pool(raise_on="fetchrow"), ControlContext(venture="v", domain="d"))
+        _Pool(raise_on="fetchrow"), ControlContext(scope_node_id=7))
     assert sig.is_empty()                          # error → neutral, never raises
 
 
@@ -707,14 +707,14 @@ async def test_scoped_writer_pops_scope_and_writes_readers_key(_scoped_writer_on
     bridge = SymbolBridge(graph)
     bridge._agent_id = "agent-a"
     await bridge.record_action_outcome(
-        venture="acme", domain="architecture", action_type="answer",
+        scope_node_id=7, action_type="answer",
         status="success", utility={"task_success": 0.9})
-    # §12.1 #1: venture/domain must be POPPED before the episode forward (else TypeError).
-    assert "venture" not in ep[0] and "domain" not in ep[0]
+    # §12.1 #1: scope_node_id must be POPPED before the episode forward (else TypeError).
+    assert "scope_node_id" not in ep[0]
     assert ep[0]["action_type"] == "answer"
-    # §12.3 #2: scoped write uses the reader's exact key — capability='' + explicit agent_id.
+    # §12.3 #2: scoped write uses the reader's exact key — the learned node + capability='' + agent_id.
     assert len(sc) == 1
-    assert sc[0]["venture"] == "acme" and sc[0]["domain"] == "architecture"
+    assert sc[0]["scope_node_id"] == 7
     assert sc[0]["capability"] == "" and sc[0]["agent_id"] == "agent-a"
     assert sc[0]["success"] is True and sc[0]["task_success"] == 0.9
 

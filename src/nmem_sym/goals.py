@@ -177,35 +177,37 @@ class GoalStats:
 # ── Goal lifecycle ─────────────────────────────────────────
 
 
-def matched_ventures(objective: str) -> list[str]:
-    """§12.9 P1-3: DISTINCT canonical ventures NAMED in the objective, in registry order.
-    Word-boundary, case-insensitive; returns the registry's canonical spelling. Empty registry
-    or scope-source off → []. The caller decides: exactly one → scope; zero/multiple → ambiguous."""
+async def resolve_goal_scope_node(pool, embedding, parent_scope_node_id: int | None = None) -> dict | None:
+    """§12.x ORGANIC scope: the dominant LEARNED entity/concept node a goal is about, resolved from
+    the objective embedding via find_seed_nodes (the cheapest embedding→node primitive). Returns
+    ``{scope_node_id, scope_label}`` or None (→ coarse-only; never fabricate). This replaces the old
+    hand-maintained venture registry: the scope is now a coordinate in the agent's OWN learned world,
+    and keying on the numeric node id lets competence CONSOLIDATE when the graph merges nodes.
+
+    Maturity gate (honest fallback): only anchors to an ``entity``/``concept`` seed whose score clears
+    ``metacog_scope_min_score`` — on a young/ambiguous graph nothing clears it → no scope. Sub-goal:
+    if the goal resolves no confident node of its own, it INHERITS the parent's node. Flag-gated."""
     s = config.settings
     if not getattr(s, "metacog_scope_source_enabled", False):
-        return []
-    out: list[str] = []
-    for v in (getattr(s, "metacog_scope_ventures", "") or "").split(","):
-        v = v.strip()
-        if v and v not in out and re.search(r"(?<!\w)" + re.escape(v) + r"(?!\w)",
-                                            objective or "", re.IGNORECASE):
-            out.append(v)
-    return out
-
-
-def resolve_goal_scope(objective: str, parent_venture: str | None = None) -> dict | None:
-    """§12.9 P1-3/P2-6: deterministic venture (+ fixed domain='general') for a goal, or None
-    (→ coarse-only, no fabrication). Top-level: EXACTLY ONE match → scope. Sub-goal (parent_venture
-    set), conservative: names none → inherit parent; names exactly the parent → retain; a DIFFERENT
-    single venture or MULTIPLE → withhold (conflict). Domain fixed 'general' (venture-level; §12.9 P1-4)."""
-    ms = matched_ventures(objective)
-    if len(ms) == 1:
-        if parent_venture is None or ms[0] == parent_venture:
-            return {"venture": ms[0], "domain": "general"}
-        return None                                   # single but DIFFERENT from parent → conflict
-    if not ms and parent_venture is not None:
-        return {"venture": parent_venture, "domain": "general", "scope_inherited": True}
-    return None                                       # zero (top-level) or multiple → ambiguous
+        return None
+    node = None
+    try:
+        from .activation import find_seed_nodes  # local import avoids any import cycle
+        floor = getattr(s, "metacog_scope_min_score", 0.5)
+        for seed in await find_seed_nodes(pool, embedding, top_k=5):
+            if seed.get("node_type") in ("entity", "concept") and (seed.get("similarity") or 0.0) >= floor:
+                node = seed
+                break
+    except Exception as e:  # noqa: BLE001 — anchoring is best-effort
+        log.debug("goal scope: seed resolution failed (fail-open): %s", e)
+    if node:
+        return {"scope_node_id": int(node["id"]), "scope_label": node.get("label") or ""}
+    if parent_scope_node_id:
+        try:                                          # host-supplied parent value → never raise
+            return {"scope_node_id": int(parent_scope_node_id), "scope_inherited": True}
+        except (TypeError, ValueError):
+            return None
+    return None                                       # young/ambiguous graph → coarse-only
 
 
 async def create_goal(
@@ -247,23 +249,24 @@ async def create_goal(
                     depth, config.settings.goal_max_depth, objective[:80])
         return -1
 
-    # §12.9 Piece 2 — inferred venture scope for scoped-competence accrual. Flag-gated + fail-open;
-    # an explicit source_ref['venture'] (host-set) wins. Copies the caller dict (P2-9): adds no field
-    # and runs no scope query when the flag is off → byte-identical.
+    # §12.x — ORGANIC graph-anchored scope for scoped-competence accrual. Flag-gated + fail-open;
+    # an explicit source_ref['scope_node_id'] (host-set) wins. Anchors to the dominant LEARNED
+    # entity/concept node the objective is about (find_seed_nodes); none confident → coarse-only.
+    # Copies the caller dict: adds no field and runs no query when the flag is off → byte-identical.
     sref = dict(source_ref or {})
     if (getattr(config.settings, "metacog_scope_source_enabled", False)
-            and "venture" not in sref):
-        parent_venture = None
+            and "scope_node_id" not in sref):
+        parent_scope = None
         if parent_id is not None:
             try:
                 psr = await pool.fetchval(
                     "SELECT source_ref FROM symbol_goals WHERE id = $1", parent_id)
                 if psr:
                     psr = json.loads(psr) if isinstance(psr, str) else psr
-                    parent_venture = (psr or {}).get("venture")
+                    parent_scope = (psr or {}).get("scope_node_id")
             except Exception as e:  # noqa: BLE001 — scope inference is best-effort
                 log.debug("goal scope: parent lookup failed (fail-open): %s", e)
-        scope = resolve_goal_scope(objective, parent_venture)
+        scope = await resolve_goal_scope_node(pool, embedding, parent_scope_node_id=parent_scope)
         if scope:
             sref.update(scope)
 

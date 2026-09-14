@@ -2999,8 +2999,7 @@ class SymbolBridge:
             stakes = context.get("stakes", 0.5)
             ctx = metacog.ControlContext(
                 agent_id=context.get("agent_id") or self.effective_owner(),
-                venture=context.get("venture"),
-                domain=context.get("domain"),
+                scope_node_id=context.get("scope_node_id"),
                 task=context.get("task", ""),
                 stakes=0.5 if stakes is None else float(stakes),
                 deadline=context.get("deadline"),
@@ -3031,8 +3030,7 @@ class SymbolBridge:
             stakes = context.get("stakes", 0.5)
             ctx = metacog.ControlContext(
                 agent_id=context.get("agent_id") or self.effective_owner(),
-                venture=context.get("venture"),
-                domain=context.get("domain"),
+                scope_node_id=context.get("scope_node_id"),
                 task=context.get("task", ""),
                 stakes=0.5 if stakes is None else float(stakes),
                 deadline=context.get("deadline"),
@@ -3201,10 +3199,13 @@ class SymbolBridge:
         if self._graph is None:
             return None
         # Extract scope BEFORE forwarding to episodes.record_action_outcome, whose signature
-        # is explicit — an unknown venture=/domain= kwarg would TypeError and abort the whole
+        # is explicit — an unknown scope_node_id= kwarg would TypeError and abort the whole
         # outcome path (§12.1 #1). Popped here; used only for the scoped competence write.
-        venture = kwargs.pop("venture", None)
-        domain = kwargs.pop("domain", None)
+        scope_node_id = kwargs.pop("scope_node_id", None)
+        # Legacy scope kwargs (pre-§12.x venture/domain) are accepted-and-ignored so an old caller
+        # can't TypeError the episode write — crash-safe contract, byte-identical for new callers.
+        kwargs.pop("venture", None)
+        kwargs.pop("domain", None)
         # Owner scoping: label the episode with the acting agent so a shared-graph post-mortem
         # (Stage A) only distils its own failures. Populated ONLY when the post-mortem is on (its
         # sole consumer) → row-content byte-identical when off (codex P2). Explicit caller wins.
@@ -3237,21 +3238,21 @@ class SymbolBridge:
         # gated 'blocked') into per-capability stats. Flag-gated + best-effort.
         if config.settings.self_capability_enabled and status in ("success", "failure", "error"):
             await self._record_capability_from_outcome(kwargs)
-        # §12.9 Piece 2: when the caller didn't pass explicit scope, RESOLVE it from the goal
+        # §12.x: when the caller didn't pass explicit scope, RESOLVE the LEARNED node from the goal
         # (the sink passes goal_id). Flag-gated (metacog_scope_source_enabled); explicit host scope
-        # already won (venture/domain popped above). Fail-open → (None, None) = coarse-only.
-        if (venture is None and domain is None and kwargs.get("goal_id") is not None
+        # already won (scope_node_id popped above). Fail-open → None = coarse-only.
+        if (scope_node_id is None and kwargs.get("goal_id") is not None
                 and getattr(config.settings, "metacog_scope_source_enabled", False)):
-            venture, domain = await self._resolve_goal_scope(kwargs["goal_id"])
-        # Scoped self-model (Phase 3 / 2c): fold ELIGIBLE real-execution attempts into the
-        # (agent, venture, domain, capability='') aggregate the metacog reader looks up. Separate
-        # summary from the coarse write (different key, not a double count). ELIGIBILITY (§12.9 P1-2):
-        # the sink maps blocked/error → coarse status='failure', so gate on the executor's TRUE
-        # outcome_status — only success|failure (it RAN) counts; blocked (never ran) / error
-        # (raised|unknown) are NOT incompetence. IDEMPOTENT per execution (proposal_id) so duplicate
-        # DELIVERY ≠ double-count; a genuine re-pursuit is a new proposal_id = a real new sample (P2-5).
-        # Observable counters (§12.9 P2-8). Flag-gated + best-effort.
-        if config.settings.metacog_scoped_competence_enabled and venture and domain:
+            scope_node_id = await self._resolve_goal_scope(kwargs["goal_id"])
+        # Scoped self-model: fold ELIGIBLE real-execution attempts into the (agent, scope_node_id,
+        # capability='') aggregate the metacog reader looks up — competence on the LEARNED node the
+        # goal was about. Separate summary from the coarse write (different key, not a double count).
+        # ELIGIBILITY (§12.9 P1-2): the sink maps blocked/error → coarse status='failure', so gate on
+        # the executor's TRUE outcome_status — only success|failure (it RAN) counts; blocked (never
+        # ran) / error (raised|unknown) are NOT incompetence. IDEMPOTENT per execution (proposal_id)
+        # so duplicate DELIVERY ≠ double-count; a re-pursuit is a new proposal_id = a real new sample
+        # (P2-5). Observable counters (§12.9 P2-8). Flag-gated + best-effort.
+        if config.settings.metacog_scoped_competence_enabled and scope_node_id:
             counters = getattr(self, "_scope_counters", None)
             if counters is None:
                 counters = self._scope_counters = {
@@ -3264,7 +3265,7 @@ class SymbolBridge:
             elif pid is not None and pid in self._scoped_credited:
                 counters["duplicate"] += 1
             else:
-                ok = await self._record_scoped_capability_from_outcome(kwargs, venture, domain)
+                ok = await self._record_scoped_capability_from_outcome(kwargs, scope_node_id)
                 if pid is not None:
                     self._scoped_credited.add(pid)
                 counters["scoped_ok" if ok else "failed"] += 1
@@ -3398,36 +3399,60 @@ class SymbolBridge:
             success=(kwargs.get("status") == "success"), task_success=ts,
             agent_id=self.effective_owner())
 
-    async def _resolve_goal_scope(self, goal_id) -> tuple[str | None, str | None]:
-        """§12.9 Piece 2: read a goal's inferred (venture, domain) from its source_ref. The sink
-        passes goal_id on every goal-pursuit outcome, so scope travels via the goal — no proposal
-        carrier / cross-repo change needed. Fail-open → (None, None) = coarse-only."""
+    async def _resolve_goal_scope(self, goal_id) -> int | None:
+        """§12.x: read a goal's ORGANIC scope — the learned symbol_nodes.id it is about — from its
+        source_ref. The sink passes goal_id on every goal-pursuit outcome, so scope travels via the
+        goal (no proposal carrier / cross-repo change). If the anchored node was later merged away
+        (archived), follow ``metadata.merged_into`` to the surviving node so the outcome accrues
+        where the competence now lives. Fail-open → None = coarse-only."""
         try:
             sr = await self._graph.pool.fetchval(
                 "SELECT source_ref FROM symbol_goals WHERE id = $1", goal_id)
             if not sr:
-                return None, None
+                return None
             import json as _json
             sr = _json.loads(sr) if isinstance(sr, str) else sr
-            return (sr or {}).get("venture"), (sr or {}).get("domain")
+            node_id = (sr or {}).get("scope_node_id")
+            if not node_id:
+                return None
+            return await self._follow_merged_node(int(node_id))
         except Exception as e:  # noqa: BLE001
             log.debug("_resolve_goal_scope failed (fail-open): %s", e)
-            return None, None
+            return None
 
-    async def _record_scoped_capability_from_outcome(self, kwargs: dict, venture: str,
-                                                     domain: str) -> bool:
-        """Fold a real outcome into the (agent, venture, domain, capability='') scoped stats —
-        the domain-level aggregate ``gather_signals``/``assess_scoped_capability`` do an
-        exact-match lookup on. Writes ``capability=''`` + the canonical ``effective_owner``
-        (matching the reader), NOT the coarse writer's ``capability=action_type``
-        (§12.3 #2 — those rows are invisible to the reader). Returns the writer's success so the
-        caller can count scoped-ok vs failed (§12.9 P2-8). Best-effort; never raises."""
+    async def _follow_merged_node(self, node_id: int, _hops: int = 0) -> int | None:
+        """Follow an archived node's ``metadata.merged_into`` pointer (chain, bounded) to the
+        surviving node id — so a goal anchored to a since-merged node accrues onto the survivor.
+        A live (non-archived) node returns itself. Fail-open → the original id."""
+        if _hops > 8:
+            return node_id
+        try:
+            row = await self._graph.pool.fetchrow(
+                "SELECT archived, metadata->>'merged_into' AS merged_into "
+                "FROM symbol_nodes WHERE id = $1", node_id)
+            if row is None or not row["archived"]:
+                return node_id
+            nxt = row["merged_into"]
+            if not nxt or int(nxt) == node_id:
+                return node_id
+            return await self._follow_merged_node(int(nxt), _hops + 1)
+        except Exception as e:  # noqa: BLE001
+            log.debug("_follow_merged_node failed (fail-open): %s", e)
+            return node_id
+
+    async def _record_scoped_capability_from_outcome(self, kwargs: dict, scope_node_id: int) -> bool:
+        """Fold a real outcome into the (agent, scope_node_id, capability='') scoped stats — the
+        node-level aggregate ``gather_signals``/``assess_scoped_capability`` look up. Writes
+        ``capability=''`` + the canonical ``effective_owner`` (matching the reader), NOT the coarse
+        writer's ``capability=action_type`` (§12.3 #2 — those rows are invisible to the reader).
+        Returns the writer's success so the caller can count scoped-ok vs failed (§12.9 P2-8).
+        Best-effort; never raises."""
         util = kwargs.get("utility") or {}
         ts = util.get("task_success") if isinstance(util, dict) else None
         try:
             from .capability import record_scoped_capability_outcome
             return bool(await record_scoped_capability_outcome(
-                self._graph.pool, venture=venture, domain=domain, capability="",
+                self._graph.pool, scope_node_id=scope_node_id, capability="",
                 success=(kwargs.get("status") == "success"), task_success=ts,
                 agent_id=self.effective_owner()))
         except Exception as e:  # noqa: BLE001

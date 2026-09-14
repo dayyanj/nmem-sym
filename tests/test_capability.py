@@ -154,29 +154,26 @@ from nmem_sym.capability import (              # noqa: E402
 )
 
 
-def _scoped_row(venture="acme", domain="architecture", capability="",
-                succ=8, fail=2, samples=10, mts=0.8):
-    return {"venture": venture, "domain": domain, "capability": capability,
+def _scoped_row(node_id=7, label="spwig", capability="",
+                succ=8, fail=2, samples=10, sum_ts=8.0):
+    return {"scope_node_id": node_id, "scope_label": label, "capability": capability,
             "success_count": succ, "failure_count": fail, "sample_size": samples,
-            "mean_task_success": mts}
+            "sum_task_success": sum_ts}
 
 
 @pytest.mark.asyncio
 async def test_scoped_record_disabled_is_noop(monkeypatch):
     monkeypatch.setattr(ccfg.settings, "metacog_scoped_competence_enabled", False, raising=False)
     pool = _Pool()
-    assert await record_scoped_capability_outcome(
-        pool, venture="acme", domain="arch", success=True) is False
+    assert await record_scoped_capability_outcome(pool, scope_node_id=7, success=True) is False
     assert pool.execs == []
 
 
 @pytest.mark.asyncio
-async def test_scoped_record_requires_venture_and_domain(monkeypatch):
+async def test_scoped_record_requires_node(monkeypatch):
     monkeypatch.setattr(ccfg.settings, "metacog_scoped_competence_enabled", True, raising=False)
-    assert await record_scoped_capability_outcome(
-        _Pool(), venture="", domain="arch", success=True) is False
-    assert await record_scoped_capability_outcome(
-        _Pool(), venture="acme", domain="", success=True) is False
+    assert await record_scoped_capability_outcome(_Pool(), scope_node_id=0, success=True) is False
+    assert await record_scoped_capability_outcome(_Pool(), scope_node_id=None, success=True) is False
 
 
 @pytest.mark.asyncio
@@ -184,11 +181,11 @@ async def test_scoped_record_args(monkeypatch):
     monkeypatch.setattr(ccfg.settings, "metacog_scoped_competence_enabled", True, raising=False)
     pool = _Pool()
     await record_scoped_capability_outcome(
-        pool, venture="acme", domain="architecture", capability="code_fix",
+        pool, scope_node_id=7, scope_label="spwig", capability="code_fix",
         success=True, agent_id="a1")
     up = next(c for c in pool.execs if "INSERT INTO self_capability_scoped" in c[0])
-    # agent, venture, domain, capability, succ, fail, task_success
-    assert up[1] == ("a1", "acme", "architecture", "code_fix", 1, 0, 1.0)
+    # agent, scope_node_id, scope_label, capability, succ, fail, sum_task_success
+    assert up[1] == ("a1", 7, "spwig", "code_fix", 1, 0, 1.0)
 
 
 @pytest.mark.asyncio
@@ -196,31 +193,30 @@ async def test_scoped_record_failure_forces_zero_task_success(monkeypatch):
     monkeypatch.setattr(ccfg.settings, "metacog_scoped_competence_enabled", True, raising=False)
     pool = _Pool()
     await record_scoped_capability_outcome(
-        pool, venture="acme", domain="arch", success=False, task_success=0.9)
+        pool, scope_node_id=7, success=False, task_success=0.9)
     up = next(c for c in pool.execs if "INSERT INTO self_capability_scoped" in c[0])
-    assert up[1][4:] == (0, 1, 0.0)                # succ, fail, task_success clamped
+    assert up[1][4:] == (0, 1, 0.0)                # succ, fail, sum_task_success clamped
 
 
 @pytest.mark.asyncio
 async def test_assess_scoped_hit_miss_disabled(monkeypatch):
     monkeypatch.setattr(ccfg.settings, "metacog_scoped_competence_enabled", True, raising=False)
-    s = await assess_scoped_capability(
-        _Pool(row=_scoped_row()), venture="acme", domain="architecture")
+    s = await assess_scoped_capability(_Pool(row=_scoped_row()), scope_node_id=7)
     assert s is not None and s.stance == "strong"
-    assert s.venture == "acme" and s.domain == "architecture"
+    assert s.scope_node_id == 7 and s.scope_label == "spwig"
+    assert s.mean_task_success == 0.8              # DERIVED from sum_task_success/sample_size (8.0/10)
     # missing scope → None
-    assert await assess_scoped_capability(_Pool(row=_scoped_row()), venture="", domain="d") is None
+    assert await assess_scoped_capability(_Pool(row=_scoped_row()), scope_node_id=0) is None
     # disabled → None
     monkeypatch.setattr(ccfg.settings, "metacog_scoped_competence_enabled", False, raising=False)
-    assert await assess_scoped_capability(
-        _Pool(row=_scoped_row()), venture="acme", domain="architecture") is None
+    assert await assess_scoped_capability(_Pool(row=_scoped_row()), scope_node_id=7) is None
 
 
 @pytest.mark.asyncio
 async def test_scoped_record_fail_open(monkeypatch):
     monkeypatch.setattr(ccfg.settings, "metacog_scoped_competence_enabled", True, raising=False)
     assert await record_scoped_capability_outcome(
-        _Pool(raise_on="execute"), venture="v", domain="d", success=True) is False
+        _Pool(raise_on="execute"), scope_node_id=7, success=True) is False
 
 
 @pytest.mark.asyncio

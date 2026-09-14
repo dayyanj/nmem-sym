@@ -697,16 +697,20 @@ CREATE TABLE IF NOT EXISTS self_capability_stats (
     UNIQUE (agent_id, capability)
 );
 
+-- Scoped competence is keyed by the LEARNED node a goal is about (symbol_nodes.id), not a manual
+-- venture/domain (migration 027). sum_task_success is ADDITIVE so rows merge exactly when the graph
+-- merges nodes (cluster.merge_nodes → capability.merge_scoped_capability); mean = sum/sample_size.
 CREATE TABLE IF NOT EXISTS self_capability_scoped (
     id                BIGSERIAL PRIMARY KEY,
     agent_id          TEXT NOT NULL DEFAULT '',
-    venture           TEXT NOT NULL DEFAULT '',    -- tenant partition: tenant-A | tenant-B | client-X
-    domain            TEXT NOT NULL DEFAULT '',    -- area within the venture: architecture | outreach | ...
-    capability        TEXT NOT NULL DEFAULT '',    -- action_type; '' = domain-level aggregate
+    scope_node_id     BIGINT NOT NULL,             -- the learned symbol_nodes.id the goal is about
+    scope_label       TEXT NOT NULL DEFAULT '',    -- node normalized_label at write time (debug; may drift)
+    capability        TEXT NOT NULL DEFAULT '',    -- action_type; '' = node-level aggregate
     success_count     INT NOT NULL DEFAULT 0,
     failure_count     INT NOT NULL DEFAULT 0,
     sample_size       INT NOT NULL DEFAULT 0,
-    mean_task_success FLOAT NOT NULL DEFAULT 0.0,
+    sum_task_success  FLOAT NOT NULL DEFAULT 0.0,  -- ADDITIVE sufficient stat; mean = sum/sample_size
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE (agent_id, venture, domain, capability)
+    UNIQUE (agent_id, scope_node_id, capability)
 );
+CREATE INDEX IF NOT EXISTS idx_self_capability_scoped_node ON self_capability_scoped (scope_node_id);
