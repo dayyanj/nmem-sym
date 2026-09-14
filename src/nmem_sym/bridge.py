@@ -38,6 +38,19 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+# LIVE A/B eval arm log (design §14.4 outcome proof; migration 028 + schema.sql). One row per
+# augment_search firing under eval: arm ∈ {active, off}, joined to symbol_surfacing_ledger.outcome
+# by (owner_agent, turn_id). Lazy-ensured (IF NOT EXISTS) so standalone/test DBs work too.
+RELATIONAL_AB_ARM_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS relational_ab_arm (
+    owner_agent  TEXT NOT NULL,
+    turn_id      TEXT NOT NULL,
+    arm          TEXT NOT NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (owner_agent, turn_id)
+);
+"""
+
 
 def _expansion_driver(breadth: float, deliberation: float) -> str:
     """Attribute which ambient signal drove the activation-gate expansion (§21.6 P3-5). Both
@@ -5673,7 +5686,17 @@ class SymbolBridge:
             # canary, and the surfacing ledger deliberately stay on the TRUE activation —
             # so the engagement evidence is never biased by the actuator (no circularity).
             # Non-active / any error → returns result.activated_nodes unchanged.
-            attended_nodes = await self._apply_relational_attention(result.activated_nodes)
+            #
+            # LIVE A/B eval (§14.4 outcome proof): when relational_ab_eval_enabled, assign this
+            # firing an arm by a stable hash of turn_id ('active' vs 'off', ~50/50, interleaved
+            # so it doesn't confound with drift), record it, and override the actuator. Off → None
+            # (normal behavior). The recorded arm joins to the ledger outcome by turn_id.
+            ab_arm = self._relational_ab_arm(turn_id)
+            if ab_arm is not None:
+                await self._safe("relational_ab_record",
+                                 self._record_relational_ab_arm(turn_id, ab_arm, agent_id))
+            attended_nodes = await self._apply_relational_attention(
+                result.activated_nodes, arm_override=ab_arm)
 
             # ── C1: surface hypotheses overlapping activated nodes ──
             if config.settings.hypotheses_enabled:
@@ -5894,7 +5917,30 @@ class SymbolBridge:
         except Exception:  # noqa: BLE001 — canary is diagnostics only; never surface into cognition
             log.debug("relational situated canary failed (non-fatal)", exc_info=True)
 
-    async def _apply_relational_attention(self, activated_nodes):
+    @staticmethod
+    def _relational_ab_arm(turn_id):
+        """LIVE A/B arm for one augment_search firing, or None when the eval is off / no
+        turn_id. Deterministic + balanced: a stable SHA-1 hash of turn_id → 'active' (even)
+        or 'off' (odd), ~50/50. Deterministic so the same turn always maps to the same arm
+        (reproducible; the recorded arm and the join stay consistent even across a restart)."""
+        if not turn_id or not getattr(config.settings, "relational_ab_eval_enabled", False):
+            return None
+        import hashlib
+        h = int(hashlib.sha1(str(turn_id).encode("utf-8")).hexdigest(), 16)
+        return "active" if (h & 1) == 0 else "off"
+
+    async def _record_relational_ab_arm(self, turn_id, arm, agent_id=None):
+        """Record this firing's A/B arm (owner, turn_id, arm) so analysis can join it to the
+        surfacing-ledger outcome by turn_id. Best-effort; idempotent on (owner, turn_id)."""
+        owner = agent_id or self.effective_owner()
+        pool = self._graph.pool
+        await pool.execute(RELATIONAL_AB_ARM_TABLE_SQL)   # lazy ensure (cheap, IF NOT EXISTS)
+        await pool.execute(
+            "INSERT INTO relational_ab_arm (owner_agent, turn_id, arm) VALUES ($1,$2,$3) "
+            "ON CONFLICT (owner_agent, turn_id) DO NOTHING",
+            owner, str(turn_id), arm)
+
+    async def _apply_relational_attention(self, activated_nodes, arm_override=None):
         """Active actuator (design §14.4): in ACTIVE mode, FOCUS the enrichment surfacers
         on the top-K attended nodes — situated relationships promoted by the boost, with a
         reserved quota protecting competitive novel/under-explored nodes so the boost can't
@@ -5904,11 +5950,18 @@ class SymbolBridge:
         error, returns ``activated_nodes`` unchanged (byte-identical, fail-open). The
         caller keeps the TRUE activation for factual recall, the situated canary, and the
         surfacing ledger — so the evidence that feeds the engagement producer stays
-        unbiased and this actuator cannot create a ledger-mediated circularity."""
+        unbiased and this actuator cannot create a ledger-mediated circularity.
+
+        ``arm_override`` (LIVE A/B eval, §14.4 outcome proof) forces this firing's mode:
+        'active' runs the actuator, 'off' returns the true activation (the pre-actuator
+        baseline) even when the global mode is 'active'. None → use the global rs.mode().
+        The override wins so a per-turn arm can measure active-vs-off outcomes; everything
+        downstream is identical to the corresponding non-eval mode."""
         import asyncio
         try:
             from nmem_sym import relational_surface as rs
-            if rs.mode() != "active" or not activated_nodes:
+            effective_mode = arm_override if arm_override in ("active", "off") else rs.mode()
+            if effective_mode != "active" or not activated_nodes:
                 return activated_nodes
             k, quota = rs.attend_params()
             if k <= 0 or len(activated_nodes) <= k:

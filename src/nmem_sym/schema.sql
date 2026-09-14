@@ -657,6 +657,18 @@ CREATE TABLE IF NOT EXISTS symbol_relational_episodes (
     PRIMARY KEY (owner_agent, counterpart_ref, relation, domain, turn_id)
 );
 
+-- Relational active-actuator A/B eval arm log (migration 028; design §14.4 outcome proof).
+-- One row per augment_search firing under eval: arm ∈ {active, off}, joined to
+-- symbol_surfacing_ledger.outcome by (owner_agent, turn_id) to compare per-arm outcomes.
+CREATE TABLE IF NOT EXISTS relational_ab_arm (
+    owner_agent  TEXT NOT NULL,
+    turn_id      TEXT NOT NULL,
+    arm          TEXT NOT NULL,
+    created_at   TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (owner_agent, turn_id)
+);
+CREATE INDEX IF NOT EXISTS ix_relational_ab_arm_owner ON relational_ab_arm (owner_agent, arm);
+
 -- Drive backoff ledger (migration 023; design §8.4/§10.2-R4). Recall-drive negative-result ledger:
 -- a no_match recall suspends re-seeding/eligibility for that query fingerprint (exponential),
 -- reopening on a corpus_revision bump or a surfaced retrieval. Gated by NMEM_SYM_DRIVES_CONTRACT_RECALL.

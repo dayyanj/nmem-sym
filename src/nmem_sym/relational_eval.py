@@ -215,3 +215,83 @@ async def novelty_budget_report(
     agg = aggregate_novelty(turns)
     passed, reason = verdict(agg)
     return {**agg, "top_k": k, "novelty_quota": quota, "passed": passed, "reason": reason}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# LIVE A/B OUTCOME EVAL (design §14.4 outcome proof) — the counterpart to the offline
+# novelty gate above. The novelty gate proves the actuator is SAFE (doesn't erode
+# exploration); this proves whether it is USEFUL (improves credited outcomes vs the
+# pre-actuator baseline), measured live rather than counterfactually.
+#
+# Each augment_search firing under `relational_ab_eval_enabled` was assigned an arm
+# ('active' | 'off') recorded in `relational_ab_arm`; the goal-credited `outcome` lands on
+# `symbol_surfacing_ledger` by turn_id. We join arm ↔ per-turn outcome and compare the two
+# arms with a bootstrap CI on the mean difference. Interleaved randomization (stable hash of
+# turn_id) means the two arms sample the same period, so a positive contrast is the actuator's
+# effect, not the agent's drift. Read-only; mutates nothing.
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _bootstrap_diff_ci(active, off, *, n_boot=2000, seed=12345, alpha=0.05):
+    """95% bootstrap CI for mean(active) − mean(off). Pure-Python (no numpy). Deterministic
+    given ``seed``. Returns (mean_active, mean_off, diff, ci_low, ci_high)."""
+    import random
+    ma = sum(active) / len(active)
+    mo = sum(off) / len(off)
+    diff = ma - mo
+    rng = random.Random(seed)
+    na, no = len(active), len(off)
+    diffs = []
+    for _ in range(int(n_boot)):
+        sa = sum(active[rng.randrange(na)] for _ in range(na)) / na
+        so = sum(off[rng.randrange(no)] for _ in range(no)) / no
+        diffs.append(sa - so)
+    diffs.sort()
+    lo = diffs[max(0, int((alpha / 2) * n_boot))]
+    hi = diffs[min(n_boot - 1, int((1 - alpha / 2) * n_boot))]
+    return ma, mo, diff, lo, hi
+
+
+async def ab_outcome_report(
+    pool, *, owner_agent: str, window_days: int = 14, min_per_arm: int = 20,
+    n_boot: int = 2000, seed: int = 12345,
+) -> dict:
+    """Compare the relational actuator's arms on goal-credited outcomes (live A/B, §14.4).
+
+    Joins `relational_ab_arm` (per-firing arm) to `symbol_surfacing_ledger.outcome`
+    (goal-credited, by turn_id), aggregating to ONE outcome per turn (mean over that turn's
+    credited ledger rows) so a turn counts once. Reports per-arm n + mean, the mean
+    difference (active − off) with a bootstrap 95% CI, and a verdict:
+      active_better (CI low > 0) | off_better (CI high < 0) | inconclusive | insufficient_data.
+    Read-only; safe to call live at any time to check accrual/result."""
+    try:
+        rows = await pool.fetch(
+            """
+            SELECT a.arm AS arm, AVG(l.outcome)::double precision AS turn_outcome
+            FROM relational_ab_arm a
+            JOIN symbol_surfacing_ledger l
+              ON l.turn_id = a.turn_id AND l.agent_id = a.owner_agent
+            WHERE a.owner_agent = $1
+              AND l.outcome IS NOT NULL
+              AND a.created_at > NOW() - ($2 || ' days')::interval
+            GROUP BY a.arm, a.turn_id
+            """,
+            owner_agent, str(int(window_days)),
+        )
+    except Exception:  # noqa: BLE001
+        log.warning("ab_outcome_report: read failed", exc_info=True)
+        return {"verdict": "error", "n_active": 0, "n_off": 0}
+    active = [float(r["turn_outcome"]) for r in rows if r["arm"] == "active" and r["turn_outcome"] is not None]
+    off = [float(r["turn_outcome"]) for r in rows if r["arm"] == "off" and r["turn_outcome"] is not None]
+    base = {"n_active": len(active), "n_off": len(off), "window_days": int(window_days),
+            "min_per_arm": int(min_per_arm)}
+    if len(active) < min_per_arm or len(off) < min_per_arm:
+        return {**base, "verdict": "insufficient_data"}
+    ma, mo, diff, lo, hi = _bootstrap_diff_ci(active, off, n_boot=n_boot, seed=seed)
+    if lo > 0:
+        v = "active_better"
+    elif hi < 0:
+        v = "off_better"
+    else:
+        v = "inconclusive"
+    return {**base, "mean_active": ma, "mean_off": mo, "diff_active_minus_off": diff,
+            "ci95_low": lo, "ci95_high": hi, "verdict": v}
