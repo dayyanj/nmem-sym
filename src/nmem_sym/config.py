@@ -99,6 +99,7 @@ class SymSettings(BaseSettings):
     retention_coact_stale_days: int = Field(default=30, description="TTL for stale sub-threshold coactivations.")
     retention_pending_utterance_ttl_days: int = Field(default=14, description="TTL before an undelivered candidate utterance is dropped.")
     retention_pending_utterance_delivered_ttl_days: int = Field(default=30, description="Hard-prune TTL for delivered/dropped utterance history.")
+    retention_drive_history_ttl_days: int = Field(default=14, description="TTL for drive_history telemetry rows (append-only pressure snapshots, ~35k rows/day; pure viz/analysis, safe to prune).")
 
     # ── Hypothesis generation ────────────────────────────────
     hypothesis_min_hops: int = Field(default=3, description="Minimum path length consulted by hypothesis.find_novel_paths.")

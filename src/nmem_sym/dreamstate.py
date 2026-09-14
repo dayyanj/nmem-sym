@@ -382,6 +382,19 @@ async def run_retention(pool) -> dict:
         except Exception as e:
             log.debug("Retention: pending-utterance sweep skipped (%s)", e)
 
+    # ── Drive history: append-only pressure telemetry (~35k rows/day, no in-band
+    #    pruning). It only feeds the viz /api/affect endpoint and self-model's
+    #    attention-pattern scan — never seeds runtime pressure — so a plain age TTL
+    #    is safe. try/except guards the table-not-yet-created window (drives off). ──
+    try:
+        counts["drive_history"] = await _delete_batched(
+            pool, "drive_history",
+            "created_at < NOW() - make_interval(days => $1)",
+            [config.settings.retention_drive_history_ttl_days], b,
+        )
+    except Exception as e:
+        log.debug("Retention: drive_history sweep skipped (%s)", e)
+
     total = sum(counts.values())
     if total:
         log.info(
