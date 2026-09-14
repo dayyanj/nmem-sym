@@ -179,6 +179,12 @@ async def merge_nodes(pool: asyncpg.Pool, keep_id: int, remove_id: int, dry_run:
         except Exception as e:  # noqa: BLE001
             log.debug("merge_nodes: competence consolidation failed (non-fatal): %s", e)
     await viz_emit("cluster.merged", {"kept_id": keep_id, "merged_id": remove_id})
+    # Item 6 (retirement): the merged node is now archived (soft-deleted — REST filters
+    # `WHERE NOT archived`, so it won't reload). Announce it so the viz retires the husk live
+    # (fade+shrink+remove) instead of leaving it stranded until a refresh. Emitted AFTER
+    # cluster.merged so the merge-trail handler still sees the node before it fades. The viz
+    # consumes `node.removed {id}`; fire-and-forget + no-op when viz is disabled.
+    await viz_emit("node.removed", {"id": remove_id})
 
 
 async def create_alias_edge(pool: asyncpg.Pool, id_a: int, id_b: int, similarity: float, dry_run: bool):
