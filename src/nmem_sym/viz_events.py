@@ -87,6 +87,61 @@ async def viz_emit(event_type: str, data: dict) -> None:
             log.debug("viz_emit handler error for '%s': %s", event_type, e)
 
 
+# --- Real token-usage recording (Tier B) ----------------------------------
+#
+# nmem-sym's cognition calls the LLM with its own httpx client (bypassing nmem
+# core's backend hook), so real token counts are captured here: each viz_llm
+# site hands its response ``usage`` to ``viz_record_usage``, which (a) emits a
+# ``llm.usage`` event for the overlay's live counter and (b) persists via a
+# recorder the host registers at startup (closing over the agent's DB). Both are
+# best-effort; persistence is independent of whether viz emission is enabled.
+
+_usage_recorder: Callable[[int, int, str | None], Any] | None = None
+
+
+def viz_set_usage_recorder(fn: Callable[[int, int, str | None], Any] | None) -> None:
+    """Register the sink that persists real token usage (``fn(input, output, model)``).
+
+    The host (nmem runtime) registers a recorder closing over the agent's DB +
+    id. ``None`` clears it. Independent of viz enable/handlers — persistence must
+    work even when live emission is off."""
+    global _usage_recorder
+    _usage_recorder = fn
+
+
+async def viz_record_usage(usage: dict | None, *, model: str | None = None,
+                           agent_id: str | None = None) -> None:
+    """Record real LLM usage from one nmem-sym cognition call.
+
+    ``usage`` is the provider block (OpenAI ``prompt_tokens``/``completion_tokens``
+    or Anthropic ``input_tokens``/``output_tokens``). Emits ``llm.usage`` (live
+    counter, gated by viz-enabled) and calls the registered persistence recorder
+    (always, if set). Never raises — token accounting is not load-bearing."""
+    if not usage:
+        return
+    inp = usage.get("prompt_tokens")
+    if inp is None:
+        inp = usage.get("input_tokens", 0)
+    out = usage.get("completion_tokens")
+    if out is None:
+        out = usage.get("output_tokens", 0)
+    inp, out = int(inp or 0), int(out or 0)
+    if not inp and not out:
+        return
+    await viz_emit("llm.usage", {
+        "input": inp, "output": out, "total": inp + out,
+        "model": model, "agent_id": agent_id,
+    })
+    rec = _usage_recorder
+    if rec is not None:
+        try:
+            result = rec(inp, out, model)
+            if asyncio.iscoroutine(result):
+                await result
+        except Exception as e:  # noqa: BLE001
+            log.debug("viz usage recorder failed: %s", e)
+
+
 # --- LLM / reasoning instrumentation --------------------------------------
 #
 # Cortical region hints for the viz. The emit side chooses a region per LLM

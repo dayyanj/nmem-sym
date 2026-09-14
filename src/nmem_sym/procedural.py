@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING
 import httpx
 
 from . import config
-from .viz_events import viz_emit, viz_llm, REGION_PREMOTOR
+from .viz_events import viz_emit, viz_llm, viz_record_usage, REGION_PREMOTOR
 
 if TYPE_CHECKING:
     from .api import SymbolGraph
@@ -429,6 +429,7 @@ async def _enrich_via_llm(
                     timeout=config.settings.procedure_llm_timeout_ms / 1000,
                 )
                 resp.raise_for_status()
+                await viz_record_usage(resp.json().get("usage"), model=config.settings.vllm_model)
     except Exception as e:
         log.warning("Procedure LLM enrichment failed: %s", e)
         return {}

@@ -28,7 +28,7 @@ import logging
 from datetime import datetime, timezone
 from nmem_sym import config
 from nmem_sym import drive_backoff
-from nmem_sym.viz_events import viz_emit, viz_llm, REGION_PREFRONTAL
+from nmem_sym.viz_events import viz_emit, viz_llm, viz_record_usage, REGION_PREFRONTAL
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -3563,6 +3563,7 @@ class SymbolBridge:
                         timeout=timeout_s,
                     )
                     resp.raise_for_status()
+                    await viz_record_usage(resp.json().get("usage"), model=model)
             content = resp.json()["choices"][0]["message"].get("content", "").strip()
             if content.startswith("```"):
                 content = content.strip("`")

@@ -35,7 +35,7 @@ import asyncpg
 import httpx
 
 from nmem_sym import config
-from nmem_sym.viz_events import viz_emit, viz_llm, REGION_PREFRONTAL, REGION_PARIETAL
+from nmem_sym.viz_events import viz_emit, viz_llm, viz_record_usage, REGION_PREFRONTAL, REGION_PARIETAL
 from nmem_sym.activation import (
     ActivatedNode,
     ActivationParams,
@@ -722,6 +722,7 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                         timeout=self._config.llm_reasoning_timeout_ms / 1000,
                     )
                     resp.raise_for_status()
+                    await viz_record_usage(resp.json().get("usage"), model=model)
             content = resp.json()["choices"][0]["message"].get("content", "").strip()
             # Strip markdown fences if the model wrapped the JSON despite the
             # response_format (mirrors _run_causal_reasoning's defensive parse).
@@ -889,6 +890,7 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                         timeout=self._config.llm_reasoning_timeout_ms / 1000,
                     )
                     resp.raise_for_status()
+                    await viz_record_usage(resp.json().get("usage"), model=model)
         except Exception as e:
             log.warning("Causal reasoning LLM call failed: %s", e)
             return CausalReasoning(elapsed_ms=(time.monotonic() - t0) * 1000)

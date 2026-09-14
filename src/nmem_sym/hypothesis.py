@@ -20,7 +20,7 @@ import asyncpg
 import httpx
 
 from nmem_sym import config
-from nmem_sym.viz_events import viz_emit, viz_llm, REGION_PARIETAL
+from nmem_sym.viz_events import viz_emit, viz_llm, viz_record_usage, REGION_PARIETAL
 
 log = logging.getLogger(__name__)
 
@@ -677,6 +677,7 @@ async def score_plausibility(
                     timeout=60.0,
                 )
                 resp.raise_for_status()
+                await viz_record_usage(resp.json().get("usage"), model=model)
             raw = resp.json()["choices"][0]["message"].get("content", "")
 
             # Parse JSON response
@@ -1299,6 +1300,7 @@ async def _llm_judge_hypothesis_evidence(
                     timeout=60.0,
                 )
                 resp.raise_for_status()
+                await viz_record_usage(resp.json().get("usage"), model=budget.model)
         content = resp.json()["choices"][0]["message"].get("content", "").strip()
         if content.startswith("```"):
             content = content.strip("`")
@@ -1965,6 +1967,7 @@ async def generate_abductive_hypotheses(
                 timeout=90.0,
             )
             resp.raise_for_status()
+            await viz_record_usage(resp.json().get("usage"), model=model)
         raw = resp.json()["choices"][0]["message"].get("content", "")
     except Exception as e:
         log.warning("Abductive: LLM call failed: %s", e)
@@ -2297,6 +2300,7 @@ async def _call_shape_llm(
                 timeout=60.0,
             )
             resp.raise_for_status()
+            await viz_record_usage(resp.json().get("usage"), model=model)
         raw = resp.json()["choices"][0]["message"].get("content", "")
     except Exception as e:
         log.warning("shape LLM call failed: %s", e)

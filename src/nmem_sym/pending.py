@@ -26,7 +26,7 @@ import logging
 import httpx
 
 from nmem_sym import config, recipients
-from nmem_sym.viz_events import viz_emit, viz_llm, REGION_LANGUAGE
+from nmem_sym.viz_events import viz_emit, viz_llm, viz_record_usage, REGION_LANGUAGE
 
 log = logging.getLogger(__name__)
 
@@ -137,6 +137,7 @@ async def _llm_post(payload: dict, template: str, backends: list[str], model: st
                 timeout=config.settings.pending_utterance_llm_timeout_ms / 1000,
             )
             resp.raise_for_status()
+            await viz_record_usage(resp.json().get("usage"), model=model)
     return resp.json()["choices"][0]["message"].get("content", "")
 
 

@@ -21,7 +21,7 @@ import logging
 from typing import Awaitable, Callable
 
 from . import config
-from .viz_events import viz_emit, viz_llm, REGION_PREFRONTAL
+from .viz_events import viz_emit, viz_llm, viz_record_usage, REGION_PREFRONTAL
 
 log = logging.getLogger(__name__)
 
@@ -399,6 +399,7 @@ async def plan_goal_llm(backends: list[str], model: str, objective: str,
                           "temperature": 0.2, "max_tokens": 1200},
                     timeout=timeout_s)
                 resp.raise_for_status()
+                await viz_record_usage(resp.json().get("usage"), model=model)
         content = resp.json()["choices"][0]["message"]["content"]
         data = json.loads(content)
         steps = data.get("steps")

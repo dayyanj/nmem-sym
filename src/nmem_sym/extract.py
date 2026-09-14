@@ -15,7 +15,7 @@ import logging
 import time
 import weakref
 
-from nmem_sym.viz_events import viz_emit, viz_llm, REGION_TEMPORAL
+from nmem_sym.viz_events import viz_emit, viz_llm, viz_record_usage, REGION_TEMPORAL
 from nmem_sym.drive_events import drive_emit
 from dataclasses import dataclass
 
@@ -659,6 +659,7 @@ async def _extract_from_prompt(
                         timeout=120.0,
                     )
                     resp.raise_for_status()
+                    await viz_record_usage(resp.json().get("usage"), model=model)
         else:
             async with viz_llm("extraction", REGION_TEMPORAL, model=model):
                 resp = await client.post(
@@ -673,6 +674,7 @@ async def _extract_from_prompt(
                     timeout=120.0,
                 )
                 resp.raise_for_status()
+                await viz_record_usage(resp.json().get("usage"), model=model)
     except Exception as e:
         log.error(f"  LLM call failed for {chunk_label}: {e}")
         # Bug fix (caught during 0.5.0 work): the function signature is
@@ -846,6 +848,7 @@ async def pass2_enrich_triples(
                             timeout=60.0,
                         )
                         resp.raise_for_status()
+                        await viz_record_usage(resp.json().get("usage"), model=model)
             else:
                 async with viz_llm("pass2_enrich", REGION_TEMPORAL, model=model):
                     resp = await client.post(
@@ -860,6 +863,7 @@ async def pass2_enrich_triples(
                         timeout=60.0,
                     )
                     resp.raise_for_status()
+                    await viz_record_usage(resp.json().get("usage"), model=model)
         except Exception as e:
             log.warning(f"  pass-2 enrichment LLM call failed for entry {ltm_id}: {e}")
             continue

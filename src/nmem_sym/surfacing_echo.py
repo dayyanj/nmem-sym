@@ -23,7 +23,7 @@ import asyncpg
 import httpx
 
 from nmem_sym import config
-from nmem_sym.viz_events import viz_llm, REGION_HIPPOCAMPAL
+from nmem_sym.viz_events import viz_llm, viz_record_usage, REGION_HIPPOCAMPAL
 
 log = logging.getLogger(__name__)
 
@@ -66,6 +66,7 @@ async def _attribute_one(
                           "name": "used_ids", "schema": _SCHEMA}}},
                 timeout=12.0)
             resp.raise_for_status()
+            await viz_record_usage(resp.json().get("usage"), model=model)
         content = resp.json()["choices"][0]["message"].get("content", "").strip()
         if content.startswith("```"):
             content = content.strip("`")

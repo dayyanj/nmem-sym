@@ -36,7 +36,7 @@ from nmem_sym.activation import spread_activation, EXPLORATION_PARAMS
 from nmem_sym.hypothesis import generate_hypotheses
 from nmem_sym.plasticity import run_hebbian_pass
 from nmem_sym.self_model import SELF_NODE_TYPES
-from nmem_sym.viz_events import viz_emit, viz_llm, REGION_PARIETAL
+from nmem_sym.viz_events import viz_emit, viz_llm, viz_record_usage, REGION_PARIETAL
 from nmem_sym.drive_events import drive_emit
 
 log = logging.getLogger(__name__)
@@ -1051,6 +1051,7 @@ class DreamstateScheduler:
                               "name": "hole_judgment", "schema": schema}}},
                     timeout=8.0)
                 resp.raise_for_status()
+                await viz_record_usage(resp.json().get("usage"), model=self._vllm_model)
             content = resp.json()["choices"][0]["message"].get("content", "").strip()
             if content.startswith("```"):
                 content = content.strip("`")
