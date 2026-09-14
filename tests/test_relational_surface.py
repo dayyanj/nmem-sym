@@ -461,3 +461,61 @@ async def test_deference_nonfinite_evidence_is_stranger(_table_ready):
         d2 = await rs.deference_for(_DeferPool(rows2), owner_agent="m",
                                     counterpart_refs=["authority:x"])
         assert d2 is rs._NO_DEFERENCE, bad
+
+
+# ── deference_with_aliases: the Phase 6-A convergence read (record → lookup) ──
+
+class _ConvergePool:
+    """One fake pool serving BOTH the alias table (insert/select) and the deference-edge select,
+    so a record→lookup integration test exercises the real union in deference_with_aliases."""
+    def __init__(self, edges): self.edges = edges; self.aliases = []
+    async def execute(self, sql, *a):
+        if "INSERT INTO symbol_person_aliases" in sql:
+            owner, ra, rb, _src = a
+            self.aliases.append({"owner": owner, "ref_a": ra, "ref_b": rb})
+        # CREATE/INDEX DDL → no-op
+
+    async def fetch(self, sql, *a):
+        if "FROM symbol_person_aliases" in sql:
+            owner, ref = a[0], a[1]
+            return [{"ref_a": r["ref_a"], "ref_b": r["ref_b"]} for r in self.aliases
+                    if r["owner"] == owner and (r["ref_a"] == ref or r["ref_b"] == ref)]
+        owner, relation, refs = a[0], a[1], set(a[2])       # deference edge query
+        assert relation == "self_defers_to"
+        hit = [e for e in self.edges if e["counterpart_ref"] in refs]
+        hit.sort(key=lambda e: -e["evidence_mass"])
+        return hit[:1]
+
+
+@pytest.mark.asyncio
+async def test_deference_with_aliases_converges(monkeypatch):
+    from nmem_sym import person_alias as pa
+    monkeypatch.setattr(rc, "_table_ready", True)
+    monkeypatch.setattr(pa, "_table_ready", True)
+    pool = _ConvergePool([{"counterpart_ref": "authority:Dayyan",
+                           "evidence_mass": 4.0, "sum_weighted_valence": 3.0}])
+    # deference lives under the declared name; the person is addressed by a voice-resolved id.
+    d0 = await rs.deference_with_aliases(pool, owner_agent="m", ref="person:7")
+    assert d0 is rs._NO_DEFERENCE                           # no alias yet → not found
+    await pa.record_alias(pool, owner_agent="m", ref_a="person:7", ref_b="Dayyan")
+    d1 = await rs.deference_with_aliases(pool, owner_agent="m", ref="person:7")
+    assert d1.grounded and d1.counterpart_ref == "authority:Dayyan"   # union converged
+    assert d1.strength == 1.0 and d1.valence == pytest.approx(0.75)
+
+
+@pytest.mark.asyncio
+async def test_deference_with_aliases_direct_hit_no_alias(monkeypatch):
+    from nmem_sym import person_alias as pa
+    monkeypatch.setattr(rc, "_table_ready", True)
+    monkeypatch.setattr(pa, "_table_ready", True)
+    pool = _ConvergePool([{"counterpart_ref": "authority:dayyan",
+                           "evidence_mass": 4.0, "sum_weighted_valence": 3.0}])
+    d = await rs.deference_with_aliases(pool, owner_agent="m", ref="dayyan")
+    assert d.grounded and d.counterpart_ref == "authority:dayyan"     # literal ref, no alias needed
+
+
+@pytest.mark.asyncio
+async def test_deference_with_aliases_empty_ref(monkeypatch):
+    monkeypatch.setattr(rc, "_table_ready", True)
+    assert await rs.deference_with_aliases(_ConvergePool([]), owner_agent="m", ref="") \
+        is rs._NO_DEFERENCE

@@ -320,6 +320,27 @@ async def deference_for(pool, *, owner_agent: str, counterpart_refs) -> Deferenc
     return Deference(strength=s, valence=v, grounded=True, counterpart_ref=r["counterpart_ref"])
 
 
+async def deference_with_aliases(pool, *, owner_agent: str, ref: str) -> Deference:
+    """The deference toward ``ref``, UNIONED over its person-aliases (Phase 6-A convergence): look
+    for a grounded ``self_defers_to`` edge under ``authority:{ref}`` OR ``authority:{alias}`` for
+    every id ``ref`` is aliased to — so standing accrued under a declared name is found when the
+    person is later addressed by a voice-resolved ``person:{id}`` (and vice-versa). Colocated with
+    the read (not the caller) so any consumer converges identically. Fail-open → stranger."""
+    who = str(ref or "").strip()
+    if not who:
+        return _NO_DEFERENCE
+    refs = [f"authority:{who}"]
+    try:
+        from nmem_sym.person_alias import aliases_of
+        for a in await aliases_of(pool, owner_agent=owner_agent, ref=who):
+            candidate = f"authority:{a}"
+            if candidate not in refs:
+                refs.append(candidate)
+    except Exception:  # noqa: BLE001 — alias expansion is best-effort; fall back to the literal ref
+        log.debug("deference_with_aliases: alias expansion failed (non-fatal)", exc_info=True)
+    return await deference_for(pool, owner_agent=owner_agent, counterpart_refs=refs)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Situated surfacing (design §14.8) — the relational self is CONTEXT-CONDITIONED.
 #

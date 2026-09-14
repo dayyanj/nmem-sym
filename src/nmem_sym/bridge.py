@@ -2280,6 +2280,41 @@ class SymbolBridge:
             log.debug("record_approval_interaction failed (non-fatal)", exc_info=True)
             return False
 
+    async def record_person_alias(self, *, person_ref, alias_ref, source: str = "") -> bool:
+        """PUBLIC seam (relational self, Phase 6-A — dossier convergence): record that two
+        identifiers name the SAME person in THIS agent's relational view (additive + REVERSIBLE —
+        never a destructive merge; the producers' id-keying stays intact). The deference read
+        unions over aliases, so standing accrued under one id (e.g. a declared name) is found when
+        the person is later addressed by another (e.g. a voice-resolved ``person:{id}``), letting
+        voice/face/text + deference/obligation converge on one record.
+
+        The host (or the library's session-summary) calls this when it has two ids for one person
+        in hand. Per-owner; flag-gated ``relational_self_enabled``; best-effort (True recorded /
+        False skipped-or-disabled), never raises into the caller."""
+        if not config.settings.relational_self_enabled:
+            return False
+        try:
+            from nmem_sym.person_alias import record_alias
+            return await record_alias(
+                self._graph.pool, owner_agent=self.effective_owner(),
+                ref_a=person_ref, ref_b=alias_ref, source=source)
+        except Exception:  # noqa: BLE001 — a host-facing seam must never raise into the host
+            log.debug("record_person_alias failed (non-fatal)", exc_info=True)
+            return False
+
+    async def forget_person_aliases(self, *, refs) -> int:
+        """Forget-cascade hook (privacy): drop every alias touching any of ``refs`` for this owner
+        — call alongside the identity/entity purge on person delete. NOT flag-gated: deletion must
+        always work, even if the feature was disabled AFTER aliases were recorded, so a purge can
+        never leave identifiers behind (codex). Returns rows removed; 0 on error. Never raises."""
+        try:
+            from nmem_sym.person_alias import delete_aliases_for
+            return await delete_aliases_for(
+                self._graph.pool, owner_agent=self.effective_owner(), refs=refs)
+        except Exception:  # noqa: BLE001
+            log.debug("forget_person_aliases failed (non-fatal)", exc_info=True)
+            return 0
+
     async def record_delegation_outcome(
         self, *, peer_id, kind: str, peer_name: str = "",
         task_ref: str = "", counterpart_type: str = "agent", decided_at=None,
