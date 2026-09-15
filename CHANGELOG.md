@@ -3,18 +3,11 @@
 All notable changes to nmem-sym are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [1.0.0] — 2026-09-15
 
-### Fixed
-
-- **Hypothesis grounding head-of-line starvation** (migration 029) — the periodic
-  grounder fetched pending work `ORDER BY created_at ASC LIMIT 100`, always the oldest
-  100 in the 24–168h window. Un-groundable oldest rows never transition and don't leave
-  the window until TTL, so every cycle re-checked the same dead batch and never advanced
-  (observed live on Michelle: newest row ever examined was id 264 while 974 in-window rows
-  went untouched). Adds `symbol_hypotheses.last_grounding_check_at` + a partial index; the
-  sweep now orders `last_grounding_check_at ASC NULLS FIRST, created_at ASC` and stamps
-  every row it pulls each pass, so no batch can wedge the queue head.
+**First stable release.** nmem-sym's reasoning graph, world-model, and the
+drives→goals→pursuit agency surface are now stable — breaking changes bump the major
+version from here. Promoted to Production/Stable; rolls up everything since 0.10.2.
 
 ### Added
 
@@ -25,16 +18,8 @@ All notable changes to nmem-sym are documented here. Format follows
   (20/pass). Fixes the embedding-only path's inability to distinguish entailment from topical
   similarity and its under-yield on abstract claims; makes autonomous `disputed` reachable.
   Falls back to embedding-only where no vLLM backend is wired or on any judge failure. A live
-  A/B on Michelle turned a days-long `0 grounded / 100 no-evidence` flatline into `9 grounded
-  / 30 confirming` in the first pass.
-
-## [1.0.0] — 2026-09-08
-
-**First stable release.** nmem-sym's reasoning graph, world-model, and the
-drives→goals→pursuit agency surface are now stable — breaking changes bump the major
-version from here. Promoted to Production/Stable; rolls up everything since 0.10.2.
-
-### Added
+  A/B on a production agent turned a days-long `0 grounded / 100 no-evidence` flatline into
+  `9 grounded / 30 confirming` in the first pass.
 
 - **Actuation-bridge surface** — `get_actionable_goals` + `mark_goal_pursuing`: the seam a
   host actuator (nmem-act's `GoalPursuit`) drives to turn goals into observed action, plus
