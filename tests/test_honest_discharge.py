@@ -323,6 +323,11 @@ async def test_bridge_outward_stub_zero_strength_when_honest(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_bridge_outward_stub_none_when_flag_off(monkeypatch):
+    # v1.0.0 defaults turn the affective chain on; bridge-init coerces relief_engine + honest_discharge
+    # back on from drives_affective_integrity (bridge.py:261), so disable the coercer to isolate the
+    # legacy engine-OFF outward stub (None).
+    monkeypatch.setattr(sym_config.settings, "drives_affective_integrity", False)
+    monkeypatch.setattr(sym_config.settings, "drives_relief_engine", False)
     monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", False)
     bridge = SymbolBridge(make_mock_graph())
     for action in ("ground_sensory", "communicate"):

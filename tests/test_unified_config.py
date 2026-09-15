@@ -113,15 +113,15 @@ class TestApplyConfigOverrides:
         assert config.settings.drives_enabled == original_drives
 
     def test_tier_2_typed_field_overrides_module_value(self):
-        # The env-var default for DRIVES_ENABLED is False (no env set in
-        # this test). Setting drives_enabled=True via BridgeConfig should
-        # flip the module-level value to True.
-        assert config.settings.drives_enabled is False  # baseline
+        # v1.0.0 defaults DRIVES_ENABLED to True (no env set in this test). Setting
+        # drives_enabled=False via BridgeConfig should flip the module-level value to False —
+        # exercises the same tier-2 typed-field override mechanism, opposite polarity.
+        assert config.settings.drives_enabled is True  # baseline (v1.0.0 default-on)
         applied = _apply_config_overrides(
-            config, BridgeConfig(drives_enabled=True),
+            config, BridgeConfig(drives_enabled=False),
         )
-        assert config.settings.drives_enabled is True
-        assert applied == {"drives_enabled": True}
+        assert config.settings.drives_enabled is False
+        assert applied == {"drives_enabled": False}
 
     def test_multiple_tier_2_fields_apply_independently(self):
         applied = _apply_config_overrides(
@@ -235,10 +235,10 @@ class TestBridgeInitAppliesOverrides:
         We approximate this by checking the module state immediately
         after SymbolBridge(...) returns — before any test even tries
         to call connect()."""
-        assert config.settings.drives_enabled is False
-        SymbolBridge(MagicMock(), BridgeConfig(drives_enabled=True))
+        assert config.settings.drives_enabled is True   # v1.0.0 default-on
+        SymbolBridge(MagicMock(), BridgeConfig(drives_enabled=False))
         # The module-level value is flipped without ever calling connect()
-        assert config.settings.drives_enabled is True
+        assert config.settings.drives_enabled is False
 
     def test_bridge_init_does_not_touch_unspecified_fields(self):
         """Fields the BridgeConfig left as None must not be written —

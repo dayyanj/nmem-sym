@@ -525,6 +525,11 @@ class TestDriveActionRelief:
     async def test_failed_action_does_not_relieve_concern(self, monkeypatch):
         monkeypatch.setattr(sym_config.settings, "drives_enabled", True)
         monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+        # This asserts the LEGACY coherence→dreamstate routing (the mocked failing action).
+        # v1.0.0 defaults the relief engine on (coherence→reconcile), so pin it + the affective
+        # coercer off to keep the failing-dreamstate path under test.
+        monkeypatch.setattr(sym_config.settings, "drives_affective_integrity", False)
+        monkeypatch.setattr(sym_config.settings, "drives_relief_engine", False)
 
         graph = make_mock_graph()
         graph.dreamstate_once = AsyncMock(side_effect=RuntimeError("boom"))

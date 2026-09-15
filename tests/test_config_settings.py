@@ -106,6 +106,35 @@ _DEFAULT_ON = {
     # Coerced on by the maturity-schedule validator (its discharge-success signal is outcome-gated);
     # default-on follows from drives_maturity_schedule being default-on.
     "drives_honest_discharge",
+
+    # ── v1.0.0 wild-test release — BATCH founder-graduation 2026-09-15 (not per-flag
+    # evidence): the proven-in-testbed capability set turned on by default for wild
+    # testing. Prod agents (DJ-AI/refinery) migrate to the new system FRESH, so no
+    # in-situ blast radius. Proactive-speech + goal_lifecycle_external + outcome_surprise
+    # + the eval/falsified/safety flags stay OFF. hypothesis_grounding_llm_enabled is
+    # coerced on with the prediction-grounding flip. See config.py for per-flag docs.
+    "analogy_enabled", "capability_acquisition_canon_llm", "capability_acquisition_canonicalize",
+    "capability_acquisition_enabled", "concern_persistence_enabled", "concerns_enabled",
+    "consolidation_enabled", "curiosity_business_impact_from_goals", "curiosity_concerns_enabled",
+    "curiosity_multiaxis_mirror", "dreamstate_bridge_holes", "dreamstate_gain_budget_enabled",
+    "drives_affective_integrity", "drives_contract_recall", "drives_contract_uncertainty",
+    "drives_create_goals", "drives_enabled", "drives_goal_llm_enrich",
+    "drives_omission_guilt", "drives_relief_engine", "emotion_enabled",
+    "extract_autopromote_edge_types_enabled", "extract_multi_turn_enabled", "extraction_pass2_enrich",
+    "failure_memory_enabled", "goal_planner_llm_enabled", "goal_planning_enabled",
+    "goal_registry_enabled", "goal_reinforce_post_enrich", "goals_enabled",
+    "hypothesis_counterfactual_enabled", "hypothesis_grounding_llm_enabled", "hypothesis_posterior_enabled",
+    "metacog_live_concern_signals", "metacog_scope_source_enabled", "metacog_scoped_competence_enabled",
+    "obligation_persistence_enabled", "obligations_enabled", "postmortem_remedy_goals",
+    "prediction_enabled", "prediction_grounding_llm_enabled", "prediction_llm_reasoning_enabled",
+    "procedure_llm_enrichment", "procedures_enabled", "recall_drive_enabled",
+    "schemas_enabled", "self_capability_enabled", "self_model_agent_perception",
+    "self_model_attention_patterns", "self_model_causal_self", "self_model_counterfactual",
+    "self_model_enabled", "self_model_gap_awareness", "self_model_path_observation",
+    "self_model_somatic_markers", "sensory_context_enabled", "strategy_memory_enabled",
+    "surfacing_credit_enabled", "surfacing_echo_enabled", "surfacing_ledger_enabled",
+    "temporal_awareness_enabled", "uncertainty_speculation_backlog", "utility_plasticity_enabled",
+    "world_model_enabled",
 }
 
 
@@ -125,7 +154,7 @@ def test_representative_defaults(monkeypatch):
     s = SymSettings()
     assert s.db_dsn is None and s.sensory_db_dsn is None
     assert s.vllm_model == "" and s.embed_model == "sentence-transformers/all-MiniLM-L6-v2"
-    assert s.drives_enabled is False and s.goals_enabled is False
+    assert s.drives_enabled is True and s.goals_enabled is True  # v1.0.0 wild-test release defaults
     assert s.drives_wake_mode == "timer"
     assert s.prediction_min_confidence_to_store == pytest.approx(0.3)
     assert s.prediction_deadline_factor == pytest.approx(2.0)

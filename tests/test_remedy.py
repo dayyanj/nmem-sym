@@ -52,6 +52,9 @@ def _call(pool, remedy_name, *, goal_id=1, failure_class="goal_ill_posed", lesso
 def _enable(monkeypatch):
     monkeypatch.setattr(scfg.settings, "postmortem_remedy_goals", True)
     monkeypatch.setattr(scfg.settings, "postmortem_replan_max", 2)
+    # v1.0.0 defaults capability_acquisition on; the base remedy tests cover the pre-acquisition
+    # workaround/gap behaviour — the Phase-C acquisition tests opt in via their own `_acq` fixture.
+    monkeypatch.setattr(scfg.settings, "capability_acquisition_enabled", False)
 
 
 async def test_disabled_is_noop(monkeypatch):

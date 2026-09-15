@@ -242,7 +242,9 @@ async def test_coherence_on_plain_node_is_not_a_named_contradiction(_concerns_pr
 @pytest.mark.asyncio
 async def test_producer_disabled_ignores_stale_concern_rows(monkeypatch):
     # Rows exist but drives/concerns/persistence are OFF → the read must not consume
-    # stale pressure (codex P2). Flags default False here.
+    # stale pressure (codex P2). v1.0.0 defaults these on, so this test disables them explicitly.
+    for f in ("drives_enabled", "concerns_enabled", "concern_persistence_enabled"):
+        monkeypatch.setattr(ccfg.settings, f, False, raising=False)
     rows = [_concern("uncertainty", pressure=0.9)]
     sig = await gather_signals(_Pool(rows=rows), ControlContext())
     assert sig.uncertainty_pressure is None

@@ -393,7 +393,7 @@ class TestMultiTurnDispatch:
         ):
             os.environ.pop(var, None)
         importlib.reload(config)
-        # Off by default — deployments opt in
-        assert config.settings.extract_multi_turn_enabled is False
+        # GRADUATED default-on for the v1.0.0 wild-test release
+        assert config.settings.extract_multi_turn_enabled is True
         assert config.settings.extract_chunk_threshold_chars == 6000
         assert config.settings.extract_chunk_max_chars == 3000

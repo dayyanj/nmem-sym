@@ -61,6 +61,10 @@ def _bridge_with_memory(request_surface_ret):
 
 @pytest.mark.asyncio
 async def test_do_recall_offers_and_returns(monkeypatch):
+    # v1.0.0 defaults turn drives_contract_recall on; with an AsyncMock mem (which auto-has
+    # request_surface_receipt) that takes the contract path. This test covers the LEGACY bare
+    # request_surface path, so force it off.
+    monkeypatch.setattr(sym_config.settings, "drives_contract_recall", False)
     monkeypatch.setattr(sym_config.settings, "recall_agent_id", "default")
     bridge, mem = _bridge_with_memory(True)
     # should NOT raise when something was surfaced
@@ -72,10 +76,12 @@ async def test_do_recall_offers_and_returns(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_do_recall_defers_relief_when_nothing_surfaced():
+async def test_do_recall_defers_relief_when_nothing_surfaced(monkeypatch):
     # nmem surfaced nothing → benign no-op, NOT a bridge error. _do_recall returns
     # False so the caller reports strength 0.0 (pressure not discharged) without a
     # traceback. A no-match is the normal outcome on a sparse store or specific query.
+    # (LEGACY path — v1.0.0 defaults contract-recall on; force off to hit bare request_surface.)
+    monkeypatch.setattr(sym_config.settings, "drives_contract_recall", False)
     bridge, mem = _bridge_with_memory(False)
     assert await bridge._do_recall({"description": "unseen topic"}) is False
     mem.request_surface.assert_awaited_once()

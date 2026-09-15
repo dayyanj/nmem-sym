@@ -175,8 +175,11 @@ async def test_flag_off_skips_assess_pass(monkeypatch):
 # ── §23.2/§23.4 assess-before-abandon defers UNKNOWN goals ──
 
 @pytest.mark.asyncio
-async def test_assess_defers_all_impassed_goals_unknown_unbounded():
+async def test_assess_defers_all_impassed_goals_unknown_unbounded(monkeypatch):
     # Three impassed, un-managed goals — G1 has no registry → all UNKNOWN → all deferred.
+    # v1.0.0 defaults the registry/planner on; this test isolates the G1 no-registry path.
+    monkeypatch.setattr(sym_config.settings, "goal_registry_enabled", False)
+    monkeypatch.setattr(sym_config.settings, "goal_planner_llm_enabled", False)
     new_rows = [{"id": i, "objective": f"establish X{i}"} for i in (1, 2, 3)]
     pool = _Pool(fetch_map={
         "AND impasse_cycles >= $1": new_rows,   # the NEW-deferral SELECT

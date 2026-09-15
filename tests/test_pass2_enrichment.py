@@ -271,7 +271,7 @@ class TestEnvGating:
     def test_pass2_disabled_by_default(self, monkeypatch):
         monkeypatch.delenv("NMEM_SYM_EXTRACTION_PASS2_ENRICH", raising=False)
         importlib.reload(config)
-        assert config.settings.extraction_pass2_enrich is False
+        assert config.settings.extraction_pass2_enrich is True  # v1.0.0 wild-test release default
 
     @pytest.mark.asyncio
     async def test_extract_one_skips_pass2_when_disabled(self, monkeypatch):

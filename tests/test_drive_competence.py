@@ -158,6 +158,10 @@ async def test_extract_is_a_feed_reporting_zero(honest_bridge):
 async def test_extract_legacy_discharge_when_flag_off(monkeypatch):
     """With honest discharge OFF, the return value is ignored by the accumulator, so extract keeps
     the legacy None ('fully handled') — byte-identical to the pre-split contract."""
+    # v1.0.0 defaults turn the affective chain on; bridge-init coerces relief_engine + honest_discharge
+    # back on from drives_affective_integrity, so disable the coercer to isolate the legacy None-discharge.
+    monkeypatch.setattr(sym_config.settings, "drives_affective_integrity", False)
+    monkeypatch.setattr(sym_config.settings, "drives_relief_engine", False)
     monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", False)
     bridge = SymbolBridge(make_mock_graph())
     result = await bridge._handle_drive_intent(

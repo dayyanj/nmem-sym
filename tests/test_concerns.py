@@ -138,6 +138,11 @@ def test_cap_evicts_lowest_pressure():
 @pytest.fixture
 def acc(monkeypatch):
     monkeypatch.setattr(config.settings, "concerns_enabled", True)
+    # These tests assert the LEGACY concern→static-action routing (e.g. coherence→dreamstate).
+    # v1.0.0 defaults the relief engine on (which re-routes coherence→reconcile), so pin the
+    # relief/affective layer off for this baseline fixture.
+    monkeypatch.setattr(config.settings, "drives_relief_engine", False)
+    monkeypatch.setattr(config.settings, "drives_affective_integrity", False)
     return DriveAccumulator()
 
 

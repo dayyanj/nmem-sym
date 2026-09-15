@@ -392,12 +392,12 @@ class TestStageD_ConfigFlags:
         importlib.reload(cfg_mod)
         assert cfg_mod.settings.hypothesis_mechanistic_enabled is True
 
-    def test_counterfactual_defaults_off(self):
-        """Counterfactual is corpus-bound; opt-in per deployment."""
+    def test_counterfactual_defaults_on(self):
+        """Counterfactual GRADUATED default-on for the v1.0.0 wild-test release (was corpus-bound opt-in)."""
         import importlib, os, nmem_sym.config as cfg_mod
         os.environ.pop("NMEM_SYM_HYPOTHESIS_COUNTERFACTUAL_ENABLED", None)
         importlib.reload(cfg_mod)
-        assert cfg_mod.settings.hypothesis_counterfactual_enabled is False
+        assert cfg_mod.settings.hypothesis_counterfactual_enabled is True
 
     def test_exception_and_analogical_default_on(self):
         """Event-driven shapes default on — they only fire when their

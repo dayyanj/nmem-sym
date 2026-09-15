@@ -294,6 +294,10 @@ class SymbolBridge:
         self._is_keeper = is_keeper
         self._memory: Any = None
         self._connected = False
+        # Integration-drive sensory reconciler: lazily built in tick_drives, and (re)set to None in
+        # connect() under drives_enabled. Initialise it here UNCONDITIONALLY too so tick_drives (which
+        # reads it) never AttributeErrors on a bridge that ticks without a full connect() path.
+        self._sensory_reconciler = None
         # §10/R4 recall backoff: in-memory eligibility projection {query_fingerprint: next_retry_at},
         # refreshed out-of-band in tick_drives so the SYNCHRONOUS seed_recall pump can consult it
         # without awaiting the async ledger (design §8.4/§9.1). The refresh also stamps each backed-off
