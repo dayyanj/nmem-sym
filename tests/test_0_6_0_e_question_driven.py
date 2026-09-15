@@ -215,11 +215,14 @@ class TestSymbolGraphHypothesize:
 
 
 def _make_bridge_for_query():
-    from nmem_sym.bridge import SymbolBridge, BridgeStats
+    from nmem_sym.bridge import SymbolBridge, BridgeStats, BridgeConfig
     bridge = SymbolBridge.__new__(SymbolBridge)
     bridge._memory = None
     bridge._graph = MagicMock()
     bridge._stats = BridgeStats()
+    # __new__ bypasses __init__, so set the config the exercised paths read (hypothesize_for_query →
+    # _goal_relevance consults self._config.curiosity_business_impact_from_goals).
+    bridge._config = BridgeConfig()
     return bridge
 
 
