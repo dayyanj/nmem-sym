@@ -255,6 +255,74 @@ async def test_acquisition_reemit_guard(_acq, monkeypatch):
     assert await _acq_call(_CPool(existing_acq=1)) == "acquisition_pending"
 
 
+# ── §5b REQUEST-ACTION producer: a parked 'request-owner' step gets an outward voice ──
+
+def _request_owner_plan():
+    async def plan(*a, **k):
+        return {"missing_capability": "staging-db-credential",
+                "chain": [{"capability": "staging-db-credential", "method": "request-owner",
+                           "risk": "mutating", "spends_money": False}]}
+    return plan
+
+
+async def test_request_owner_step_mints_request_action(_acq, monkeypatch):
+    monkeypatch.setattr(scfg.settings, "request_action_enabled", True)
+    monkeypatch.setattr(remedy, "_acquire_llm", _request_owner_plan())
+    async def cg(pool, emb, objective, **k):
+        return 1
+    monkeypatch.setattr(goals, "create_goal", cg)
+    minted = []
+    from nmem_sym import pending
+    async def fake_consider(pool, payload, **kw):
+        minted.append((payload, kw))
+        return {"stored": True}
+    monkeypatch.setattr(pending, "consider_utterance", fake_consider)
+
+    out = await _acq_call(_CPool(benefit=8.0))
+    assert out.startswith("acquisition_emitted:")          # parked at awaiting_approval (not released)
+    assert len(minted) == 1
+    payload, kw = minted[0]
+    assert kw["speech_act"] == "request_action" and kw["expects"] == "completion"
+    assert kw["recipient_kind"] == "peer"
+    assert payload["task_type"] == "staging-db-credential"
+    assert payload["source"] == "drive:competence"         # discharge target on completion (5a)
+
+
+async def test_request_action_off_mints_nothing(_acq, monkeypatch):
+    monkeypatch.setattr(scfg.settings, "request_action_enabled", False)   # default
+    monkeypatch.setattr(remedy, "_acquire_llm", _request_owner_plan())
+    async def cg(pool, emb, objective, **k):
+        return 1
+    monkeypatch.setattr(goals, "create_goal", cg)
+    minted = []
+    from nmem_sym import pending
+    async def fake_consider(pool, payload, **kw):
+        minted.append(1)
+        return {}
+    monkeypatch.setattr(pending, "consider_utterance", fake_consider)
+    await _acq_call(_CPool(benefit=8.0))
+    assert minted == []                                     # byte-identical when off
+
+
+async def test_no_request_owner_step_no_mint(_acq, monkeypatch):
+    monkeypatch.setattr(scfg.settings, "request_action_enabled", True)
+    async def plan(*a, **k):
+        return {"missing_capability": "x",
+                "chain": [{"capability": "x", "method": "self-install", "risk": "mutating"}]}
+    monkeypatch.setattr(remedy, "_acquire_llm", plan)
+    async def cg(pool, emb, objective, **k):
+        return 1
+    monkeypatch.setattr(goals, "create_goal", cg)
+    minted = []
+    from nmem_sym import pending
+    async def fake_consider(pool, payload, **kw):
+        minted.append(1)
+        return {}
+    monkeypatch.setattr(pending, "consider_utterance", fake_consider)
+    await _acq_call(_CPool(benefit=8.0))
+    assert minted == []                                     # no external actor needed → no request
+
+
 # ── Phase C.2 — auto-execute release contract ────────────────────────────────────
 
 def _plan_two(risk2="read_only", money=False):

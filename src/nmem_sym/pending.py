@@ -111,14 +111,25 @@ def _ask_template(payload: dict, substance: dict | None = None) -> str:
             "Do you know how this works, or who I should ask?")
 
 
+def _request_template(payload: dict, substance: dict | None = None) -> str:
+    """Deterministic REQUEST-ACTION phrasing (slice 5b). The row is delivered as a DELEGATED task
+    (substance carries task_type/payload), not chat, but the pending store needs non-empty text —
+    a human-readable summary of what's being asked of the peer."""
+    what = ((substance or {}).get("capability") or payload.get("capability")
+            or (substance or {}).get("task_type") or payload.get("task_type") or "a capability")
+    return f"Requesting a peer provide: {what}."
+
+
 def _template_utterance(payload: dict, substance: dict | None = None) -> str:
     """Deterministic templated phrasing — cheap, testable, and the fallback for the LLM path.
     High-level grain: names the drive/action that surprised, not internals. When the episode
     `substance` is hydrated, one grounding clause (what actually happened) is appended so even
     the no-LLM path conveys real content, not only the numeric delta. An ASK (speech_act='ask')
-    renders a question about the gap instead of a surprise report (slice 3a)."""
+    renders a question about the gap; a REQUEST-ACTION names what a peer is asked to do (5b)."""
     if payload.get("speech_act") == "ask":
         return _ask_template(payload, substance)
+    if payload.get("speech_act") == "request_action":
+        return _request_template(payload, substance)
     source = payload.get("source", "") or "something"
     action = payload.get("action_type", "") or "an action"
     valence = payload.get("valence", "")
@@ -373,6 +384,24 @@ def _ask_substance(payload: dict) -> dict:
     return out
 
 
+# A REQUEST-ACTION's stored 'plan': the delegation `task_type` + `payload` CommsLoop._deliver_request
+# reads, plus the capability for the human-readable summary. (slice 5b)
+_REQUEST_SUBSTANCE_FIELDS = ("task_type", "payload", "capability")
+
+
+def _request_substance(payload: dict) -> dict:
+    """Build a REQUEST-ACTION's stored substance from the producer's payload — the task_type +
+    payload the delegation seam (5a) delegates, and the capability for the summary text. String
+    fields are clipped; the `payload` dict passes through unclipped."""
+    out: dict = {}
+    for key in _REQUEST_SUBSTANCE_FIELDS:
+        v = payload.get(key)
+        if v in (None, ""):
+            continue
+        out[key] = v[:_MAX_SUBSTANCE_FIELD_CHARS] if isinstance(v, str) else v
+    return out
+
+
 async def consider_utterance(pool, payload: dict, *, emit: bool = True,
                              embedder=None, llm=None,
                              speech_act: str = "tell", recipient_kind: str = "human",
@@ -408,6 +437,8 @@ async def consider_utterance(pool, payload: dict, *, emit: bool = True,
     # path uses to resolve_curiosity — straight from the actuator's payload (no episode lookup).
     if speech_act == "ask":
         substance = _ask_substance(payload)
+    elif speech_act == "request_action":
+        substance = _request_substance(payload)      # task_type + payload for the delegation seam (5b)
     else:
         substance = await hydrate_substance(pool, payload)
     text = await render_utterance(payload, llm=llm, substance=substance)
@@ -420,6 +451,13 @@ async def consider_utterance(pool, payload: dict, *, emit: bool = True,
         addressee, resolved_kind, relevance = recipients.resolve_ask(
             {**payload, "text": text}, embedder=embedder)
         recipient_kind = resolved_kind if resolved_kind in RECIPIENT_KINDS else "human"
+    elif speech_act == "request_action":
+        # §6A resolve_request: the PEER that can DO this task_type (a REQUEST runs over the
+        # delegation queue → always a peer). '' when none can → the row holds at the seam (5a),
+        # never mis-delivered. Not interest-gated: a request is a need (relevance is nominal).
+        addressee = recipients.resolve_request(payload.get("task_type") or "")
+        recipient_kind = "peer"
+        relevance = 1.0
     else:
         addressee, relevance = recipients.best_match({**payload, "text": text}, embedder=embedder)
     valence = payload.get("valence", "") or "neutral"

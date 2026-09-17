@@ -482,6 +482,41 @@ async def test_ask_not_dropped_on_low_interest_relevance(monkeypatch):
     assert ask["stored"] is True                  # ASK survives the same gate
 
 
+def _req_payload(**over):
+    p = {"source": "drive:competence", "action_type": "request_action",
+         "capability": "provision_staging_db", "task_type": "provision_staging_db",
+         "payload": {"capability": "provision_staging_db", "goal_id": 5}}
+    p.update(over)
+    return p
+
+
+@pytest.mark.asyncio
+async def test_request_action_addresses_peer_that_can_do(relevance_default):
+    """§5b/§6A: a REQUEST-ACTION is addressed to the PEER that can DO the task_type; substance
+    carries task_type + payload for the delegation seam (5a); text is a non-empty summary."""
+    recipients.register_recipient(Recipient(id="ops", kind="peer", can_do=["provision_staging_db"]))
+    pool = FakePool()
+    r = await consider_utterance(pool, _req_payload(), speech_act="request_action",
+                                 recipient_kind="peer", expects="completion")
+    assert r["stored"] is True
+    assert r["addressee"] == "ops" and r["recipient_kind"] == "peer"
+    assert r["substance"]["task_type"] == "provision_staging_db"
+    assert r["substance"]["payload"]["goal_id"] == 5
+    assert r["text"] and "?" not in r["text"]                       # non-empty, not a question
+    assert (pool.rows[0][12], pool.rows[0][13], pool.rows[0][14]) == \
+        ("request_action", "peer", "completion")
+
+
+@pytest.mark.asyncio
+async def test_request_action_holds_when_no_peer_can_do(relevance_default):
+    # No peer can_do it and no default → addressee '' → the row holds at the delegation seam (5a),
+    # never mis-delivered as chat.
+    pool = FakePool()
+    r = await consider_utterance(pool, _req_payload(), speech_act="request_action",
+                                 recipient_kind="peer", expects="completion")
+    assert r["stored"] is True and r["addressee"] == ""
+
+
 @pytest.mark.asyncio
 async def test_ask_addresses_peer_that_can_answer(relevance_default):
     """§6A: an ASK is routed to whoever can ANSWER it — a peer with a matching can_answer tag →

@@ -332,10 +332,40 @@ async def _emit_acquisition_chain(
         if sub == -1:                                   # goal_max_depth hit
             break
         parent, emitted = sub, emitted + 1
+    # §5b REQUEST-ACTION: an acquisition parked at awaiting_approval because it needs an EXTERNAL
+    # actor (a 'request-owner' step) is exactly a REQUEST — give the otherwise-dead goal an outward
+    # voice. Mint a request_action so CommsLoop delegates the capability to a peer that can_do it
+    # (§6A resolve_request) and the peer's result discharges competence (5a). Gated + best-effort;
+    # inert when off, when the chain auto-released, or when no step needs the owner.
+    if (emitted and not released and config.settings.request_action_enabled
+            and any((s.get("method") or "") == "request-owner" for s in steps)):
+        await _maybe_mint_request(pool, embedder, agent_id, cap, parent_id, reason)
     tag = "released" if released else "emitted"
     log.info("remedy: %s %d acquisition goal(s) for %r (plan_state=%s; reason=%s; benefit=%.2f/cost=%.2f) — parent %s",
              tag, emitted, cap, ps, reason, benefit, cost, parent_id)
     return f"acquisition_{tag}:{cap}:{emitted}"
+
+
+async def _maybe_mint_request(pool, embedder, agent_id, cap: str, parent_id, reason: str) -> None:
+    """Mint a REQUEST-ACTION for a capability the agent can't acquire alone (a 'request-owner'
+    acquisition step, slice 5b). The peer that can_do it is resolved in consider_utterance (§6A
+    resolve_request) and delivered by the delegation seam (5a); the TaskResult discharges the
+    competence pressure. Best-effort — a mint failure never affects the acquisition emit."""
+    try:
+        from .pending import consider_utterance
+        payload = {
+            "source": "drive:competence",      # the pressure discharged on task completion (5a)
+            "action_type": "request_action",
+            "capability": cap,
+            "task_type": cap,                   # v1: the capability name is the delegated task_type
+            "payload": {"capability": cap, "goal_id": parent_id, "reason": reason},
+        }
+        await consider_utterance(pool, payload, embedder=embedder,
+                                 speech_act="request_action", recipient_kind="peer",
+                                 expects="completion")
+        log.info("remedy: minted request_action for capability %r (parent %s)", cap, parent_id)
+    except Exception as e:  # noqa: BLE001
+        log.debug("remedy: request_action mint failed for %r: %s", cap, e)
 
 
 async def apply_capability_remedy(
