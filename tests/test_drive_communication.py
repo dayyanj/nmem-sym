@@ -276,6 +276,25 @@ async def test_communicate_mints_ask_for_outward_curiosity(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_communicate_dedups_ask_for_same_signal(monkeypatch):
+    """codex #3: a long-unanswered ASK re-fires after the acting-timeout while the curiosity signal
+    stays pending — don't mint a second ASK row for the same curiosity_signal_id."""
+    monkeypatch.setattr(sym_config.settings, "ask_human_enabled", True)
+    from nmem_sym import pending
+    calls = []
+    async def fake_consider(pool, payload, **kw):
+        calls.append(1)
+        return {"stored": True}
+    monkeypatch.setattr(pending, "consider_utterance", fake_consider)
+
+    graph = make_mock_graph()
+    graph.pool.fetchval = AsyncMock(return_value=1)     # an open ASK for this signal already exists
+    bridge = SymbolBridge(graph)
+    await bridge._do_communicate(_ask_intent())
+    assert calls == []                                  # deduped → not minted again
+
+
+@pytest.mark.asyncio
 async def test_communicate_does_not_mint_when_flag_off(monkeypatch):
     """Default off → byte-identical: viz-only, no ASK minted."""
     monkeypatch.setattr(sym_config.settings, "ask_human_enabled", False)

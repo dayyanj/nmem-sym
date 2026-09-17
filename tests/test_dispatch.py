@@ -28,7 +28,9 @@ class DispatchFakePool:
 
     async def fetch(self, sql, *args):
         self.last_fetch_sql = " ".join(sql.split())
-        pend = [r for r in self.rows if r["status"] == "pending"]
+        # mirror the real WHERE: only pending, and never a request_action (delivered via delegation)
+        pend = [r for r in self.rows if r["status"] == "pending"
+                and (r.get("speech_act") or "tell") != "request_action"]
         limit = args[1] if len(args) > 1 else None   # dispatch: $2 is always the LIMIT
         return pend[:limit] if limit is not None else pend
 
@@ -343,6 +345,22 @@ async def test_compose_preserves_ask_shape(monkeypatch):
     assert "how the billing cutover handles refunds" in text and "?" in text
     assert "versus" not in text and "Δ" not in text          # not the TELL telemetry shape
     assert text != "Heads-up — my verify came out worse than usual."   # not the stored TELL text
+
+
+# ── request_action rows are NOT on the dispatch (human) path (codex #1) ─────
+
+@pytest.mark.asyncio
+async def test_request_action_excluded_from_dispatch():
+    # A request_action goes out via the delegation seam (CommsLoop), never dispatch — and it must
+    # not sit in dispatch's oldest-N batch starving TELL/ASK. The query excludes it.
+    recipients.register_recipient(Recipient(id="ops", interests=["x"], interrupt_cost=0.1))
+    recipients.set_present("ops", True)
+    pool = DispatchFakePool([_row(rid=1, addressee="ops", speech_act="request_action",
+                                  substance={"task_type": "t"})])
+    deliver, calls = _collector()
+    out = await dispatch_pending(pool, deliver)
+    assert out == [] and calls == []                          # never delivered here
+    assert "speech_act IS DISTINCT FROM 'request_action'" in pool.last_fetch_sql
 
 
 # ── ASK delivery-worth (slice 3b): an ASK is a NEED, not news ─────

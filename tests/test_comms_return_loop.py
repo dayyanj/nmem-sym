@@ -83,6 +83,13 @@ class _CommsPool:
             return dict(r) if r else None
         return None
 
+    speech_act = None      # what the SELECT speech_act guard sees (None → a normal TELL/ASK reply)
+
+    async def fetchval(self, sql, *args):
+        if "SELECT speech_act" in sql:
+            return self.speech_act
+        return None
+
 
 def _bridge_with(pool, monkeypatch):
     b = SymbolBridge(make_mock_graph())
@@ -146,6 +153,20 @@ async def test_comms_response_idempotent_on_duplicate(monkeypatch):
     # EWMA unchanged (no second appraise) and only one discharge.
     assert pool.exp[("comms:drive:coherence", "verify")]["pred_ewma"] == ewma_after_first
     assert discharges == [("coherence", 0.9)]
+
+
+@pytest.mark.asyncio
+async def test_comms_response_skips_a_request_action_row(monkeypatch):
+    # codex #4: a REQUEST closes via record_request_result (no competence force-discharge). If a
+    # host misroutes a request's reply through this human/comms path, the drive discharge must be
+    # skipped — the row is a request_action.
+    pool = _CommsPool()
+    pool.speech_act = "request_action"
+    b, discharges = _bridge_with(pool, monkeypatch)
+    await b.record_comms_response(utterance_id=7, source="drive:competence",
+                                  action_type="request_action", outcome_strength=1.0, answered=True)
+    assert discharges == []                                    # guarded — no competence discharge
+    assert ("comms:drive:competence", "request_action") not in pool.exp   # and no comms-value either
 
 
 @pytest.mark.asyncio

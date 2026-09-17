@@ -130,6 +130,7 @@ async def dispatch_pending(
             FROM symbol_pending_utterances p
             {join_sql}
             WHERE p.status = 'pending'
+              AND p.speech_act IS DISTINCT FROM 'request_action'
             ORDER BY p.created_at
             LIMIT $2
             """,

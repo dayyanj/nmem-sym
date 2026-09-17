@@ -996,6 +996,18 @@ class SymbolBridge:
             return
         if not transitioned:
             return
+        # Guard (codex): a REQUEST-ACTION closes via record_request_result (which resolves its
+        # acquisition goal WITHOUT force-discharging competence — the verified-recovery contract).
+        # If a host ever misroutes a request's reply through THIS human/comms path, the drive
+        # discharge below would be exactly the bare-completion competence relief that contract
+        # forbids. The row is already marked terminal above; stop before discharge/integration.
+        try:
+            row_sa = await pool.fetchval(
+                "SELECT speech_act FROM symbol_pending_utterances WHERE id = $1", utterance_id)
+        except Exception:
+            row_sa = None
+        if row_sa == "request_action":
+            return
         try:
             from .surprise import appraise_outcome
             await appraise_outcome(pool, source=f"comms:{source}", action_type=action_type,
@@ -5216,6 +5228,20 @@ class SymbolBridge:
             return
         sid = (target.get('ref') or {}).get('curiosity_signal_id')
         if sid is None:
+            return
+        # Dedup (codex): the acting guard prevents per-tick duplicates, but it releases after
+        # drives_acting_timeout_s (and resets on restart) while `needs_outward` is re-derived every
+        # sync as long as the curiosity signal stays pending in nmem (it only resolves on answer).
+        # So a long-unanswered ASK would re-mint each cycle. Skip when an ASK for this signal is
+        # already outstanding (pending or delivered); the ONE open ask carries the gap.
+        try:
+            dup = await self._graph.pool.fetchval(
+                "SELECT 1 FROM symbol_pending_utterances WHERE speech_act='ask' "
+                "AND status IN ('pending','delivered') "
+                "AND substance->>'curiosity_signal_id' = $1 LIMIT 1", str(sid))
+        except Exception:                          # a lookup hiccup must not block a genuine ask
+            dup = None
+        if dup:
             return
         gap = (target.get('activation') or target.get('description') or "").strip()
         from .pending import consider_utterance

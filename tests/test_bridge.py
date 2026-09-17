@@ -128,6 +128,7 @@ def make_mock_graph():
     graph.dreamstate_once = AsyncMock(return_value=DreamstateStats())
     graph.pool = AsyncMock()
     graph.pool.fetch = AsyncMock(return_value=[])
+    graph.pool.fetchval = AsyncMock(return_value=None)   # default: no dedup dup, no scalar hit
     return graph
 
 
