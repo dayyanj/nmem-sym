@@ -439,6 +439,63 @@ class TestCuriosityConcernSync:
         assert nov.target_ref == {"curiosity_signal_id": 42, "axis": "novelty"}
         assert unc.target_ref == {"curiosity_signal_id": 42, "axis": "uncertainty"}
 
+    @pytest.mark.asyncio
+    async def test_sync_tags_uncertainty_outward_when_ask_enabled(self, monkeypatch):
+        """Slice 3a: an uncertainty concern whose signal can't be resolved alone (high uncertainty)
+        is tagged needs_outward when ask_human_enabled — so relief routes it to communicate (ask a
+        person). Only the uncertainty axis carries the ASK (§8); novelty stays internal explore."""
+        monkeypatch.setattr(sym_config.settings, "drives_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "curiosity_concerns_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "curiosity_sync_interval", 0.0)
+        monkeypatch.setattr(sym_config.settings, "curiosity_multiaxis_mirror", True)
+        monkeypatch.setattr(sym_config.settings, "ask_human_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "ask_uncertainty_threshold", 0.6)
+
+        graph = make_mock_graph()
+        mem = MockMemory()
+        mem.cognitive.pending = [SimpleNamespace(
+            id=9, trigger_type="missing_information", summary="how refunds clear",
+            composite_score=0.8, novelty_score=0.7, uncertainty_score=0.8, conflict_score=0.0)]
+        bridge = SymbolBridge(graph)
+        bridge.connect(mem)
+        await bridge._sync_curiosity_concerns()
+
+        unc = bridge._drives.concerns.top("uncertainty")
+        nov = bridge._drives.concerns.top("novelty")
+        assert unc is not None and unc.needs_outward is True     # high uncertainty → ask outward
+        assert nov is not None and nov.needs_outward is False    # novelty is never the ASK carrier
+
+    @pytest.mark.asyncio
+    async def test_sync_no_outward_below_threshold_or_flag_off(self, monkeypatch):
+        """needs_outward is re-derived each sync: off (default) OR below the uncertainty gate → the
+        concern stays internal explore (byte-identical when off)."""
+        monkeypatch.setattr(sym_config.settings, "drives_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "curiosity_concerns_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "curiosity_sync_interval", 0.0)
+        monkeypatch.setattr(sym_config.settings, "curiosity_multiaxis_mirror", True)
+
+        graph = make_mock_graph()
+        mem = MockMemory()
+        mem.cognitive.pending = [SimpleNamespace(
+            id=10, trigger_type="missing_information", summary="minor gap",
+            composite_score=0.7, novelty_score=0.7, uncertainty_score=0.65, conflict_score=0.0)]
+        bridge = SymbolBridge(graph)
+        bridge.connect(mem)
+
+        # Flag OFF (default): even high uncertainty stays internal.
+        monkeypatch.setattr(sym_config.settings, "ask_human_enabled", False)
+        monkeypatch.setattr(sym_config.settings, "ask_uncertainty_threshold", 0.6)
+        await bridge._sync_curiosity_concerns()
+        assert bridge._drives.concerns.top("uncertainty").needs_outward is False
+
+        # Flag ON but uncertainty below the (raised) threshold → re-derived back to internal.
+        monkeypatch.setattr(sym_config.settings, "ask_human_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "ask_uncertainty_threshold", 0.9)
+        await bridge._sync_curiosity_concerns()
+        assert bridge._drives.concerns.top("uncertainty").needs_outward is False
+
 
 class TestConcernPersistence:
     """Phase 3 #3: persist native concerns, reload with validate-on-load."""

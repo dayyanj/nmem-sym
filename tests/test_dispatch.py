@@ -41,12 +41,13 @@ class DispatchFakePool:
 
 
 def _row(rid=1, magnitude=0.9, relevance=1.0, addressee="dj", status="pending",
-         ctx_sim=None, comms_value=None, substance=None):
+         ctx_sim=None, comms_value=None, substance=None, speech_act="tell"):
     return {"id": rid, "source": "drive:coherence", "action_type": "verify",
             "valence": "negative", "predicted": 0.9, "actual": 0.0, "delta": -0.9,
             "magnitude": magnitude, "relevance": relevance, "addressee": addressee,
             "text": "Heads-up — my verify came out worse than usual.", "status": status,
-            "ctx_sim": ctx_sim, "comms_value": comms_value, "substance": substance}
+            "ctx_sim": ctx_sim, "comms_value": comms_value, "substance": substance,
+            "speech_act": speech_act}
 
 
 class _E:
@@ -321,6 +322,27 @@ async def test_compose_on_but_no_llm_delivers_stored_text(monkeypatch):
     deliver, calls = _collector()
     out = await dispatch_pending(pool, deliver)               # no llm → compose skipped
     assert calls[0][0]["text"] == "Heads-up — my verify came out worse than usual."
+
+
+@pytest.mark.asyncio
+async def test_compose_preserves_ask_shape(monkeypatch):
+    """Slice 3a regression: an ASK row recomposed at delivery stays a QUESTION about the gap —
+    it must NOT fall through the TELL template (a 0.0/0.0 surprise report). Real render_utterance,
+    LLM phrasing off → the deterministic ASK template."""
+    monkeypatch.setattr(sym_config.settings, "pending_utterance_compose_at_delivery", True)
+    monkeypatch.setattr(sym_config.settings, "pending_utterance_llm_phrasing", False)
+    recipients.register_recipient(Recipient(id="dj", name="DJ", interests=["verify"],
+                                            interrupt_cost=0.1))
+    recipients.set_present("dj", True)
+    pool = DispatchFakePool([_row(speech_act="ask",
+                                  substance={"gap": "how the billing cutover handles refunds",
+                                             "curiosity_signal_id": 71})])
+    deliver, calls = _collector()
+    await dispatch_pending(pool, deliver, llm=(["http://b"], "m"))
+    text = calls[0][0]["text"]
+    assert "how the billing cutover handles refunds" in text and "?" in text
+    assert "versus" not in text and "Δ" not in text          # not the TELL telemetry shape
+    assert text != "Heads-up — my verify came out worse than usual."   # not the stored TELL text
 
 
 @pytest.mark.asyncio

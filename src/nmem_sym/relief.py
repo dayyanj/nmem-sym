@@ -102,6 +102,16 @@ def select_relief_action(drive_name: str, concern: "Concern | None") -> ReliefDe
             IMPROVE_CAPABILITY,
             rationale="competence contract: weak capability → improve via remedy (workaround/acquisition)",
         )
+    # 0b) Part II slice 3a (ASK-human): a concern the agent can't resolve alone → seek the answer
+    # OUTWARD (communicate/ask a person), overriding its kind's internal relief (e.g. a curiosity
+    # signal's default `explore`). `needs_outward` is set only by the curiosity mirror when
+    # ask_human_enabled AND the uncertainty gate passes, so this is implicitly flag-gated —
+    # byte-identical when off. Checked before the kind table so it wins over the internal route.
+    if concern is not None and getattr(concern, "needs_outward", False):
+        return ReliefDecision(
+            COMMUNICATE,
+            rationale=f"{drive_name} concern can't resolve alone → ask a person (communicate)",
+        )
     # 1) Object-bound: the concern's kind is the strongest signal.
     if concern is not None:
         kind = concern.target_kind

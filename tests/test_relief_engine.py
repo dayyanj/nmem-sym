@@ -18,7 +18,7 @@ from nmem_sym.drives import DriveAccumulator
 from nmem_sym import relief
 from nmem_sym.relief import (
     select_relief_action, RELIEF_ACTIONS,
-    RECONCILE, SEEK_EXPLORE, VERIFY, EXTRACT, GROUND_SENSORY, RECALL, DEFER,
+    RECONCILE, SEEK_EXPLORE, VERIFY, EXTRACT, GROUND_SENSORY, RECALL, DEFER, COMMUNICATE,
 )
 
 
@@ -69,6 +69,31 @@ def test_unknown_drive_defers():
     d = select_relief_action("no_such_drive", None)
     assert d.action == DEFER
     assert d.ambiguous
+
+
+# ── Slice 3a (ASK-human): needs_outward routes to communicate ────────────
+
+def test_curiosity_signal_without_needs_outward_explores_internally():
+    """Byte-identical default: an ordinary curiosity concern seeks info internally."""
+    c = _concern("uncertainty", "curiosity_signal", {"curiosity_signal_id": 7})
+    assert c.needs_outward is False
+    assert select_relief_action("uncertainty", c).action == SEEK_EXPLORE
+
+
+def test_needs_outward_curiosity_asks_a_person():
+    """A gap the agent can't resolve alone (needs_outward) → communicate (ask), not explore."""
+    c = _concern("uncertainty", "curiosity_signal", {"curiosity_signal_id": 7})
+    c.needs_outward = True
+    d = select_relief_action("uncertainty", c)
+    assert d.action == COMMUNICATE
+    assert "resolve" in d.rationale.lower()
+
+
+def test_needs_outward_overrides_the_kind_route():
+    """The outward override wins over the concern-kind table (which would say explore)."""
+    c = _concern("uncertainty", "curiosity_signal")
+    c.needs_outward = True
+    assert select_relief_action("uncertainty", c).action == COMMUNICATE
 
 
 # ── 2. Two-stage relief in the drive loop ────────────────────────────────

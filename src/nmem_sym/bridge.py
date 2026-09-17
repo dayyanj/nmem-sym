@@ -1791,6 +1791,12 @@ class SymbolBridge:
         store = drives.concerns
         seen: set[str] = set()
         scale = config.settings.curiosity_concern_scale
+        # Slice 3a (ASK-human): tag the uncertainty concern as outward-seeking when the gap is one
+        # the agent can't resolve alone (high uncertainty). select_relief_action then routes it to
+        # `communicate` (ask a person) instead of internal `explore`. Set each sync (True OR False)
+        # so a signal whose uncertainty later drops flips back to internal exploration.
+        ask_on = config.settings.ask_human_enabled
+        ask_thr = config.settings.ask_uncertainty_threshold
         for sig in signals:
             summary = sig.summary or ""
             if config.settings.curiosity_multiaxis_mirror:
@@ -1816,6 +1822,8 @@ class SymbolBridge:
                         pressure, f"curiosity[{drive_name}:{sig.trigger_type}]: {summary[:80]}",
                         drive.params.max_pressure, activation_hint=summary,
                     )
+                    if drive_name == "uncertainty":
+                        c.needs_outward = ask_on and score >= ask_thr
                     seen.add(c.key)
                 continue
             # Winner-take-all (prior behaviour): one concern on the trigger_type drive.
@@ -1830,6 +1838,8 @@ class SymbolBridge:
                 pressure, desc, drive.params.max_pressure,
                 activation_hint=summary,
             )
+            if drive_name == "uncertainty":
+                c.needs_outward = ask_on and (getattr(sig, "uncertainty_score", 0.0) or 0.0) >= ask_thr
             seen.add(c.key)
 
         # Reconcile: drop mirrored concerns whose signal is no longer eligible
@@ -5051,11 +5061,53 @@ class SymbolBridge:
         can see the intent fired, but the pressure-driven action (calling
         a TTS pipeline, posting to a chat channel, etc.) is up to whoever
         registered a host-side handler via `drives.on_intent(...)`.
+
+        Part II slice 3a (ASK-human): when this intent relieves an uncertainty
+        curiosity-concern the agent can't resolve alone (`needs_outward` → this
+        `communicate` action), MINT an ASK — a real question carrying the
+        originating curiosity_signal_id — into the pending-utterance store. The
+        host still DELIVERS it (dispatch → chat, as for TELL), and the answer's
+        integration + discharge is slice 3b; so `strength` stays 0.0 (the drive
+        is satisfied by delivery/answer, not by minting). Gated by
+        `ask_human_enabled` and only for a curiosity_signal concern → inert
+        (viz-only, as before) when off or for any other communicate firing.
         """
         await viz_emit('bridge.communicate', {
             'pressure': round(intent.pressure, 3) if intent else None,
             'drive': intent.drive_name if intent else None,
         })
+        await self._maybe_mint_ask(intent)
+
+    async def _maybe_mint_ask(self, intent) -> None:
+        """Mint an ASK utterance for an outward-seeking curiosity concern (slice 3a). Best-effort
+        and no-op unless `ask_human_enabled` AND the fired intent names a curiosity_signal concern
+        carrying a signal id (the routing that gets here only fires for `needs_outward` uncertainty
+        concerns). The signal id rides the ASK's substance so the slice-3b return path can
+        resolve_curiosity + discharge the uncertainty."""
+        if not config.settings.ask_human_enabled or self._graph is None or intent is None:
+            return
+        target = (intent.context or {}).get('target') or {}
+        if target.get('kind') != 'curiosity_signal':
+            return
+        sid = (target.get('ref') or {}).get('curiosity_signal_id')
+        if sid is None:
+            return
+        gap = (target.get('activation') or target.get('description') or "").strip()
+        from .pending import consider_utterance
+        embedder = getattr(self._graph, "_embedder", None)
+        backends = getattr(self._graph, "vllm_backends", None) or config.settings.vllm_backends
+        model = getattr(self._graph, "vllm_model", None) or config.settings.vllm_model
+        payload = {
+            "source": gap[:80] or "an open question",
+            "action_type": "ask",
+            "gap": gap,
+            "curiosity_signal_id": sid,
+            "uncertainty": round(intent.pressure, 3) if intent else None,
+        }
+        await consider_utterance(
+            self._graph.pool, payload, embedder=embedder, llm=(backends, model),
+            speech_act="ask", recipient_kind="human", expects="answer",
+        )
 
     # ── Error isolation ─────────────────────────────────────
 

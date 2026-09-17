@@ -406,3 +406,85 @@ async def test_real_surprise_payload_becomes_stored_utterance(monkeypatch, relev
     assert r["valence"] == "negative"
     assert "verify" in r["text"] and "drive:coherence" in r["text"]
     assert len(upool.rows) == 1
+
+
+# ── Slice 3a (ASK-human): compose a real question, store the plan ─────────
+
+def _ask_payload(**over):
+    p = {"source": "how the billing cutover handles refunds", "action_type": "ask",
+         "gap": "how the billing cutover handles refunds", "curiosity_signal_id": 71,
+         "speech_act": "ask"}
+    p.update(over)
+    return p
+
+
+@pytest.mark.asyncio
+async def test_ask_template_is_a_question_about_the_gap():
+    """An ASK renders a question about the gap, not a surprise report."""
+    text = await render_utterance(_ask_payload())
+    assert "how the billing cutover handles refunds" in text
+    assert "?" in text
+    assert "Δ" not in text and "versus" not in text   # not the TELL telemetry shape
+
+
+@pytest.mark.asyncio
+async def test_ask_substance_from_gap_not_episode():
+    """ASK grounds from the gap substance (not proposal_id → episode)."""
+    text = await render_utterance(
+        _ask_payload(gap=""), substance={"gap": "which retry policy the ingest queue uses"})
+    assert "which retry policy the ingest queue uses" in text
+
+
+def test_ask_prompt_seeks_an_answer():
+    from nmem_sym.pending import _phrasing_prompt
+    prompt = _phrasing_prompt(_ask_payload(), "a plain version",
+                              {"gap": "how the billing cutover handles refunds"})
+    assert "ASK" in prompt
+    assert "how the billing cutover handles refunds" in prompt
+    assert "Ask it naturally" in prompt
+    assert "surprised you" not in prompt        # not the TELL prompt
+
+
+def test_tell_composer_unaffected_by_ask_branch():
+    """Regression guard: a TELL payload never routes through the ASK template/prompt."""
+    from nmem_sym.pending import _template_utterance, _phrasing_prompt
+    assert "?" not in _template_utterance(_payload(valence="negative"))
+    assert "ASK" not in _phrasing_prompt(_payload(), "plain", None)
+
+
+@pytest.mark.asyncio
+async def test_consider_ask_stores_signal_id_in_substance(relevance_default):
+    """The originating curiosity_signal_id rides the ASK substance — the slice-3b provenance."""
+    pool = FakePool()
+    r = await consider_utterance(pool, _ask_payload(), speech_act="ask",
+                                 recipient_kind="human", expects="answer")
+    assert r["stored"] is True
+    assert r["speech_act"] == "ask" and r["expects"] == "answer"
+    assert r["substance"]["curiosity_signal_id"] == 71
+    assert r["substance"]["gap"] == "how the billing cutover handles refunds"
+    assert "?" in r["text"]
+    import json as _json
+    assert _json.loads(pool.rows[0][15])["curiosity_signal_id"] == 71
+
+
+@pytest.mark.asyncio
+async def test_ask_not_dropped_on_low_interest_relevance(monkeypatch):
+    """The relevance drop is a TELL 'worth interrupting' gate; an ASK is a need — never dropped
+    for low interest-relevance (who can best answer is the deferred §6A directory problem)."""
+    monkeypatch.setattr(sym_config.settings, "pending_utterance_min_relevance", 1.5)
+    pool = FakePool()
+    tell = await consider_utterance(pool, _payload())
+    assert tell["stored"] is False                # TELL below the gate → dropped
+    ask = await consider_utterance(pool, _ask_payload(), speech_act="ask", expects="answer")
+    assert ask["stored"] is True                  # ASK survives the same gate
+
+
+@pytest.mark.asyncio
+async def test_ask_substance_clips_long_gap(relevance_default):
+    from nmem_sym.pending import _MAX_SUBSTANCE_FIELD_CHARS
+    big = "y" * 5000
+    pool = FakePool()
+    r = await consider_utterance(pool, _ask_payload(gap=big, source="x"),
+                                 speech_act="ask", expects="answer")
+    assert len(r["substance"]["gap"]) == _MAX_SUBSTANCE_FIELD_CHARS
+    assert r["substance"]["curiosity_signal_id"] == 71   # non-str untouched

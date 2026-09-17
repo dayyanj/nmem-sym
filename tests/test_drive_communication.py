@@ -239,3 +239,87 @@ def test_diffuse_authorize_returns_reported_verbatim():
     response landed), computed outside the pure seam (Law-6 host-actuated carve-out)."""
     assert reg.authorize_discharge("communication", None, 0.6) == pytest.approx(0.6)
     assert reg.outcome_predicate_for("communication", "anything") is None
+
+
+# ── Slice 3a (ASK-human): the communicate actuator mints an ASK ───────────────
+
+def _ask_intent(**target_over):
+    target = {"kind": "curiosity_signal", "ref": {"curiosity_signal_id": 71},
+              "activation": "how the billing cutover handles refunds"}
+    target.update(target_over)
+    return Intent(drive_name="uncertainty", action="communicate", pressure=1.2,
+                  context={"target": target})
+
+
+@pytest.mark.asyncio
+async def test_communicate_mints_ask_for_outward_curiosity(monkeypatch):
+    """With ask_human_enabled, a communicate firing on a curiosity_signal concern mints an ASK
+    carrying the signal id (its slice-3b discharge provenance)."""
+    monkeypatch.setattr(sym_config.settings, "ask_human_enabled", True)
+    from nmem_sym import pending
+    calls = []
+    async def fake_consider(pool, payload, **kw):
+        calls.append((payload, kw))
+        return {"stored": True}
+    monkeypatch.setattr(pending, "consider_utterance", fake_consider)
+
+    bridge = SymbolBridge(make_mock_graph())
+    await bridge._do_communicate(_ask_intent())
+
+    assert len(calls) == 1
+    payload, kw = calls[0]
+    assert kw["speech_act"] == "ask"
+    assert kw["recipient_kind"] == "human"
+    assert kw["expects"] == "answer"
+    assert payload["curiosity_signal_id"] == 71
+    assert payload["gap"] == "how the billing cutover handles refunds"
+
+
+@pytest.mark.asyncio
+async def test_communicate_does_not_mint_when_flag_off(monkeypatch):
+    """Default off → byte-identical: viz-only, no ASK minted."""
+    monkeypatch.setattr(sym_config.settings, "ask_human_enabled", False)
+    from nmem_sym import pending
+    calls = []
+    async def fake_consider(pool, payload, **kw):
+        calls.append(1)
+        return {}
+    monkeypatch.setattr(pending, "consider_utterance", fake_consider)
+
+    bridge = SymbolBridge(make_mock_graph())
+    await bridge._do_communicate(_ask_intent())
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_communicate_does_not_mint_for_non_curiosity(monkeypatch):
+    """A diffuse communicate (no target) or a non-curiosity concern never mints an ASK."""
+    monkeypatch.setattr(sym_config.settings, "ask_human_enabled", True)
+    from nmem_sym import pending
+    calls = []
+    async def fake_consider(pool, payload, **kw):
+        calls.append(1)
+        return {}
+    monkeypatch.setattr(pending, "consider_utterance", fake_consider)
+
+    bridge = SymbolBridge(make_mock_graph())
+    await bridge._do_communicate(
+        Intent(drive_name="communication", action="communicate", pressure=1.0))      # diffuse
+    await bridge._do_communicate(_ask_intent(kind="region", ref={}))                  # wrong kind
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_communicate_skips_mint_without_signal_id(monkeypatch):
+    """A curiosity target missing its signal id can't be discharged later → no ASK."""
+    monkeypatch.setattr(sym_config.settings, "ask_human_enabled", True)
+    from nmem_sym import pending
+    calls = []
+    async def fake_consider(pool, payload, **kw):
+        calls.append(1)
+        return {}
+    monkeypatch.setattr(pending, "consider_utterance", fake_consider)
+
+    bridge = SymbolBridge(make_mock_graph())
+    await bridge._do_communicate(_ask_intent(ref={}))
+    assert calls == []

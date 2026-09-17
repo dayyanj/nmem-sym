@@ -108,6 +108,13 @@ class Concern:
     # stamp-retire, cap/relieve eviction) must NOT silently remove it. False (default) = an ordinary
     # concern, all paths behave exactly as before (byte-identical when unused).
     is_contract: bool = False
+    # Part II slice 3a (ASK-human): this concern names a gap the agent can't resolve alone, so its
+    # relief is to SEEK the answer outward (communicate/ask a person), not internal explore — see
+    # select_relief_action. Set only by the curiosity mirror when ask_human_enabled AND the signal's
+    # uncertainty clears the gate (bridge._sync_curiosity_concerns), so it is implicitly flag-gated.
+    # In-memory only (NOT persisted — like resolve_on_action; re-derived on the next sync). False
+    # (default) = an ordinary concern, routed by its target_kind (byte-identical when unused).
+    needs_outward: bool = False
 
     @property
     def key(self) -> str:

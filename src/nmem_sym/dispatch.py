@@ -53,6 +53,10 @@ async def _compose_for_delivery(row, recipient: Recipient, context: str | None, 
     from nmem_sym.pending import render_utterance
     payload = {k: row[k] for k in ("source", "action_type", "valence",
                                    "predicted", "actual", "delta", "magnitude")}
+    # render_utterance branches on the speech act (an ASK must recompose as a QUESTION, not a TELL
+    # surprise report). Carry it so a delivered ASK keeps its shape (slice 3a). Missing/legacy rows
+    # default to 'tell' — byte-identical to pre-3a behaviour.
+    payload["speech_act"] = (row["speech_act"] if "speech_act" in row.keys() else None) or "tell"
     try:
         return await render_utterance(
             payload, llm=llm, substance=_row_substance(row),
@@ -120,7 +124,7 @@ async def dispatch_pending(
         rows = await pool.fetch(
             f"""
             SELECT p.id, p.source, p.action_type, p.valence, p.predicted, p.actual, p.delta,
-                   p.magnitude, p.relevance, p.addressee, p.text, p.substance,
+                   p.magnitude, p.relevance, p.addressee, p.text, p.substance, p.speech_act,
                    {ctx_sql},
                    {cv_sql}
             FROM symbol_pending_utterances p
@@ -156,6 +160,13 @@ async def dispatch_pending(
                  - recipient.interrupt_cost)
         if worth < threshold:
             continue  # not worth the interruption at this recipient's cost (even boosted)
+        # NOTE (slice 3a→3b boundary): this worth score is a TELL "is this news worth interrupting
+        # you with" gate — magnitude×relevance. An ASK row carries magnitude=0 (it is a NEED, not
+        # news), so it can't clear this gate as-is. Making ASKs deliverable needs a speech-act-aware
+        # delivery-worth policy (an ASK's worth is the agent's pressure/need, mirroring how the mint
+        # step skips the relevance drop for a non-TELL). That policy — plus the answer return path —
+        # is Slice 3b, which owns the human ASK delivery path end to end. Until then a minted ASK is
+        # stored and correctly SHAPED (see _compose_for_delivery) but not yet dispatched.
 
         # Compose-at-delivery (2b): realise the stored plan into the message for THIS recipient
         # at THIS moment. Only for rows worth delivering; falls back to the stored candidate text.

@@ -95,11 +95,30 @@ def _f(x, default=0.0) -> float:
         return default
 
 
+def _ask_gap(payload: dict, substance: dict | None = None) -> str:
+    """The knowledge gap an ASK is about — the curiosity signal's summary, threaded via the
+    ASK substance (or the payload as a fallback). Empty → a generic stand-in so the question
+    still reads."""
+    return ((substance or {}).get("gap") or payload.get("gap")
+            or payload.get("source") or "something I can't work out on my own")
+
+
+def _ask_template(payload: dict, substance: dict | None = None) -> str:
+    """Deterministic ASK phrasing — a real question about the gap, first person. The fallback
+    for the LLM path (slice 3a)."""
+    gap = _ask_gap(payload, substance)
+    return (f"I've hit something I can't resolve on my own: {gap}. "
+            "Do you know how this works, or who I should ask?")
+
+
 def _template_utterance(payload: dict, substance: dict | None = None) -> str:
     """Deterministic templated phrasing — cheap, testable, and the fallback for the LLM path.
     High-level grain: names the drive/action that surprised, not internals. When the episode
     `substance` is hydrated, one grounding clause (what actually happened) is appended so even
-    the no-LLM path conveys real content, not only the numeric delta."""
+    the no-LLM path conveys real content, not only the numeric delta. An ASK (speech_act='ask')
+    renders a question about the gap instead of a surprise report (slice 3a)."""
+    if payload.get("speech_act") == "ask":
+        return _ask_template(payload, substance)
     source = payload.get("source", "") or "something"
     action = payload.get("action_type", "") or "an action"
     valence = payload.get("valence", "")
@@ -141,8 +160,33 @@ def _substance_facts(substance: dict | None) -> str:
                      if substance.get(key) not in (None, ""))
 
 
+def _ask_prompt(payload: dict, template: str, substance: dict | None = None,
+                *, context: str | None = None, recipient_name: str | None = None) -> str:
+    """Prompt the LLM to phrase a genuine QUESTION about a knowledge gap (slice 3a) — first
+    person, one sentence, no preamble. Unlike the TELL prompt this seeks an answer, so it must
+    stay a real question, not a report."""
+    who = (recipient_name or "").strip()
+    gap = _ask_gap(payload, substance)
+    prompt = (
+        "You are an AI agent that has hit a knowledge gap you cannot resolve on your own and "
+        f"want to ASK {('your colleague ' + who) if who else 'someone who might know'} about it. "
+        "Ask ONE specific, genuine question. First person, natural, no preamble, no quotes.\n"
+        f"- what you're stuck on: {gap}\n"
+    )
+    ctx = (context or "").strip()
+    if ctx:
+        prompt += f"- you're asking now because it connects to the current topic: {ctx[:300]}\n"
+    prompt += f'A plain version: "{template}"\n'
+    tie = ", tied to the current topic," if ctx else ""
+    prompt += f"Ask it naturally{tie} in one sentence:"
+    return prompt
+
+
 def _phrasing_prompt(payload: dict, template: str, substance: dict | None = None,
                      *, context: str | None = None, recipient_name: str | None = None) -> str:
+    if payload.get("speech_act") == "ask":
+        return _ask_prompt(payload, template, substance,
+                           context=context, recipient_name=recipient_name)
     facts = _substance_facts(substance)
     who = (recipient_name or "").strip()
     prompt = (
@@ -309,6 +353,26 @@ async def _ensure_table(pool) -> bool:
     return True
 
 
+# Which ASK-payload keys become the stored 'plan' (substance). `curiosity_signal_id` is the
+# provenance the slice-3b return path reads to resolve_curiosity + discharge the uncertainty.
+_ASK_SUBSTANCE_FIELDS = ("gap", "entity", "curiosity_signal_id", "uncertainty")
+
+
+def _ask_substance(payload: dict) -> dict:
+    """Build an ASK's stored substance (the 'plan' composed/discharged at delivery, slice 3a)
+    from the actuator's payload: the knowledge gap, any entity, the originating
+    curiosity_signal_id, and the uncertainty score. String fields are clipped like hydrated
+    episode substance so the stored JSONB and the phrasing prompt stay compact. Non-string
+    scalars (ids, scores) pass through unclipped."""
+    out: dict = {}
+    for key in _ASK_SUBSTANCE_FIELDS:
+        v = payload.get(key)
+        if v in (None, ""):
+            continue
+        out[key] = v[:_MAX_SUBSTANCE_FIELD_CHARS] if isinstance(v, str) else v
+    return out
+
+
 async def consider_utterance(pool, payload: dict, *, emit: bool = True,
                              embedder=None, llm=None,
                              speech_act: str = "tell", recipient_kind: str = "human",
@@ -334,12 +398,18 @@ async def consider_utterance(pool, payload: dict, *, emit: bool = True,
     speech_act = speech_act if speech_act in SPEECH_ACTS else "tell"
     recipient_kind = recipient_kind if recipient_kind in RECIPIENT_KINDS else "human"
     expects = expects if expects in EXPECTS else "none"
+    # The composer branches on the speech act (an ASK renders a QUESTION, not a surprise report),
+    # so surface the coerced act to render_utterance/_template_utterance via the payload.
+    payload = {**payload, "speech_act": speech_act}
 
-    # Hydrate the substance FIRST — it grounds the composed message (2a) and, via that message,
-    # the recipient match below. It precedes the relevance gate because both the composition and
-    # the matcher consume it; the symbol_episodes(proposal_id) index keeps this lookup cheap, and
-    # it's dwarfed by the phrasing LLM call that already runs here.
-    substance = await hydrate_substance(pool, payload)
+    # Substance grounds the composed message AND (via that message) the recipient match below, so
+    # it precedes the relevance gate. TELL follows proposal_id → episode (`hydrate_substance`); an
+    # ASK (slice 3a) carries the curiosity gap + its signal id — the provenance the slice-3b return
+    # path uses to resolve_curiosity — straight from the actuator's payload (no episode lookup).
+    if speech_act == "ask":
+        substance = _ask_substance(payload)
+    else:
+        substance = await hydrate_substance(pool, payload)
     text = await render_utterance(payload, llm=llm, substance=substance)
     # relevance_to_you + addressee, from the recipient model. Pass the rendered text so the
     # matcher sees the full grounded subject, not just source/action_type.
@@ -361,8 +431,11 @@ async def consider_utterance(pool, payload: dict, *, emit: bool = True,
         "id": None,
     }
 
-    if relevance < config.settings.pending_utterance_min_relevance:
-        # Not worth saying to this recipient (per the relevance term) — drop, don't store.
+    if relevance < config.settings.pending_utterance_min_relevance and speech_act == "tell":
+        # Not worth saying to this recipient (per the relevance term) — drop, don't store. This
+        # gate is a TELL concept ("is this news worth interrupting you with"); an ASK/REQUEST is a
+        # NEED the agent has, so it isn't dropped for low interest-relevance (slice 3a) — who can
+        # best ANSWER is the recipient-directory problem (§6A), deferred, not this worth gate.
         return result
 
     # Embed the utterance text for opportune context-recall at dispatch — only when the
