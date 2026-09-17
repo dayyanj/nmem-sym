@@ -42,6 +42,10 @@ CREATE TABLE IF NOT EXISTS symbol_episodes (
 );
 CREATE INDEX IF NOT EXISTS idx_episodes_created ON symbol_episodes (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_episodes_source ON symbol_episodes (source);
+-- proposal_id is the provenance key looked up by pending.hydrate_substance (Part II) to
+-- attach an episode's substance to a candidate utterance; index it so that lookup on this
+-- fast-growing table is not a sequential scan.
+CREATE INDEX IF NOT EXISTS idx_episodes_proposal ON symbol_episodes (proposal_id);
 -- Phase 0 (post-mortem evidence plumbing): additive nullable columns carrying the
 -- failure evidence the experiential sink used to drop before it reached here — the
 -- TRUE outcome status (blocked/error, vs the coarse verified success|failure kept in

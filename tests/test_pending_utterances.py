@@ -231,6 +231,89 @@ async def test_insert_failure_returns_none(relevance_default):
     assert r is None
 
 
+# ── Part II: communicative-intent dimensions + substance hydration ───
+
+class HydratePool(FakePool):
+    """FakePool that also answers the `hydrate_substance` episode lookup (fetchrow)."""
+
+    def __init__(self, episode: dict | None = None):
+        super().__init__()
+        self._episode = episode
+
+    async def fetchrow(self, sql, *args):
+        if "symbol_episodes" in sql:
+            return self._episode
+        return None
+
+
+@pytest.mark.asyncio
+async def test_speech_act_defaults_tell_human_none(relevance_default):
+    pool = FakePool()
+    r = await consider_utterance(pool, _payload())
+    assert r["speech_act"] == "tell"
+    assert r["recipient_kind"] == "human"
+    assert r["expects"] == "none"
+    # persisted columns (appended after trigger_embedding): speech_act, recipient_kind,
+    # expects, substance-json.
+    args = pool.rows[0]
+    assert args[12] == "tell"
+    assert args[13] == "human"
+    assert args[14] == "none"
+    assert args[15] == "{}"                 # empty substance (FakePool has no episode)
+
+
+@pytest.mark.asyncio
+async def test_explicit_speech_act_is_stored(relevance_default):
+    pool = FakePool()
+    r = await consider_utterance(pool, _payload(), speech_act="ask",
+                                 recipient_kind="peer", expects="answer")
+    assert r["speech_act"] == "ask"
+    assert r["recipient_kind"] == "peer"
+    assert r["expects"] == "answer"
+    args = pool.rows[0]
+    assert (args[12], args[13], args[14]) == ("ask", "peer", "answer")
+
+
+@pytest.mark.asyncio
+async def test_invalid_dimensions_coerced_to_defaults(relevance_default):
+    pool = FakePool()
+    r = await consider_utterance(pool, _payload(), speech_act="shout",
+                                 recipient_kind="alien", expects="everything")
+    assert (r["speech_act"], r["recipient_kind"], r["expects"]) == ("tell", "human", "none")
+
+
+@pytest.mark.asyncio
+async def test_hydrate_substance_from_episode(relevance_default):
+    episode = {"status": "failure", "goal_id": 42, "predicted_outcome": "clean verify",
+               "actual_outcome": "three edges contradicted", "lessons": "check schema first",
+               "attempted_strategy": "", "error_text": None, "outcome_status": "blocked"}
+    pool = HydratePool(episode)
+    r = await consider_utterance(pool, _payload(proposal_id="pReal"))
+    # Only non-empty descriptive fields are carried; empties/None are dropped.
+    assert r["substance"]["actual_outcome"] == "three edges contradicted"
+    assert r["substance"]["goal_id"] == 42
+    assert r["substance"]["outcome_status"] == "blocked"
+    assert "attempted_strategy" not in r["substance"]   # empty dropped
+    assert "error_text" not in r["substance"]           # None dropped
+    # substance persisted as JSON in the last INSERT arg
+    import json as _json
+    assert _json.loads(pool.rows[0][15])["actual_outcome"] == "three edges contradicted"
+
+
+@pytest.mark.asyncio
+async def test_hydrate_substance_absent_when_no_proposal_id(relevance_default):
+    pool = HydratePool({"status": "success", "actual_outcome": "x"})
+    r = await consider_utterance(pool, _payload(proposal_id=""))
+    assert r["substance"] == {}          # no proposal_id → no lookup
+
+
+@pytest.mark.asyncio
+async def test_hydrate_substance_absent_when_episode_missing(relevance_default):
+    pool = HydratePool(None)             # lookup returns no row
+    r = await consider_utterance(pool, _payload(proposal_id="pMissing"))
+    assert r["substance"] == {}
+
+
 # ── end-to-end: real surprise payload → stored utterance ─────────
 
 @pytest.mark.asyncio
