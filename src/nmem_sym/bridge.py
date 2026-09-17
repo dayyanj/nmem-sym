@@ -967,16 +967,19 @@ class SymbolBridge:
 
     async def record_comms_response(self, *, utterance_id: int, source: str,
                                     action_type: str, outcome_strength: float,
-                                    answered: bool = True) -> None:
+                                    answered: bool = True, answer_text: str | None = None) -> None:
         """Phase 1 return-loop: close a delivered utterance with how the human's reply landed.
         The host correlates a founder turn to a delivered utterance, scores it in [0,1], and
-        calls this. Three effects, all best-effort:
+        calls this. Effects, all best-effort:
           1. mark the pending row answered|ignored + store the score (pending.record_response);
           2. learn COMMS-VALUE — fold the score into a per-`(comms:source, action_type)` EWMA
              (surprise.appraise_outcome with emit=False → no meta-surprise, just the running
              mean of how utterances from this key land), the signal dispatch reads forward;
           3. relief binds to the response — if the utterance came from a `drive:<name>` source,
-             discharge that drive by the score (an ignored utterance relieves nothing).
+             discharge that drive by the score (an ignored utterance relieves nothing);
+          4. (slice 3b, ask_answer_integration) if the closed row is an ASK that was answered,
+             route the reply's CONTENT into memory as an attributed claim and discharge the
+             originating uncertainty — `answer_text` is the raw reply the host captured.
         No-op without a graph."""
         if self._graph is None:
             return
@@ -1004,6 +1007,81 @@ class SymbolBridge:
                 await self.discharge_drive(source.split(":", 1)[1], outcome_strength)
             except Exception as e:
                 log.warning("record_comms_response: discharge failed: %s", e)
+        # 4) ASK return path (slice 3b): the payoff of an ASK is the ANSWER, not how it landed.
+        # If this closed row is an answered ASK, integrate the reply as a claim + discharge the
+        # originating uncertainty. Gated + best-effort → byte-identical when off / for a TELL.
+        if config.settings.ask_answer_integration and answered:
+            try:
+                await self._integrate_ask_answer(pool, utterance_id, answer_text)
+            except Exception as e:
+                log.warning("record_comms_response: ASK answer-integration failed: %s", e)
+
+    async def _integrate_ask_answer(self, pool, utterance_id: int, answer_text: str | None) -> None:
+        """Close an answered ASK (slice 3b): if the delivered row is an ASK, route the reply's
+        CONTENT into memory as an attributed source-material claim, then discharge the originating
+        uncertainty (resolve the mirrored curiosity concern + resolve_curiosity). Best-effort; a
+        non-ASK row is a no-op."""
+        row = await pool.fetchrow(
+            "SELECT speech_act, substance, text, addressee "
+            "FROM symbol_pending_utterances WHERE id = $1", utterance_id)
+        if row is None or row["speech_act"] != "ask":
+            return
+        sub = row["substance"]
+        if isinstance(sub, str):
+            try:
+                sub = json.loads(sub)
+            except (ValueError, TypeError):
+                sub = {}
+        sub = sub or {}
+        sid = sub.get("curiosity_signal_id")
+        # (a) integrate the answer's content as an attributed claim (quarantine-as-claim, §6B)
+        await self._ingest_ask_answer(row["text"] or "", answer_text, row["addressee"] or "", sid)
+        # (b) discharge the originating uncertainty
+        if sid is not None:
+            await self._discharge_ask_curiosity(int(sid))
+
+    async def _ingest_ask_answer(self, question_text: str, answer_text: str | None,
+                                 addressee: str, sid) -> None:
+        """§6B quarantine-as-claim: store the human's answer as an ATTRIBUTED, source-material
+        claim — NOT ground truth. record_type='evidence' + grounding='source_material' mean normal
+        consolidation decides what (if anything) graduates to belief; the source is named in the
+        content + tags so provenance survives. Best-effort; no-op without a journal or a reply."""
+        ans = (answer_text or "").strip()
+        if not ans or self._memory is None or not hasattr(self._memory, "journal"):
+            return
+        who = addressee or "someone"
+        tags = ["ask-answer", f"from:{who}"] + ([f"curiosity:{sid}"] if sid is not None else [])
+        try:
+            await self._memory.journal.add(
+                agent_id=self.effective_owner(),
+                entry_type="ask_answer",
+                title=f"Answer from {who}",
+                content=f"I asked: {question_text}\n{who} answered: {ans}",
+                record_type="evidence",        # a claim from someone, not a confirmed fact
+                grounding="source_material",    # external, unverified — consolidation may graduate it
+                tags=tags,
+            )
+            log.info("ASK answer integrated as a claim (from %s, curiosity #%s)", who, sid)
+        except Exception as e:
+            log.debug("ASK answer-integration: journal.add failed: %s", e)
+
+    async def _discharge_ask_curiosity(self, sid: int) -> None:
+        """Discharge the uncertainty an answered ASK was raised to resolve (design decision #3):
+        resolve the mirrored curiosity concern(s) for this signal (removing their pressure so the
+        uncertainty stops re-firing) and write resolve_curiosity back to nmem. Idempotent — a
+        second call, or a signal already resolved/evicted, is a no-op."""
+        if self._drives is not None and self._drives.concerns is not None:
+            for c in list(self._drives.concerns.all()):
+                if (c.target_ref or {}).get("curiosity_signal_id") == sid:
+                    self._drives.concerns.clear_acting(c.key)
+                    self._drives.concerns.resolve(c.key, authorized=True)
+        if self._memory is not None and hasattr(self._memory, "cognitive"):
+            try:
+                await self._memory.cognitive.resolve_curiosity(
+                    sid, outcome="answered", resolved_by="nmem-sym")
+                log.info("ASK answered → curiosity signal #%s resolved", sid)
+            except Exception as e:
+                log.debug("ASK discharge: resolve_curiosity write-back failed for #%s: %s", sid, e)
 
     async def _trigger_abductive_for_disputed(self, data: dict) -> None:
         """Fetch the disputed hypothesis, run causal activation from it,

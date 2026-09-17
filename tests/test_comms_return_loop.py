@@ -154,3 +154,145 @@ async def test_comms_response_no_graph_is_noop(monkeypatch):
     b._graph = None
     await b.record_comms_response(utterance_id=1, source="drive:x", action_type="y",
                                   outcome_strength=0.5)   # must not raise
+
+
+# ── ASK return path (slice 3b): answer → claim + discharge ───────
+
+class _AskPool(_CommsPool):
+    """Return-loop pool that also answers the ASK-row fetch in _integrate_ask_answer."""
+    def __init__(self, *, speech_act="ask",
+                 substance='{"curiosity_signal_id": 71, "gap": "how refunds clear"}',
+                 text="I've hit something I can't resolve: how do refunds clear?",
+                 addressee="dj"):
+        super().__init__()
+        self._askrow = {"speech_act": speech_act, "substance": substance,
+                        "text": text, "addressee": addressee}
+
+    async def fetchrow(self, sql, *args):
+        if "FROM symbol_pending_utterances WHERE id" in sql:
+            return dict(self._askrow)
+        return await super().fetchrow(sql, *args)
+
+
+class _FakeJournal:
+    def __init__(self):
+        self.added = []
+
+    async def add(self, **kw):
+        self.added.append(kw)
+        return SimpleNamespace(id=1)
+
+
+class _FakeCognitive:
+    def __init__(self):
+        self.resolved = []
+
+    async def resolve_curiosity(self, sid, *, outcome="addressed", resolved_by="nmem"):
+        self.resolved.append((sid, outcome, resolved_by))
+        return True
+
+
+class _FakeMem:
+    def __init__(self):
+        self.journal = _FakeJournal()
+        self.cognitive = _FakeCognitive()
+
+
+@pytest.fixture
+def ask_on(monkeypatch):
+    monkeypatch.setattr(sym_config.settings, "ask_answer_integration", True)
+
+
+@pytest.mark.asyncio
+async def test_ask_answer_integrated_as_attributed_claim(ask_on, monkeypatch):
+    pool = _AskPool()
+    b, _ = _bridge_with(pool, monkeypatch)
+    mem = _FakeMem()
+    b._memory = mem
+    await b.record_comms_response(utterance_id=7, source="how do refunds clear",
+                                  action_type="ask", outcome_strength=0.8, answered=True,
+                                  answer_text="Refunds clear on the next nightly batch.")
+    # (a) answer stored as an ATTRIBUTED, source-material claim (not ground truth)
+    assert len(mem.journal.added) == 1
+    j = mem.journal.added[0]
+    assert j["record_type"] == "evidence"
+    assert j["grounding"] == "source_material"
+    assert "Refunds clear on the next nightly batch." in j["content"]
+    assert "from:dj" in j["tags"] and "curiosity:71" in j["tags"]
+    # (b) originating uncertainty discharged via resolve_curiosity (signal id from the substance)
+    assert mem.cognitive.resolved == [(71, "answered", "nmem-sym")]
+
+
+@pytest.mark.asyncio
+async def test_ask_integration_off_is_byte_identical(monkeypatch):
+    # Flag off (default) → no fetch, no claim, no discharge — the pre-3b return loop only.
+    pool = _AskPool()
+    b, _ = _bridge_with(pool, monkeypatch)
+    mem = _FakeMem()
+    b._memory = mem
+    await b.record_comms_response(utterance_id=7, source="x", action_type="ask",
+                                  outcome_strength=0.8, answered=True,
+                                  answer_text="an answer")
+    assert mem.journal.added == []
+    assert mem.cognitive.resolved == []
+
+
+@pytest.mark.asyncio
+async def test_tell_row_is_not_integrated(ask_on, monkeypatch):
+    # Flag on, but a TELL row is never integrated (only its engagement matters).
+    pool = _AskPool(speech_act="tell")
+    b, _ = _bridge_with(pool, monkeypatch)
+    mem = _FakeMem()
+    b._memory = mem
+    await b.record_comms_response(utterance_id=7, source="drive:coherence", action_type="verify",
+                                  outcome_strength=0.9, answered=True, answer_text="thanks!")
+    assert mem.journal.added == []
+    assert mem.cognitive.resolved == []
+
+
+@pytest.mark.asyncio
+async def test_ignored_ask_is_not_integrated(ask_on, monkeypatch):
+    # An unanswered ASK (ignored) integrates nothing and does NOT discharge — the gap persists.
+    pool = _AskPool()
+    b, _ = _bridge_with(pool, monkeypatch)
+    mem = _FakeMem()
+    b._memory = mem
+    await b.record_comms_response(utterance_id=7, source="x", action_type="ask",
+                                  outcome_strength=0.0, answered=False, answer_text="")
+    assert mem.journal.added == []
+    assert mem.cognitive.resolved == []
+
+
+@pytest.mark.asyncio
+async def test_ask_answered_without_text_discharges_but_no_claim(ask_on, monkeypatch):
+    # Answered but the host captured no raw text → still discharge the uncertainty (it WAS
+    # answered), but store no claim (nothing to attribute).
+    pool = _AskPool()
+    b, _ = _bridge_with(pool, monkeypatch)
+    mem = _FakeMem()
+    b._memory = mem
+    await b.record_comms_response(utterance_id=7, source="x", action_type="ask",
+                                  outcome_strength=0.8, answered=True, answer_text=None)
+    assert mem.journal.added == []                          # no content → no claim
+    assert mem.cognitive.resolved == [(71, "answered", "nmem-sym")]   # but the gap is discharged
+
+
+@pytest.mark.asyncio
+async def test_ask_discharge_resolves_the_curiosity_concern(ask_on, monkeypatch):
+    # The mirrored uncertainty concern for the answered signal is resolved (removed), so the
+    # uncertainty stops re-firing.
+    from nmem_sym.concerns import ConcernStore
+    store = ConcernStore(floor=0.05, max_per_drive=10, decay_rate=0.01)
+    c = store.mirror("uncertainty", "curiosity_signal", {"curiosity_signal_id": 71},
+                     0.8, "curiosity[uncertainty]: how refunds clear", 3.0,
+                     activation_hint="how refunds clear")
+    store.mark_acting(c.key)                                 # guarded while the ASK was outstanding
+    pool = _AskPool()
+    b, _ = _bridge_with(pool, monkeypatch)
+    b._memory = _FakeMem()
+    b._drives = SimpleNamespace(concerns=store)
+    await b.record_comms_response(utterance_id=7, source="x", action_type="ask",
+                                  outcome_strength=0.8, answered=True,
+                                  answer_text="next nightly batch")
+    assert store.get(c.key) is None                          # concern resolved (removed)
+    assert b._memory.cognitive.resolved == [(71, "answered", "nmem-sym")]
