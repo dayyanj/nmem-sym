@@ -156,17 +156,20 @@ async def dispatch_pending(
         comms_factor = 1.0 if cv is None else max(
             config.settings.pending_utterance_comms_value_min,
             min(config.settings.pending_utterance_comms_value_max, float(cv)))
-        worth = (float(row["magnitude"]) * float(row["relevance"]) * boost * comms_factor
-                 - recipient.interrupt_cost)
+        # Worth is speech-act-aware (slice 3b). A TELL is news → worth = magnitude×relevance ("is
+        # this worth interrupting you with"). An ASK is a NEED, not news → its worth is the agent's
+        # need (the uncertainty that raised it, floored at ask_delivery_worth), NOT magnitude (0 for
+        # an ASK) and NOT interest-relevance (who can ANSWER is the deferred §6A directory, not a
+        # worth term). Both are boosted by on-topic timing + the learned comms-value, then charged
+        # the recipient's interrupt_cost. The branch is inert unless ASK rows exist.
+        if row["speech_act"] == "ask":
+            need = float(_row_substance(row).get("uncertainty") or 0.0)
+            base_value = max(need, config.settings.ask_delivery_worth)
+        else:
+            base_value = float(row["magnitude"]) * float(row["relevance"])
+        worth = base_value * boost * comms_factor - recipient.interrupt_cost
         if worth < threshold:
             continue  # not worth the interruption at this recipient's cost (even boosted)
-        # NOTE (slice 3a→3b boundary): this worth score is a TELL "is this news worth interrupting
-        # you with" gate — magnitude×relevance. An ASK row carries magnitude=0 (it is a NEED, not
-        # news), so it can't clear this gate as-is. Making ASKs deliverable needs a speech-act-aware
-        # delivery-worth policy (an ASK's worth is the agent's pressure/need, mirroring how the mint
-        # step skips the relevance drop for a non-TELL). That policy — plus the answer return path —
-        # is Slice 3b, which owns the human ASK delivery path end to end. Until then a minted ASK is
-        # stored and correctly SHAPED (see _compose_for_delivery) but not yet dispatched.
 
         # Compose-at-delivery (2b): realise the stored plan into the message for THIS recipient
         # at THIS moment. Only for rows worth delivering; falls back to the stored candidate text.

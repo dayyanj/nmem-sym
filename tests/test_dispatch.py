@@ -345,6 +345,61 @@ async def test_compose_preserves_ask_shape(monkeypatch):
     assert text != "Heads-up — my verify came out worse than usual."   # not the stored TELL text
 
 
+# ── ASK delivery-worth (slice 3b): an ASK is a NEED, not news ─────
+
+@pytest.mark.asyncio
+async def test_ask_delivers_despite_zero_magnitude(monkeypatch):
+    # A minted ASK carries magnitude=0. It must still deliver as a NEED (worth = ask_delivery_worth
+    # − interrupt_cost), where a magnitude-0 TELL would be dropped.
+    monkeypatch.setattr(sym_config.settings, "ask_delivery_worth", 1.0)
+    recipients.register_recipient(Recipient(id="dj", interests=["ask"], interrupt_cost=0.5))
+    recipients.set_present("dj", True)
+    pool = DispatchFakePool([_row(rid=1, magnitude=0.0, relevance=0.0, speech_act="ask",
+                                  substance={"curiosity_signal_id": 71})])
+    deliver, calls = _collector()
+    out = await dispatch_pending(pool, deliver)
+    assert len(out) == 1                       # need 1.0 − cost 0.5 = 0.5 ≥ 0 → delivered
+    assert out[0]["worth"] == pytest.approx(0.5)
+
+
+@pytest.mark.asyncio
+async def test_zero_magnitude_tell_is_dropped():
+    # Contrast: a magnitude-0 TELL has worth 0 − cost < 0 → not delivered (unchanged behaviour).
+    recipients.register_recipient(Recipient(id="dj", interests=["verify"], interrupt_cost=0.5))
+    recipients.set_present("dj", True)
+    pool = DispatchFakePool([_row(rid=1, magnitude=0.0, relevance=1.0)])   # speech_act default tell
+    deliver, calls = _collector()
+    out = await dispatch_pending(pool, deliver)
+    assert out == []
+
+
+@pytest.mark.asyncio
+async def test_ask_worth_reflects_substance_uncertainty(monkeypatch):
+    # A more-pressing ASK (higher uncertainty) is worth more → clears a higher interrupt_cost.
+    monkeypatch.setattr(sym_config.settings, "ask_delivery_worth", 1.0)
+    recipients.register_recipient(Recipient(id="dj", interests=["ask"], interrupt_cost=1.5))
+    recipients.set_present("dj", True)
+    pool = DispatchFakePool([_row(rid=1, magnitude=0.0, speech_act="ask",
+                                  substance={"uncertainty": 2.4, "curiosity_signal_id": 9})])
+    deliver, calls = _collector()
+    out = await dispatch_pending(pool, deliver)
+    assert len(out) == 1                       # need 2.4 − cost 1.5 = 0.9 ≥ 0
+    assert out[0]["worth"] == pytest.approx(0.9)
+
+
+@pytest.mark.asyncio
+async def test_ask_blocked_by_prohibitive_interrupt_cost(monkeypatch):
+    # A need can still be outweighed by a very high interrupt cost (floor 1.0, no uncertainty).
+    monkeypatch.setattr(sym_config.settings, "ask_delivery_worth", 1.0)
+    recipients.register_recipient(Recipient(id="dj", interests=["ask"], interrupt_cost=1.5))
+    recipients.set_present("dj", True)
+    pool = DispatchFakePool([_row(rid=1, magnitude=0.0, speech_act="ask",
+                                  substance={"curiosity_signal_id": 71})])
+    deliver, calls = _collector()
+    out = await dispatch_pending(pool, deliver)
+    assert out == []                           # 1.0 − 1.5 = −0.5 < 0
+
+
 @pytest.mark.asyncio
 async def test_only_most_relevant_present_recipient_gets_it():
     recipients.register_recipient(Recipient(id="dj", interests=["verify"],
