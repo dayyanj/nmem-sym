@@ -277,6 +277,89 @@ async def test_ask_answered_without_text_discharges_but_no_claim(ask_on, monkeyp
     assert mem.cognitive.resolved == [(71, "answered", "nmem-sym")]   # but the gap is discharged
 
 
+# ── REQUEST-ACTION closure (§5b): resolve the goal, do NOT force-discharge competence ──
+
+class _ReqPool:
+    """Handles record_response's row UPDATE + the acquisition-goal lookup for record_request_result."""
+    def __init__(self, goal_ids=(101,)):
+        self._goal_ids = list(goal_ids)
+        self.row_updates = []
+
+    async def execute(self, sql, *a):
+        if "UPDATE symbol_pending_utterances" in sql:
+            self.row_updates.append(a)
+        return "UPDATE 1"
+
+    async def fetch(self, sql, *a):
+        if "source_type='acquisition'" in sql:
+            return [{"id": gid} for gid in self._goal_ids]
+        return []
+
+    async def fetchrow(self, sql, *a):
+        return None
+
+
+@pytest.mark.asyncio
+async def test_request_success_resolves_acquisition_goals(monkeypatch):
+    from nmem_sym import goals
+    pool = _ReqPool(goal_ids=[101, 102])
+    b = SymbolBridge(make_mock_graph())
+    b._graph = SimpleNamespace(pool=pool)
+    resolved = []
+    async def fake_resolve(pool_, gid, status, *, credit_procedures=True, owner_agent=None):
+        resolved.append((gid, status, credit_procedures))
+    monkeypatch.setattr(goals, "resolve_goal", fake_resolve)
+
+    await b.record_request_result(utterance_id=9, capability="staging-db-credential", ok=True)
+    # the 'Acquire capability' goals are marked achieved — NOT crediting A2 (a peer did it)
+    assert resolved == [(101, "achieved", False), (102, "achieved", False)]
+    assert pool.row_updates                                   # request row marked terminal
+
+
+@pytest.mark.asyncio
+async def test_request_failure_leaves_goal_parked(monkeypatch):
+    from nmem_sym import goals
+    pool = _ReqPool(goal_ids=[101])
+    b = SymbolBridge(make_mock_graph())
+    b._graph = SimpleNamespace(pool=pool)
+    resolved = []
+    async def fake_resolve(*a, **k):
+        resolved.append(a)
+    monkeypatch.setattr(goals, "resolve_goal", fake_resolve)
+
+    await b.record_request_result(utterance_id=9, capability="x", ok=False)
+    assert resolved == []                                     # not acquired → goal stays parked
+    assert pool.row_updates                                   # but the row is closed (ignored)
+
+
+@pytest.mark.asyncio
+async def test_request_result_does_not_discharge_competence(monkeypatch):
+    # Honest-discharge: the competence concern is a VERIFIED-RECOVERY contract, so a bare task
+    # completion must NOT relieve the drive — recovery comes from re-exercising the capability.
+    from nmem_sym import goals
+    pool = _ReqPool(goal_ids=[101])
+    b = SymbolBridge(make_mock_graph())
+    b._graph = SimpleNamespace(pool=pool)
+    async def fake_resolve(*a, **k):
+        pass
+    monkeypatch.setattr(goals, "resolve_goal", fake_resolve)
+    discharges = []
+    async def fake_discharge(name, outcome_strength=1.0):
+        discharges.append((name, outcome_strength))
+        return True
+    monkeypatch.setattr(b, "discharge_drive", fake_discharge)
+
+    await b.record_request_result(utterance_id=9, capability="x", ok=True)
+    assert discharges == []                                   # no bare-completion competence discharge
+
+
+@pytest.mark.asyncio
+async def test_request_result_no_graph_is_noop():
+    b = SymbolBridge(make_mock_graph())
+    b._graph = None
+    await b.record_request_result(utterance_id=1, capability="x", ok=True)   # must not raise
+
+
 @pytest.mark.asyncio
 async def test_ask_discharge_resolves_the_curiosity_concern(ask_on, monkeypatch):
     # The mirrored uncertainty concern for the answered signal is resolved (removed), so the

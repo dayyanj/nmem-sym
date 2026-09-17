@@ -1083,6 +1083,53 @@ class SymbolBridge:
             except Exception as e:
                 log.debug("ASK discharge: resolve_curiosity write-back failed for #%s: %s", sid, e)
 
+    async def record_request_result(self, *, utterance_id: int, capability: str, ok: bool) -> None:
+        """Close a delegated REQUEST-ACTION on its TaskResult (§5b honest closure). Marks the
+        request row terminal and, on SUCCESS, resolves the acquisition goal(s) that raised it — the
+        objective ('Acquire capability: X') is genuinely achieved once a peer provisioned it.
+
+        Deliberately does NOT discharge the competence drive: the competence concern is a
+        VERIFIED-RECOVERY contract (it discharges only when the now-available capability is
+        RE-EXERCISED and its success stat recovers), so relieving it on a bare task-completion
+        boolean would be exactly the dishonest discharge the contract forbids. Resolving the goal
+        closes the loop's durable object; competence recovers on its own terms. Best-effort — no
+        graph is a no-op; a failed task leaves the acquisition goal parked (still not acquired)."""
+        if self._graph is None:
+            return
+        from .pending import record_response
+        try:
+            await record_response(self._graph.pool, utterance_id, 1.0 if ok else 0.0, answered=ok)
+        except Exception as e:
+            log.warning("record_request_result: row update failed for #%s: %s", utterance_id, e)
+        if ok and (capability or "").strip():
+            await self._resolve_acquisition_goals(capability.strip())
+
+    async def _resolve_acquisition_goals(self, capability: str) -> None:
+        """Resolve the still-live acquisition goal(s) whose provisioning a peer just completed — the
+        'Acquire capability: X' objective is achieved. credit_procedures=False: a peer provisioned
+        it, so this is NOT the agent's own actuator outcome and must not train A2 utility-plasticity
+        (mirrors the orphan reaper). Owner-scoped + best-effort."""
+        pool = self._graph.pool
+        owner = self.effective_owner()
+        try:
+            rows = await pool.fetch(
+                "SELECT id FROM symbol_goals WHERE source_type='acquisition' "
+                "AND status IN ('pending','active','decomposed','pursuing') "
+                "AND ($2::text='' OR owner_agent=$2) "
+                "AND (source_ref->>'for_capability' = $1 OR source_ref->>'capability' = $1)",
+                capability, owner or "")
+        except Exception as e:
+            log.debug("request closure: acquisition-goal lookup failed for %r: %s", capability, e)
+            return
+        from .goals import resolve_goal
+        for r in rows:
+            try:
+                await resolve_goal(pool, r["id"], "achieved",
+                                   credit_procedures=False, owner_agent=(owner or None))
+                log.info("REQUEST completed → acquisition goal #%s (%r) achieved", r["id"], capability)
+            except Exception as e:
+                log.debug("request closure: resolve_goal #%s failed: %s", r["id"], e)
+
     async def _trigger_abductive_for_disputed(self, data: dict) -> None:
         """Fetch the disputed hypothesis, run causal activation from it,
         generate abductive hypotheses about why the disputed claim
