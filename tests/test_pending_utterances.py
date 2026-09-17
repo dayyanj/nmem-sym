@@ -107,7 +107,7 @@ async def test_render_neutral_fallback():
 @pytest.mark.asyncio
 async def test_llm_phrasing_used_when_enabled(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "pending_utterance_llm_phrasing", True)
-    async def fake(payload, template, backends, model, substance=None):
+    async def fake(payload, template, backends, model, substance=None, **kw):
         return "Huh — my recall just tanked, way below what I'm used to."
     monkeypatch.setattr(pending, "_llm_phrase", fake)
     text = await render_utterance(_payload(), llm=(["http://b"], "m"))
@@ -117,7 +117,7 @@ async def test_llm_phrasing_used_when_enabled(monkeypatch):
 @pytest.mark.asyncio
 async def test_llm_failure_falls_back_to_template(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "pending_utterance_llm_phrasing", True)
-    async def fake(payload, template, backends, model, substance=None):
+    async def fake(payload, template, backends, model, substance=None, **kw):
         return None                                # LLM errored / empty
     monkeypatch.setattr(pending, "_llm_phrase", fake)
     text = await render_utterance(_payload(valence="negative"), llm=(["http://b"], "m"))
@@ -156,7 +156,7 @@ async def test_llm_output_is_sanitized_before_use(monkeypatch):
     # Exercises _llm_phrase → semaphore → _llm_post (faked) → _sanitize: a multi-line,
     # quoted model response becomes a single clean spoken line.
     monkeypatch.setattr(sym_config.settings, "pending_utterance_llm_phrasing", True)
-    async def fake_post(payload, template, backends, model, substance=None):
+    async def fake_post(payload, template, backends, model, substance=None, **kw):
         return '"Huh — my recall just tanked."\nHere is my reasoning: blah blah.'
     monkeypatch.setattr(pending, "_llm_post", fake_post)
     text = await render_utterance(_payload(), llm=(["http://b"], "m"))

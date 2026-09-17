@@ -141,11 +141,14 @@ def _substance_facts(substance: dict | None) -> str:
                      if substance.get(key) not in (None, ""))
 
 
-def _phrasing_prompt(payload: dict, template: str, substance: dict | None = None) -> str:
+def _phrasing_prompt(payload: dict, template: str, substance: dict | None = None,
+                     *, context: str | None = None, recipient_name: str | None = None) -> str:
     facts = _substance_facts(substance)
+    who = (recipient_name or "").strip()
     prompt = (
-        "You are an AI agent telling a colleague, in ONE brief natural sentence, about "
-        "something that just surprised you while working. First person, casual, no preamble, "
+        "You are an AI agent telling "
+        f"{('your colleague ' + who) if who else 'a colleague'}, in ONE brief natural sentence, "
+        "about something that just surprised you while working. First person, casual, no preamble, "
         "no quotes. Facts:\n"
         f"- what: {payload.get('action_type', '') or 'an action'} for "
         f"{payload.get('source', '') or 'something'}\n"
@@ -154,11 +157,20 @@ def _phrasing_prompt(payload: dict, template: str, substance: dict | None = None
     )
     if facts:
         prompt += facts + "\n"
+    ctx = (context or "").strip()
+    if ctx:
+        # Delivery-time (2b): situate the remark in what's being discussed right now, so it lands
+        # as an opportune "by the way" rather than an out-of-nowhere interjection.
+        prompt += f"- you're saying this now because it connects to the current topic: {ctx[:300]}\n"
     prompt += f'A plain version: "{template}"\n'
     # When we have real substance, steer AWAY from the raw numbers toward what happened/why it
     # matters to the listener; with no substance, a faithful rephrase is all we can do.
-    prompt += ("Convey what actually happened and why it matters (not the raw numbers), in one "
-               "natural sentence:" if facts else "Rephrase it naturally in one sentence:")
+    tie = ", tying it to the current topic," if ctx else ""
+    if facts:
+        prompt += (f"Convey what actually happened and why it matters (not the raw numbers){tie} "
+                   "in one natural sentence:")
+    else:
+        prompt += f"Rephrase it naturally{tie} in one sentence:"
     return prompt
 
 
@@ -176,7 +188,8 @@ def _sanitize_utterance(s: str) -> str:
 
 
 async def _llm_post(payload: dict, template: str, backends: list[str], model: str,
-                    substance: dict | None = None) -> str:
+                    substance: dict | None = None, *, context: str | None = None,
+                    recipient_name: str | None = None) -> str:
     """The raw vLLM chat call (mirrors the prediction.py grounding-judge call)."""
     async with httpx.AsyncClient() as client:
         async with viz_llm("phrasing", REGION_LANGUAGE, model=model):
@@ -185,7 +198,9 @@ async def _llm_post(payload: dict, template: str, backends: list[str], model: st
                 json={
                     "model": model,
                     "messages": [{"role": "user",
-                                  "content": _phrasing_prompt(payload, template, substance)}],
+                                  "content": _phrasing_prompt(payload, template, substance,
+                                                              context=context,
+                                                              recipient_name=recipient_name)}],
                     "temperature": 0.7,
                     "max_tokens": 120,
                     "chat_template_kwargs": {"enable_thinking": False},
@@ -198,7 +213,8 @@ async def _llm_post(payload: dict, template: str, backends: list[str], model: st
 
 
 async def _llm_phrase(payload: dict, template: str, backends: list[str], model: str,
-                      substance: dict | None = None) -> str | None:
+                      substance: dict | None = None, *, context: str | None = None,
+                      recipient_name: str | None = None) -> str | None:
     """Phrase the utterance naturally via one short vLLM call, concurrency-bounded by the
     shared extraction semaphore (None when EXTRACT_MAX_PARALLEL<=0 → unbounded, like extract)
     so a burst of surprises can't fan out unbounded vLLM posts. Returns sanitized phrasing,
@@ -206,31 +222,36 @@ async def _llm_phrase(payload: dict, template: str, backends: list[str], model: 
     try:
         from nmem_sym.extract import _get_extract_semaphore
         sem = _get_extract_semaphore()
+        kw = {"context": context, "recipient_name": recipient_name}
         if sem is not None:
             async with sem:
-                raw = await _llm_post(payload, template, backends, model, substance)
+                raw = await _llm_post(payload, template, backends, model, substance, **kw)
         else:
-            raw = await _llm_post(payload, template, backends, model, substance)
+            raw = await _llm_post(payload, template, backends, model, substance, **kw)
         return _sanitize_utterance(raw) or None
     except Exception as e:
         log.warning("render_utterance LLM phrasing failed (fallback to template): %s", e)
         return None
 
 
-async def render_utterance(payload: dict, *, llm=None, substance: dict | None = None) -> str:
+async def render_utterance(payload: dict, *, llm=None, substance: dict | None = None,
+                           context: str | None = None, recipient_name: str | None = None) -> str:
     """Compose a candidate utterance. Deterministic template by default; when an `llm`
     (backends, model) is supplied AND `PENDING_UTTERANCE_LLM_PHRASING` is on, an LLM composes
     it naturally, falling back to the template on any failure / empty backends. `substance`
     (hydrated episode facts, Part II) grounds the message in what actually happened rather than
-    the numeric delta — passed into both the template and the LLM prompt. Async because the LLM
-    path is; the fire-and-forget surprise handler already isolates it from the loop."""
+    the numeric delta. `context` (live topic) + `recipient_name` situate the message for an
+    opportune, addressed delivery (2b — supplied at dispatch time, not at mint). Async because
+    the LLM path is; the fire-and-forget surprise handler already isolates it from the loop."""
     template = _template_utterance(payload, substance)
     if not (llm and config.settings.pending_utterance_llm_phrasing):
         return template
     backends, model = llm
     if not backends or not model:
         return template
-    return (await _llm_phrase(payload, template, backends, model, substance)) or template
+    phrased = await _llm_phrase(payload, template, backends, model, substance,
+                                context=context, recipient_name=recipient_name)
+    return phrased or template
 
 
 async def hydrate_substance(pool, payload: dict) -> dict:

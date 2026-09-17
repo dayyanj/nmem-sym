@@ -356,6 +356,7 @@ class SymSettings(BaseSettings):
     # ── Utterance dispatch (Stages ③+④) ──────────────────────
     pending_utterance_worth_threshold: float = Field(default=0.0, description="Social-cost worth threshold for delivering a pending utterance.")
     pending_dispatch_batch: int = Field(default=20, description="Max pending utterances considered per dispatch call.")
+    pending_utterance_compose_at_delivery: bool = Field(default=False, description="Compose the delivered message at delivery from the stored plan/substance (situated by live context + recipient), instead of delivering the mint-time candidate text. Off = byte-identical (deliver stored text).")
     pending_utterance_context_boost: float = Field(default=1.0, description="On-topic worth boost factor (1 + boost*ctx_sim); 0 = presence-only.")
     pending_utterance_comms_value: bool = Field(default=False, description="Scale worth by a learned per-key comms-response EWMA (return loop).")
     pending_utterance_comms_value_min_samples: int = Field(default=3, description="Responses required before the comms-value factor engages.")

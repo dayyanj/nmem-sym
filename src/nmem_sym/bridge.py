@@ -925,6 +925,13 @@ class SymbolBridge:
             return []
         from .dispatch import dispatch_pending
         kwargs.setdefault("embedder", getattr(self._graph, "_embedder", None))
+        # Supply the LLM for compose-at-delivery (2b) the same way we do the embedder — from the
+        # graph, so the host keeps calling dispatch_pending_utterances(deliver) unchanged. Inert
+        # unless pending_utterance_compose_at_delivery is on.
+        if "llm" not in kwargs:
+            backends = getattr(self._graph, "vllm_backends", None) or config.settings.vllm_backends
+            model = getattr(self._graph, "vllm_model", None) or config.settings.vllm_model
+            kwargs["llm"] = (backends, model)
         delivered = await dispatch_pending(self._graph.pool, deliver, **kwargs)
         # Relational self (design §15 #2 — SOCIAL): a successful delivery is a social
         # contact → record it as evidence toward the recipient (self_relates_to). This is

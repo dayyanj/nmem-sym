@@ -41,12 +41,12 @@ class DispatchFakePool:
 
 
 def _row(rid=1, magnitude=0.9, relevance=1.0, addressee="dj", status="pending",
-         ctx_sim=None, comms_value=None):
+         ctx_sim=None, comms_value=None, substance=None):
     return {"id": rid, "source": "drive:coherence", "action_type": "verify",
             "valence": "negative", "predicted": 0.9, "actual": 0.0, "delta": -0.9,
             "magnitude": magnitude, "relevance": relevance, "addressee": addressee,
             "text": "Heads-up — my verify came out worse than usual.", "status": status,
-            "ctx_sim": ctx_sim, "comms_value": comms_value}
+            "ctx_sim": ctx_sim, "comms_value": comms_value, "substance": substance}
 
 
 class _E:
@@ -251,6 +251,76 @@ async def test_comms_value_flag_off_builds_no_join(monkeypatch):
     await dispatch_pending(pool, deliver)
     assert "symbol_outcome_expectations" not in pool.last_fetch_sql   # byte-identical off
     assert "NULL AS comms_value" in pool.last_fetch_sql
+
+
+# ── compose-at-delivery (2b) ─────────────────────────────────────
+
+def test_row_substance_parsing():
+    from nmem_sym.dispatch import _row_substance
+    assert _row_substance({"substance": {"actual_outcome": "x"}}) == {"actual_outcome": "x"}
+    assert _row_substance({"substance": '{"actual_outcome": "x"}'}) == {"actual_outcome": "x"}
+    assert _row_substance({"substance": None}) == {}
+    assert _row_substance({"substance": "not json"}) == {}
+    assert _row_substance({"substance": "[1,2]"}) == {}       # non-object JSON → {}
+
+
+@pytest.mark.asyncio
+async def test_compose_off_delivers_stored_text():
+    # Flag off (default) → the mint-time candidate text is delivered verbatim (byte-identical).
+    recipients.register_recipient(Recipient(id="dj", interests=["verify"], interrupt_cost=0.5))
+    recipients.set_present("dj", True)
+    pool = DispatchFakePool([_row()])
+    deliver, calls = _collector()
+    out = await dispatch_pending(pool, deliver, llm=(["http://b"], "m"))   # llm present, flag off
+    assert calls[0][0]["text"] == "Heads-up — my verify came out worse than usual."
+
+
+@pytest.mark.asyncio
+async def test_compose_on_delivers_composed_message(monkeypatch):
+    monkeypatch.setattr(sym_config.settings, "pending_utterance_compose_at_delivery", True)
+    seen = {}
+    async def fake_render(payload, *, llm=None, substance=None, context=None, recipient_name=None):
+        seen.update(substance=substance, context=context, recipient_name=recipient_name)
+        return "By the way — since we're on verifies, mine just found 3 bad edges."
+    monkeypatch.setattr("nmem_sym.pending.render_utterance", fake_render)
+    recipients.register_recipient(Recipient(id="dj", name="DJ", interests=["verify"],
+                                            interrupt_cost=0.5))
+    recipients.set_present("dj", True)
+    pool = DispatchFakePool([_row(substance={"actual_outcome": "3 bad edges"})])
+    deliver, calls = _collector()
+    out = await dispatch_pending(pool, deliver, llm=(["http://b"], "m"),
+                                 context="verify regression")
+    assert calls[0][0]["text"] == "By the way — since we're on verifies, mine just found 3 bad edges."
+    # composer received the plan + situating signals
+    assert seen["substance"] == {"actual_outcome": "3 bad edges"}
+    assert seen["context"] == "verify regression"
+    assert seen["recipient_name"] == "DJ"
+
+
+@pytest.mark.asyncio
+async def test_compose_falls_back_to_stored_text_on_failure(monkeypatch):
+    monkeypatch.setattr(sym_config.settings, "pending_utterance_compose_at_delivery", True)
+    async def boom(*a, **k):
+        raise RuntimeError("vLLM down")
+    monkeypatch.setattr("nmem_sym.pending.render_utterance", boom)
+    recipients.register_recipient(Recipient(id="dj", interests=["verify"], interrupt_cost=0.5))
+    recipients.set_present("dj", True)
+    pool = DispatchFakePool([_row(substance={"actual_outcome": "x"})])
+    deliver, calls = _collector()
+    out = await dispatch_pending(pool, deliver, llm=(["http://b"], "m"))   # compose raises
+    assert len(out) == 1                                       # still delivered
+    assert calls[0][0]["text"] == "Heads-up — my verify came out worse than usual."   # stored fallback
+
+
+@pytest.mark.asyncio
+async def test_compose_on_but_no_llm_delivers_stored_text(monkeypatch):
+    monkeypatch.setattr(sym_config.settings, "pending_utterance_compose_at_delivery", True)
+    recipients.register_recipient(Recipient(id="dj", interests=["verify"], interrupt_cost=0.5))
+    recipients.set_present("dj", True)
+    pool = DispatchFakePool([_row(substance={"actual_outcome": "x"})])
+    deliver, calls = _collector()
+    out = await dispatch_pending(pool, deliver)               # no llm → compose skipped
+    assert calls[0][0]["text"] == "Heads-up — my verify came out worse than usual."
 
 
 @pytest.mark.asyncio

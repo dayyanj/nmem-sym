@@ -31,6 +31,37 @@ log = logging.getLogger(__name__)
 DeliverFn = Callable[[dict, Recipient], Awaitable[bool]]
 
 
+def _row_substance(row) -> dict:
+    """Parse the row's stored `substance` JSONB → dict (asyncpg may hand it back as a JSON str
+    or an already-decoded dict, depending on codec). Anything unexpected → {}."""
+    s = row.get("substance")
+    if isinstance(s, dict):
+        return s
+    if isinstance(s, str) and s:
+        try:
+            d = json.loads(s)
+            return d if isinstance(d, dict) else {}
+        except (ValueError, TypeError):
+            return {}
+    return {}
+
+
+async def _compose_for_delivery(row, recipient: Recipient, context: str | None, llm) -> str:
+    """Compose the message to actually deliver, from the row's stored plan (`substance`) situated
+    by the live `context` and the `recipient`. Returns '' on any failure so the caller keeps the
+    stored candidate text. Best-effort — a composition hiccup must never drop a delivery."""
+    from nmem_sym.pending import render_utterance
+    payload = {k: row[k] for k in ("source", "action_type", "valence",
+                                   "predicted", "actual", "delta", "magnitude")}
+    try:
+        return await render_utterance(
+            payload, llm=llm, substance=_row_substance(row),
+            context=context, recipient_name=getattr(recipient, "name", "") or "")
+    except Exception as e:  # noqa: BLE001 — fall back to the stored candidate text
+        log.warning("dispatch_pending: compose-at-delivery failed for #%s: %s", row["id"], e)
+        return ""
+
+
 async def dispatch_pending(
     pool,
     deliver: DeliverFn,
@@ -39,6 +70,7 @@ async def dispatch_pending(
     worth_threshold: float | None = None,
     embedder=None,
     context: str | None = None,
+    llm=None,
 ) -> list[dict]:
     """Consider pending utterances for delivery NOW and deliver the ones worth it.
 
@@ -51,6 +83,13 @@ async def dispatch_pending(
     gate" choice). No context/embedding → base worth, unchanged. Delivered rows are marked
     `status='delivered'`; the rest stay `pending`. Best-effort: a `deliver` that raises or
     returns falsy leaves the row pending.
+
+    Compose-at-delivery (2b): when `pending_utterance_compose_at_delivery` is on and an `llm`
+    is supplied, the message actually delivered is composed HERE — from the row's stored plan
+    (`substance`) and situated by the live `context` + the recipient — rather than the mint-time
+    candidate `text`. This is the "store a plan, compose per-recipient at the opportune moment"
+    step; it only runs for rows that already cleared the worth gate, and falls back to the
+    stored `text` on any failure. Off → the stored `text` is delivered verbatim (byte-identical).
     """
     threshold = (config.settings.pending_utterance_worth_threshold
                  if worth_threshold is None else worth_threshold)
@@ -81,7 +120,7 @@ async def dispatch_pending(
         rows = await pool.fetch(
             f"""
             SELECT p.id, p.source, p.action_type, p.valence, p.predicted, p.actual, p.delta,
-                   p.magnitude, p.relevance, p.addressee, p.text,
+                   p.magnitude, p.relevance, p.addressee, p.text, p.substance,
                    {ctx_sql},
                    {cv_sql}
             FROM symbol_pending_utterances p
@@ -118,8 +157,14 @@ async def dispatch_pending(
         if worth < threshold:
             continue  # not worth the interruption at this recipient's cost (even boosted)
 
+        # Compose-at-delivery (2b): realise the stored plan into the message for THIS recipient
+        # at THIS moment. Only for rows worth delivering; falls back to the stored candidate text.
+        text = row["text"]
+        if config.settings.pending_utterance_compose_at_delivery and llm is not None:
+            text = await _compose_for_delivery(row, recipient, context, llm) or text
+
         utterance = {
-            "id": row["id"], "text": row["text"], "valence": row["valence"],
+            "id": row["id"], "text": text, "valence": row["valence"],
             "source": row["source"], "action_type": row["action_type"],
             "magnitude": float(row["magnitude"]), "relevance": float(row["relevance"]),
             "ctx_sim": round(ctx_sim, 4) if ctx_sim is not None else None,
@@ -145,10 +190,10 @@ async def dispatch_pending(
             # Delivered but not marked — surface it; do not re-deliver blindly next call.
         delivered.append(utterance)
         await viz_emit("utterance.delivered", {
-            "id": row["id"], "text": row["text"], "addressee": addressee,
+            "id": row["id"], "text": text, "addressee": addressee,
             "valence": row["valence"], "worth": utterance["worth"],
         })
         log.info("utterance.delivered #%s → %s (worth %.3f): %s",
-                 row["id"], addressee, worth, row["text"])
+                 row["id"], addressee, worth, text)
 
     return delivered
