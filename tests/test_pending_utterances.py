@@ -107,7 +107,7 @@ async def test_render_neutral_fallback():
 @pytest.mark.asyncio
 async def test_llm_phrasing_used_when_enabled(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "pending_utterance_llm_phrasing", True)
-    async def fake(payload, template, backends, model):
+    async def fake(payload, template, backends, model, substance=None):
         return "Huh — my recall just tanked, way below what I'm used to."
     monkeypatch.setattr(pending, "_llm_phrase", fake)
     text = await render_utterance(_payload(), llm=(["http://b"], "m"))
@@ -117,7 +117,7 @@ async def test_llm_phrasing_used_when_enabled(monkeypatch):
 @pytest.mark.asyncio
 async def test_llm_failure_falls_back_to_template(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "pending_utterance_llm_phrasing", True)
-    async def fake(payload, template, backends, model):
+    async def fake(payload, template, backends, model, substance=None):
         return None                                # LLM errored / empty
     monkeypatch.setattr(pending, "_llm_phrase", fake)
     text = await render_utterance(_payload(valence="negative"), llm=(["http://b"], "m"))
@@ -156,7 +156,7 @@ async def test_llm_output_is_sanitized_before_use(monkeypatch):
     # Exercises _llm_phrase → semaphore → _llm_post (faked) → _sanitize: a multi-line,
     # quoted model response becomes a single clean spoken line.
     monkeypatch.setattr(sym_config.settings, "pending_utterance_llm_phrasing", True)
-    async def fake_post(payload, template, backends, model):
+    async def fake_post(payload, template, backends, model, substance=None):
         return '"Huh — my recall just tanked."\nHere is my reasoning: blah blah.'
     monkeypatch.setattr(pending, "_llm_post", fake_post)
     text = await render_utterance(_payload(), llm=(["http://b"], "m"))
@@ -298,6 +298,64 @@ async def test_hydrate_substance_from_episode(relevance_default):
     # substance persisted as JSON in the last INSERT arg
     import json as _json
     assert _json.loads(pool.rows[0][15])["actual_outcome"] == "three edges contradicted"
+
+
+@pytest.mark.asyncio
+async def test_template_grounds_in_substance():
+    # 2a: even the no-LLM template appends what actually happened when substance is present.
+    text = await render_utterance(_payload(valence="negative"),
+                                  substance={"actual_outcome": "three edges contradicted"})
+    assert "Heads-up" in text                        # telemetry base kept
+    assert "Specifically: three edges contradicted" in text   # grounded clause appended
+
+
+@pytest.mark.asyncio
+async def test_template_unchanged_without_substance():
+    text = await render_utterance(_payload(valence="negative"))
+    assert "Specifically:" not in text               # no substance → no grounding clause
+
+
+def test_phrasing_prompt_includes_substance_facts():
+    from nmem_sym.pending import _phrasing_prompt
+    prompt = _phrasing_prompt(_payload(), "a plain version",
+                              {"actual_outcome": "3 edges contradicted", "lessons": "check schema",
+                               "error_text": None, "attempted_strategy": ""})
+    assert "what actually happened: 3 edges contradicted" in prompt
+    assert "the lesson: check schema" in prompt
+    assert "attempted_strategy" not in prompt         # empty dropped
+    assert "what actually happened and why it matters" in prompt   # substance-steered instruction
+
+
+def test_phrasing_prompt_falls_back_without_substance():
+    from nmem_sym.pending import _phrasing_prompt
+    prompt = _phrasing_prompt(_payload(), "a plain version", None)
+    assert "Rephrase it naturally in one sentence:" in prompt   # telemetry-only instruction
+
+
+@pytest.mark.asyncio
+async def test_composed_text_grounded_end_to_end(relevance_default):
+    # Substance hydrated from the episode flows into the stored text (LLM off → template path).
+    episode = {"status": "failure", "actual_outcome": "graph verify hit 3 bad edges",
+               "goal_id": None, "predicted_outcome": "", "lessons": "",
+               "attempted_strategy": "", "error_text": None, "outcome_status": ""}
+    pool = HydratePool(episode)
+    r = await consider_utterance(pool, _payload(proposal_id="pReal"))
+    assert "graph verify hit 3 bad edges" in r["text"]     # message conveys real content
+    assert pool.rows[0][8] == r["text"]                     # stored text column matches
+
+
+@pytest.mark.asyncio
+async def test_hydrate_substance_clips_unbounded_fields(relevance_default):
+    from nmem_sym.pending import _MAX_SUBSTANCE_FIELD_CHARS
+    big = "x" * 5000                       # e.g. a stack-trace error_text
+    episode = {"status": "error", "error_text": big, "actual_outcome": big,
+               "goal_id": 7, "predicted_outcome": "", "lessons": "",
+               "attempted_strategy": "", "outcome_status": ""}
+    pool = HydratePool(episode)
+    r = await consider_utterance(pool, _payload(proposal_id="pBig"))
+    assert len(r["substance"]["error_text"]) == _MAX_SUBSTANCE_FIELD_CHARS
+    assert len(r["substance"]["actual_outcome"]) == _MAX_SUBSTANCE_FIELD_CHARS
+    assert r["substance"]["goal_id"] == 7   # non-str untouched
 
 
 @pytest.mark.asyncio

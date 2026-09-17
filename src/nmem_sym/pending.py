@@ -80,6 +80,11 @@ SPEECH_ACTS = ("tell", "ask", "request_action")
 RECIPIENT_KINDS = ("human", "peer")
 EXPECTS = ("none", "answer", "completion")
 
+# Per-field clip for hydrated episode substance — episode TEXT is unbounded (error_text can be
+# a whole traceback), so bound it once at hydration: keeps the stored JSONB, the phrasing
+# prompt, and the template-path utterance all compact.
+_MAX_SUBSTANCE_FIELD_CHARS = 400
+
 _table_ready = False
 
 
@@ -90,9 +95,11 @@ def _f(x, default=0.0) -> float:
         return default
 
 
-def _template_utterance(payload: dict) -> str:
+def _template_utterance(payload: dict, substance: dict | None = None) -> str:
     """Deterministic templated phrasing — cheap, testable, and the fallback for the LLM path.
-    High-level grain: names the drive/action that surprised, not internals."""
+    High-level grain: names the drive/action that surprised, not internals. When the episode
+    `substance` is hydrated, one grounding clause (what actually happened) is appended so even
+    the no-LLM path conveys real content, not only the numeric delta."""
     source = payload.get("source", "") or "something"
     action = payload.get("action_type", "") or "an action"
     valence = payload.get("valence", "")
@@ -101,17 +108,42 @@ def _template_utterance(payload: dict) -> str:
     delta = _f(payload.get("delta"))
 
     if valence == "negative":
-        return (f"Heads-up — my {action} for {source} came out at {actual:.2f} versus the "
+        base = (f"Heads-up — my {action} for {source} came out at {actual:.2f} versus the "
                 f"{predicted:.2f} I'd learned to expect (Δ{delta:+.2f}). Worse than usual.")
-    if valence == "positive":
-        return (f"Worth flagging — my {action} for {source} went better than I expected: "
+    elif valence == "positive":
+        base = (f"Worth flagging — my {action} for {source} went better than I expected: "
                 f"{actual:.2f} versus {predicted:.2f} (Δ{delta:+.2f}).")
-    return (f"Noticed something with my {action} for {source}: {actual:.2f} versus an "
-            f"expected {predicted:.2f} (Δ{delta:+.2f}).")
+    else:
+        base = (f"Noticed something with my {action} for {source}: {actual:.2f} versus an "
+                f"expected {predicted:.2f} (Δ{delta:+.2f}).")
+    detail = (substance or {}).get("actual_outcome")
+    return f"{base} Specifically: {detail}" if detail else base
 
 
-def _phrasing_prompt(payload: dict, template: str) -> str:
-    return (
+# Which hydrated-substance fields to surface to the composer, and how to label them — the
+# real subject the message should be ABOUT (vs the raw delta). Order = rough salience.
+_SUBSTANCE_PROMPT_FIELDS = (
+    ("actual_outcome", "what actually happened"),
+    ("predicted_outcome", "what you'd expected"),
+    ("outcome_status", "outcome"),
+    ("attempted_strategy", "what you tried"),
+    ("lessons", "the lesson"),
+    ("goal_id", "the goal it was for (id)"),
+)
+
+
+def _substance_facts(substance: dict | None) -> str:
+    """Render hydrated episode substance as compact prompt lines. Empty → '' (the prompt then
+    falls back to telemetry-only, i.e. the pre-Part-II behaviour)."""
+    if not substance:
+        return ""
+    return "\n".join(f"- {label}: {substance[key]}" for key, label in _SUBSTANCE_PROMPT_FIELDS
+                     if substance.get(key) not in (None, ""))
+
+
+def _phrasing_prompt(payload: dict, template: str, substance: dict | None = None) -> str:
+    facts = _substance_facts(substance)
+    prompt = (
         "You are an AI agent telling a colleague, in ONE brief natural sentence, about "
         "something that just surprised you while working. First person, casual, no preamble, "
         "no quotes. Facts:\n"
@@ -119,9 +151,15 @@ def _phrasing_prompt(payload: dict, template: str) -> str:
         f"{payload.get('source', '') or 'something'}\n"
         f"- it went {payload.get('valence', '') or 'notably'} versus what you'd learned to expect "
         f"(expected ~{_f(payload.get('predicted')):.2f}, got ~{_f(payload.get('actual')):.2f})\n"
-        f'A plain version: "{template}"\n'
-        "Rephrase it naturally in one sentence:"
     )
+    if facts:
+        prompt += facts + "\n"
+    prompt += f'A plain version: "{template}"\n'
+    # When we have real substance, steer AWAY from the raw numbers toward what happened/why it
+    # matters to the listener; with no substance, a faithful rephrase is all we can do.
+    prompt += ("Convey what actually happened and why it matters (not the raw numbers), in one "
+               "natural sentence:" if facts else "Rephrase it naturally in one sentence:")
+    return prompt
 
 
 def _sanitize_utterance(s: str) -> str:
@@ -137,7 +175,8 @@ def _sanitize_utterance(s: str) -> str:
     return s[:300]
 
 
-async def _llm_post(payload: dict, template: str, backends: list[str], model: str) -> str:
+async def _llm_post(payload: dict, template: str, backends: list[str], model: str,
+                    substance: dict | None = None) -> str:
     """The raw vLLM chat call (mirrors the prediction.py grounding-judge call)."""
     async with httpx.AsyncClient() as client:
         async with viz_llm("phrasing", REGION_LANGUAGE, model=model):
@@ -145,7 +184,8 @@ async def _llm_post(payload: dict, template: str, backends: list[str], model: st
                 f"{backends[0]}/chat/completions",
                 json={
                     "model": model,
-                    "messages": [{"role": "user", "content": _phrasing_prompt(payload, template)}],
+                    "messages": [{"role": "user",
+                                  "content": _phrasing_prompt(payload, template, substance)}],
                     "temperature": 0.7,
                     "max_tokens": 120,
                     "chat_template_kwargs": {"enable_thinking": False},
@@ -157,7 +197,8 @@ async def _llm_post(payload: dict, template: str, backends: list[str], model: st
     return resp.json()["choices"][0]["message"].get("content", "")
 
 
-async def _llm_phrase(payload: dict, template: str, backends: list[str], model: str) -> str | None:
+async def _llm_phrase(payload: dict, template: str, backends: list[str], model: str,
+                      substance: dict | None = None) -> str | None:
     """Phrase the utterance naturally via one short vLLM call, concurrency-bounded by the
     shared extraction semaphore (None when EXTRACT_MAX_PARALLEL<=0 → unbounded, like extract)
     so a burst of surprises can't fan out unbounded vLLM posts. Returns sanitized phrasing,
@@ -167,27 +208,29 @@ async def _llm_phrase(payload: dict, template: str, backends: list[str], model: 
         sem = _get_extract_semaphore()
         if sem is not None:
             async with sem:
-                raw = await _llm_post(payload, template, backends, model)
+                raw = await _llm_post(payload, template, backends, model, substance)
         else:
-            raw = await _llm_post(payload, template, backends, model)
+            raw = await _llm_post(payload, template, backends, model, substance)
         return _sanitize_utterance(raw) or None
     except Exception as e:
         log.warning("render_utterance LLM phrasing failed (fallback to template): %s", e)
         return None
 
 
-async def render_utterance(payload: dict, *, llm=None) -> str:
-    """Phrase a candidate utterance. Deterministic template by default; when an `llm`
-    (backends, model) is supplied AND `PENDING_UTTERANCE_LLM_PHRASING` is on, an LLM rephrases
-    it naturally, falling back to the template on any failure / empty backends. Async because
-    the LLM path is; the fire-and-forget surprise handler already isolates it from the loop."""
-    template = _template_utterance(payload)
+async def render_utterance(payload: dict, *, llm=None, substance: dict | None = None) -> str:
+    """Compose a candidate utterance. Deterministic template by default; when an `llm`
+    (backends, model) is supplied AND `PENDING_UTTERANCE_LLM_PHRASING` is on, an LLM composes
+    it naturally, falling back to the template on any failure / empty backends. `substance`
+    (hydrated episode facts, Part II) grounds the message in what actually happened rather than
+    the numeric delta — passed into both the template and the LLM prompt. Async because the LLM
+    path is; the fire-and-forget surprise handler already isolates it from the loop."""
+    template = _template_utterance(payload, substance)
     if not (llm and config.settings.pending_utterance_llm_phrasing):
         return template
     backends, model = llm
     if not backends or not model:
         return template
-    return (await _llm_phrase(payload, template, backends, model)) or template
+    return (await _llm_phrase(payload, template, backends, model, substance)) or template
 
 
 async def hydrate_substance(pool, payload: dict) -> dict:
@@ -199,7 +242,9 @@ async def hydrate_substance(pool, payload: dict) -> dict:
     message someone cares about; the composer (next slice) needs facts. Best-effort and
     non-fatal: no ``proposal_id`` / no matching episode / query failure → ``{}`` (the caller
     falls back to telemetry-only, i.e. today's behaviour). Only non-empty descriptive fields
-    are returned, so the stored substance stays compact."""
+    are returned, and each string field is clipped (episode TEXT is unbounded — ``error_text``
+    can be a full traceback), so the stored substance, the phrasing prompt, and the template
+    utterance built from it all stay compact."""
     proposal_id = (payload.get("proposal_id") or "").strip()
     if not proposal_id:
         return {}
@@ -215,9 +260,16 @@ async def hydrate_substance(pool, payload: dict) -> dict:
     if not row:
         return {}
     d = dict(row)
-    return {k: d[k] for k in ("status", "goal_id", "predicted_outcome", "actual_outcome",
-                              "lessons", "attempted_strategy", "error_text", "outcome_status")
-            if d.get(k) not in (None, "")}
+    out = {}
+    for k in ("status", "goal_id", "predicted_outcome", "actual_outcome",
+              "lessons", "attempted_strategy", "error_text", "outcome_status"):
+        v = d.get(k)
+        if v in (None, ""):
+            continue
+        # Episode TEXT is unbounded; clip so a big blob (e.g. a stack-trace error_text) can't
+        # bloat the stored JSONB, the phrasing prompt, or the template-path utterance.
+        out[k] = v[:_MAX_SUBSTANCE_FIELD_CHARS] if isinstance(v, str) else v
+    return out
 
 
 async def _ensure_table(pool) -> bool:
@@ -247,8 +299,8 @@ async def consider_utterance(pool, payload: dict, *, emit: bool = True,
     dimensions (see nmem/_design/design/desire-to-communicate-speech-acts.md). They default to
     today's behaviour (``tell`` / ``human`` / ``none``) so the existing `outcome.surprising`
     producer is byte-identical; the ASK / REQUEST_ACTION producers pass them explicitly. The
-    row is also hydrated with the SUBSTANCE behind the surprise (episode subject/outcome/
-    lessons, via `hydrate_substance`) so the next-slice composer has facts, not just telemetry.
+    message is composed from the SUBSTANCE behind the surprise (episode subject/outcome/lessons,
+    via `hydrate_substance`) so it conveys what actually happened, not just the numeric delta.
 
     Returns a dict describing what happened (rendered text, relevance, whether stored and the
     row id) for logging/tests, or ``None`` if persistence failed. A payload that fails the
@@ -262,9 +314,14 @@ async def consider_utterance(pool, payload: dict, *, emit: bool = True,
     recipient_kind = recipient_kind if recipient_kind in RECIPIENT_KINDS else "human"
     expects = expects if expects in EXPECTS else "none"
 
-    text = await render_utterance(payload, llm=llm)
+    # Hydrate the substance FIRST — it grounds the composed message (2a) and, via that message,
+    # the recipient match below. It precedes the relevance gate because both the composition and
+    # the matcher consume it; the symbol_episodes(proposal_id) index keeps this lookup cheap, and
+    # it's dwarfed by the phrasing LLM call that already runs here.
+    substance = await hydrate_substance(pool, payload)
+    text = await render_utterance(payload, llm=llm, substance=substance)
     # relevance_to_you + addressee, from the recipient model. Pass the rendered text so the
-    # matcher sees the full subject, not just source/action_type.
+    # matcher sees the full grounded subject, not just source/action_type.
     addressee, relevance = recipients.best_match({**payload, "text": text}, embedder=embedder)
     valence = payload.get("valence", "") or "neutral"
 
@@ -278,7 +335,7 @@ async def consider_utterance(pool, payload: dict, *, emit: bool = True,
         "speech_act": speech_act,
         "recipient_kind": recipient_kind,
         "expects": expects,
-        "substance": {},
+        "substance": substance,
         "stored": False,
         "id": None,
     }
@@ -286,11 +343,6 @@ async def consider_utterance(pool, payload: dict, *, emit: bool = True,
     if relevance < config.settings.pending_utterance_min_relevance:
         # Not worth saying to this recipient (per the relevance term) — drop, don't store.
         return result
-
-    # Worth storing → NOW hydrate the substance the composer will need (after the gate, so a
-    # dropped utterance never pays the episode lookup).
-    substance = await hydrate_substance(pool, payload)
-    result["substance"] = substance
 
     # Embed the utterance text for opportune context-recall at dispatch — only when the
     # context-boost feature is on (else the vector is never read; don't pay to compute/store it).
