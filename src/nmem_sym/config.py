@@ -351,6 +351,8 @@ class SymSettings(BaseSettings):
     recipient_name: str = Field(default="", description="Optional seeded recipient name.")
     recipient_interests: Annotated[list[str], NoDecode] = Field(default_factory=list, description="Comma-separated seeded recipient interests.")
     recipient_interrupt_cost: float = Field(default=0.5, description="Cost of interrupting the recipient (social-cost gate).")
+    ask_default_recipient: str = Field(default="", description="Part II §6A: fallback addressee id for an ASK when no registered recipient's can_answer tags match the gap (the v1 'configured default per speech-act'). Empty → fall back to interest-based best_match (today's ASK-human behaviour).")
+    request_default_peer: str = Field(default="", description="Part II §6A: fallback PEER addressee id for a REQUEST-ACTION when no registered peer's can_do lists the task_type. Empty → resolve_request returns '' and the request holds (never mis-targeted).")
     pending_utterance_embedding_relevance: bool = Field(default=False, description="Score recipient relevance by embedding cosine instead of token overlap (needs embedder).")
 
     # ── Utterance dispatch (Stages ③+④) ──────────────────────

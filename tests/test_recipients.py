@@ -11,6 +11,7 @@ from nmem_sym import recipients
 from nmem_sym.recipients import (
     Recipient, relevance, worth_contacting, best_match,
     register_recipient, clear_recipients, get_recipients, set_present,
+    resolve_ask, resolve_request,
 )
 
 
@@ -178,3 +179,58 @@ def test_env_seed_when_configured(monkeypatch):
     assert [r.id for r in recs] == ["founder"]
     assert recs[0].interests == ["recall", "nmem"]
     assert recs[0].interrupt_cost == pytest.approx(0.4)
+
+
+# ── §6A capability directory: resolve_ask / resolve_request ──────────
+
+def _ask_payload(**over):
+    p = {"source": "how the billing cutover handles refunds", "action_type": "ask",
+         "text": "do you know how the billing refunds clear?"}
+    p.update(over)
+    return p
+
+
+def test_resolve_ask_empty_registry_is_permissive():
+    assert resolve_ask(_ask_payload()) == ("", "human", 1.0)
+
+
+def test_resolve_ask_picks_who_can_answer():
+    register_recipient(Recipient(id="ops", interests=["latency"], can_answer=["deploys"]))
+    register_recipient(Recipient(id="fin", kind="peer", can_answer=["billing", "refunds"]))
+    aid, kind, score = resolve_ask(_ask_payload())
+    assert aid == "fin" and kind == "peer" and score > 0.0   # capability match wins, routed as peer
+
+
+def test_resolve_ask_falls_back_to_configured_default(monkeypatch):
+    # Nobody can_answer the gap → the configured default ask recipient.
+    register_recipient(Recipient(id="ops", can_answer=["deploys"]))
+    register_recipient(Recipient(id="founder", name="DJ"))
+    monkeypatch.setattr(sym_config.settings, "ask_default_recipient", "founder")
+    aid, kind, _ = resolve_ask(_ask_payload())
+    assert aid == "founder" and kind == "human"
+
+
+def test_resolve_ask_falls_back_to_interest_best_match(monkeypatch):
+    # No can_answer match AND no default → today's ASK-human behaviour (interest best_match).
+    monkeypatch.setattr(sym_config.settings, "ask_default_recipient", "")
+    register_recipient(Recipient(id="dj", interests=["billing", "refunds"]))
+    aid, kind, score = resolve_ask(_ask_payload())
+    assert aid == "dj" and kind == "human" and score > 0.0
+
+
+def test_resolve_request_picks_peer_that_can_do():
+    register_recipient(Recipient(id="dj", kind="human", can_do=["provision_credential"]))  # not a peer
+    register_recipient(Recipient(id="ops", kind="peer", can_do=["provision_credential", "deploy"]))
+    assert resolve_request("provision_credential") == "ops"     # peer-only, matches can_do
+
+
+def test_resolve_request_default_peer_fallback(monkeypatch):
+    register_recipient(Recipient(id="ops", kind="peer", can_do=["deploy"]))
+    monkeypatch.setattr(sym_config.settings, "request_default_peer", "ops")
+    assert resolve_request("unlisted_task") == "ops"            # no can_do match → configured peer
+
+
+def test_resolve_request_none_when_no_peer_can_do():
+    register_recipient(Recipient(id="dj", kind="human", can_do=["provision_credential"]))
+    assert resolve_request("provision_credential") == ""        # human can't serve a delegated task
+    assert resolve_request("") == ""                            # empty task_type → no target

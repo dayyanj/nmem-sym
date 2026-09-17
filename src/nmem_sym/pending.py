@@ -411,9 +411,17 @@ async def consider_utterance(pool, payload: dict, *, emit: bool = True,
     else:
         substance = await hydrate_substance(pool, payload)
     text = await render_utterance(payload, llm=llm, substance=substance)
-    # relevance_to_you + addressee, from the recipient model. Pass the rendered text so the
-    # matcher sees the full grounded subject, not just source/action_type.
-    addressee, relevance = recipients.best_match({**payload, "text": text}, embedder=embedder)
+    # Addressee + relevance from the recipient model — pass the rendered text so it sees the full
+    # grounded subject. TELL is gated by interest (best_match: "who cares"); an ASK is resolved by
+    # CAPABILITY (§6A resolve_ask: "who can answer"), which also sets recipient_kind (a peer who
+    # can_answer → routed to the peer sink). With no can_answer tags / no default, resolve_ask
+    # falls back to best_match → byte-identical ASK-human.
+    if speech_act == "ask":
+        addressee, resolved_kind, relevance = recipients.resolve_ask(
+            {**payload, "text": text}, embedder=embedder)
+        recipient_kind = resolved_kind if resolved_kind in RECIPIENT_KINDS else "human"
+    else:
+        addressee, relevance = recipients.best_match({**payload, "text": text}, embedder=embedder)
     valence = payload.get("valence", "") or "neutral"
 
     result = {

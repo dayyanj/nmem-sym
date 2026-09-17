@@ -264,6 +264,9 @@ async def test_speech_act_defaults_tell_human_none(relevance_default):
 
 @pytest.mark.asyncio
 async def test_explicit_speech_act_is_stored(relevance_default):
+    # speech_act + expects persist verbatim; recipient_kind for an ASK is RESOLVED (§6A) — here a
+    # peer that can_answer the subject ("recall") → the stored kind is 'peer'.
+    recipients.register_recipient(Recipient(id="p", kind="peer", can_answer=["recall"]))
     pool = FakePool()
     r = await consider_utterance(pool, _payload(), speech_act="ask",
                                  recipient_kind="peer", expects="answer")
@@ -477,6 +480,20 @@ async def test_ask_not_dropped_on_low_interest_relevance(monkeypatch):
     assert tell["stored"] is False                # TELL below the gate → dropped
     ask = await consider_utterance(pool, _ask_payload(), speech_act="ask", expects="answer")
     assert ask["stored"] is True                  # ASK survives the same gate
+
+
+@pytest.mark.asyncio
+async def test_ask_addresses_peer_that_can_answer(relevance_default):
+    """§6A: an ASK is routed to whoever can ANSWER it — a peer with a matching can_answer tag →
+    recipient_kind='peer' + that peer as addressee (delivered via the peer sink, slice 4)."""
+    recipients.register_recipient(Recipient(id="fin", kind="peer", can_answer=["billing", "refunds"]))
+    pool = FakePool()
+    r = await consider_utterance(pool, _ask_payload(gap="how billing refunds clear"),
+                                 speech_act="ask", recipient_kind="human", expects="answer")
+    assert r["stored"] is True
+    assert r["addressee"] == "fin"                  # resolved by capability, not interest
+    assert r["recipient_kind"] == "peer"            # overridden from the passed 'human'
+    assert pool.rows[0][13] == "peer"               # persisted recipient_kind column
 
 
 @pytest.mark.asyncio

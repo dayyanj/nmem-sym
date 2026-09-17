@@ -34,12 +34,21 @@ from nmem_sym import config
 
 @dataclass
 class Recipient:
-    """A person a surprise might be worth saying to."""
+    """A person (or peer agent) a surprise might be worth saying to — or that can answer/do things.
+
+    ``interests`` models the TELL side ("what they care about" → relevance_to_you). §6A adds the
+    INVERSE, request-side directory: ``can_answer`` (topics this recipient can answer → ASK
+    resolution) and ``can_do`` (task_types a PEER can perform → REQUEST resolution). ``kind``
+    distinguishes a human recipient from a peer agent, so a resolved ASK/REQUEST is routed to the
+    right sink (§5d). All default empty/human → byte-identical to the pre-§6A recipient."""
     id: str
     name: str = ""
     interests: list[str] = field(default_factory=list)
     interrupt_cost: float = 0.5          # 0..1 — cost of interrupting them
     present_now: bool = False            # reachable right now (host-updated runtime state)
+    kind: str = "human"                  # 'human' | 'peer' — routes the resolved addressee's sink
+    can_answer: list[str] = field(default_factory=list)  # topics this recipient can ANSWER (ASK)
+    can_do: list[str] = field(default_factory=list)      # task_types a PEER can DO (REQUEST)
     # Lazy cache of interest embeddings (embedding-relevance path); not part of identity.
     _iemb: dict = field(default_factory=dict, compare=False, repr=False)
 
@@ -220,3 +229,68 @@ def best_match(payload: dict, *, embedder=None) -> tuple[str, float]:
         if s > best_score:
             best_score, best_r = s, r
     return (best_r.id, best_score)
+
+
+# ── §6A capability directory: who can ANSWER / who can DO ─────────
+# The inverse of `interests`: `best_match`/`relevance` gate a TELL by "does this concern you";
+# these resolve an ASK/REQUEST by "who can satisfy this need". v1 is token-overlap over the
+# recipient's can_answer/can_do tags (deterministic, generic), with a configured default per
+# speech-act as the fallback — the pragmatic §6A the design prescribes; an embedding/expertise
+# upgrade is follow-on.
+
+def _tag_relevance(payload: dict, tags: list[str]) -> float:
+    """Best token overlap between the subject and any of `tags`, in [0,1]. Mirrors
+    `_relevance_tokens` but over an arbitrary tag list (can_answer), so 0 when a recipient
+    declares no capability tags — they're never resolved as an answerer by capability."""
+    subject = _subject_tokens(payload)
+    if not subject:
+        return 0.0
+    best = 0.0
+    for tag in tags:
+        ttoks = _tokens(tag)
+        if ttoks:
+            best = max(best, len(ttoks & subject) / len(ttoks))
+    return best
+
+
+def resolve_ask(payload: dict, *, embedder=None) -> tuple[str, str, float]:
+    """Who can best ANSWER this gap → ``(addressee_id, recipient_kind, relevance)``.
+
+    1) the registered recipient whose ``can_answer`` best overlaps the gap subject (positive
+       match wins — a peer or a human);
+    2) else the configured ``ask_default_recipient`` if set;
+    3) else interest-based ``best_match`` — today's ASK-human behaviour, so an existing
+       deployment with no ``can_answer`` tags and no default is byte-identical.
+    ``('', 'human', 1.0)`` when no recipients are registered (permissive)."""
+    recs = get_recipients()
+    if not recs:
+        return ("", "human", 1.0)
+    best_r, best_score = None, 0.0
+    for r in recs:
+        s = _tag_relevance(payload, r.can_answer)
+        if s > best_score:
+            best_score, best_r = s, r
+    if best_r is not None and best_score > 0.0:
+        return (best_r.id, best_r.kind, best_score)
+    default = _recipients.get(config.settings.ask_default_recipient)
+    if default is not None:
+        return (default.id, default.kind, 1.0)
+    aid, score = best_match(payload, embedder=embedder)
+    fallback = _recipients.get(aid)
+    return (aid, fallback.kind if fallback is not None else "human", score)
+
+
+def resolve_request(task_type: str) -> str:
+    """The PEER addressee that can DO ``task_type`` (it appears in the peer's ``can_do``), else the
+    configured ``request_default_peer`` if it's a peer, else ``''`` — the producer then HOLDS the
+    request rather than mis-targeting it. Peer-only by construction: a REQUEST-ACTION runs over the
+    delegation queue, which only peers serve."""
+    tt = (task_type or "").strip()
+    if tt:
+        for r in get_recipients():
+            if r.kind == "peer" and tt in r.can_do:
+                return r.id
+    default = _recipients.get(config.settings.request_default_peer)
+    if default is not None and default.kind == "peer":
+        return default.id
+    return ""
