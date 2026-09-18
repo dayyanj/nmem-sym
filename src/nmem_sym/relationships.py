@@ -326,6 +326,60 @@ async def note_thread(
     return tid if ok is not None else None
 
 
+# ── Unreciprocated streak (the C3b time-in-unaddressed-state backoff signal) ───────────────────
+# The start of the current run of silence — the first outreach after the last reciprocation. Stored
+# in metadata (not a typed column: no migration, and both mutations are ATOMIC single-statement
+# UPDATEs — no read-modify-write race). ``relational_budget.backoff_multiplier`` reads it at the
+# cadence gate to lengthen the rhythm for a chronic non-responder; any reply clears it. Gated on the
+# drives_contract_social contract at the call sites; best-effort (never raises into a caller).
+# INVARIANT: these two atomic key-level ops are the SOLE writers of the streak key. No caller passes
+# ``metadata=`` to ``upsert_relationship`` (whose ``metadata = COALESCE($12, existing)`` would replace
+# the WHOLE blob and clobber the key) — keep it that way, or a future full-metadata write must merge.
+
+_STREAK_KEY = "unreciprocated_since"
+
+
+async def start_unreciprocated_streak(
+    pool, *, owner_agent: str, person_ref: str, at_epoch: float,
+) -> None:
+    """Mark the start of an unreciprocated streak at ``at_epoch`` (POSIX seconds) — but ONLY if one
+    isn't already running (``NOT (metadata ? key)``), so the streak anchors at its FIRST outreach and
+    later outreaches in the same streak don't move it. Atomic set-if-absent; no-op if the row is
+    absent (the caller upserts the relationship first). Best-effort."""
+    if not _enabled() or not person_ref:
+        return
+    try:
+        await pool.execute(
+            f"""
+            UPDATE symbol_relationships
+               SET metadata = jsonb_set(metadata, '{{{_STREAK_KEY}}}', to_jsonb($3::double precision)),
+                   updated_at = NOW()
+             WHERE owner_agent = $1 AND person_ref = $2
+               AND NOT (metadata ? '{_STREAK_KEY}')
+            """,
+            owner_agent, person_ref, float(at_epoch),
+        )
+    except Exception as e:  # noqa: BLE001
+        log.debug("start_unreciprocated_streak failed (non-fatal): %s", e)
+
+
+async def clear_unreciprocated_streak(
+    pool, *, owner_agent: str, person_ref: str,
+) -> None:
+    """End the unreciprocated streak (they replied → reachable): drop the metadata key so the next
+    outreach starts a fresh streak and the cadence backoff returns to baseline. Atomic; best-effort."""
+    if not _enabled() or not person_ref:
+        return
+    try:
+        await pool.execute(
+            f"UPDATE symbol_relationships SET metadata = metadata - '{_STREAK_KEY}', "
+            f"updated_at = NOW() WHERE owner_agent = $1 AND person_ref = $2",
+            owner_agent, person_ref,
+        )
+    except Exception as e:  # noqa: BLE001
+        log.debug("clear_unreciprocated_streak failed (non-fatal): %s", e)
+
+
 async def resolve_thread(
     pool, *, owner_agent: str, person_ref: str, thread_id: str, status: str = "addressed",
 ) -> bool:

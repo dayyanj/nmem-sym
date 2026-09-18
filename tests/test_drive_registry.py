@@ -276,11 +276,12 @@ def test_kind_relief_covers_every_mapped_kind():
 
 # ── Step 6: BackoffPolicy handles name the existing drive_backoff config ──────
 
-def test_only_recall_competence_uncertainty_social_declare_backoff():
-    # social's BackoffPolicy is DECLARATIVE metadata in C1 (its drives_contract_social flag defaults
-    # OFF and nothing reads the handle yet); the on-non-response wiring over drive_backoff is C3/C4.
+def test_only_ledger_backoff_drives_declare_backoff_policy():
+    # A BackoffPolicy names a drive's contract over the shared drive_backoff LEDGER. social is NOT in
+    # this set: its §4c graceful backoff is a time-based cadence multiplier (C3b), not a ledger
+    # contract, so declaring a BackoffPolicy would falsely advertise a mechanism it doesn't use.
     have = {n for n, s in reg.DRIVE_REGISTRY.items() if s.backoff is not None}
-    assert have == {"recall", "competence", "uncertainty", "social"}
+    assert have == {"recall", "competence", "uncertainty"}
 
 
 @pytest.mark.parametrize("drive,action,base,cap,flag", [
@@ -290,8 +291,6 @@ def test_only_recall_competence_uncertainty_social_declare_backoff():
      "competence_backoff_cap_seconds", "drives_contract_competence"),
     ("uncertainty", "verify", "uncertainty_backoff_base_seconds",
      "uncertainty_backoff_cap_seconds", "drives_contract_uncertainty"),
-    ("social", "socialize", "social_backoff_base_seconds",
-     "social_backoff_cap_seconds", "drives_contract_social"),
 ])
 def test_backoff_policy_names_real_config_and_resolves(drive, action, base, cap, flag):
     bp = reg.DRIVE_REGISTRY[drive].backoff

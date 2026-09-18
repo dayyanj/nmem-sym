@@ -12,9 +12,17 @@ prompt-asserted (§7). Three durable per-``Relationship`` signals, all clamped, 
 * **Cadence** (§2.2/§4b.1). The minimum interval before the next proactive contact: a baseline from
   ``companion_baseline_cadence`` tightened per-person by the reciprocity credit (a warmly-reciprocating
   relationship earns a closer rhythm), bounded ``[_CADENCE_FLOOR, baseline]``. Rhythm, not frequency —
-  *more is not better*. (Cadence LENGTHENING on non-response is not learned here — it would ratchet
-  monotonically, since every realised gap is ≥ the gate's own interval; that backoff is the C3b
-  ``drives_contract_social`` suspension, which resets on any reply.)
+  *more is not better*.
+* **Backoff** (§4c graceful backoff, opt-in ``drives_contract_social``). Cadence LENGTHENING for a
+  chronic non-responder is time-derived, NOT learned from realised send gaps (which would ratchet
+  monotonically). ``backoff_multiplier`` scales the cadence by the LIVE length of the current
+  UNRECIPROCATED streak (``now − streak_start`` = the actual elapsed unaddressed time), capped so the
+  companion stays gently reachable; any reply to a relate clears the streak → baseline rhythm. No
+  runaway: the gate compares ``now − last_contact`` (grows at rate 1) against ``cadence × multiplier``
+  (whose span grows at rate ≤ steepness < 1 and is hard-capped), so it always converges and fires.
+  This keys off elapsed TIME, immune to being pinned by the per-thread relate dedup — but that dedup
+  still gates same-thread re-outreach, so the backoff mainly paces a MULTI-thread person's aggregate
+  proactive contact (a single ignored thread is already spaced by the dedup's ~30-day delivered TTL).
 * **Reciprocity ledger** (``reciprocation_ewma``) — §4b.3. A CREDIT in [0,1] earned by warm replies
   and eroded by cold ones. It only ever HELPS (never penalises a cold-start relationship): a warmly
   reciprocating relationship discounts the effective cost and tightens the allowed cadence, so
@@ -46,6 +54,8 @@ _CADENCE_MIN_INTERVAL = 3600.0         # highest cadence → floor ~1h between p
 _CADENCE_MAX_INTERVAL = 7.0 * 86400.0  # lowest cadence → ~weekly
 _CADENCE_FLOOR = _CADENCE_MIN_INTERVAL * 0.25   # even a warm rel keeps ~15m between proactive contacts
 _INITIATIVE_FLOOR_SCALE = 0.5          # how strongly initiative_balance raises the worth bar
+_BACKOFF_MAX_MULTIPLIER = 8.0          # a chronic non-responder's rhythm stretches to ≤ 8× the
+                                       # (reciprocity-adjusted) cadence — gently reachable, never gives up
 
 
 def clamp01(x: float | None) -> float:
@@ -77,6 +87,27 @@ def effective_interval(baseline_cadence: float | None, reciprocation_ewma: float
     base = baseline_interval(baseline_cadence)
     tightened = base * (1.0 - clamp01(reciprocation_ewma) * _RECIP_CADENCE_TIGHTEN)
     return max(_CADENCE_FLOOR, tightened)
+
+
+def backoff_multiplier(unreciprocated_span_seconds: float | None, baseline_interval_seconds: float,
+                       steepness: float | None) -> float:
+    """Lengthen the cadence for a person in a prolonged UNRECIPROCATED streak (§4c graceful backoff),
+    as a multiple of the baseline rhythm: 1.0 while the streak is short, growing linearly with the
+    streak length measured in baseline-cadence units, scaled by ``steepness`` (companion_backoff_steepness),
+    and capped at ``_BACKOFF_MAX_MULTIPLIER`` so the companion stays gently reachable and never gives up.
+
+    ``unreciprocated_span_seconds`` is the LIVE elapsed silence (``now − streak_start``); the caller
+    caps nothing here — the multiplier itself is capped at ``_BACKOFF_MAX_MULTIPLIER`` and the gate's
+    convergence (see the module docstring) prevents runaway. Time-derived, not send-counted (so the
+    per-thread relate dedup can't pin it). A reply clears the streak → span 0 → multiplier 1.0. Note the
+    result is a multiple of the caller's cadence (which may be reciprocity-tightened), so the realized
+    ceiling is 8× the *effective* cadence, not necessarily 8× the untightened baseline.
+    """
+    base = float(baseline_interval_seconds or 0.0)
+    if base <= 0.0 or unreciprocated_span_seconds is None or unreciprocated_span_seconds <= 0.0:
+        return 1.0
+    periods = float(unreciprocated_span_seconds) / base
+    return min(_BACKOFF_MAX_MULTIPLIER, 1.0 + clamp01(steepness) * periods)
 
 
 def decay_cost(stored_cost: float, elapsed_seconds: float, recovery_rate: float | None) -> float:

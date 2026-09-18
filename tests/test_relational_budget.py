@@ -88,6 +88,31 @@ def test_step_reciprocation_warm_up_cold_down_clamped():
     assert 0.99 <= x <= 1.0
 
 
+# ── graceful backoff (unreciprocated-streak cadence multiplier) ──────────────────
+def test_backoff_multiplier_unity_when_no_streak():
+    B = rb.baseline_interval(0.35)
+    assert rb.backoff_multiplier(0.0, B, 0.6) == 1.0        # no streak → baseline rhythm
+    assert rb.backoff_multiplier(None, B, 0.6) == 1.0
+    assert rb.backoff_multiplier(5 * B, 0.0, 0.6) == 1.0    # no baseline → can't scale
+
+
+def test_backoff_multiplier_grows_with_streak_and_caps():
+    B = rb.baseline_interval(0.35)
+    m1 = rb.backoff_multiplier(B, B, 0.6)                   # 1 period unreciprocated
+    m3 = rb.backoff_multiplier(3 * B, B, 0.6)               # 3 periods → longer
+    assert 1.0 < m1 < m3
+    assert m1 == pytest.approx(1.0 + 0.6 * 1.0)             # 1 + steepness·periods
+    # a very long streak saturates at the cap (gently reachable, never gives up)
+    assert rb.backoff_multiplier(1000 * B, B, 0.6) == pytest.approx(rb._BACKOFF_MAX_MULTIPLIER)
+
+
+def test_backoff_multiplier_scales_with_steepness():
+    B = rb.baseline_interval(0.35)
+    gentle = rb.backoff_multiplier(2 * B, B, 0.3)
+    steep = rb.backoff_multiplier(2 * B, B, 0.9)
+    assert steep > gentle                                   # steeper knob → faster backoff
+
+
 # ── initiative-balance worth gate ────────────────────────────────────────────────
 def test_initiative_floor_human_led_raises_the_bar():
     human_led = rb.initiative_floor(0.2)     # low balance → agent initiates only high-value contact

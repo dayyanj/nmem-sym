@@ -686,11 +686,11 @@ DRIVE_REGISTRY: dict[str, DriveSpec] = {
                                           # Only minted when companion_outreach_enabled, so byte-
                                           # identical off; a diffuse cadence firing (no thread concern)
                                           # produces no outreach (substance-over-pinging, §2.3).
-        backoff=BackoffPolicy("socialize", "social_backoff_base_seconds",
-                              "social_backoff_cap_seconds", "drives_contract_social"),
-        # DECLARATIVE in C1 (Phase-0 backoff-handle pattern — nothing reads it yet): names social's
-        # Law-5 negative-result policy (unreciprocated outreach → graceful backoff, never escalation)
-        # in one place; the on-non-response wiring over drive_backoff lands in C3/C4.
+        # NO BackoffPolicy: social's graceful backoff (§4c) is NOT a drive_backoff-ledger contract like
+        # recall/competence — it's a TIME-based cadence multiplier (relational_budget.backoff_multiplier,
+        # gated by drives_contract_social) keyed off the per-person unreciprocated-streak timestamp, since
+        # a send-counted ledger backoff is defeated by the per-thread relate dedup. Declaring a
+        # BackoffPolicy here would falsely advertise a drive_backoff mechanism social does not use.
     ),
     "recall": DriveSpec(
         name="recall",

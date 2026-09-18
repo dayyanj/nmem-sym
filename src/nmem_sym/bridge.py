@@ -1113,6 +1113,13 @@ class SymbolBridge:
         # (b) mark the thread addressed (stop nudging — they replied).
         await relationships.resolve_thread(
             pool, owner_agent=owner, person_ref=person_ref, thread_id=thread_id)
+        # C3b graceful backoff (opt-in): a reply to this relate (warm OR cold) proves the person is
+        # reachable → clear the unreciprocated streak so the cadence backoff returns to baseline (§4c:
+        # back off on non-response, not on a curt reply). This is the only "they engaged" signal wired
+        # into the companion lane; engagement via other lanes doesn't reach here. Inert when off.
+        if config.settings.drives_contract_social:
+            await self._safe("social_streak_clear", relationships.clear_unreciprocated_streak(
+                pool, owner_agent=owner, person_ref=person_ref))
         # (c)+(d) reciprocity ledger + presence-budget update on the reply QUALITY (C3, §4b.3/§4c):
         # a WARM reply (score>0) relieves the drive, earns reciprocity credit, refunds the presence
         # cost, and counts as reciprocation; a COLD (answered, score-0) reply erodes the credit but
@@ -5493,8 +5500,22 @@ class SymbolBridge:
         prev_contact_s = self._epoch_seconds(rel.last_contact_at) if rel is not None else None
         if prev_contact_s is not None:
             interval = rb.effective_interval(config.settings.companion_baseline_cadence, recip)
+            # C3b graceful backoff (opt-in): lengthen the rhythm for a chronic non-responder by the
+            # LIVE length of the current unreciprocated streak (now − streak_start = the actual elapsed
+            # unaddressed time, §4c), capped so the companion stays gently reachable; any reply to a
+            # relate clears the streak → baseline. No runaway: the gate's LHS (now − last_contact) grows
+            # at rate 1 while the multiplier's span grows at rate ≤ steepness < 1 and is hard-capped, so
+            # the interval always converges and fires. Immune to the per-thread relate dedup (it keys off
+            # elapsed TIME, not a send count) — though the dedup still gates same-thread re-outreach, so
+            # this mainly paces a MULTI-thread person's aggregate proactive contact (see the config note).
+            if config.settings.drives_contract_social:
+                streak_s = (rel.metadata or {}).get('unreciprocated_since') if rel is not None else None
+                span = (now_s - float(streak_s)) if streak_s is not None else 0.0
+                interval *= rb.backoff_multiplier(
+                    span, rb.baseline_interval(config.settings.companion_baseline_cadence),
+                    config.settings.companion_backoff_steepness)
             if (now_s - prev_contact_s) < interval:
-                return                               # too soon — respect the cadence (§2.2)
+                return                               # too soon — respect the (backed-off) cadence (§2.2)
         # presence-budget + initiative-balance worth gate: worth = relational_value − effective_cost.
         cost_age = self._epoch_seconds(rel.contact_cost_at) if rel is not None else None
         elapsed = (now_s - cost_age) if cost_age is not None else 0.0
@@ -5551,6 +5572,12 @@ class SymbolBridge:
         await relationships.upsert_relationship(
             pool, owner_agent=owner, person_ref=person_ref,
             contact_cost=new_cost, contact_cost_at=now, last_contact_at=now)
+        # C3b graceful backoff (opt-in): anchor the unreciprocated streak at this outreach (set-if-absent,
+        # so it stays pinned to the FIRST outreach of the streak). The upsert above created/updated the
+        # row, so the streak UPDATE has a row to hit. Cleared on any reply (_integrate_relate_reciprocation).
+        if config.settings.drives_contract_social:
+            await self._safe("social_streak_start", relationships.start_unreciprocated_streak(
+                pool, owner_agent=owner, person_ref=person_ref, at_epoch=now_s))
 
     async def _maybe_mint_ask(self, intent) -> None:
         """Mint an ASK utterance for an outward-seeking curiosity concern (slice 3a). Best-effort

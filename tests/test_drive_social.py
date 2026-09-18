@@ -186,14 +186,14 @@ def test_social_declares_no_llm_discharge_and_no_predicate():
     assert spec.outcome_predicates == {}
 
 
-def test_social_backoff_is_declarative_and_off_by_default():
-    """social declares a BackoffPolicy (its Law-5 policy, visible in one place) but the contract flag
-    defaults OFF in C1 — the on-non-response wiring over drive_backoff is C3/C4."""
+def test_social_declares_no_ledger_backoff_policy():
+    """social does NOT declare a BackoffPolicy: its §4c graceful backoff (C3b) is a TIME-based cadence
+    multiplier keyed off the per-person unreciprocated-streak timestamp (relational_budget), not a
+    contract over the shared drive_backoff ledger — a send-counted ledger backoff is defeated by the
+    per-thread relate dedup. The contract flag still defaults OFF."""
     spec = reg.DRIVE_REGISTRY["social"]
-    assert spec.backoff is not None
-    assert spec.backoff.action == "socialize"
+    assert spec.backoff is None
     assert sym_config.settings.drives_contract_social is False
-    assert spec.backoff.enabled() is False
 
 
 def test_social_diffuse_authorize_returns_reported_verbatim():

@@ -10,6 +10,8 @@ Reuses the C2a in-memory fakes (RelPool / RelPendPool) and intent builder. The b
 pinned in test_relational_budget; here we pin that the bridge consults + persists it correctly.
 """
 from datetime import datetime, timezone
+
+from nmem_sym import relational_budget as rb
 from types import SimpleNamespace
 
 import pytest
@@ -149,3 +151,115 @@ async def test_cold_reply_erodes_credit_without_refund(bridge_recip):
     assert rel.reciprocation_ewma < 0.6                   # one-sided warmth erodes the credit
     assert rel.contact_cost == pytest.approx(0.8)         # ...but nothing refunded (no warmth)
     assert rel.last_reciprocated_at is None               # NOT counted as reciprocation (§4c)
+
+
+# ── C3b: graceful backoff (opt-in drives_contract_social, time-in-unaddressed-state) ──────────────
+
+@pytest.mark.asyncio
+async def test_backoff_lengthens_cadence_for_unreciprocated_streak(bridge_c3, monkeypatch):
+    """With the contract on, a long unreciprocated streak lengthens the cadence so an outreach the
+    BASELINE rhythm would have allowed is held (§4c graceful backoff)."""
+    b, pool = bridge_c3
+    monkeypatch.setattr(cfg.settings, "drives_contract_social", True)
+    now = datetime.now(timezone.utc).timestamp()
+    B = rb.baseline_interval(cfg.settings.companion_baseline_cadence)
+    # last contacted 5 baseline-periods' worth of *seconds* ago in raw terms? No — pick 1.2×B ago so
+    # baseline cadence (1×B) HAS elapsed, but a long frozen streak (20×B as of last contact) pushes the
+    # backed-off interval (capped 8×B) well past 1.2×B → suppressed.
+    last_contact = now - 1.2 * B
+    await R.upsert_relationship(pool, owner_agent="", person_ref="alice",
+                                last_contact_at=last_contact,
+                                metadata={"unreciprocated_since": last_contact - 20 * B})
+    await b._maybe_mint_relate(_thread_intent(thread_id="t_bk", summary="the interview"))
+    assert _relates(pool) == []                            # backed off → held
+
+
+@pytest.mark.asyncio
+async def test_backoff_inert_when_contract_off_same_state(bridge_c3, monkeypatch):
+    """The SAME long-streak state, contract OFF: only the baseline cadence applies (1×B, already
+    elapsed) → the outreach lands. Proves the suppression above is the backoff, and it's opt-in."""
+    b, pool = bridge_c3                                    # drives_contract_social off by default
+    now = datetime.now(timezone.utc).timestamp()
+    B = rb.baseline_interval(cfg.settings.companion_baseline_cadence)
+    last_contact = now - 1.2 * B
+    await R.upsert_relationship(pool, owner_agent="", person_ref="alice",
+                                last_contact_at=last_contact,
+                                metadata={"unreciprocated_since": last_contact - 20 * B})
+    await b._maybe_mint_relate(_thread_intent(thread_id="t_bk", summary="the interview"))
+    assert len(_relates(pool)) == 1                        # baseline cadence elapsed → lands
+
+
+@pytest.mark.asyncio
+async def test_backoff_engages_with_realistic_first_contact_anchor(bridge_c3, monkeypatch):
+    """Regression for the frozen-span bug: when the streak is anchored at the last contact (the
+    realistic case — a person contacted once, ignored), the LIVE elapsed silence must still drive the
+    backoff. Here 2×baseline has elapsed (baseline cadence would allow), but the live streak lengthens
+    the interval past it → held. A frozen (last_contact − streak = 0) span would wrongly allow."""
+    b, pool = bridge_c3
+    monkeypatch.setattr(cfg.settings, "drives_contract_social", True)
+    now = datetime.now(timezone.utc).timestamp()
+    B = rb.baseline_interval(cfg.settings.companion_baseline_cadence)
+    anchor = now - 2.0 * B                                 # streak_start == last_contact (first-contact anchor)
+    await R.upsert_relationship(pool, owner_agent="", person_ref="alice",
+                                last_contact_at=anchor, metadata={"unreciprocated_since": anchor})
+    await b._maybe_mint_relate(_thread_intent(thread_id="t_anchor", summary="the interview"))
+    assert _relates(pool) == []                            # live span (2B) → interval ~2.2B > 2B → held
+
+
+@pytest.mark.asyncio
+async def test_streak_set_then_cleared_end_to_end(bridge_recip, monkeypatch):
+    """Exercise the REAL start/clear helpers (via the RelPool metadata-UPDATE model, not monkeypatch):
+    an outreach anchors the streak timestamp in metadata; a reply removes it."""
+    b, pool = bridge_recip
+    monkeypatch.setattr(cfg.settings, "drives_contract_social", True)
+    now = datetime.now(timezone.utc).timestamp()
+    B = rb.baseline_interval(cfg.settings.companion_baseline_cadence)
+    # contacted 2×baseline ago, no streak yet → this outreach is allowed and anchors the streak
+    await R.upsert_relationship(pool, owner_agent="", person_ref="alice", last_contact_at=now - 2.0 * B)
+    await b._maybe_mint_relate(_thread_intent(thread_id="t_e2e", summary="the interview"))
+    assert len(_relates(pool)) == 1
+    rel = await R.get_relationship(pool, owner_agent="", person_ref="alice")
+    assert "unreciprocated_since" in rel.metadata          # start helper anchored it
+    # a reply clears it (real clear helper, via the reply integration path)
+    pool.by_id[77] = {"speech_act": "relate",
+                      "substance": {"thread_id": "t_e2e", "person_ref": "alice"}}
+    await b._integrate_relate_reciprocation(pool, 77, outcome_strength=0.8)
+    rel = await R.get_relationship(pool, owner_agent="", person_ref="alice")
+    assert "unreciprocated_since" not in rel.metadata      # clear helper removed it
+
+
+@pytest.mark.asyncio
+async def test_send_starts_unreciprocated_streak(bridge_c3, monkeypatch):
+    b, pool = bridge_c3
+    monkeypatch.setattr(cfg.settings, "drives_contract_social", True)
+    seen = {}
+    async def _start(_pool, **k):
+        seen.update(k)
+    monkeypatch.setattr(R, "start_unreciprocated_streak", _start)
+    await b._maybe_mint_relate(_thread_intent(person_ref="alice"))
+    assert len(_relates(pool)) == 1
+    assert seen.get("person_ref") == "alice" and "at_epoch" in seen   # streak anchored on the send
+
+
+@pytest.mark.asyncio
+async def test_any_reply_clears_unreciprocated_streak(bridge_recip, monkeypatch):
+    b, pool = bridge_recip
+    monkeypatch.setattr(cfg.settings, "drives_contract_social", True)
+    cleared = []
+    async def _clear(_pool, **k):
+        cleared.append(k.get("person_ref"))
+    monkeypatch.setattr(R, "clear_unreciprocated_streak", _clear)
+    pool.by_id[9] = {"speech_act": "relate", "substance": {"thread_id": "t_x", "person_ref": "alice"}}
+    await b._integrate_relate_reciprocation(pool, 9, outcome_strength=0.8)   # warm
+    await b._integrate_relate_reciprocation(pool, 9, outcome_strength=0.0)   # cold
+    assert cleared == ["alice", "alice"]                  # any reply resets the streak
+
+
+@pytest.mark.asyncio
+async def test_streak_helpers_not_called_when_contract_off(bridge_c3, monkeypatch):
+    b, pool = bridge_c3                                    # contract off
+    async def _boom(*a, **k):
+        raise AssertionError("streak helpers must not run when the contract is off")
+    monkeypatch.setattr(R, "start_unreciprocated_streak", _boom)
+    await b._maybe_mint_relate(_thread_intent(person_ref="alice"))
+    assert len(_relates(pool)) == 1                        # sent, but no streak maintenance

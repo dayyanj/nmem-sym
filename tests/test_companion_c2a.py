@@ -125,6 +125,25 @@ class RelPool:
         self._pid = 0
 
     async def execute(self, sql, *a):
+        # Model the C3b unreciprocated-streak metadata ops so the REAL relationships.start/clear
+        # helpers can be exercised end-to-end (not just monkeypatched).
+        if "jsonb_set" in sql and "unreciprocated_since" in sql:          # set-if-absent
+            row = self._find(a[0], a[1])
+            if row is not None:
+                meta = row["metadata"]
+                meta = json.loads(meta) if isinstance(meta, str) else dict(meta or {})
+                if "unreciprocated_since" not in meta:
+                    meta["unreciprocated_since"] = float(a[2])
+                    row["metadata"] = json.dumps(meta)
+            return None
+        if "metadata - 'unreciprocated_since'" in sql:                    # clear
+            row = self._find(a[0], a[1])
+            if row is not None:
+                meta = row["metadata"]
+                meta = json.loads(meta) if isinstance(meta, str) else dict(meta or {})
+                meta.pop("unreciprocated_since", None)
+                row["metadata"] = json.dumps(meta)
+            return None
         return None
 
     def _find(self, owner, pref):
