@@ -5902,7 +5902,8 @@ class SymbolBridge:
         except Exception:  # noqa: BLE001 — fail-open to the raw ref
             pass
         await self._safe("record_affect", relationships.record_affect(
-            pool, owner_agent=owner, person_ref=person_ref, reading=reading))
+            pool, owner_agent=owner, person_ref=person_ref, reading=reading,
+            ewma_alpha=config.settings.companion_affect_ewma_alpha))   # §13 phase 2: advance the baseline
 
     async def _maybe_mint_relate(self, intent) -> None:
         """Mint a `relate` utterance for a due relational-thread concern (companion C2 — the 'return'
@@ -6015,9 +6016,27 @@ class SymbolBridge:
                 fresh = False
             if fresh:
                 from nmem_sym import attunement
+                # §13.3 phase 2: once the per-person baseline is trusted (enough samples), read the
+                # DEVIATION below THEIR norm rather than absolute valence (a gruff/flat voice isn't
+                # distress). To avoid a hard cliff at the trust threshold, the baseline's WEIGHT ramps in
+                # from 0 (at trust → still absolute, continuous with below-trust) to 1 (at 2×trust → full
+                # deviation). Compares against ewma_valence_prev (the norm EXCLUDING this reading, so a dip
+                # isn't measured against a baseline already pulled toward it). Kill switch:
+                # companion_affect_deviation_enabled False → stay absolute even when trusted.
+                baseline_valence = None
+                if config.settings.companion_affect_deviation_enabled:
+                    trust = max(1, int(config.settings.companion_affect_trust_samples))
+                    try:
+                        samples = int(aff.get("samples", 0))
+                        if samples >= trust:
+                            w = min(1.0, (samples - trust) / float(trust))   # 0 at trust → 1 at 2×trust
+                            baseline_valence = float(aff.get("ewma_valence_prev")) * w
+                    except (TypeError, ValueError):
+                        baseline_valence = None
                 whether = attunement.whether_now(
                     aff.get("arousal", 0.3), aff.get("valence", 0.0), aff.get("confidence", 0.0),
-                    config.settings.companion_attunement_sensitivity)
+                    config.settings.companion_attunement_sensitivity,
+                    baseline_valence=baseline_valence)
         # presence-budget + initiative-balance worth gate: worth = relational_value − effective_cost.
         cost_age = self._epoch_seconds(rel.contact_cost_at) if rel is not None else None
         elapsed = (now_s - cost_age) if cost_age is not None else 0.0

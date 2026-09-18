@@ -121,7 +121,18 @@ _BAD_MOMENT_NEG_THRESHOLD = 0.1
 _DEPTH_FLOOR = 0.6
 
 
-def whether_now(arousal: float, valence: float, confidence: float, sensitivity: float) -> float:
+def ewma(prev: float | None, new: float, alpha: float) -> float:
+    """One exponential-moving-average step for the per-person affect BASELINE (§13 phase 2):
+    ``alpha·new + (1−alpha)·prev``. ``prev is None`` (first sample) → ``new`` (seed the baseline).
+    Mirrors the atomic SQL in relationships.record_affect — keep the two formulas in sync."""
+    a = _clamp(alpha, 0.0, 1.0)
+    if prev is None:
+        return new
+    return a * new + (1.0 - a) * prev
+
+
+def whether_now(arousal: float, valence: float, confidence: float, sensitivity: float,
+                *, baseline_valence: float | None = None) -> float:
     """The whether-now BRAKE (§2.5): how appropriate is proactive outreach GIVEN the person's read
     state? Returns a multiplier ∈ [0,1] applied to outreach worth — **1.0 = no brake** (fine to reach
     out / no reliable reading / not a bad moment), lower = a worse moment. SUPPRESS-ONLY: it never
@@ -132,11 +143,17 @@ def whether_now(arousal: float, valence: float, confidence: float, sensitivity: 
     attunement). Given a bad moment, the brake depth tracks the RELIABLE arousal magnitude (the innate
     valence prior is deliberately weak/capped, so depth must not be a product of it — that was inert),
     with valence modulating depth. Scaled by ``sensitivity`` (companion_attunement_sensitivity) and the
-    reading ``confidence`` (a weak/absent reading barely brakes — we don't suppress on noise)."""
+    reading ``confidence`` (a weak/absent reading barely brakes — we don't suppress on noise).
+
+    PHASE 2 (§13.3 learned layer): when ``baseline_valence`` is given (a trusted per-person baseline), the
+    bad-moment signal is the DEVIATION below that baseline (``valence − baseline_valence``), not the
+    absolute valence — so a person who simply SOUNDS gruff/flat isn't read as distressed, only a genuine
+    dip below THEIR own norm is. ``None`` (untrusted / phase-1) → absolute valence (Slice-A behaviour)."""
     conf = _clamp(confidence, 0.0, 1.0)
     if conf <= 0.0:
         return 1.0                                   # no reliable reading → no brake
-    neg = _clamp(-valence, 0.0, 1.0)                 # only a NEGATIVE valence lean is a bad moment
+    eff_valence = valence if baseline_valence is None else (valence - baseline_valence)
+    neg = _clamp(-eff_valence, 0.0, 1.0)             # only a NEGATIVE (below-baseline) lean is a bad moment
     if neg <= _BAD_MOMENT_NEG_THRESHOLD:
         return 1.0                                   # neutral / positive (incl. happy-excited) → no brake
     ar = _clamp(arousal, 0.0, 1.0)

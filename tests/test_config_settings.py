@@ -135,6 +135,10 @@ _DEFAULT_ON = {
     "surfacing_credit_enabled", "surfacing_echo_enabled", "surfacing_ledger_enabled",
     "temporal_awareness_enabled", "uncertainty_speculation_backlog", "utility_plasticity_enabled",
     "world_model_enabled",
+    # Companion attunement §13 phase 2: the deviation (learned-baseline) refinement of the outreach
+    # brake is default-on UNDER companion_attunement_enabled (itself default-OFF), so the whole lane is
+    # inert by default; this is the kill switch to fall back to absolute braking. Not a wild-test flip.
+    "companion_affect_deviation_enabled",
 }
 
 

@@ -619,7 +619,7 @@ async def clear_unreciprocated_streak(
 # person_ref (like the streak ops); this is a pure atomic write, no canonicalisation.
 
 async def record_affect(
-    pool, *, owner_agent: str, person_ref: str, reading: dict,
+    pool, *, owner_agent: str, person_ref: str, reading: dict, ewma_alpha: float | None = None,
 ) -> None:
     """Merge the latest prosody-derived affect ``reading`` into a person's Relationship affect (atomic
     single-statement ``affect = affect || $3`` — no read-modify-write race with a concurrent relationship
@@ -639,11 +639,36 @@ async def record_affect(
     if not await _ensure_table(pool):                # cold-start correctness (siblings all ensure first)
         return
     try:
-        await pool.execute(
-            "UPDATE symbol_relationships SET affect = affect || $3::jsonb, updated_at = NOW() "
-            "WHERE owner_agent = $1 AND person_ref = $2",
-            owner_agent, person_ref, json.dumps(reading),
-        )
+        if ewma_alpha is None:
+            # Phase 1: merge the instant reading only.
+            await pool.execute(
+                "UPDATE symbol_relationships SET affect = affect || $3::jsonb, updated_at = NOW() "
+                "WHERE owner_agent = $1 AND person_ref = $2",
+                owner_agent, person_ref, json.dumps(reading),
+            )
+        else:
+            # Phase 2: merge the instant reading AND advance the per-person BASELINE (ewma) + sample
+            # count, all atomically (COALESCE reads the PRE-UPDATE affect, so no read-modify-write race).
+            # The ewma formula mirrors attunement.ewma — keep them in sync. First sample (no prior ewma)
+            # → COALESCE seeds the baseline at this reading's value.
+            await pool.execute(
+                "UPDATE symbol_relationships SET affect = affect || $3::jsonb || jsonb_build_object("
+                "  'ewma_arousal', $4::double precision * $5::double precision"
+                "    + (1 - $4::double precision) * COALESCE((affect->>'ewma_arousal')::double precision, $5::double precision),"
+                "  'ewma_valence', $4::double precision * $6::double precision"
+                "    + (1 - $4::double precision) * COALESCE((affect->>'ewma_valence')::double precision, $6::double precision),"
+                # ewma_valence_prev = the baseline BEFORE this reading was folded in (the pre-update ewma,
+                # or the reading itself on the first sample). The brake compares against THIS, so a dip is
+                # measured against the person's PRIOR norm — not a baseline already pulled toward the dip
+                # (which would attenuate every deviation by ≈(1−alpha); review F1).
+                "  'ewma_valence_prev', COALESCE((affect->>'ewma_valence')::double precision, $6::double precision),"
+                # ::numeric::int tolerates a samples value ever stored as a JSON float (defensive; today
+                # it is always written as an int by this same statement).
+                "  'samples', COALESCE((affect->>'samples')::numeric::int, 0) + 1"
+                "), updated_at = NOW() WHERE owner_agent = $1 AND person_ref = $2",
+                owner_agent, person_ref, json.dumps(reading),
+                float(ewma_alpha), float(reading.get("arousal", 0.0)), float(reading.get("valence", 0.0)),
+            )
     except Exception as e:  # noqa: BLE001
         log.debug("record_affect failed (non-fatal): %s", e)
 

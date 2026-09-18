@@ -149,7 +149,14 @@ class RelPool:
             if row is not None:                                           # UPDATE-ONLY (no-op if absent)
                 cur = row.get("affect")
                 cur = json.loads(cur) if isinstance(cur, str) else dict(cur or {})
-                cur.update(json.loads(a[2]))
+                cur.update(json.loads(a[2]))                              # instant reading
+                if "ewma_arousal" in sql:                                 # phase-2 variant: advance baseline
+                    alpha, ar, va = float(a[3]), float(a[4]), float(a[5])
+                    pa, pv = cur.get("ewma_arousal"), cur.get("ewma_valence")
+                    cur["ewma_valence_prev"] = va if pv is None else pv    # baseline EXCLUDING this reading
+                    cur["ewma_arousal"] = ar if pa is None else alpha * ar + (1 - alpha) * pa
+                    cur["ewma_valence"] = va if pv is None else alpha * va + (1 - alpha) * pv
+                    cur["samples"] = int(cur.get("samples", 0)) + 1
                 row["affect"] = json.dumps(cur)
             return None
         if "DELETE FROM symbol_relationships" in sql and "person_ref = ANY" in sql:  # forget_person

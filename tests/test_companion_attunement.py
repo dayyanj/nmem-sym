@@ -301,3 +301,116 @@ async def test_fresh_calm_reading_does_not_brake(bridge_att):
     await b.record_prosody("alice", _calm(), at=time.time())
     await b._maybe_mint_relate(_thread_intent(summary="the interview", pressure=0.6))
     assert len(_relates(pool)) == 1                    # calm → no suppression
+
+
+# ── Phase 2 (Slice B1): the learned per-person baseline + deviation-refined brake ─────────────────
+def test_ewma_seeds_then_smooths():
+    assert A.ewma(None, 0.8, 0.15) == 0.8                              # first sample seeds the baseline
+    assert A.ewma(0.0, 1.0, 0.15) == pytest.approx(0.15)              # one slow step toward the reading
+    # many steps converge toward the repeated reading
+    v = None
+    for _ in range(50):
+        v = A.ewma(v, -0.4, 0.15)
+    assert v == pytest.approx(-0.4, abs=0.01)
+
+
+def test_whether_now_deviation_spares_a_gruff_baseline():
+    """§13.3 personalization: a voice whose NORM is negative (gruff/flat) isn't braked when it reads at
+    that norm — only a dip BELOW baseline is a bad moment."""
+    # absolute: a -0.4 reading brakes; deviation from a -0.4 baseline: no brake (they always sound so)
+    assert A.whether_now(0.9, -0.4, 1.0, 0.7) < 1.0
+    assert A.whether_now(0.9, -0.4, 1.0, 0.7, baseline_valence=-0.4) == pytest.approx(1.0)
+
+
+def test_whether_now_deviation_brakes_a_dip_below_baseline():
+    """A reading clearly below the person's own (even slightly negative) baseline still brakes."""
+    assert A.whether_now(0.9, -0.5, 1.0, 0.7, baseline_valence=-0.1) < 1.0
+
+
+@pytest.mark.asyncio
+async def test_record_prosody_advances_baseline(bridge_att):
+    b, pool = bridge_att
+    await R.upsert_relationship(pool, owner_agent="", person_ref="person:a")
+    for _ in range(3):
+        await b.record_prosody("person:a", _loud_agitated(), at=time.time())
+    rel = await R.get_relationship(pool, owner_agent="", person_ref="person:a")
+    assert rel.affect["samples"] == 3
+    assert rel.affect["ewma_valence"] < 0.0            # baseline learned the negative lean
+    assert "ewma_arousal" in rel.affect
+
+
+@pytest.mark.asyncio
+async def test_learned_baseline_spares_a_chronically_gruff_person(bridge_att, monkeypatch):
+    """The payoff: once the baseline is TRUSTED (deviation weight fully ramped in at 2×trust), a person
+    who always sounds agitated/harsh is no longer braked at their norm — whereas before the baseline is
+    trusted (few samples) the same reading brakes."""
+    b, pool = bridge_att
+    monkeypatch.setattr(cfg.settings, "companion_affect_trust_samples", 3)
+    await _seed_thread(pool, person="gruff")
+
+    # Early (1 sample < trust): absolute reading → braked.
+    await b.record_prosody("gruff", _loud_agitated(), at=time.time())
+    await b._maybe_mint_relate(_thread_intent(person_ref="gruff", summary="the interview", pressure=0.6))
+    assert len(_relates(pool)) == 0                     # not yet trusted → absolute brake fires
+
+    # Learn their baseline past 2×trust (full deviation weight), then the SAME reading is at-baseline.
+    for _ in range(6):
+        await b.record_prosody("gruff", _loud_agitated(), at=time.time())
+    await b._maybe_mint_relate(_thread_intent(person_ref="gruff", thread_id="t_2",
+                                              summary="the interview", pressure=0.6))
+    assert len(_relates(pool)) == 1                     # trusted baseline → deviation ~0 → no brake
+
+
+@pytest.mark.asyncio
+async def test_learned_baseline_still_brakes_a_genuine_dip(bridge_att, monkeypatch):
+    """Personalization doesn't blind the brake: after learning a positive/neutral baseline, a reading
+    clearly BELOW it (a genuine bad moment) still suppresses."""
+    b, pool = bridge_att
+    monkeypatch.setattr(cfg.settings, "companion_affect_trust_samples", 3)
+    await _seed_thread(pool, person="cal")
+    for _ in range(6):
+        await b.record_prosody("cal", _calm(), at=time.time())        # baseline ≈ mildly positive
+    await b.record_prosody("cal", _loud_agitated(), at=time.time())   # a clear dip below their calm norm
+    await b._maybe_mint_relate(_thread_intent(person_ref="cal", summary="the interview", pressure=0.6))
+    assert len(_relates(pool)) == 0                     # dip below baseline → braked
+
+
+@pytest.mark.asyncio
+async def test_no_cliff_at_trust_threshold(bridge_att, monkeypatch):
+    """At exactly samples == trust the deviation weight is 0, so behaviour equals the absolute brake
+    (continuous with below-trust) — no discontinuous inversion (review F1 cliff)."""
+    b, pool = bridge_att
+    monkeypatch.setattr(cfg.settings, "companion_affect_trust_samples", 5)
+    await _seed_thread(pool, person="gruff")
+    for _ in range(5):                                  # exactly trust samples → w = 0 → still absolute
+        await b.record_prosody("gruff", _loud_agitated(), at=time.time())
+    await b._maybe_mint_relate(_thread_intent(person_ref="gruff", summary="the interview", pressure=0.6))
+    assert len(_relates(pool)) == 0                     # at the threshold: absolute brake still fires
+
+
+@pytest.mark.asyncio
+async def test_baseline_excludes_current_reading(bridge_att):
+    """ewma_valence_prev (what the brake compares against) is the norm BEFORE this reading is folded in,
+    so a dip is measured against the prior baseline, not one already pulled toward it (review F1 15%)."""
+    b, pool = bridge_att
+    await R.upsert_relationship(pool, owner_agent="", person_ref="person:a")
+    for _ in range(4):
+        await b.record_prosody("person:a", _calm(), at=time.time())   # positive baseline
+    await b.record_prosody("person:a", _loud_agitated(), at=time.time())  # a dip
+    aff = (await R.get_relationship(pool, owner_agent="", person_ref="person:a")).affect
+    assert aff["ewma_valence_prev"] > aff["ewma_valence"]   # prev = pre-dip norm; current pulled down by the dip
+    assert aff["ewma_valence_prev"] > 0.0                   # the dip did NOT contaminate the comparator
+
+
+@pytest.mark.asyncio
+async def test_deviation_kill_switch_forces_absolute(bridge_att, monkeypatch):
+    """companion_affect_deviation_enabled False → the brake stays absolute even with a trusted baseline
+    (a gruff person is braked), the operator's rollback from the deviation trade-off."""
+    b, pool = bridge_att
+    monkeypatch.setattr(cfg.settings, "companion_affect_trust_samples", 3)
+    monkeypatch.setattr(cfg.settings, "companion_affect_deviation_enabled", False)
+    await _seed_thread(pool, person="gruff")
+    for _ in range(7):
+        await b.record_prosody("gruff", _loud_agitated(), at=time.time())
+    await b._maybe_mint_relate(_thread_intent(person_ref="gruff", summary="the interview", pressure=0.6))
+    assert len(_relates(pool)) == 0                     # deviation off → absolute → braked despite baseline
