@@ -277,6 +277,39 @@ async def canonical_person_ref(pool, *, owner_agent: str, ref: str) -> str:
         return ref
 
 
+async def forget_person(pool, *, owner_agent: str, refs) -> int:
+    """Forget-cascade (privacy): DELETE the Relationship rows for ``refs`` and their canonical
+    ``person:<id>`` forms — so personal relational state (open-thread summaries written by the
+    commitment producer, contact history, temperament) does NOT survive a person purge. Resolve the
+    canonical keys FIRST (the caller must call this BEFORE dropping the person aliases, while they
+    still resolve). NOT flag-gated — deletion must always work, even if companion_mode was turned off
+    after state was written, so a purge never leaves personal data behind (mirrors
+    ``forget_person_aliases``). Best-effort: never raises; does not CREATE the table just to delete.
+    Returns the number of distinct keys targeted (0 on error / nothing to do)."""
+    keys: set[str] = set()
+    for r in (refs or []):
+        r = str(r or "").strip()
+        if not r:
+            continue
+        keys.add(r)
+        try:
+            canon = await canonical_person_ref(pool, owner_agent=owner_agent, ref=r)
+            if canon:
+                keys.add(canon)
+        except Exception:  # noqa: BLE001 — canonicalisation is soft; delete the raw key at least
+            pass
+    if not keys:
+        return 0
+    try:
+        await pool.execute(
+            "DELETE FROM symbol_relationships WHERE owner_agent = $1 AND person_ref = ANY($2::text[])",
+            owner_agent, sorted(keys),
+        )
+    except Exception as e:  # noqa: BLE001 — table may not exist / transient; a purge must never raise
+        log.debug("forget_person failed (non-fatal): %s", e)
+    return len(keys)
+
+
 def _merge_open_threads(a, b) -> list:
     """Union two open_threads lists by thread id, keeping the FIRST seen per id (pass the row we're
     keeping first, so its thread entry wins a conflict). Parses a JSON string or a list."""

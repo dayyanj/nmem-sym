@@ -1697,6 +1697,110 @@ class SymbolBridge:
             elif c.suspended_until:
                 c.suspended_until = 0.0   # backoff expired → firing-eligible again
 
+    # nmem's generic requester fallback (agent_core.obligation_extraction.DEFAULT_REQUESTER) — a
+    # commitment whose speaker wasn't identified. Skipped by the producer: it isn't a specific person
+    # to build a relationship with, and it never canonicalises to a `person:<id>` (it would fragment a
+    # junk "interlocutor" relationship that can't converge with the voice-resolved identity).
+    _GENERIC_REQUESTER = "interlocutor"
+
+    async def _sync_relational_threads_from_commitments(self) -> None:
+        """Companion follow-up-thread PRODUCER — the missing WRITER of ``open_threads`` (mirrors the
+        pull+mirror+reconcile shape of ``_sync_curiosity_concerns``).
+
+        Projects nmem memory's OPEN commitments — already LLM-extracted from conversation by nmem's
+        obligation-extraction / consolidation — into the relationships lane, so "the agent promised the
+        person X" becomes a follow-up hook the social drive can return to (§2.4 follow-through). Each
+        thread is keyed ``commit:<id>`` (an explicit note_thread id) so:
+          * re-syncing an unchanged commitment REFRESHES its thread, never duplicates (idempotent);
+          * a commitment that LEAVES the open set (fulfilled / breached / abandoned) has its thread
+            RESOLVED, so we stop nudging about something already done (the reconcile pass).
+        Keyed by the commitment's ``requester`` (note_thread canonicalises it to ``person:<id>`` via the
+        alias seam, so a commitment under a declared name and one under the resolved id land on the SAME
+        Relationship). Rate-limited; gated companion_mode + companion_outreach_enabled (checked at the
+        call site); best-effort — never raises into the tick; dormant when the memory layer has no
+        commitments subsystem (duck-typed, like curiosity).
+        """
+        mem = self._memory
+        if mem is None or not hasattr(mem, "commitments") or self._graph is None:
+            return
+        import time as _time
+        now = _time.monotonic()
+        if now - getattr(self, "_last_thread_sync", 0.0) < config.settings.companion_thread_sync_interval:
+            return
+        self._last_thread_sync = now
+        try:
+            commitments = await mem.commitments.list("open")
+        except Exception as e:  # noqa: BLE001 — a soft producer, never a hard gate
+            log.debug("thread producer: commitments.list failed (non-fatal): %s", e)
+            return
+
+        from nmem_sym import relationships
+        pool = self._graph.pool
+        owner = self.effective_owner()
+        # Snapshot the commitment-sourced threads that already exist, so we can (a) avoid REOPENING one
+        # the person already engaged with (status != open) while its commitment is still open, and (b)
+        # reconcile the ones whose commitment has affirmatively closed. (This snapshot is also the only
+        # no-reopen guard, so a reciprocation that addresses a thread in the await-window BELOW could be
+        # transiently reopened — single-loop, low-frequency, self-heals next reply; the table is
+        # documented not-concurrency-hardened. all_relationships is capped at 500 rows.)
+        try:
+            rels = await relationships.all_relationships(pool, owner_agent=owner)
+        except Exception:  # noqa: BLE001
+            rels = []
+        existing: dict[str, tuple] = {}   # commit-thread id -> (person_ref, status)
+        for rel in rels:
+            for t in (rel.open_threads or []):
+                if isinstance(t, dict) and str(t.get("id") or "").startswith("commit:"):
+                    existing[t["id"]] = (rel.person_ref, t.get("status"))
+
+        live_ids: set[str] = set()
+        for c in (commitments or []):
+            cid = getattr(c, "id", None)
+            requester = (getattr(c, "requester", "") or "").strip()
+            desc = (getattr(c, "description", "") or "").strip()
+            if cid is None or not desc or not requester or requester == self._GENERIC_REQUESTER:
+                continue                  # (cid is None, not `not cid`, so a valid id 0 isn't skipped)
+            tid = f"commit:{cid}"
+            live_ids.add(tid)
+            prev = existing.get(tid)
+            if prev is not None and prev[1] != "open":
+                continue                  # already addressed (person engaged) → don't re-nudge a
+                                          # still-open commitment's follow-up until it's re-noted anew
+            try:
+                salience = max(0.0, min(1.0, float(getattr(c, "importance", 0.5))))
+            except (TypeError, ValueError):
+                salience = 0.5
+            due_at = self._epoch_seconds(getattr(c, "deadline", None))
+            await self._safe("thread_producer_note", relationships.note_thread(
+                pool, owner_agent=owner, person_ref=requester, summary=desc,
+                salience=salience, due_at=due_at, thread_id=tid))
+        # Reconcile — resolve a commitment-sourced OPEN thread ONLY when its commitment is AFFIRMATIVELY
+        # closed (fulfilled/breached/abandoned), never on mere absence from the open list: an
+        # empty/partial/scope-filtered `list("open")` read doesn't raise, so it must not irreversibly
+        # discharge a live follow-up (the no-reopen guard makes a wrong resolve permanent — codex P1).
+        # Only the CANDIDATES (existing open threads whose commitment left the open set) need a closure
+        # check, and we scan the (un-LIMIT-ed) closed statuses lazily — only when there are candidates,
+        # keeping just candidate ids, and stopping once all are accounted for — so we don't materialise
+        # the whole lifetime closure history every sync (codex P1). status='closed' (not 'addressed'):
+        # a commitment ENDING isn't the PERSON engaging — a breach/abandon must not read as reciprocated.
+        candidates = {tid for tid, (_p, st) in existing.items() if st == "open" and tid not in live_ids}
+        if candidates:
+            closed: set[str] = set()
+            try:
+                for st in ("fulfilled", "breached", "abandoned"):
+                    for c in (await mem.commitments.list(st)) or []:
+                        cid = getattr(c, "id", None)
+                        if cid is not None and f"commit:{cid}" in candidates:
+                            closed.add(f"commit:{cid}")
+                    if closed >= candidates:      # every candidate accounted for → stop scanning
+                        break
+            except Exception as e:  # noqa: BLE001 — unknown closure → reconcile nothing (never over-resolve)
+                log.debug("thread producer: closed-commitment read failed (non-fatal): %s", e)
+                closed = set()
+            for tid in closed:
+                await self._safe("thread_producer_resolve", relationships.resolve_thread(
+                    pool, owner_agent=owner, person_ref=existing[tid][0], thread_id=tid, status="closed"))
+
     async def _refresh_relational_threads(self) -> None:
         """Companion C2 follow-up projection (mirrors the §6.4 competence projection).
 
@@ -1804,6 +1908,15 @@ class SymbolBridge:
         if (config.settings.drives_contract_competence and config.settings.drives_relief_engine
                 and config.settings.self_capability_enabled):
             await self._safe("competence_projection", self._refresh_competence_projection())
+
+        # Companion follow-up-thread PRODUCER: project nmem memory's open commitments (already
+        # LLM-extracted from conversation) into the relationships lane's open_threads — the WRITER
+        # that gives the projection below real hooks to return to. Runs BEFORE the projection so a
+        # freshly-noted thread is projected the same tick. Rate-limited; inert (byte-identical) unless
+        # companion_mode AND companion_outreach_enabled; dormant if the memory layer has no commitments.
+        if config.settings.companion_mode and config.settings.companion_outreach_enabled:
+            await self._safe("relational_thread_producer",
+                             self._sync_relational_threads_from_commitments())
 
         # Companion C2 follow-up projection: turn each person's DUE open thread into a standing
         # `relational_thread` concern on the `social` drive (the 'remember + return' core). Same shape
@@ -2671,6 +2784,16 @@ class SymbolBridge:
         never leave identifiers behind (codex). Returns rows removed; 0 on error. Never raises."""
         try:
             from nmem_sym.person_alias import delete_aliases_for
+            from nmem_sym.relationships import forget_person
+            # Purge the Relationship rows FIRST (while the aliases still resolve the canonical
+            # person:<id>) — personal relational state (open-thread summaries from the commitment
+            # producer, contact history) must not outlive a person purge. Best-effort; never blocks
+            # the alias deletion, which remains the return contract.
+            try:
+                await forget_person(
+                    self._graph.pool, owner_agent=self.effective_owner(), refs=refs)
+            except Exception:  # noqa: BLE001
+                log.debug("forget_person (relationships purge) failed (non-fatal)", exc_info=True)
             return await delete_aliases_for(
                 self._graph.pool, owner_agent=self.effective_owner(), refs=refs)
         except Exception:  # noqa: BLE001

@@ -144,6 +144,11 @@ class RelPool:
                 meta.pop("unreciprocated_since", None)
                 row["metadata"] = json.dumps(meta)
             return None
+        if "DELETE FROM symbol_relationships" in sql and "person_ref = ANY" in sql:  # forget_person
+            owner, ks = a[0], set(a[1] or [])
+            self.rels = [r for r in self.rels
+                         if not (r["owner_agent"] == owner and r["person_ref"] in ks)]
+            return None
         return None
 
     def _find(self, owner, pref):
