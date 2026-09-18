@@ -1703,6 +1703,10 @@ class SymbolBridge:
     # junk "interlocutor" relationship that can't converge with the voice-resolved identity).
     _GENERIC_REQUESTER = "interlocutor"
 
+    # P2 soft-thread id namespace — distinct from P1's `commit:` so the reconcile passes never touch
+    # each other's threads (a soft producer must not resolve a commitment thread, and vice versa).
+    _SOFT_THREAD_PREFIX = "matter:"
+
     async def _sync_relational_threads_from_commitments(self) -> None:
         """Companion follow-up-thread PRODUCER — the missing WRITER of ``open_threads`` (mirrors the
         pull+mirror+reconcile shape of ``_sync_curiosity_concerns``).
@@ -1800,6 +1804,267 @@ class SymbolBridge:
             for tid in closed:
                 await self._safe("thread_producer_resolve", relationships.resolve_thread(
                     pool, owner_agent=owner, person_ref=existing[tid][0], thread_id=tid, status="closed"))
+
+    def _soft_thread_id(self, person_ref: str, summary: str) -> str:
+        """A stable soft-thread id from (person, normalized summary), namespaced `matter:`. Stable so
+        re-extracting the SAME matter for the SAME person refreshes one thread instead of piling up
+        duplicates (note_thread's default id would too, but an explicit id keeps the `matter:` namespace
+        so the reconcile pass can tell soft threads apart from `commit:` ones). Paraphrase drift (a
+        differently-worded summary of the same matter) still mints a new id — the per-person cap, not the
+        id, is what bounds that churn."""
+        key = f"{person_ref}\x00{summary.strip().lower()}"
+        import hashlib
+        return self._SOFT_THREAD_PREFIX + hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
+
+    async def _extract_soft_matters(self, person_label: str, content: str) -> list[dict]:
+        """LLM-extract the SOFT 'things that matter' from a person's recalled content — interests,
+        ongoing situations, preferences worth returning to (NOT formal promises: those are P1's
+        commitments). Returns ``[{"summary": str, "salience": float0..1}]`` (raw 0..1 salience; the
+        caller scales it under the ceiling). Mirrors ``_enrich_goal_objective``'s vllm_backends httpx +
+        json_schema pattern. Returns [] on no backend / bad reply / any error (fail-open — a soft
+        producer never raises into the tick)."""
+        import json
+        import httpx
+        backends = self._graph.vllm_backends or config.settings.vllm_backends
+        model = self._graph.vllm_model or config.settings.vllm_model
+        if not backends or not content.strip():
+            return []
+        cap = max(1, int(config.settings.companion_soft_threads_per_person))
+        system = (
+            "You read a companion's private notes about ONE person and surface the things that MATTER "
+            "to that person and are worth gently returning to later — ongoing situations, interests, "
+            "hopes, worries, preferences. NOT explicit promises or tasks the companion owes them (those "
+            "are tracked separately). Each item is a short, warm, specific noun phrase from the person's "
+            "point of view (\"their sister's wedding in spring\", \"learning the cello\"), never a "
+            "reminder to the companion. Only genuine, evidenced matters — invent nothing. Salience 0..1 "
+            "= how much it seems to matter to them.")
+        user = (
+            f"Notes about {person_label}:\n{content[:6000]}\n\n"
+            f"List up to {cap} things that matter to them, most significant first. "
+            "If nothing genuinely stands out, return an empty list.")
+        schema = {
+            "type": "object",
+            "properties": {"matters": {"type": "array", "items": {
+                "type": "object",
+                "properties": {"summary": {"type": "string"},
+                               "salience": {"type": "number"}},
+                "required": ["summary"]}}},
+            "required": ["matters"]}
+        try:
+            timeout_s = getattr(self._config, "llm_reasoning_timeout_ms", 12000) / 1000
+        except Exception:  # noqa: BLE001
+            timeout_s = 12.0
+        try:
+            async with httpx.AsyncClient() as client:
+                async with viz_llm("soft_matters", REGION_PREFRONTAL, model=model):
+                    resp = await client.post(
+                        f"{backends[0]}/chat/completions",
+                        json={
+                            "model": model,
+                            "messages": [{"role": "system", "content": system},
+                                         {"role": "user", "content": user}],
+                            "temperature": 0.3, "max_tokens": 320,
+                            "chat_template_kwargs": {"enable_thinking": False},
+                            "response_format": {"type": "json_schema", "json_schema": {
+                                "name": "soft_matters", "schema": schema}},
+                        },
+                        timeout=timeout_s,
+                    )
+                    resp.raise_for_status()
+                    await viz_record_usage(resp.json().get("usage"), model=model)
+            raw = (resp.json()["choices"][0]["message"].get("content") or "").strip()
+            if raw.startswith("```"):
+                raw = raw.strip("`")
+                if raw.startswith("json"):
+                    raw = raw[4:]
+            data = json.loads(raw)
+        except Exception as e:  # noqa: BLE001
+            log.debug("soft-thread extraction call failed (non-fatal): %s", e)
+            return []
+        if not isinstance(data, dict):
+            return []
+        out: list[dict] = []
+        for m in (data.get("matters") or []):
+            if not isinstance(m, dict):
+                continue
+            summary = (m.get("summary") or "").strip()
+            if not summary:
+                continue
+            try:
+                sal = max(0.0, min(1.0, float(m.get("salience", 0.5))))
+            except (TypeError, ValueError):
+                sal = 0.5
+            out.append({"summary": summary, "salience": sal})
+        return out
+
+    async def _recall_person_content(self, person_ref: str) -> str:
+        """Best-effort recall of a person's content for soft-thread extraction — their entity dossiers
+        (session summaries, keyed by the SAME canonical person:<id> the relationships lane uses, via
+        nmem's get_by_entity_id which spans entity types) plus the LTM person_note if reachable.
+        Duck-typed + fail-open: any missing subsystem / mismatched agent-scope just contributes nothing,
+        so the entity dossiers carry it. Returns joined text (may be '')."""
+        mem = self._memory
+        parts: list[str] = []
+        entity = getattr(mem, "entity", None)
+        getter = getattr(entity, "get_by_entity_id", None)
+        if getter is not None:
+            try:
+                recs = await getter(person_ref, limit=8) or []
+                for r in recs:
+                    c = (getattr(r, "content", "") or "").strip()
+                    if c:
+                        parts.append(c)
+            except Exception as e:  # noqa: BLE001
+                log.debug("soft-thread recall (entity) failed (non-fatal): %s", e)
+        # The LTM person_note is a secondary source (the host writes it under its own agent id — we use
+        # effective_owner as the best-available key; a mismatch just yields nothing, never an error).
+        ltm = getattr(mem, "ltm", None)
+        ltm_get = getattr(ltm, "get", None)
+        owner = self.effective_owner()
+        if ltm_get is not None and owner:
+            try:
+                entry = await ltm_get(owner, f"conversations_with_{person_ref}")
+                note = (getattr(entry, "content", "") or "").strip() if entry is not None else ""
+                if note:
+                    parts.append(note)
+            except Exception as e:  # noqa: BLE001
+                log.debug("soft-thread recall (ltm) failed (non-fatal): %s", e)
+        return "\n\n".join(parts)
+
+    async def _sync_relational_threads_from_person_content(self) -> None:
+        """Companion SOFT 'things that matter' PRODUCER (P2) — a SECOND writer of ``open_threads``
+        beyond P1's formal commitments.
+
+        For each person on the roster, recall their content (entity dossiers + person_note) and
+        LLM-extract the soft matters worth returning to — interests, ongoing situations, preferences —
+        noting each as a low-salience ``matter:<hash>`` open thread. This is what lets the companion
+        follow up on *what matters to the person* (§2.4 follow-through), not only on explicit promises.
+
+        Expensive (one LLM call per person) and churn-prone (LLM nondeterminism), so it is deliberately
+        conservative:
+          * gated on its OWN flag (companion_soft_threads_enabled), checked at the call site, on top of
+            companion_mode + companion_outreach_enabled;
+          * rate-limited on a SLOW cadence (companion_soft_thread_sync_interval, default hourly);
+          * caps persons/pass (most-recently-contacted first), and skips a person with no recalled content;
+          * BOUNDED-CACHE reconcile: the soft threads are a bounded per-person top-N cache, PHYSICALLY
+            PRUNED each pass (`_prune_soft_threads`) so the ``open_threads`` JSONB can't grow without
+            bound under LLM paraphrase drift — unlike a formal commitment (bounded by real commitment
+            count), a re-worded soft matter mints a fresh id, so old ones MUST be reclaimed, not just
+            status-flipped. A matter the person already engaged (status 'addressed') is NOT reopened
+            (mirrors P1's no-reopen guard) and is kept — capped — so we neither re-nudge it nor grow
+            unbounded. NOTE: because LLM salience jitters across passes, which OPEN matters sit in the
+            top-N can shift between passes (bounded churn); the ~30-day relate dedup keeps that from
+            turning into repeated outreach about the same thread.
+          * salience scaled UNDER a ceiling (default 0.4) so a soft matter stays below a DEFAULT
+            commitment (importance→salience, default 0.5). Arbitration is pure salience, so this is a
+            calibration (keep the ceiling below the commitment importances you care about), not an
+            absolute guarantee against a deliberately low-importance commitment.
+        Best-effort — never raises into the tick; dormant when the memory layer has no entity tier.
+        """
+        mem = self._memory
+        if mem is None or not hasattr(mem, "entity") or self._graph is None:
+            return
+        import time as _time
+        now = _time.monotonic()
+        if now - getattr(self, "_last_soft_thread_sync", 0.0) < config.settings.companion_soft_thread_sync_interval:
+            return
+        self._last_soft_thread_sync = now
+
+        from nmem_sym import relationships
+        pool = self._graph.pool
+        owner = self.effective_owner()
+        max_persons = max(0, int(config.settings.companion_soft_threads_max_persons))
+        cap = max(1, int(config.settings.companion_soft_threads_per_person))
+        try:
+            ceiling = float(config.settings.companion_soft_thread_salience_ceiling)
+        except (TypeError, ValueError):
+            ceiling = 0.4
+        ceiling = max(0.0, min(1.0, ceiling))
+        if ceiling <= 0.0:
+            return                              # a zero ceiling scales every matter to 0 → all dropped;
+                                                # skip the whole pass so we don't burn LLM calls for nothing
+        try:
+            rels = await relationships.all_relationships(pool, owner_agent=owner)
+        except Exception:  # noqa: BLE001
+            return
+        for rel in rels[:max_persons]:
+            try:
+                await self._sync_soft_threads_for_person(relationships, pool, owner, rel, cap, ceiling)
+            except Exception as e:  # noqa: BLE001 — one bad person must not starve the rest of the pass
+                log.debug("soft-thread producer: person sync failed (non-fatal): %s", e)
+
+    async def _sync_soft_threads_for_person(self, relationships, pool, owner, rel, cap, ceiling) -> None:
+        """Recall + extract + note + prune one person's soft threads. Split out so a single person's
+        failure is isolated (caught by the caller); each write still goes through ``_safe``."""
+        # Canonicalise the ref FIRST so the soft-thread id and the recall keys match the row note_thread
+        # will actually write to — otherwise a row still under a non-canonical key (pre-alias-seed) would
+        # mint one id this pass and a different one next pass (after the row migrates), duplicating matters.
+        person_ref = rel.person_ref
+        if not person_ref or person_ref == self._GENERIC_REQUESTER:
+            return
+        try:
+            person_ref = await relationships.canonical_person_ref(pool, owner_agent=owner, ref=person_ref)
+        except Exception:  # noqa: BLE001 — canonicalisation is fail-open; fall back to the raw ref
+            pass
+        content = await self._recall_person_content(person_ref)
+        if not content.strip():
+            return                              # no recalled content → nothing to extract (no LLM call)
+        label = person_ref.split(":", 1)[1] if ":" in person_ref else person_ref  # drop the "person:" scheme
+        matters = await self._extract_soft_matters(label, content)
+        if not matters:
+            return
+        # No-reopen guard: read the person's current threads once so a matter they've already ENGAGED
+        # (status 'addressed', set by reciprocation) isn't reopened into a fresh nudge (mirrors P1).
+        try:
+            cur = await relationships.get_relationship(pool, owner_agent=owner, person_ref=person_ref)
+        except Exception:  # noqa: BLE001
+            cur = None
+        addressed_ids = {str(t.get("id")) for t in (getattr(cur, "open_threads", None) or [])
+                         if isinstance(t, dict) and t.get("status") == "addressed"}
+        for m in matters:
+            salience = round(ceiling * m["salience"], 4)   # scale 0..1 into [0, ceiling]
+            if salience <= 0.0:
+                continue
+            tid = self._soft_thread_id(person_ref, m["summary"])
+            if tid in addressed_ids:
+                continue                        # already engaged → don't reopen (P1 no-reopen parity)
+            await self._safe("soft_thread_note", relationships.note_thread(
+                pool, owner_agent=owner, person_ref=person_ref, summary=m["summary"],
+                salience=salience, due_at=None, thread_id=tid))
+        await self._safe("soft_thread_prune", self._prune_soft_threads(pool, owner, person_ref, cap))
+
+    async def _prune_soft_threads(self, pool, owner: str, person_ref: str, cap: int) -> None:
+        """Keep the soft-thread set BOUNDED: at most ``cap`` OPEN ``matter:`` threads (top-N by salience,
+        the ones that actively nudge) plus at most ``cap`` ADDRESSED ones (bounded memory of what the
+        person already engaged, so we don't re-nudge). Everything else soft — excess-open, and any older
+        status — is PHYSICALLY DROPPED from the JSONB (not status-flipped), so LLM paraphrase drift can't
+        grow the array without bound. Non-soft threads (``commit:`` etc.) are preserved untouched. A
+        single rewrite of ``open_threads`` (no write when nothing is dropped)."""
+        from nmem_sym import relationships
+        rel = await relationships.get_relationship(pool, owner_agent=owner, person_ref=person_ref)
+        if rel is None:
+            return
+        threads = list(rel.open_threads or [])
+
+        def _sal(t):
+            try:
+                return float(t.get("salience"))
+            except (TypeError, ValueError):
+                return 0.0
+
+        def _is_soft(t):
+            return isinstance(t, dict) and str(t.get("id") or "").startswith(self._SOFT_THREAD_PREFIX)
+
+        non_soft = [t for t in threads if not _is_soft(t)]
+        open_soft = sorted((t for t in threads if _is_soft(t) and t.get("status") == "open"),
+                           key=_sal, reverse=True)[:cap]
+        addressed_soft = sorted((t for t in threads if _is_soft(t) and t.get("status") == "addressed"),
+                                key=_sal, reverse=True)[:cap]
+        kept = non_soft + open_soft + addressed_soft
+        if len(kept) == len(threads):
+            return                              # nothing dropped → no write
+        await self._safe("soft_thread_prune_write", relationships.upsert_relationship(
+            pool, owner_agent=owner, person_ref=person_ref, open_threads=kept))
 
     async def _refresh_relational_threads(self) -> None:
         """Companion C2 follow-up projection (mirrors the §6.4 competence projection).
@@ -1917,6 +2182,16 @@ class SymbolBridge:
         if config.settings.companion_mode and config.settings.companion_outreach_enabled:
             await self._safe("relational_thread_producer",
                              self._sync_relational_threads_from_commitments())
+
+        # Companion SOFT 'things that matter' PRODUCER (P2): a SECOND writer of open_threads beyond the
+        # formal commitments above — LLM-extract interests/ongoing-situations/preferences from each
+        # person's recalled content and note them as low-salience `matter:` threads. Its OWN opt-in flag
+        # (LLM cost + churn), on top of companion_mode + companion_outreach_enabled; slow cadence + caps
+        # inside. Inert (byte-identical) unless companion_soft_threads_enabled; dormant with no entity tier.
+        if (config.settings.companion_mode and config.settings.companion_outreach_enabled
+                and config.settings.companion_soft_threads_enabled):
+            await self._safe("relational_soft_thread_producer",
+                             self._sync_relational_threads_from_person_content())
 
         # Companion C2 follow-up projection: turn each person's DUE open thread into a standing
         # `relational_thread` concern on the `social` drive (the 'remember + return' core). Same shape
