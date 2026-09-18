@@ -10,8 +10,12 @@ C1 lands the MODEL + persistence + the temperament snapshot; the behaviours that
 later slices, and each field notes its consuming slice:
 
 * ``last_contact_at`` / ``last_reciprocated_at`` — contact history (C2 discharge-on-reciprocation).
-* ``contact_cadence`` (learned EWMA of inter-contact intervals) + ``reciprocation_ewma`` — the
-  learned rhythm + give/take balance (C3 cadence adaptation + reciprocity ledger).
+* ``reciprocation_ewma`` — the give/take credit (C3 reciprocity ledger): warm replies earn credit
+  that discounts the presence cost + tightens the cadence; cold replies erode it.
+* ``contact_cadence`` — RESERVED (a per-person learned interval). C3 derives the cadence rhythm from
+  ``companion_baseline_cadence`` tightened by ``reciprocation_ewma`` rather than learning it from
+  realised send gaps (which would ratchet monotonically — see ``relational_budget``); this column is
+  kept for a future non-circular learned cadence and is not written yet.
 * ``open_threads`` — the follow-up backlog ``[{id, summary, salience, due_at, status}]`` (C2
   "remember + return" producer).
 * ``intimacy_level`` — grows slowly + reciprocally, gates disclosure depth (C4).

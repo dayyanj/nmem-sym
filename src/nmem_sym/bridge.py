@@ -1073,12 +1073,15 @@ class SymbolBridge:
           (a) resolve the standing `relational_thread` concern (person+thread scoped) and
           (b) mark the thread `addressed` (relationships.resolve_thread) —
         both on ANY engagement, because a reply means the loop is no longer an open nudge (§4b.2:
-        resolved when "the person engaged about it"; stop nudging even a curt reply). Then, ONLY on a
+        resolved when "the person engaged about it"; stop nudging even a curt reply). Then, on a
         WARM reply (``outcome_strength > 0``):
           (c) discharge the `social` drive by the score (§4c: relief binds to reciprocated
-              connection — a cold/dismissive reply relieves nothing), and
-          (d) stamp last_reciprocated_at (a reciprocity signal C3 reads for cadence/cost recovery —
-              a score-0 reply must NOT be counted as healthy reciprocation).
+              connection — a cold/dismissive reply relieves nothing),
+          (d) stamp last_reciprocated_at + refund the presence budget (contact_cost) and earn
+              reciprocity credit (reciprocation_ewma ↑) — the give-and-take that lets the companion
+              reach into a warm relationship more freely (C3, §4b.3/§4c);
+        while a COLD (answered, score-0) reply erodes the reciprocity credit (reciprocation_ewma ↓)
+        but refunds nothing and is NOT counted as healthy reciprocation.
         Best-effort; a non-relate row is a no-op."""
         row = await pool.fetchrow(
             "SELECT speech_act, substance FROM symbol_pending_utterances WHERE id = $1", utterance_id)
@@ -1104,23 +1107,39 @@ class SymbolBridge:
                 if (c.drive == "social" and c.target_kind == "relational_thread"
                         and ref.get("thread_id") == thread_id and ref.get("person_ref") == person_ref):
                     self._drives.concerns.resolve(c.key, authorized=True)
-        from nmem_sym import relationships
+        from nmem_sym import relationships, relational_budget as rb
+        from datetime import datetime, timezone
         owner = self.effective_owner()
         # (b) mark the thread addressed (stop nudging — they replied).
         await relationships.resolve_thread(
             pool, owner_agent=owner, person_ref=person_ref, thread_id=thread_id)
-        # (c)+(d) a WARM reply relieves the drive + counts as reciprocation; a cold (score-0) reply
-        # closes the thread but soothes nothing and is NOT logged as healthy reciprocation.
+        # (c)+(d) reciprocity ledger + presence-budget update on the reply QUALITY (C3, §4b.3/§4c):
+        # a WARM reply (score>0) relieves the drive, earns reciprocity credit, refunds the presence
+        # cost, and counts as reciprocation; a COLD (answered, score-0) reply erodes the credit but
+        # soothes nothing, refunds nothing, and is NOT logged as healthy reciprocation.
+        rel = await relationships.get_relationship(pool, owner_agent=owner, person_ref=person_ref)
+        prev_recip = rel.reciprocation_ewma if rel is not None else 0.0
+        now = datetime.now(timezone.utc)
         if outcome_strength > 0:
             try:
                 await self.discharge_drive("social", outcome_strength)
             except Exception as e:
                 log.warning("relate reciprocation: social discharge failed: %s", e)
-            # a datetime for the TIMESTAMPTZ column (a json/float would fail the timestamp cast).
-            from datetime import datetime, timezone
+            recovery = config.settings.companion_cost_recovery_rate
+            cost_age = self._epoch_seconds(rel.contact_cost_at) if rel is not None else None
+            elapsed = (now.timestamp() - cost_age) if cost_age is not None else 0.0
+            decayed = rb.decay_cost(rel.contact_cost if rel is not None else 0.0, elapsed, recovery)
+            new_cost = rb.recover_cost_on_reciprocation(decayed, recovery)
+            # a datetime for the TIMESTAMPTZ columns (a json/float would fail the timestamp cast).
             await relationships.upsert_relationship(
                 pool, owner_agent=owner, person_ref=person_ref,
-                last_reciprocated_at=datetime.now(timezone.utc))
+                last_reciprocated_at=now, contact_cost=new_cost, contact_cost_at=now,
+                reciprocation_ewma=rb.step_reciprocation(prev_recip, 1.0))
+        else:
+            # Cold-but-answered: erode the reciprocity credit (one-sided warmth), leave cost/threads.
+            await relationships.upsert_relationship(
+                pool, owner_agent=owner, person_ref=person_ref,
+                reciprocation_ewma=rb.step_reciprocation(prev_recip, 0.0))
 
     async def _ingest_ask_answer(self, question_text: str, answer_text: str | None,
                                  addressee: str, sid) -> None:
@@ -5369,6 +5388,23 @@ class SymbolBridge:
         })
         await self._maybe_mint_ask(intent)
 
+    @staticmethod
+    def _epoch_seconds(ts) -> float | None:
+        """Coerce a stored timestamp to epoch seconds for elapsed-time math. Accepts a datetime
+        (production TIMESTAMPTZ) or a raw int/float (test fakes use plain numbers); None / unparseable
+        → None (caller treats as 'no prior contact')."""
+        if ts is None:
+            return None
+        if hasattr(ts, "timestamp"):
+            try:
+                return ts.timestamp()
+            except (ValueError, OverflowError, OSError):
+                return None
+        try:
+            return float(ts)
+        except (TypeError, ValueError):
+            return None
+
     async def _do_social(self, intent) -> None:
         """Drive-triggered relational (companion) intent — C1 stub.
 
@@ -5396,6 +5432,12 @@ class SymbolBridge:
         voice (one voice, §3) + this person's `warmth` (per-relationship temperament) + current
         closeness (`intimacy_level`) ride along so the warmth/persona composer stays in character.
         (The candor stance + intimacy-pacing knob are C4 — not carried here.)
+
+        C3 adds the anti-clinginess gate before minting: a substance bar (§2.3 — even a fresh
+        relationship never gets an empty ping), a cadence rhythm check (don't break the person's
+        rhythm), and a presence-budget/initiative worth check (worth = relational_value −
+        effective_cost). On a successful mint it records the outreach on the Relationship (raise the
+        presence cost × modality weight, stamp the contact time).
         """
         if not config.settings.companion_outreach_enabled or self._graph is None or intent is None:
             return
@@ -5419,16 +5461,56 @@ class SymbolBridge:
             dup = None
         if dup:
             return
-        from nmem_sym import relationships
+        from nmem_sym import relationships, relational_budget as rb
+        from datetime import datetime, timezone
+        pool = self._graph.pool
         owner = self.effective_owner()
         rel = await relationships.get_relationship(
-            self._graph.pool, owner_agent=owner, person_ref=person_ref)
+            pool, owner_agent=owner, person_ref=person_ref)
+        # ── C3 presence-budget / cadence / reciprocity gate (anti-clinginess, §2.3/§2.6/§4b/§4c) ──
+        # A fresh relationship faces NO cost/cadence penalty (cost 0, no rhythm to violate) — but it
+        # still clears the substance bar: a trivial thread is remembered, not proactively pinged about
+        # (§2.3 substance-over-pinging). These mechanics are enforced numerically so "back off fast" is
+        # arithmetic, not a prompt (§7).
+        now = datetime.now(timezone.utc)
+        now_s = now.timestamp()
+        recovery = config.settings.companion_cost_recovery_rate
+        recip = rel.reciprocation_ewma if rel is not None else 0.0
+        # relational_value = THIS thread's own pressure (≈ its salience), which the arbiter stamps on
+        # the fired target — NOT intent.pressure (the aggregate winner total), so a low-salience thread
+        # can't ride other threads' pressure through the worth gate. Fall back to the aggregate if a
+        # target carries no per-concern pressure.
+        rv = target.get('pressure')
+        if rv is None:
+            rv = getattr(intent, "pressure", 0.0)
+        relational_value = min(1.0, max(0.0, rv or 0.0))
+        # substance-over-pinging (§2.3): never reach out about a thread below the substance bar — the
+        # one gate that applies even to a brand-new relationship (an empty "hey" is never worth it).
+        if relational_value < config.settings.companion_outreach_substance_threshold:
+            return
+        # cadence rhythm gate: don't break the person's rhythm — only bites once there IS a prior
+        # contact (a never-contacted relationship has no rhythm to violate).
+        prev_contact_s = self._epoch_seconds(rel.last_contact_at) if rel is not None else None
+        if prev_contact_s is not None:
+            interval = rb.effective_interval(config.settings.companion_baseline_cadence, recip)
+            if (now_s - prev_contact_s) < interval:
+                return                               # too soon — respect the cadence (§2.2)
+        # presence-budget + initiative-balance worth gate: worth = relational_value − effective_cost.
+        cost_age = self._epoch_seconds(rel.contact_cost_at) if rel is not None else None
+        elapsed = (now_s - cost_age) if cost_age is not None else 0.0
+        stored_cost = rel.contact_cost if rel is not None else 0.0
+        eff_cost = rb.effective_cost(stored_cost, elapsed, recovery, recip)
+        if not rb.may_initiate(relational_value, eff_cost, config.settings.companion_initiative_balance):
+            return                                   # cost too high / balance human-led → hold (§4c)
         temper = (rel.temperament if rel is not None else {}) or {}
         summary = (target.get('activation') or target.get('description') or "").strip()
         from .pending import consider_utterance
         embedder = getattr(self._graph, "_embedder", None)
         backends = getattr(self._graph, "vllm_backends", None) or config.settings.vllm_backends
         model = getattr(self._graph, "vllm_model", None) or config.settings.vllm_model
+        # Modality (§4e): text is the only produced lane today; the field is carried so a future voice
+        # ChannelSink weights the presence cost higher with NO drive-model change (design decision #5).
+        modality = "text"
         payload = {
             # source = the drive attribution, so the return loop's `drive:<name>` discharge relieves
             # `social` on reciprocation (record_comms_response step 4); the human-readable hook lives
@@ -5439,16 +5521,36 @@ class SymbolBridge:
             "recipient_name": person_ref,
             "thread_id": tid,
             "thread_summary": summary,
+            "modality": modality,
             # composer context: the agent's ONE persona voice (global), this person's warmth
             # (per-relationship temperament snapshot), and current closeness (gates disclosure).
             "persona": config.settings.companion_persona,
             "warmth": temper.get("companion_warmth_intensity"),
             "intimacy_level": float(rel.intimacy_level) if rel is not None else 0.0,
         }
-        await consider_utterance(
-            self._graph.pool, payload, embedder=embedder, llm=(backends, model),
+        result = await consider_utterance(
+            pool, payload, embedder=embedder, llm=(backends, model),
             speech_act="relate", recipient_kind="human", expects="none",
         )
+        # Record the outreach on the Relationship (C3): raise the presence cost (× modality weight)
+        # and stamp the contact time — only once a relate was actually persisted (a relevance-dropped
+        # / failed row is NOT a contact). Re-read the cost HERE, after the (potentially slow, LLM-bound)
+        # compose, so the rise composes on the freshest stored value: a warm-reply refund that landed
+        # during the compose is preserved, not clobbered by a rise built on the pre-compose snapshot.
+        # (The residual read→write gap is tiny; the table is best-effort / not concurrency-hardened —
+        # see relationships.py — and a lost update is a bounded, self-healing cost error, never a crash.)
+        if not (result and result.get("stored")):
+            return
+        mult = config.settings.companion_voice_cost_multiplier if modality == "voice" else 1.0
+        fresh = await relationships.get_relationship(pool, owner_agent=owner, person_ref=person_ref)
+        fresh_cost = fresh.contact_cost if fresh is not None else stored_cost
+        fresh_age = self._epoch_seconds(fresh.contact_cost_at) if fresh is not None else cost_age
+        fresh_elapsed = (now_s - fresh_age) if fresh_age is not None else 0.0
+        decayed = rb.decay_cost(fresh_cost, fresh_elapsed, recovery)
+        new_cost = rb.rise_cost(decayed, config.settings.companion_contact_cost, mult)
+        await relationships.upsert_relationship(
+            pool, owner_agent=owner, person_ref=person_ref,
+            contact_cost=new_cost, contact_cost_at=now, last_contact_at=now)
 
     async def _maybe_mint_ask(self, intent) -> None:
         """Mint an ASK utterance for an outward-seeking curiosity concern (slice 3a). Best-effort

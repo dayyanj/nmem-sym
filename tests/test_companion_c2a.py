@@ -305,10 +305,14 @@ async def test_projection_resolves_addressed_thread(bridge_on):
 # 5. The producer (_maybe_mint_relate)
 # ══════════════════════════════════════════════════════════════════════════════
 
-def _thread_intent(thread_id="t_1", person_ref="alice", summary="the interview"):
-    return Intent(drive_name="social", action="socialize", pressure=0.9,
+def _thread_intent(thread_id="t_1", person_ref="alice", summary="the interview", pressure=0.9):
+    # Mirror the arbiter: the fired target carries the concern's OWN pressure (≈ salience), while the
+    # Intent's pressure is the aggregate winner total; here they match, but the C3 worth gate reads
+    # the target pressure, so tests set it via `pressure`.
+    return Intent(drive_name="social", action="socialize", pressure=pressure,
                   context={"target": {"kind": "relational_thread",
                                       "ref": {"thread_id": thread_id, "person_ref": person_ref},
+                                      "pressure": pressure,
                                       "activation": summary, "description": summary}})
 
 
