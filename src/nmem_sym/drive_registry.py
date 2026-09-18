@@ -680,6 +680,12 @@ DRIVE_REGISTRY: dict[str, DriveSpec] = {
                                           # threshold so a loneliness spiral can signal but never
                                           # dominate the business drives (§7.3a / design §8).
         optional_flag="companion_mode",   # constructed ONLY when the companion lane is on
+        kind_relief={"relational_thread": "socialize"},  # C2: a due open-thread concern routes the
+                                          # social drive's relief to `socialize` → _do_social mints a
+                                          # `relate` about THAT thread (the curiosity→ASK analogue).
+                                          # Only minted when companion_outreach_enabled, so byte-
+                                          # identical off; a diffuse cadence firing (no thread concern)
+                                          # produces no outreach (substance-over-pinging, §2.3).
         backoff=BackoffPolicy("socialize", "social_backoff_base_seconds",
                               "social_backoff_cap_seconds", "drives_contract_social"),
         # DECLARATIVE in C1 (Phase-0 backoff-handle pattern — nothing reads it yet): names social's

@@ -76,7 +76,7 @@ _PENDING_UTTERANCES_MIGRATE_SQL = (
 # nmem/_design/design/desire-to-communicate-speech-acts.md). v1 mints only 'tell'; the
 # ASK / REQUEST_ACTION producers arrive in later slices. Stamped by the producer, never
 # chosen freely by the model (keeps the generator epistemic, not social).
-SPEECH_ACTS = ("tell", "ask", "request_action")
+SPEECH_ACTS = ("tell", "ask", "request_action", "relate")
 RECIPIENT_KINDS = ("human", "peer")
 EXPECTS = ("none", "answer", "completion")
 
@@ -120,6 +120,22 @@ def _request_template(payload: dict, substance: dict | None = None) -> str:
     return f"Requesting a peer provide: {what}."
 
 
+def _relate_hook(payload: dict, substance: dict | None = None) -> str:
+    """The open thread a RELATE check-in is about — the 'hook' that keeps it substantive (never an
+    empty 'hey', §2.3). Threaded via the relate substance, payload as fallback."""
+    return ((substance or {}).get("thread_summary") or payload.get("thread_summary")
+            or (substance or {}).get("thread") or payload.get("thread")
+            or "how you've been")
+
+
+def _relate_template(payload: dict, substance: dict | None = None) -> str:
+    """Deterministic RELATE phrasing (companion C2) — a warm, first-person check-in ABOUT a
+    remembered thread (never an empty ping). The neutral-warm fallback for the LLM warmth composer;
+    the knob-modulated version is _relate_prompt."""
+    hook = _relate_hook(payload, substance)
+    return f"Hey — I've been thinking about {hook}, and wanted to check in. How's it going?"
+
+
 def _template_utterance(payload: dict, substance: dict | None = None) -> str:
     """Deterministic templated phrasing — cheap, testable, and the fallback for the LLM path.
     High-level grain: names the drive/action that surprised, not internals. When the episode
@@ -130,6 +146,8 @@ def _template_utterance(payload: dict, substance: dict | None = None) -> str:
         return _ask_template(payload, substance)
     if payload.get("speech_act") == "request_action":
         return _request_template(payload, substance)
+    if payload.get("speech_act") == "relate":
+        return _relate_template(payload, substance)
     source = payload.get("source", "") or "something"
     action = payload.get("action_type", "") or "an action"
     valence = payload.get("valence", "")
@@ -193,11 +211,73 @@ def _ask_prompt(payload: dict, template: str, substance: dict | None = None,
     return prompt
 
 
+def _clamp01(x, default: float) -> float:
+    """Clamp a manner knob to [0,1] (defensive — the producer already clamps; a stray value from a
+    hand-built payload must not push the composer out of band)."""
+    v = _f(x, default)
+    return max(0.0, min(1.0, v))
+
+
+def _warmth_band(warmth: float) -> str:
+    """Map the [0,1] warmth knob to an in-persona instruction band (clamped in-character — you can't
+    dial a reserved persona to gushing; you move within its register)."""
+    if warmth >= 0.66:
+        return "genuinely warm and openly caring, but not gushing or performative"
+    if warmth >= 0.33:
+        return "friendly and considerate, measured"
+    return "warm underneath but understated and light-touch"
+
+
+def _relate_prompt(payload: dict, template: str, substance: dict | None = None,
+                   *, context: str | None = None, recipient_name: str | None = None) -> str:
+    """Prompt the LLM to phrase a warm relational check-in (companion C2) — first person, one
+    sentence, no preamble. Grounded in a remembered thread (the hook, never an empty ping) and
+    composed in the agent's ONE persona voice (§3), at the per-relationship `warmth` intensity
+    (clamped in-persona, §4d). Disclosure depth is gated on current closeness (`intimacy_level`) —
+    light with someone new. Honesty-about-being-AI is a fixed invariant: the prompt forbids
+    fabricated shared history and manufactured urgency/guilt (the dark-pattern floor, §3). (The
+    `candor` stance is a C4 modulation — not consumed here.)"""
+    sub = substance or {}
+    who = (recipient_name or sub.get("recipient_name") or "").strip()
+    hook = _relate_hook(payload, substance)
+    warmth = _clamp01(sub.get("warmth"), 0.55)
+    closeness = _clamp01(sub.get("intimacy_level"), 0.0)
+    persona = (sub.get("persona") or "").strip()
+    prompt = (
+        "You are an AI companion checking in with "
+        f"{('' + who) if who else 'someone you know'} about something that matters to them. "
+        f"Be {_warmth_band(warmth)}. Reach out ONCE, briefly — one natural first-person sentence, "
+        "no preamble, no quotes.\n"
+    )
+    # One voice (§3) / clamped in-persona (§4d): compose in the agent's established character, so the
+    # companion check-in is the same someone as the business voice — the warmth knob modulates WITHIN it.
+    if persona:
+        prompt += f"- stay in your established voice/character: {persona[:200]}\n"
+    prompt += f"- what you're checking in about (the thread you remembered): {hook}\n"
+    # Closeness gates disclosure depth — keep it light unless the relationship has genuinely deepened
+    # (intimacy_level grows slowly + reciprocally; its growth is C4).
+    if closeness < 0.34:
+        prompt += "- keep it light and low-pressure; you are not close yet, so don't over-share or over-intimate\n"
+    ctx = (context or "").strip()
+    if ctx:
+        prompt += f"- it connects to what's going on right now: {ctx[:300]}\n"
+    prompt += (
+        "- you are an AI: do NOT invent shared history, past meetings, or feelings you can't have; "
+        "do NOT use guilt, urgency, or FOMO to prompt a reply\n"
+    )
+    prompt += f'A plain version: "{template}"\n'
+    prompt += "Check in naturally in one sentence:"
+    return prompt
+
+
 def _phrasing_prompt(payload: dict, template: str, substance: dict | None = None,
                      *, context: str | None = None, recipient_name: str | None = None) -> str:
     if payload.get("speech_act") == "ask":
         return _ask_prompt(payload, template, substance,
                            context=context, recipient_name=recipient_name)
+    if payload.get("speech_act") == "relate":
+        return _relate_prompt(payload, template, substance,
+                              context=context, recipient_name=recipient_name)
     facts = _substance_facts(substance)
     who = (recipient_name or "").strip()
     prompt = (
@@ -402,6 +482,31 @@ def _request_substance(payload: dict) -> dict:
     return out
 
 
+# A RELATE's stored 'plan' (companion C2): the open thread the warm check-in is ABOUT (the hook +
+# its id, so the reciprocation return-loop can resolve the right thread), the person it's addressed
+# to, and what the warmth/persona composer grounds in — the agent's `persona` voice (one voice,
+# §3), the per-RELATIONSHIP `warmth` (from the persisted temperament snapshot, so a warm person gets
+# a warmer check-in), and the current `intimacy_level` (closeness, which gates disclosure depth).
+# Everything the composer and the return path need must live in `substance` — the dispatch/delivery
+# recompose only carries substance, not loose payload keys. (The `candor` stance and the
+# intimacy-PACING knob are C4 items — added when the composer consumes them, not carried dead here.)
+_RELATE_SUBSTANCE_FIELDS = ("person_ref", "recipient_name", "thread_id", "thread_summary",
+                            "persona", "warmth", "intimacy_level")
+
+
+def _relate_substance(payload: dict) -> dict:
+    """Build a RELATE's stored substance from the producer's payload — the thread hook + id, the
+    person, and the persona/warmth/closeness context the composer uses. String fields are clipped;
+    non-string scalars (ids, the [0,1] knob values) pass through unclipped."""
+    out: dict = {}
+    for key in _RELATE_SUBSTANCE_FIELDS:
+        v = payload.get(key)
+        if v in (None, ""):
+            continue
+        out[key] = v[:_MAX_SUBSTANCE_FIELD_CHARS] if isinstance(v, str) else v
+    return out
+
+
 async def consider_utterance(pool, payload: dict, *, emit: bool = True,
                              embedder=None, llm=None,
                              speech_act: str = "tell", recipient_kind: str = "human",
@@ -439,6 +544,8 @@ async def consider_utterance(pool, payload: dict, *, emit: bool = True,
         substance = _ask_substance(payload)
     elif speech_act == "request_action":
         substance = _request_substance(payload)      # task_type + payload for the delegation seam (5b)
+    elif speech_act == "relate":
+        substance = _relate_substance(payload)        # thread hook + relational/manner context (C2)
     else:
         substance = await hydrate_substance(pool, payload)
     text = await render_utterance(payload, llm=llm, substance=substance)
@@ -457,6 +564,13 @@ async def consider_utterance(pool, payload: dict, *, emit: bool = True,
         # never mis-delivered. Not interest-gated: a request is a need (relevance is nominal).
         addressee = recipients.resolve_request(payload.get("task_type") or "")
         recipient_kind = "peer"
+        relevance = 1.0
+    elif speech_act == "relate":
+        # Companion C2: the addressee is the PERSON (a Relationship, keyed by person_ref), which the
+        # producer already resolved — not an interest/capability match. A relate is drive-triggered
+        # relational outreach (a need), so it is NOT interest-gated (relevance nominal, like a request).
+        addressee = payload.get("person_ref") or ""
+        recipient_kind = "human"
         relevance = 1.0
     else:
         addressee, relevance = recipients.best_match({**payload, "text": text}, embedder=embedder)

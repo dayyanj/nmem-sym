@@ -25,6 +25,7 @@ table sits empty until the companion lane writes, and no failure here raises int
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from dataclasses import dataclass, field
@@ -259,3 +260,82 @@ async def all_relationships(
     except Exception as e:  # noqa: BLE001
         log.debug("all_relationships failed (non-fatal): %s", e)
         return []
+
+
+# ── Open follow-up threads (the "remember" half of remember+return, companion C2) ─────────────
+# An open thread is a remembered commitment / thing-that-matters ("the interview tomorrow"), stored
+# on the Relationship's open_threads JSONB as {id, summary, salience, due_at, status}. The C2
+# projection turns each OPEN, due thread into a standing `relational_thread` concern (pressure =
+# salience, once due; a future due_at gates it out entirely — see the projection); resolving a
+# thread (the person engaged, or it's stale) stops that pressure.
+
+def _thread_id_for(summary: str) -> str:
+    """A stable thread id derived from the summary, so re-noting the same thing dedups instead of
+    piling up duplicate threads. Callers may pass an explicit id instead."""
+    return "t_" + hashlib.sha1(summary.strip().lower().encode("utf-8")).hexdigest()[:12]
+
+
+async def note_thread(
+    pool, *, owner_agent: str, person_ref: str, summary: str,
+    salience: float = 0.5, due_at: float | None = None,
+    thread_id: str | None = None,
+) -> str | None:
+    """Record (or refresh) an open follow-up thread on a person's Relationship — the "remember"
+    half. Creates the Relationship (with the seeded temperament) if absent. Idempotent per thread
+    id: re-noting the same summary refreshes salience/due_at and reopens it. Read-modify-write on
+    open_threads (host-signalled threads are low-frequency; not concurrency-hardened — a future
+    JSONB-side update can replace this if it becomes hot). Returns the thread id, or None (disabled
+    / missing args / persist failed).
+    """
+    if not _enabled() or not person_ref or not summary:
+        return None
+    # Defensive coercion (fail-soft, matching the module contract): a bad salience/due_at must not
+    # raise into the host, nor let a non-JSON-serializable due_at (e.g. a datetime) reach json.dumps
+    # and silently lose the WHOLE relationship write. An unparseable due_at → None (treated as due now).
+    try:
+        salience_f = float(salience)
+    except (TypeError, ValueError):
+        salience_f = 0.5
+    due_f: float | None = None
+    if due_at is not None:
+        try:
+            due_f = float(due_at)
+        except (TypeError, ValueError):
+            due_f = None
+    tid = thread_id or _thread_id_for(summary)
+    rel = await get_relationship(pool, owner_agent=owner_agent, person_ref=person_ref)
+    threads = list(rel.open_threads) if rel is not None else []
+    entry = {"id": tid, "summary": summary[:400], "salience": salience_f,
+             "due_at": due_f, "status": "open"}
+    for i, t in enumerate(threads):
+        if t.get("id") == tid:
+            threads[i] = entry
+            break
+    else:
+        threads.append(entry)
+    ok = await upsert_relationship(
+        pool, owner_agent=owner_agent, person_ref=person_ref, open_threads=threads)
+    return tid if ok is not None else None
+
+
+async def resolve_thread(
+    pool, *, owner_agent: str, person_ref: str, thread_id: str, status: str = "addressed",
+) -> bool:
+    """Close an open thread (the "return" completed — the person engaged about it, or it's stale) by
+    marking it ``status`` (default 'addressed') so the projection stops minting its concern. Returns
+    True iff a matching thread's status changed."""
+    if not _enabled() or not person_ref or not thread_id:
+        return False
+    rel = await get_relationship(pool, owner_agent=owner_agent, person_ref=person_ref)
+    if rel is None:
+        return False
+    threads = list(rel.open_threads)
+    changed = False
+    for t in threads:
+        if t.get("id") == thread_id and t.get("status") != status:
+            t["status"] = status
+            changed = True
+    if changed:
+        await upsert_relationship(
+            pool, owner_agent=owner_agent, person_ref=person_ref, open_threads=threads)
+    return changed

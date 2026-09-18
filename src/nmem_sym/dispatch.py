@@ -131,6 +131,7 @@ async def dispatch_pending(
             {join_sql}
             WHERE p.status = 'pending'
               AND p.speech_act IS DISTINCT FROM 'request_action'
+              AND p.speech_act IS DISTINCT FROM 'relate'
             ORDER BY p.created_at
             LIMIT $2
             """,

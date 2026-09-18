@@ -44,6 +44,7 @@ EXPECTED_CONCERN_KIND_RELIEF = {
     "capability": "extract", "region": "explore", "link": "ground_sensory",
     "sensory_cluster": "ground_sensory", "recall_query": "recall",
     "curiosity_signal": "explore", "papered_over": "reckon",
+    "relational_thread": "socialize",  # companion C2: due open-thread → relate
 }
 # (threshold, decay_rate, satisfaction, cooldown, max_pressure)
 EXPECTED_PARAMS = {

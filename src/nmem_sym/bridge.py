@@ -1580,6 +1580,68 @@ class SymbolBridge:
             elif c.suspended_until:
                 c.suspended_until = 0.0   # backoff expired → firing-eligible again
 
+    async def _refresh_relational_threads(self) -> None:
+        """Companion C2 follow-up projection (mirrors the §6.4 competence projection).
+
+        Turn each person's DUE open thread into a standing `relational_thread` concern on the
+        `social` drive so it fires with a real hook to RETURN to (the 'remember + return' core).
+        Due-ness is a BINARY GATE in C2a: a thread with a future ``due_at`` generates NO pressure
+        (don't reach out before it's time), and once due (``due_at`` None, or now ≥ due_at) its
+        pressure is its ``salience`` (a graded overdue-ness ramp — §4b.2's "× due-ness" factor — is
+        deferred; today due-ness ∈ {gated-out, 1}). The concern
+        is ``resolve_on_action=False`` — sending a relate does NOT clear it (non-instrumentality:
+        relief is re-earned only by reciprocation, C2b), so this projection is the single owner of
+        its lifecycle: it resolves a concern here once its thread is no longer open+due (addressed
+        via resolve_thread, removed, or not-yet-due). Source-derived, fail-open; inert unless
+        companion_outreach_enabled (gated at the call site).
+        """
+        drives = self._drives
+        if drives is None or getattr(drives, "concerns", None) is None:
+            return
+        drive = drives.drives.get('social')
+        if drive is None:                       # companion_mode off → no social drive → nothing to do
+            return
+        from nmem_sym import relationships
+        import time as _t
+        max_p = drive.params.max_pressure
+        owner = self.effective_owner()
+        now = _t.time()
+        rels = await relationships.all_relationships(self._graph.pool, owner_agent=owner)
+        live_keys: set[str] = set()
+        for rel in rels:
+            for t in (rel.open_threads or []):
+                if not isinstance(t, dict) or t.get("status") != "open":
+                    continue
+                tid = t.get("id")
+                if not tid:
+                    continue
+                due_at = t.get("due_at")
+                try:
+                    due_now = due_at is None or now >= float(due_at)
+                except (TypeError, ValueError):
+                    due_now = True              # unparseable due_at → treat as due (fail toward acting)
+                if not due_now:
+                    continue                    # not due yet → no pressure (don't nag before it's time)
+                try:
+                    salience = max(0.0, min(1.0, float(t.get("salience"))))
+                except (TypeError, ValueError):
+                    salience = 0.5
+                if salience <= 0.0:
+                    continue
+                ref = {"thread_id": tid, "person_ref": rel.person_ref}
+                summary = (t.get("summary") or "a thread")
+                cc = drives.concerns.mirror(
+                    'social', 'relational_thread', ref, min(max_p, salience),
+                    summary[:200], max_p, activation_hint=summary[:200])
+                cc.resolve_on_action = False    # §4c: sending doesn't relieve; reciprocation does
+                live_keys.add(cc.key)
+        # Resolve concerns whose thread is no longer open+due (addressed / removed / not-yet-due) —
+        # this projection owns the relational_thread concern lifecycle end to end.
+        for c in list(drives.concerns.all()):
+            if (c.drive == 'social' and c.target_kind == 'relational_thread'
+                    and c.key not in live_keys):
+                drives.concerns.resolve(c.key, authorized=True)
+
     async def tick_drives(self, dt: float) -> list:
         """Advance drives by dt seconds. Returns any intents that fired.
 
@@ -1625,6 +1687,16 @@ class SymbolBridge:
         if (config.settings.drives_contract_competence and config.settings.drives_relief_engine
                 and config.settings.self_capability_enabled):
             await self._safe("competence_projection", self._refresh_competence_projection())
+
+        # Companion C2 follow-up projection: turn each person's DUE open thread into a standing
+        # `relational_thread` concern on the `social` drive (the 'remember + return' core). Same shape
+        # as the competence projection — source-derived (reads relationships), fail-open, and routes
+        # through select_relief_action, so gated on drives_relief_engine like competence. Inert
+        # (byte-identical) unless companion_mode AND companion_outreach_enabled; dormant until a
+        # thread is noted.
+        if (config.settings.companion_mode and config.settings.companion_outreach_enabled
+                and config.settings.drives_relief_engine):
+            await self._safe("relational_thread_projection", self._refresh_relational_threads())
 
         # §7.3b: refresh the maturity graph-size cache on a slow cadence (≥60s). In the COMMON tick
         # path (not the obligation-only meta-arbiter) and independent of dreamstate, so the
@@ -5230,19 +5302,80 @@ class SymbolBridge:
     async def _do_social(self, intent) -> None:
         """Drive-triggered relational (companion) intent — C1 stub.
 
-        The companion lane's `social` drive fired. C1 has NO built-in relational outreach: the
-        `relate` producer + warmth/persona composer that turn this pressure into a warm check-in,
-        and its delivery via the host ChannelSink, are C2. We emit a viz event so the intent is
-        observable and the pressure isn't consumed silently, but produce nothing — and the dispatch
-        branch reports strength 0.0, so firing relieves nothing (the non-instrumentality invariant:
-        a healthy companion doesn't soothe its own drive by reaching out; relief is re-earned only
-        when the host reports a reciprocated response via discharge_drive). Deliberately does NOT
-        mint an utterance (contrast _do_communicate's _maybe_mint_ask) — no outreach in C1.
+        The companion lane's `social` drive fired. We emit a viz event so the intent is observable
+        and the pressure isn't consumed silently, then (C2) mint a warm `relate` check-in IFF the
+        firing carries a due `relational_thread` concern (a real hook to return to). The dispatch
+        branch still reports strength 0.0, so firing relieves nothing (the non-instrumentality
+        invariant: a healthy companion doesn't soothe its own drive by reaching out; relief is
+        re-earned only when the host reports a reciprocated response via discharge_drive — C2b). A
+        diffuse cadence firing (no thread concern) mints nothing (substance-over-pinging, §2.3), and
+        with companion_outreach_enabled off this stays the C1 viz-only stub (byte-identical to C1).
         """
         await viz_emit('bridge.social', {
             'pressure': round(intent.pressure, 3) if intent else None,
             'drive': intent.drive_name if intent else None,
         })
+        await self._maybe_mint_relate(intent)
+
+    async def _maybe_mint_relate(self, intent) -> None:
+        """Mint a `relate` utterance for a due relational-thread concern (companion C2 — the 'return'
+        half). Best-effort and no-op unless `companion_outreach_enabled` AND the fired intent names a
+        `relational_thread` concern carrying a thread id + person (a diffuse cadence firing has no
+        thread → no outreach). The thread id + person ride the relate's substance so the C2b return
+        path resolves the right thread + discharges `social` on reciprocation; the agent's persona
+        voice (one voice, §3) + this person's `warmth` (per-relationship temperament) + current
+        closeness (`intimacy_level`) ride along so the warmth/persona composer stays in character.
+        (The candor stance + intimacy-pacing knob are C4 — not carried here.)
+        """
+        if not config.settings.companion_outreach_enabled or self._graph is None or intent is None:
+            return
+        target = (intent.context or {}).get('target') or {}
+        if target.get('kind') != 'relational_thread':
+            return
+        ref = target.get('ref') or {}
+        tid = ref.get('thread_id')
+        person_ref = ref.get('person_ref')
+        if not tid or not person_ref:
+            return
+        # Dedup (mirrors _maybe_mint_ask): a relational_thread concern is resolve_on_action=False and
+        # persists until reciprocation, so it would re-fire each cooldown. Skip when a relate for this
+        # thread is already outstanding (pending or delivered) — the ONE open relate carries the hook.
+        try:
+            dup = await self._graph.pool.fetchval(
+                "SELECT 1 FROM symbol_pending_utterances WHERE speech_act='relate' "
+                "AND status IN ('pending','delivered') "
+                "AND substance->>'thread_id' = $1 LIMIT 1", str(tid))
+        except Exception:                          # a lookup hiccup must not block a genuine relate
+            dup = None
+        if dup:
+            return
+        from nmem_sym import relationships
+        owner = self.effective_owner()
+        rel = await relationships.get_relationship(
+            self._graph.pool, owner_agent=owner, person_ref=person_ref)
+        temper = (rel.temperament if rel is not None else {}) or {}
+        summary = (target.get('activation') or target.get('description') or "").strip()
+        from .pending import consider_utterance
+        embedder = getattr(self._graph, "_embedder", None)
+        backends = getattr(self._graph, "vllm_backends", None) or config.settings.vllm_backends
+        model = getattr(self._graph, "vllm_model", None) or config.settings.vllm_model
+        payload = {
+            "source": summary[:80] or "checking in",
+            "action_type": "relate",
+            "person_ref": person_ref,
+            "recipient_name": person_ref,
+            "thread_id": tid,
+            "thread_summary": summary,
+            # composer context: the agent's ONE persona voice (global), this person's warmth
+            # (per-relationship temperament snapshot), and current closeness (gates disclosure).
+            "persona": config.settings.companion_persona,
+            "warmth": temper.get("companion_warmth_intensity"),
+            "intimacy_level": float(rel.intimacy_level) if rel is not None else 0.0,
+        }
+        await consider_utterance(
+            self._graph.pool, payload, embedder=embedder, llm=(backends, model),
+            speech_act="relate", recipient_kind="human", expects="none",
+        )
 
     async def _maybe_mint_ask(self, intent) -> None:
         """Mint an ASK utterance for an outward-seeking curiosity concern (slice 3a). Best-effort
