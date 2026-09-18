@@ -1014,7 +1014,10 @@ class SymbolBridge:
                                    actual_strength=outcome_strength, emit=False)
         except Exception as e:
             log.warning("record_comms_response: comms-value update failed: %s", e)
-        if source.startswith("drive:") and outcome_strength > 0:
+        # A relate is EXCLUDED here: its social-drive discharge lives in the relate branch below,
+        # gated on `answered` too — an IGNORED relate scored >0 by a residual valence term must NOT
+        # soothe the drive (non-instrumentality, §4c). Every other drive: source keeps its behaviour.
+        if source.startswith("drive:") and outcome_strength > 0 and row_sa != "relate":
             try:
                 await self.discharge_drive(source.split(":", 1)[1], outcome_strength)
             except Exception as e:
@@ -1027,6 +1030,17 @@ class SymbolBridge:
                 await self._integrate_ask_answer(pool, utterance_id, answer_text)
             except Exception as e:
                 log.warning("record_comms_response: ASK answer-integration failed: %s", e)
+        # 4b) RELATE return path (companion C2b): the person engaged, so close the RELATIONAL loop.
+        # Gated on companion_outreach_enabled + `answered` — an IGNORED relate (answered=False)
+        # relieves NOTHING and leaves the thread open (§4c). The score decides how much: engagement
+        # (any answered reply) resolves the thread's concern + marks it addressed (stop nudging); a
+        # WARM reply (score>0) additionally relieves the social drive and counts as reciprocation
+        # (stamps last_reciprocated_at — a signal C3 reads, so a cold score-0 reply must NOT set it).
+        if config.settings.companion_outreach_enabled and answered:
+            try:
+                await self._integrate_relate_reciprocation(pool, utterance_id, outcome_strength)
+            except Exception as e:
+                log.warning("record_comms_response: RELATE reciprocation failed: %s", e)
 
     async def _integrate_ask_answer(self, pool, utterance_id: int, answer_text: str | None) -> None:
         """Close an answered ASK (slice 3b): if the delivered row is an ASK, route the reply's
@@ -1051,6 +1065,62 @@ class SymbolBridge:
         # (b) discharge the originating uncertainty
         if sid is not None:
             await self._discharge_ask_curiosity(int(sid))
+
+    async def _integrate_relate_reciprocation(self, pool, utterance_id: int,
+                                              outcome_strength: float) -> None:
+        """Close an engaged-with RELATE (companion C2b): the caller has already confirmed the person
+        replied (`answered`). Read the thread id + person from the row's substance, then:
+          (a) resolve the standing `relational_thread` concern (person+thread scoped) and
+          (b) mark the thread `addressed` (relationships.resolve_thread) —
+        both on ANY engagement, because a reply means the loop is no longer an open nudge (§4b.2:
+        resolved when "the person engaged about it"; stop nudging even a curt reply). Then, ONLY on a
+        WARM reply (``outcome_strength > 0``):
+          (c) discharge the `social` drive by the score (§4c: relief binds to reciprocated
+              connection — a cold/dismissive reply relieves nothing), and
+          (d) stamp last_reciprocated_at (a reciprocity signal C3 reads for cadence/cost recovery —
+              a score-0 reply must NOT be counted as healthy reciprocation).
+        Best-effort; a non-relate row is a no-op."""
+        row = await pool.fetchrow(
+            "SELECT speech_act, substance FROM symbol_pending_utterances WHERE id = $1", utterance_id)
+        if row is None or row["speech_act"] != "relate":
+            return
+        sub = row["substance"]
+        if isinstance(sub, str):
+            try:
+                sub = json.loads(sub)
+            except (ValueError, TypeError):
+                sub = {}
+        sub = sub or {}
+        person_ref = sub.get("person_ref")
+        thread_id = sub.get("thread_id")
+        if not person_ref or not thread_id:
+            return
+        # (a) resolve the live standing concern for this thread — person+thread scoped so one
+        # person's reply never resolves another person's same-named thread. (The projection would
+        # also resolve it next tick once the thread is no longer open; do it now for prompt relief.)
+        if self._drives is not None and self._drives.concerns is not None:
+            for c in list(self._drives.concerns.all()):
+                ref = c.target_ref or {}
+                if (c.drive == "social" and c.target_kind == "relational_thread"
+                        and ref.get("thread_id") == thread_id and ref.get("person_ref") == person_ref):
+                    self._drives.concerns.resolve(c.key, authorized=True)
+        from nmem_sym import relationships
+        owner = self.effective_owner()
+        # (b) mark the thread addressed (stop nudging — they replied).
+        await relationships.resolve_thread(
+            pool, owner_agent=owner, person_ref=person_ref, thread_id=thread_id)
+        # (c)+(d) a WARM reply relieves the drive + counts as reciprocation; a cold (score-0) reply
+        # closes the thread but soothes nothing and is NOT logged as healthy reciprocation.
+        if outcome_strength > 0:
+            try:
+                await self.discharge_drive("social", outcome_strength)
+            except Exception as e:
+                log.warning("relate reciprocation: social discharge failed: %s", e)
+            # a datetime for the TIMESTAMPTZ column (a json/float would fail the timestamp cast).
+            from datetime import datetime, timezone
+            await relationships.upsert_relationship(
+                pool, owner_agent=owner, person_ref=person_ref,
+                last_reciprocated_at=datetime.now(timezone.utc))
 
     async def _ingest_ask_answer(self, question_text: str, answer_text: str | None,
                                  addressee: str, sid) -> None:
@@ -5360,7 +5430,10 @@ class SymbolBridge:
         backends = getattr(self._graph, "vllm_backends", None) or config.settings.vllm_backends
         model = getattr(self._graph, "vllm_model", None) or config.settings.vllm_model
         payload = {
-            "source": summary[:80] or "checking in",
+            # source = the drive attribution, so the return loop's `drive:<name>` discharge relieves
+            # `social` on reciprocation (record_comms_response step 4); the human-readable hook lives
+            # in thread_summary. action_type marks it a relate for the comms-value EWMA.
+            "source": "drive:social",
             "action_type": "relate",
             "person_ref": person_ref,
             "recipient_name": person_ref,

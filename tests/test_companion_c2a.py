@@ -146,10 +146,15 @@ class RelPool:
                     "contact_cost_at": cost_at, "temperament": temper or "{}",
                     "created_at": 1, "updated_at": 1, "metadata": meta or "{}"})
                 return True
-            if threads is not None:
-                existing["open_threads"] = threads          # only field the helpers update here
-            if meta is not None:
-                existing["metadata"] = meta
+            # faithful COALESCE update: a non-None arg overwrites; None leaves unchanged. temperament
+            # ($10) is created-once (absent from the real DO UPDATE SET), so it is NOT updated here.
+            for val, key in ((lca, "last_contact_at"), (lra, "last_reciprocated_at"),
+                             (cad, "contact_cadence"), (rec, "reciprocation_ewma"),
+                             (threads, "open_threads"), (inti, "intimacy_level"),
+                             (cost, "contact_cost"), (cost_at, "contact_cost_at"),
+                             (meta, "metadata")):
+                if val is not None:
+                    existing[key] = val
             return False
         if "INSERT INTO symbol_pending_utterances" in sql:
             self._pid += 1

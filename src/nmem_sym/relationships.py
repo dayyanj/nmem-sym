@@ -269,10 +269,14 @@ async def all_relationships(
 # salience, once due; a future due_at gates it out entirely — see the projection); resolving a
 # thread (the person engaged, or it's stale) stops that pressure.
 
-def _thread_id_for(summary: str) -> str:
-    """A stable thread id derived from the summary, so re-noting the same thing dedups instead of
-    piling up duplicate threads. Callers may pass an explicit id instead."""
-    return "t_" + hashlib.sha1(summary.strip().lower().encode("utf-8")).hexdigest()[:12]
+def _thread_id_for(person_ref: str, summary: str) -> str:
+    """A stable thread id derived from (person, summary), so re-noting the same thing for the same
+    person dedups instead of piling up duplicates — while two DIFFERENT people with the same thread
+    summary ("the interview") get DISTINCT ids. Person-scoping matters because downstream matches
+    (the concern resolve, the relate dedup) key on thread_id: a summary-only id would let one
+    person's reciprocation resolve another's thread. Callers may pass an explicit id instead."""
+    key = f"{person_ref}\x00{summary.strip().lower()}"
+    return "t_" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
 
 
 async def note_thread(
@@ -302,7 +306,7 @@ async def note_thread(
             due_f = float(due_at)
         except (TypeError, ValueError):
             due_f = None
-    tid = thread_id or _thread_id_for(summary)
+    tid = thread_id or _thread_id_for(person_ref, summary)
     rel = await get_relationship(pool, owner_agent=owner_agent, person_ref=person_ref)
     threads = list(rel.open_threads) if rel is not None else []
     entry = {"id": tid, "summary": summary[:400], "salience": salience_f,
