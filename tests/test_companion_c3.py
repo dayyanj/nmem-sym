@@ -62,6 +62,20 @@ async def test_first_outreach_allowed_and_records_budget(bridge_c3):
 
 
 @pytest.mark.asyncio
+async def test_voice_modality_weights_the_presence_cost(bridge_c3, monkeypatch):
+    """§4e: a voice-lane companion (companion_outreach_modality='voice') pays the higher voice presence
+    cost on outreach — a spoken interjection is more intrusive than text (P3)."""
+    b, pool = bridge_c3
+    monkeypatch.setattr(cfg.settings, "companion_outreach_modality", "voice")
+    await R.note_thread(pool, owner_agent="", person_ref="alice", summary="the interview")
+    await b._maybe_mint_relate(_thread_intent(summary="the interview"))
+    assert len(_relates(pool)) == 1
+    rel = await R.get_relationship(pool, owner_agent="", person_ref="alice")
+    assert rel.contact_cost == pytest.approx(
+        cfg.settings.companion_contact_cost * cfg.settings.companion_voice_cost_multiplier)
+
+
+@pytest.mark.asyncio
 async def test_second_outreach_within_cadence_is_suppressed(bridge_c3):
     """Reaching out again to the same person immediately — even about a DIFFERENT, un-deduped thread —
     is held by the cadence rhythm gate (§2.2: rhythm, not frequency)."""

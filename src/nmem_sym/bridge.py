@@ -5693,9 +5693,11 @@ class SymbolBridge:
         embedder = getattr(self._graph, "_embedder", None)
         backends = getattr(self._graph, "vllm_backends", None) or config.settings.vllm_backends
         model = getattr(self._graph, "vllm_model", None) or config.settings.vllm_model
-        # Modality (§4e): text is the only produced lane today; the field is carried so a future voice
-        # ChannelSink weights the presence cost higher with NO drive-model change (design decision #5).
-        modality = "text"
+        # Modality (§4e): the configured outreach lane (companion_outreach_modality) — 'voice' makes the
+        # relate incur the higher companion_voice_cost_multiplier presence cost (a spoken interjection is
+        # more intrusive); anything else is 'text' (the cost floor). Channel selection itself is the host
+        # RoutingSink's job (by recipient_kind); this only weights the presence budget at mint.
+        modality = "voice" if config.settings.companion_outreach_modality == "voice" else "text"
         payload = {
             # source = the drive attribution, so the return loop's `drive:<name>` discharge relieves
             # `social` on reciprocation (record_comms_response step 4); the human-readable hook lives
