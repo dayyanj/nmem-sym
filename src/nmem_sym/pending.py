@@ -228,6 +228,40 @@ def _warmth_band(warmth: float) -> str:
     return "warm underneath but understated and light-touch"
 
 
+# The candor FLOOR (§3 invariant, made MECHANICAL per the C1 review): caring candor may be dialed DOWN
+# toward affirmation, but NEVER to pure flattery/sycophancy. The floor has real TEETH — `_candor_stance`
+# has a sub-floor pure-affirmation band, and `_candor_band` clamps the value at this floor so that band
+# is UNREACHABLE. The clamp (not just the wording) is what forbids flattery: delete it and a low candor
+# would emit the flattery band. A NAMED constant so the invariant is code, not prose.
+_CANDOR_FLOOR = 0.25
+
+
+def _candor_stance(c: float) -> str:
+    """Raw candor→stance over the FULL [0,1] range, INCLUDING a sub-floor pure-affirmation band the §3
+    invariant forbids. Callers MUST clamp at ``_CANDOR_FLOOR`` (that clamp is what makes the flattery
+    band unreachable) — use ``_candor_band``. Split out so the floor's teeth are directly testable.
+
+    Band boundaries (0.575 / 0.525) sit BETWEEN the three temperament-preset candor values (warm 0.5,
+    balanced 0.55, reserved 0.6) so the presets read as three DISTINCT stances rather than collapsing
+    into one — reserved is the most candid, warm the most affirming (still honest)."""
+    if c >= 0.575:
+        return ("caring but candid — if something genuinely warrants it, gently say the honest thing "
+                "rather than only affirming")
+    if c >= 0.525:
+        return "warm and honest — kind, but never offer hollow praise or validation you don't mean"
+    if c >= _CANDOR_FLOOR:
+        return "gentle and affirming, yet still sincere — never flatter or say what you don't mean"
+    return "just affirm and validate them, telling them what they want to hear"   # FLATTERY (forbidden)
+
+
+def _candor_band(candor) -> str:
+    """Map the candor knob (§2.9 candor_vs_affirmation) to an in-persona STANCE, CLAMPED at
+    ``_CANDOR_FLOOR`` so the sub-floor flattery band is unreachable (the §3 candor-floor invariant,
+    mechanical). Higher = more willing to gently disagree / hold accountable; lower = more affirming —
+    but every reachable band keeps the companion sincere (caring candor, never hollow validation — §7)."""
+    return _candor_stance(max(_CANDOR_FLOOR, _clamp01(candor, 0.55)))
+
+
 def _relate_prompt(payload: dict, template: str, substance: dict | None = None,
                    *, context: str | None = None, recipient_name: str | None = None) -> str:
     """Prompt the LLM to phrase a warm relational check-in (companion C2) — first person, one
@@ -235,8 +269,9 @@ def _relate_prompt(payload: dict, template: str, substance: dict | None = None,
     composed in the agent's ONE persona voice (§3), at the per-relationship `warmth` intensity
     (clamped in-persona, §4d). Disclosure depth is gated on current closeness (`intimacy_level`) —
     light with someone new. Honesty-about-being-AI is a fixed invariant: the prompt forbids
-    fabricated shared history and manufactured urgency/guilt (the dark-pattern floor, §3). (The
-    `candor` stance is a C4 modulation — not consumed here.)"""
+    fabricated shared history and manufactured urgency/guilt (the dark-pattern floor, §3). The
+    `candor` stance (§2.9, C4) modulates affirmation-vs-honesty, clamped at the candor floor so it is
+    never pure flattery (§3)."""
     sub = substance or {}
     who = (recipient_name or sub.get("recipient_name") or "").strip()
     hook = _relate_hook(payload, substance)
@@ -258,6 +293,8 @@ def _relate_prompt(payload: dict, template: str, substance: dict | None = None,
     # (intimacy_level grows slowly + reciprocally; its growth is C4).
     if closeness < 0.34:
         prompt += "- keep it light and low-pressure; you are not close yet, so don't over-share or over-intimate\n"
+    # Candor stance (§2.9, C4): affirmation↔honesty, clamped at the candor floor (never pure flattery, §3).
+    prompt += f"- {_candor_band(sub.get('candor'))}\n"
     ctx = (context or "").strip()
     if ctx:
         prompt += f"- it connects to what's going on right now: {ctx[:300]}\n"
@@ -488,10 +525,11 @@ def _request_substance(payload: dict) -> dict:
 # §3), the per-RELATIONSHIP `warmth` (from the persisted temperament snapshot, so a warm person gets
 # a warmer check-in), and the current `intimacy_level` (closeness, which gates disclosure depth).
 # Everything the composer and the return path need must live in `substance` — the dispatch/delivery
-# recompose only carries substance, not loose payload keys. (The `candor` stance and the
-# intimacy-PACING knob are C4 items — added when the composer consumes them, not carried dead here.)
+# recompose only carries substance, not loose payload keys. `candor` (§2.9, C4) is the per-relationship
+# candor-vs-affirmation stance the composer clamps at the candor floor; `intimacy_level` is the current
+# closeness the composer gates disclosure on (its PACING/growth on mutual reciprocation is bridge-side).
 _RELATE_SUBSTANCE_FIELDS = ("person_ref", "recipient_name", "thread_id", "thread_summary",
-                            "persona", "warmth", "intimacy_level")
+                            "persona", "warmth", "candor", "intimacy_level")
 
 
 def _relate_substance(payload: dict) -> dict:

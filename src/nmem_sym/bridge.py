@@ -1137,16 +1137,29 @@ class SymbolBridge:
             elapsed = (now.timestamp() - cost_age) if cost_age is not None else 0.0
             decayed = rb.decay_cost(rel.contact_cost if rel is not None else 0.0, elapsed, recovery)
             new_cost = rb.recover_cost_on_reciprocation(decayed, recovery)
+            # C4 intimacy pacing (§2.8): a WARM reply is a MUTUAL exchange → deepen closeness slowly,
+            # paced by companion_intimacy_pacing (only warm reciprocation grows it — never one-sided
+            # outreach; the composer gates disclosure on the current level, so no instant over-intimacy).
+            new_intimacy = rb.deepen_intimacy(
+                rel.intimacy_level if rel is not None else 0.0,
+                config.settings.companion_intimacy_pacing)
             # a datetime for the TIMESTAMPTZ columns (a json/float would fail the timestamp cast).
             await relationships.upsert_relationship(
                 pool, owner_agent=owner, person_ref=person_ref,
                 last_reciprocated_at=now, contact_cost=new_cost, contact_cost_at=now,
-                reciprocation_ewma=rb.step_reciprocation(prev_recip, 1.0))
+                reciprocation_ewma=rb.step_reciprocation(prev_recip, 1.0),
+                intimacy_level=new_intimacy)
         else:
-            # Cold-but-answered: erode the reciprocity credit (one-sided warmth), leave cost/threads.
+            # Cold-but-answered: erode the reciprocity credit (one-sided warmth) AND cool the closeness
+            # (§2.8 is reciprocal — a cold exchange walks intimacy back, symmetric to warm deepening);
+            # leave cost/threads. Pure silence (no reply) can't reach here — the backoff spaces it out.
+            new_intimacy = rb.cool_intimacy(
+                rel.intimacy_level if rel is not None else 0.0,
+                config.settings.companion_intimacy_pacing)
             await relationships.upsert_relationship(
                 pool, owner_agent=owner, person_ref=person_ref,
-                reciprocation_ewma=rb.step_reciprocation(prev_recip, 0.0))
+                reciprocation_ewma=rb.step_reciprocation(prev_recip, 0.0),
+                intimacy_level=new_intimacy)
 
     async def _ingest_ask_answer(self, question_text: str, answer_text: str | None,
                                  addressee: str, sid) -> None:
@@ -5547,6 +5560,8 @@ class SymbolBridge:
             # (per-relationship temperament snapshot), and current closeness (gates disclosure).
             "persona": config.settings.companion_persona,
             "warmth": temper.get("companion_warmth_intensity"),
+            # candor stance (§2.9, C4): the composer clamps it at the candor floor (never pure flattery).
+            "candor": temper.get("companion_candor_vs_affirmation"),
             "intimacy_level": float(rel.intimacy_level) if rel is not None else 0.0,
         }
         result = await consider_utterance(

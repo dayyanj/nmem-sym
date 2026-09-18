@@ -154,6 +154,26 @@ def step_reciprocation(ewma: float | None, observation: float, alpha: float = _R
     return clamp01((1.0 - a) * clamp01(ewma) + a * clamp01(observation))
 
 
+_INTIMACY_STEP = 0.1                    # max closeness gained per mutual (warm) exchange, before pacing
+
+
+def deepen_intimacy(current_intimacy: float | None, intimacy_pacing: float | None) -> float:
+    """Grow closeness on a MUTUAL (warm-reciprocated) exchange — slowly and reciprocally (§2.8): a
+    small step (``_INTIMACY_STEP`` × ``companion_intimacy_pacing``) toward 1.0. Only warm reciprocation
+    calls this (the caller gates it), so closeness deepens with give-and-take, never from one-sided
+    outreach; and the composer gates disclosure on the CURRENT closeness, so there is no instant
+    over-intimacy — a reserved-pacing relationship takes many warm exchanges to open up."""
+    return clamp01(clamp01(current_intimacy) + _INTIMACY_STEP * clamp01(intimacy_pacing))
+
+
+def cool_intimacy(current_intimacy: float | None, intimacy_pacing: float | None) -> float:
+    """Erode closeness on a COLD (answered-but-unwarm) exchange — the mutual disclosure broke down, and
+    §2.8 closeness is RECIPROCAL (both directions), not a one-way ratchet. Symmetric to deepen_intimacy:
+    one paced step DOWN, floored at 0.0. (Pure silence — no reply at all — is handled by the C3b backoff
+    suppressing contact, not here, since there's no observed signal to erode on.)"""
+    return clamp01(clamp01(current_intimacy) - _INTIMACY_STEP * clamp01(intimacy_pacing))
+
+
 def initiative_floor(initiative_balance: float | None) -> float:
     """The worth bar an outreach must clear to be worth initiating. A LOW ``initiative_balance``
     (human-led, the default) raises the bar (the agent initiates only high-value contact); a high one
