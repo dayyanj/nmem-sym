@@ -1,0 +1,303 @@
+"""Companion attunement (§2.5 / design §13) — phase 1: the innate-prior affect read + whether-now brake.
+
+Three layers, tested bottom-up:
+  * ``attunement.py`` PURE MATH — reduce_affect (raw prosody → core affect via the innate prior) and
+    whether_now (the suppress-only brake). Pinned here like relational_budget's arithmetic.
+  * ``relationships.record_affect`` — the atomic, update-only affect write on the person's Relationship.
+  * ``bridge.record_prosody`` (the host seam) + the whether-now brake in ``_maybe_mint_relate`` — a
+    fresh reading of a bad moment scales outreach worth DOWN (suppress-only, §13.6); off / stale /
+    neutral / no-reading is byte-identical.
+"""
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from nmem_sym import attunement as A
+from nmem_sym import config as cfg
+from nmem_sym import relationships as R
+from nmem_sym.bridge import SymbolBridge
+from nmem_sym.drives import DriveAccumulator
+from tests.test_bridge import make_mock_graph
+from tests.test_companion_c2a import RelPool, _thread_intent
+
+
+# ── feature fixtures (what the nmem-companion prosody front-end emits) ───────────────────────────
+def _loud_agitated():
+    """Loud, dynamic, high + wide pitch, fast, harsh spectrum → high arousal, negative valence prior."""
+    return {"rms_db_mean": -14.0, "rms_db_range": 22.0, "f0_mean_hz": 240.0,
+            "f0_range_semitones": 11.0, "rate_peaks_per_s": 6.0, "voiced_fraction": 0.8,
+            "spectral_flatness": 0.45, "hf_energy_ratio": 0.55, "spectral_centroid_hz": 3300.0}
+
+
+def _calm():
+    """Quiet, flat, low + narrow pitch, slow, smooth spectrum → low arousal, mildly positive prior."""
+    return {"rms_db_mean": -42.0, "rms_db_range": 4.0, "f0_mean_hz": 100.0,
+            "f0_range_semitones": 1.5, "rate_peaks_per_s": 2.2, "voiced_fraction": 0.8,
+            "spectral_flatness": 0.07, "hf_energy_ratio": 0.18, "spectral_centroid_hz": 1300.0}
+
+
+def _loud_happy():
+    """Loud, dynamic, high + wide pitch, fast — but a SMOOTH spectrum → HIGH arousal, POSITIVE valence.
+    The excited-but-happy case: high arousal must NOT be read as a bad moment (§2.5 false-positive guard)."""
+    return {"rms_db_mean": -14.0, "rms_db_range": 22.0, "f0_mean_hz": 240.0,
+            "f0_range_semitones": 11.0, "rate_peaks_per_s": 6.0, "voiced_fraction": 0.8,
+            "spectral_flatness": 0.06, "hf_energy_ratio": 0.18, "spectral_centroid_hz": 1300.0}
+
+
+# ── pure math: reduce_affect (the innate prior) ─────────────────────────────────────────────────
+def test_reduce_affect_loud_agitated_high_arousal_negative_valence():
+    a = A.reduce_affect(_loud_agitated())
+    assert a["arousal"] > 0.7
+    assert a["valence"] < 0.0
+    assert a["confidence"] > 0.8
+
+
+def test_reduce_affect_loud_happy_high_arousal_positive_valence():
+    """A smooth-spectrum loud/animated voice → high arousal but POSITIVE valence (not a bad moment)."""
+    a = A.reduce_affect(_loud_happy())
+    assert a["arousal"] > 0.7
+    assert a["valence"] > 0.0
+
+
+def test_reduce_affect_calm_low_arousal_nonnegative_valence():
+    a = A.reduce_affect(_calm())
+    assert a["arousal"] < 0.35
+    assert a["valence"] >= 0.0
+    assert a["confidence"] > 0.8
+
+
+def test_reduce_affect_empty_is_neutral_zero_confidence():
+    for bad in (None, {}, {"n_frames": 3}):
+        a = A.reduce_affect(bad)
+        assert a["confidence"] == 0.0
+        assert a["arousal"] == pytest.approx(0.3) and a["valence"] == pytest.approx(0.0)
+
+
+def test_reduce_affect_valence_prior_is_bounded_weak():
+    """The innate valence prior is deliberately weak (§13.3) — it never saturates to ±1."""
+    a = A.reduce_affect(_loud_agitated())
+    assert a["valence"] >= -A._VALENCE_PRIOR_WEIGHT - 1e-9
+
+
+def test_reduce_affect_partial_sample_lowers_confidence():
+    full = A.reduce_affect(_loud_agitated())
+    partial = A.reduce_affect({"rms_db_mean": -14.0, "voiced_fraction": 0.8})  # only one arousal feature
+    assert 0.0 < partial["confidence"] < full["confidence"]
+
+
+# ── pure math: whether_now (the brake) ──────────────────────────────────────────────────────────
+def test_whether_now_distress_brakes():
+    w = A.whether_now(arousal=0.95, valence=-0.9, confidence=1.0, sensitivity=0.7)
+    assert w < 1.0                                    # a bad moment suppresses
+
+
+def test_whether_now_neutral_no_brake():
+    assert A.whether_now(arousal=0.3, valence=0.0, confidence=1.0, sensitivity=0.7) == pytest.approx(1.0)
+
+
+def test_whether_now_zero_confidence_never_brakes():
+    assert A.whether_now(arousal=0.95, valence=-0.9, confidence=0.0, sensitivity=0.7) == 1.0
+
+
+def test_whether_now_sensitivity_zero_disables_brake():
+    assert A.whether_now(arousal=0.95, valence=-0.9, confidence=1.0, sensitivity=0.0) == pytest.approx(1.0)
+
+
+def test_whether_now_is_suppress_only():
+    """Never exceeds 1.0 — positive valence / calm can't ACCELERATE outreach in phase 1 (§13.6)."""
+    for ar in (0.0, 0.3, 0.7, 1.0):
+        for va in (-1.0, -0.3, 0.0, 0.5, 1.0):
+            assert A.whether_now(ar, va, 1.0, 1.0) <= 1.0
+
+
+def test_whether_now_high_arousal_positive_valence_no_brake():
+    """The false-positive guard: an excited HAPPY person (high arousal, positive valence) is NOT a bad
+    moment → no brake, even at max sensitivity."""
+    assert A.whether_now(arousal=0.95, valence=0.5, confidence=1.0, sensitivity=1.0) == pytest.approx(1.0)
+
+
+def test_whether_now_high_arousal_neutral_valence_no_brake():
+    """High arousal ALONE (neutral valence) is not distress — no brake (arousal isn't the trigger)."""
+    assert A.whether_now(arousal=0.95, valence=0.0, confidence=1.0, sensitivity=1.0) == pytest.approx(1.0)
+
+
+def test_whether_now_realistic_distress_brakes_meaningfully():
+    """Regression for the INERT-brake finding: the STRONGEST reading the innate prior can actually emit
+    (via reduce_affect, valence capped at -0.6) must brake enough to matter — not the old ~0.70 no-op."""
+    a = A.reduce_affect(_loud_agitated())
+    w = A.whether_now(a["arousal"], a["valence"], a["confidence"], sensitivity=0.7)
+    assert w < 0.55                                   # enough to drag a substance-passing outreach under the floor
+
+
+# ── store: record_affect (atomic, update-only) ──────────────────────────────────────────────────
+@pytest.fixture
+def on(monkeypatch):
+    monkeypatch.setattr(cfg.settings, "companion_mode", True)
+    monkeypatch.setattr(cfg.settings, "companion_outreach_enabled", True)
+    monkeypatch.setattr(R, "_table_ready", False)
+
+
+@pytest.mark.asyncio
+async def test_record_affect_updates_existing_relationship(on):
+    pool = RelPool()
+    await R.upsert_relationship(pool, owner_agent="", person_ref="person:a")
+    await R.record_affect(pool, owner_agent="", person_ref="person:a",
+                          reading={"arousal": 0.9, "valence": -0.5, "confidence": 1.0, "ts": 123.0})
+    rel = await R.get_relationship(pool, owner_agent="", person_ref="person:a")
+    assert rel.affect["arousal"] == 0.9 and rel.affect["ts"] == 123.0
+
+
+@pytest.mark.asyncio
+async def test_record_affect_noop_without_relationship(on):
+    pool = RelPool()                                  # no row for person:ghost
+    await R.record_affect(pool, owner_agent="", person_ref="person:ghost",
+                          reading={"arousal": 0.9, "valence": -0.5, "confidence": 1.0, "ts": 1.0})
+    assert await R.get_relationship(pool, owner_agent="", person_ref="person:ghost") is None
+
+
+@pytest.mark.asyncio
+async def test_record_affect_merge_preserves_other_keys(on):
+    """The atomic || merge preserves keys it doesn't set (e.g. the phase-2 learned ewma)."""
+    pool = RelPool()
+    await R.upsert_relationship(pool, owner_agent="", person_ref="person:a")
+    await R.record_affect(pool, owner_agent="", person_ref="person:a",
+                          reading={"ewma_arousal": 0.4})            # a phase-2-shaped key
+    await R.record_affect(pool, owner_agent="", person_ref="person:a",
+                          reading={"arousal": 0.8, "ts": 5.0})      # a phase-1 instant reading
+    rel = await R.get_relationship(pool, owner_agent="", person_ref="person:a")
+    assert rel.affect["ewma_arousal"] == 0.4 and rel.affect["arousal"] == 0.8
+
+
+# ── bridge seam: record_prosody ─────────────────────────────────────────────────────────────────
+@pytest.fixture
+def bridge_att(monkeypatch):
+    monkeypatch.setattr(cfg.settings, "companion_mode", True)
+    monkeypatch.setattr(cfg.settings, "companion_outreach_enabled", True)
+    monkeypatch.setattr(cfg.settings, "companion_attunement_enabled", True)
+    monkeypatch.setattr(cfg.settings, "recall_agent_id", "", raising=False)
+    monkeypatch.setattr(R, "_table_ready", False)
+    b = SymbolBridge(make_mock_graph())
+    b._agent_id = ""
+    b._drives = DriveAccumulator()
+    pool = RelPool()
+    b._graph = SimpleNamespace(pool=pool, _embedder=None, vllm_backends=None, vllm_model=None)
+    return b, pool
+
+
+def _relates(pool):
+    return [r for r in pool.pending if r["speech_act"] == "relate"]
+
+
+@pytest.mark.asyncio
+async def test_record_prosody_reduces_and_stores(bridge_att):
+    b, pool = bridge_att
+    await R.upsert_relationship(pool, owner_agent="", person_ref="person:a")
+    await b.record_prosody("person:a", _loud_agitated(), at=1000.0)
+    rel = await R.get_relationship(pool, owner_agent="", person_ref="person:a")
+    assert rel.affect.get("arousal", 0) > 0.7 and rel.affect.get("confidence", 0) > 0.0
+    assert rel.affect.get("ts") == 1000.0
+
+
+@pytest.mark.asyncio
+async def test_record_prosody_noop_when_attunement_off(bridge_att, monkeypatch):
+    b, pool = bridge_att
+    monkeypatch.setattr(cfg.settings, "companion_attunement_enabled", False)
+    await R.upsert_relationship(pool, owner_agent="", person_ref="person:a")
+    await b.record_prosody("person:a", _loud_agitated(), at=1000.0)
+    rel = await R.get_relationship(pool, owner_agent="", person_ref="person:a")
+    assert rel.affect == {}                            # byte-identical: nothing written
+
+
+@pytest.mark.asyncio
+async def test_record_prosody_drops_zero_confidence_sample(bridge_att):
+    b, pool = bridge_att
+    await R.upsert_relationship(pool, owner_agent="", person_ref="person:a")
+    await b.record_prosody("person:a", {"n_frames": 2}, at=1000.0)   # nothing usable → conf 0
+    rel = await R.get_relationship(pool, owner_agent="", person_ref="person:a")
+    assert rel.affect == {}                            # a junk sample doesn't clobber
+
+
+# ── the brake in _maybe_mint_relate (END-TO-END: real feature dicts through record_prosody) ─────────
+# These drive the REAL pipeline (record_prosody → reduce_affect → the innate prior, valence capped at
+# -0.6) rather than injecting an impossible reading — so they certify the behaviour the system can
+# actually produce (the earlier valence=-1.0 tests masked an inert brake; review finding).
+async def _seed_thread(pool, person="alice", summary="the interview"):
+    await R.note_thread(pool, owner_agent="", person_ref=person, summary=summary)
+
+
+@pytest.mark.asyncio
+async def test_brake_suppresses_outreach_on_real_fresh_distress(bridge_att):
+    """A REAL loud/agitated/harsh reading (via record_prosody) drags a substance-passing outreach below
+    the initiative floor → held. Regression for the inert-brake finding (must work on real inputs)."""
+    b, pool = bridge_att
+    await _seed_thread(pool)
+    await b.record_prosody("alice", _loud_agitated(), at=time.time())     # real distress, fresh
+    await b._maybe_mint_relate(_thread_intent(summary="the interview", pressure=0.6))
+    assert len(_relates(pool)) == 0                    # suppressed by the whether-now brake
+
+
+@pytest.mark.asyncio
+async def test_same_real_outreach_allowed_when_attunement_off(bridge_att, monkeypatch):
+    """Control: identical real distress, attunement off → outreach goes through (byte-identical to pre-§13).
+    (record_prosody with the flag on writes the reading; flipping off only disables the brake read.)"""
+    b, pool = bridge_att
+    await _seed_thread(pool)
+    await b.record_prosody("alice", _loud_agitated(), at=time.time())
+    monkeypatch.setattr(cfg.settings, "companion_attunement_enabled", False)
+    await b._maybe_mint_relate(_thread_intent(summary="the interview", pressure=0.6))
+    assert len(_relates(pool)) == 1                    # no brake → allowed
+
+
+@pytest.mark.asyncio
+async def test_high_value_thread_survives_the_brake(bridge_att):
+    """Suppress-only + bounded: the brake spares the MOST urgent outreach — a very high-pressure thread
+    still goes out even during distress (a genuinely important promise isn't held)."""
+    b, pool = bridge_att
+    await _seed_thread(pool)
+    await b.record_prosody("alice", _loud_agitated(), at=time.time())
+    await b._maybe_mint_relate(_thread_intent(summary="the interview", pressure=0.95))
+    assert len(_relates(pool)) == 1                    # top-urgency thread clears even the braked worth
+
+
+@pytest.mark.asyncio
+async def test_fresh_happy_high_arousal_not_braked(bridge_att):
+    """False-positive guard end-to-end: a loud/animated but HAPPY reading (positive valence) does NOT
+    suppress — attunement brakes bad moments, not excitement."""
+    b, pool = bridge_att
+    await _seed_thread(pool)
+    await b.record_prosody("alice", _loud_happy(), at=time.time())
+    await b._maybe_mint_relate(_thread_intent(summary="the interview", pressure=0.6))
+    assert len(_relates(pool)) == 1                    # high arousal + positive valence → no brake
+
+
+@pytest.mark.asyncio
+async def test_stale_reading_does_not_brake(bridge_att):
+    """A reading older than the TTL is ignored (stale → neutral → no brake)."""
+    b, pool = bridge_att
+    await _seed_thread(pool)
+    await b.record_prosody("alice", _loud_agitated(),
+                           at=time.time() - (cfg.settings.companion_prosody_ttl_seconds + 60.0))
+    await b._maybe_mint_relate(_thread_intent(summary="the interview", pressure=0.6))
+    assert len(_relates(pool)) == 1                    # stale distress does not suppress
+
+
+@pytest.mark.asyncio
+async def test_future_ts_reading_does_not_brake(bridge_att):
+    """A reading stamped in the FUTURE (clock skew / wrong unit) is treated as stale, not permanently
+    fresh — so it can't brake forever (review finding)."""
+    b, pool = bridge_att
+    await _seed_thread(pool)
+    await b.record_prosody("alice", _loud_agitated(), at=time.time() + 100000.0)
+    await b._maybe_mint_relate(_thread_intent(summary="the interview", pressure=0.6))
+    assert len(_relates(pool)) == 1                    # future ts → stale → no brake
+
+
+@pytest.mark.asyncio
+async def test_fresh_calm_reading_does_not_brake(bridge_att):
+    """A fresh but calm reading imposes no brake — attunement only suppresses bad moments."""
+    b, pool = bridge_att
+    await _seed_thread(pool)
+    await b.record_prosody("alice", _calm(), at=time.time())
+    await b._maybe_mint_relate(_thread_intent(summary="the interview", pressure=0.6))
+    assert len(_relates(pool)) == 1                    # calm → no suppression

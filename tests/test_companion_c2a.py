@@ -144,6 +144,14 @@ class RelPool:
                 meta.pop("unreciprocated_since", None)
                 row["metadata"] = json.dumps(meta)
             return None
+        if "affect = affect ||" in sql:                                   # attunement affect merge
+            row = self._find(a[0], a[1])
+            if row is not None:                                           # UPDATE-ONLY (no-op if absent)
+                cur = row.get("affect")
+                cur = json.loads(cur) if isinstance(cur, str) else dict(cur or {})
+                cur.update(json.loads(a[2]))
+                row["affect"] = json.dumps(cur)
+            return None
         if "DELETE FROM symbol_relationships" in sql and "person_ref = ANY" in sql:  # forget_person
             owner, ks = a[0], set(a[1] or [])
             self.rels = [r for r in self.rels

@@ -59,10 +59,15 @@ CREATE TABLE IF NOT EXISTS symbol_relationships (
     temperament          JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at           TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
     updated_at           TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
-    metadata             JSONB NOT NULL DEFAULT '{}'::jsonb
+    metadata             JSONB NOT NULL DEFAULT '{}'::jsonb,
+    affect               JSONB NOT NULL DEFAULT '{}'::jsonb
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_relationships_identity
     ON symbol_relationships (owner_agent, person_ref);
+-- Attunement (§2.5/§13): per-person affect read from voice prosody. Added after C1 (the 030 table
+-- deliberately omitted emotional_tone until the emotion seam existed); idempotent so it converges
+-- whether or not migration 031 ran (the package's triple-redundant-DDL convention).
+ALTER TABLE symbol_relationships ADD COLUMN IF NOT EXISTS affect JSONB NOT NULL DEFAULT '{}'::jsonb;
 """
 
 
@@ -83,6 +88,7 @@ class Relationship:
     created_at: object | None = None
     updated_at: object | None = None
     metadata: dict = field(default_factory=dict)
+    affect: dict = field(default_factory=dict)   # attunement (§2.5/§13): prosody-derived per-person affect
 
 
 # The upsert is a module constant so its identity/conflict guarantee is structurally testable
@@ -236,7 +242,23 @@ def _row_to_relationship(row) -> Relationship:
         created_at=row["created_at"],
         updated_at=row["updated_at"],
         metadata=json.loads(meta) if isinstance(meta, str) else (meta or {}),
+        affect=_load_affect(row),
     )
+
+
+def _load_affect(row) -> dict:
+    """Read the ``affect`` column defensively — an old cached row read before the ALTER landed (or a
+    SELECT that predates the column) simply yields ``{}`` rather than raising."""
+    try:
+        aff = row["affect"]
+    except (KeyError, IndexError):
+        return {}
+    if isinstance(aff, str):
+        try:
+            return json.loads(aff)
+        except (ValueError, TypeError):
+            return {}
+    return aff or {}
 
 
 async def canonical_person_ref(pool, *, owner_agent: str, ref: str) -> str:
@@ -588,6 +610,42 @@ async def clear_unreciprocated_streak(
         )
     except Exception as e:  # noqa: BLE001
         log.debug("clear_unreciprocated_streak failed (non-fatal): %s", e)
+
+
+# ── Attunement affect (§2.5/§13) — the prosody-derived per-person reading ──────────────────────────
+# Written per voice utterance by the host via bridge.record_prosody → reduce_affect → here. Stored on
+# the person's Relationship (the `affect` column — the slot 030 deliberately deferred). Read by the
+# whether-now brake in _maybe_mint_relate (via get_relationship, TTL-checked). Callers pass a CANONICAL
+# person_ref (like the streak ops); this is a pure atomic write, no canonicalisation.
+
+async def record_affect(
+    pool, *, owner_agent: str, person_ref: str, reading: dict,
+) -> None:
+    """Merge the latest prosody-derived affect ``reading`` into a person's Relationship affect (atomic
+    single-statement ``affect = affect || $3`` — no read-modify-write race with a concurrent relationship
+    write, and it PRESERVES other affect keys, e.g. the phase-2 learned ewma). UPDATE-ONLY: a no-op when
+    the person has no Relationship yet — we attune only to people we actually relate to, and this avoids
+    minting a temperament-less row from a passive voice reading (a real relationship is born with its
+    seeded manner via upsert_relationship). Best-effort — never raises into the caller.
+
+    Keyed by the CANONICAL person_ref the caller passes (like the streak ops). Note the write/read
+    asymmetry (bounded, fail-safe): the reader (get_relationship) resolves a STRANDED non-canonical key
+    via _existing_key_for, but this write targets the canonical key exactly — so a reading for a row still
+    parked under a pre-alias key lands nowhere (0 rows) until the next upsert_relationship lazily migrates
+    that row to the canonical key. The effect is only a missing reading (→ no brake), never a wrong one or
+    a crash; the host always sends person:<id>, so in practice the row is already canonical."""
+    if not _enabled() or not person_ref or not reading:
+        return
+    if not await _ensure_table(pool):                # cold-start correctness (siblings all ensure first)
+        return
+    try:
+        await pool.execute(
+            "UPDATE symbol_relationships SET affect = affect || $3::jsonb, updated_at = NOW() "
+            "WHERE owner_agent = $1 AND person_ref = $2",
+            owner_agent, person_ref, json.dumps(reading),
+        )
+    except Exception as e:  # noqa: BLE001
+        log.debug("record_affect failed (non-fatal): %s", e)
 
 
 async def resolve_thread(

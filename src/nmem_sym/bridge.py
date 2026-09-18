@@ -38,6 +38,11 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+# Attunement (§13): allow a small clock-skew when judging prosody-reading freshness — a ts up to this
+# many seconds ahead of now is still "fresh"; further into the future is treated as STALE (a wrong-unit
+# or badly-skewed stamp must not read as permanently fresh and brake forever).
+_PROSODY_FUTURE_SKEW_S = 120.0
+
 # LIVE A/B eval arm log (design §14.4 outcome proof; migration 028 + schema.sql). One row per
 # augment_search firing under eval: arm ∈ {active, off}, joined to symbol_surfacing_ledger.outcome
 # by (owner_agent, turn_id). Lazy-ensured (IF NOT EXISTS) so standalone/test DBs work too.
@@ -5864,6 +5869,41 @@ class SymbolBridge:
         })
         await self._maybe_mint_relate(intent)
 
+    async def record_prosody(self, person_ref: str, features: dict, at: float | None = None) -> None:
+        """Attunement host seam (§2.5/§13): store the latest prosody-derived affect for a person.
+
+        The host's voice front-end (nmem-companion ``prosody.extract_prosody``) passes RAW per-utterance
+        features (loudness/pitch/rate/spectral shape); we apply the INNATE PRIOR
+        (``attunement.reduce_affect`` — the small signal-physics mapping, §13.3) and merge the reading
+        onto the person's Relationship (``relationships.record_affect``). The whether-now brake in
+        ``_maybe_mint_relate`` reads it back (TTL-checked). Best-effort, no-op unless
+        ``companion_attunement_enabled`` + a graph + a usable reading; UPDATE-ONLY (record_affect doesn't
+        mint a row — we attune only to people we already relate to). Called per confidently-identified
+        utterance by the host (a person:<id> matching the canonical Relationship key)."""
+        if not config.settings.companion_attunement_enabled or self._graph is None or not person_ref:
+            return
+        from nmem_sym import attunement, relationships
+        reduced = attunement.reduce_affect(features)
+        if reduced.get("confidence", 0.0) <= 0.0:
+            return                                   # nothing usable → don't clobber a better reading
+        import time as _t
+        # Coerce the host-supplied ts defensively (a bad/non-numeric ts must not raise in this
+        # fire-and-forget task): fall back to now. The brake also rejects a future ts as stale.
+        try:
+            ts = float(at) if at is not None else _t.time()
+        except (TypeError, ValueError):
+            ts = _t.time()
+        reading = {"arousal": reduced["arousal"], "valence": reduced["valence"],
+                   "confidence": reduced["confidence"], "ts": ts}
+        pool = self._graph.pool
+        owner = self.effective_owner()
+        try:
+            person_ref = await relationships.canonical_person_ref(pool, owner_agent=owner, ref=person_ref)
+        except Exception:  # noqa: BLE001 — fail-open to the raw ref
+            pass
+        await self._safe("record_affect", relationships.record_affect(
+            pool, owner_agent=owner, person_ref=person_ref, reading=reading))
+
     async def _maybe_mint_relate(self, intent) -> None:
         """Mint a `relate` utterance for a due relational-thread concern (companion C2 — the 'return'
         half). Best-effort and no-op unless `companion_outreach_enabled` AND the fired intent names a
@@ -5955,13 +5995,36 @@ class SymbolBridge:
                     config.settings.companion_backoff_steepness)
             if (now_s - prev_contact_s) < interval:
                 return                               # too soon — respect the (backed-off) cadence (§2.2)
+        # Attunement whether-now brake (§2.5/§13): if we have a FRESH prosody reading of this person that
+        # says a bad moment (distress = high arousal + negative valence, or agitation = very high arousal),
+        # scale the worth DOWN — don't intrude on stress/focus. SUPPRESS-ONLY (whether ∈ [0,1], §13.6: the
+        # generative raise is phase 2, on the learned signal). Flag off / no reading / STALE reading (older
+        # than companion_prosody_ttl_seconds) → whether = 1.0 (byte-identical). It modulates the timing/
+        # presence band (the worth gate), NOT the substance bar above (band A stays intrinsic to the thread).
+        whether = 1.0
+        if config.settings.companion_attunement_enabled and rel is not None and rel.affect:
+            aff = rel.affect
+            ats = aff.get("ts")
+            try:
+                # Fresh = within the TTL AND not from the future: a ts ahead of now (clock skew, or a
+                # wrong-unit stamp e.g. milliseconds) would otherwise read as permanently "fresh" and
+                # brake forever — so a future ts (beyond a small skew allowance) is treated as stale too.
+                age = now_s - float(ats)
+                fresh = -_PROSODY_FUTURE_SKEW_S <= age <= config.settings.companion_prosody_ttl_seconds
+            except (TypeError, ValueError):
+                fresh = False
+            if fresh:
+                from nmem_sym import attunement
+                whether = attunement.whether_now(
+                    aff.get("arousal", 0.3), aff.get("valence", 0.0), aff.get("confidence", 0.0),
+                    config.settings.companion_attunement_sensitivity)
         # presence-budget + initiative-balance worth gate: worth = relational_value − effective_cost.
         cost_age = self._epoch_seconds(rel.contact_cost_at) if rel is not None else None
         elapsed = (now_s - cost_age) if cost_age is not None else 0.0
         stored_cost = rel.contact_cost if rel is not None else 0.0
         eff_cost = rb.effective_cost(stored_cost, elapsed, recovery, recip)
-        if not rb.may_initiate(relational_value, eff_cost, config.settings.companion_initiative_balance):
-            return                                   # cost too high / balance human-led → hold (§4c)
+        if not rb.may_initiate(relational_value * whether, eff_cost, config.settings.companion_initiative_balance):
+            return                                   # cost too high / balance human-led / bad moment → hold (§4c)
         temper = (rel.temperament if rel is not None else {}) or {}
         summary = (target.get('activation') or target.get('description') or "").strip()
         from .pending import consider_utterance

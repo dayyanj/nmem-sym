@@ -700,9 +700,11 @@ CREATE TABLE IF NOT EXISTS symbol_relationships (
     temperament          JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at           TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
     updated_at           TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
-    metadata             JSONB NOT NULL DEFAULT '{}'::jsonb
+    metadata             JSONB NOT NULL DEFAULT '{}'::jsonb,
+    affect               JSONB NOT NULL DEFAULT '{}'::jsonb   -- attunement (§2.5/§13): prosody-derived per-person affect
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_relationships_identity ON symbol_relationships (owner_agent, person_ref);
+ALTER TABLE symbol_relationships ADD COLUMN IF NOT EXISTS affect JSONB NOT NULL DEFAULT '{}'::jsonb;
 
 -- Drive backoff ledger (migration 023; design §8.4/§10.2-R4). Recall-drive negative-result ledger:
 -- a no_match recall suspends re-seeding/eligibility for that query fingerprint (exponential),
