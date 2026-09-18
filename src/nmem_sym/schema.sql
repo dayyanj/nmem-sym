@@ -679,6 +679,31 @@ CREATE TABLE IF NOT EXISTS relational_ab_arm (
 );
 CREATE INDEX IF NOT EXISTS ix_relational_ab_arm_owner ON relational_ab_arm (owner_agent, arm);
 
+-- Companion social drive — durable per-person relational state (migration 030; companion-social-
+-- drive design §5). The companion analog of recipients (in-memory interests/can_answer): where a
+-- recipient is a routing target, a Relationship is DURABLE (forgetting who you know across a restart
+-- is a real regression). Gated on NMEM_SYM_COMPANION_MODE; empty until the companion lane writes.
+-- Kept in sync with relationships.RELATIONSHIPS_TABLE_SQL. emotional_tone is deliberately absent
+-- (attunement is deferred past v1 — no dead column; it lands with the emotion subsystem).
+CREATE TABLE IF NOT EXISTS symbol_relationships (
+    id                   BIGSERIAL PRIMARY KEY,
+    owner_agent          TEXT NOT NULL DEFAULT '',
+    person_ref           TEXT NOT NULL,
+    last_contact_at      TIMESTAMP WITH TIME ZONE,
+    last_reciprocated_at TIMESTAMP WITH TIME ZONE,
+    contact_cadence      FLOAT NOT NULL DEFAULT 0.0,
+    reciprocation_ewma   FLOAT NOT NULL DEFAULT 0.0,
+    open_threads         JSONB NOT NULL DEFAULT '[]'::jsonb,
+    intimacy_level       FLOAT NOT NULL DEFAULT 0.0,
+    contact_cost         FLOAT NOT NULL DEFAULT 0.0,
+    contact_cost_at      TIMESTAMP WITH TIME ZONE,
+    temperament          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at           TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    updated_at           TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+    metadata             JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_relationships_identity ON symbol_relationships (owner_agent, person_ref);
+
 -- Drive backoff ledger (migration 023; design §8.4/§10.2-R4). Recall-drive negative-result ledger:
 -- a no_match recall suspends re-seeding/eligibility for that query fingerprint (exponential),
 -- reopening on a corpus_revision bump or a surfaced retrieval. Gated by NMEM_SYM_DRIVES_CONTRACT_RECALL.

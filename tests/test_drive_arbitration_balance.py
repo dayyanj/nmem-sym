@@ -2,7 +2,7 @@
 
 This is the cross-drive fairness gate Phase-2 tuning must not regress, plus the no-starvation
 target the bounded aging term (§7.3c) will turn green. It is deliberately a *pure-arbitration*
-harness: a full 8-drive ``DriveAccumulator`` with the concern store off, diffuse pressure set
+harness: a full ``DriveAccumulator`` (every optional drive on) with the concern store off, diffuse pressure set
 directly, so it exercises ``_total_pressure`` / ``_fire_pressure`` and the winner-take-all arbiter
 (``peek_ready``) WITHOUT the LLM/bridge. That keeps it deterministic and lets it assert the balance
 laws directly on the mechanism that enforces them.
@@ -30,7 +30,7 @@ from tests.test_drive_registry import _expected_arbitration_cap, CAPPED_DRIVES
 
 @pytest.fixture
 def full_acc(monkeypatch):
-    """A full 8-drive accumulator (all optional drives on, novelty cap on), concern store off.
+    """A full accumulator (all optional drives on, novelty cap on), concern store off.
 
     Mirrors ``test_drive_registry.all_drives_acc`` but also turns on ``novelty_concern_cap`` so
     novelty is one of the capped drives under test. Concerns stay off, so every arbitration total
@@ -38,6 +38,7 @@ def full_acc(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "communication_drive_enabled", True)
     monkeypatch.setattr(sym_config.settings, "recall_drive_enabled", True)
     monkeypatch.setattr(sym_config.settings, "drives_affective_integrity", True)
+    monkeypatch.setattr(sym_config.settings, "companion_mode", True)  # construct the capped social drive
     monkeypatch.setattr(sym_config.settings, "novelty_concern_cap", True)
     # This harness tests the BASE cap + §7.3c aging, which are maturity-independent; pin the §7.3b
     # maturity schedule OFF (it is default-ON in production) so caps equal the fixed setpoints here.
@@ -93,12 +94,13 @@ def test_relative_setpoint_priority_ordering_is_intentional(full_acc):
     """Phase-2 piece-1 decision (kept as-is; the maturity schedule re-weights this dynamically when
     on): the maturity-OFF BASELINE relative priority among the capped drives is INTENTIONAL, not the
     incidental by-product of independent Phase-1 tuning — so lock it, making any future change
-    deliberate. competence > coherence == uncertainty > novelty, and BOTH open-loop drives
-    (integration, communication) sit strictly below every closed-loop capped drive so they can signal
-    but never out-rank genuine in-repo needs (Law 3)."""
+    deliberate. competence > coherence == uncertainty > novelty, and ALL open-loop drives
+    (integration, communication, social) sit strictly below every closed-loop capped drive so they
+    can signal but never out-rank genuine in-repo needs (Law 3)."""
     acc = full_acc
     sp = {n: acc._arbitration_cap(n, acc.drives[n]) for n in (
-        "competence", "coherence", "uncertainty", "novelty", "communication", "integration")}
+        "competence", "coherence", "uncertainty", "novelty", "communication", "integration",
+        "social")}
     # closed-loop capped hierarchy
     assert sp["competence"] > sp["coherence"] and sp["competence"] > sp["uncertainty"]
     assert sp["coherence"] == pytest.approx(sp["uncertainty"])
@@ -107,11 +109,12 @@ def test_relative_setpoint_priority_ordering_is_intentional(full_acc):
     closed_loop_min = min(sp["competence"], sp["coherence"], sp["uncertainty"], sp["novelty"])
     assert sp["communication"] < closed_loop_min
     assert sp["integration"] < closed_loop_min
+    assert sp["social"] < closed_loop_min
 
 
 # ── C. Open-loop drives signal but never dominate (Law 3) ─────────────────────────────────────
 
-@pytest.mark.parametrize("open_loop", ["integration", "communication"])
+@pytest.mark.parametrize("open_loop", ["integration", "communication", "social"])
 def test_open_loop_drive_capped_just_above_threshold(full_acc, open_loop):
     """Host-actuated open-loop drives must be able to SIGNAL (setpoint > threshold ⇒ can fire) but
     are capped 'just above' threshold so external pressure they cannot in-repo relieve can never let
@@ -127,7 +130,7 @@ def test_open_loop_drive_capped_just_above_threshold(full_acc, open_loop):
 
 # ── §7.3c aging-boost boundary properties (unit) ──────────────────────────────────────────────
 
-@pytest.mark.parametrize("open_loop", ["integration", "communication"])
+@pytest.mark.parametrize("open_loop", ["integration", "communication", "social"])
 def test_open_loop_drives_are_never_aged(full_acc, open_loop):
     """Law 3: an open-loop (host-actuated) drive is NEVER aged — boosting a drive that cannot
     in-repo relieve itself would manufacture unrelievable work. Even with heavy accrued starvation

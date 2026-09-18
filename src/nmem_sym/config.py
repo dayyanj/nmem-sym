@@ -48,6 +48,88 @@ _TEMPERAMENT_AXES = (
     "self_care_floor",
 )
 
+# ── Companion social-drive temperament (C1) ──────────────────────────────────
+# The opt-in relational lane (companion_mode) has its OWN temperament: a preset
+# (reserved/balanced/warm) selected by `companion_temperament` seeds the full knob
+# bundle, and per-knob env vars (NMEM_SYM_COMPANION_WARMTH_INTENSITY, …) override.
+# Default preset = "balanced" — the "secure & lightly-present" companion (available
+# and warm, never clingy), the healthiest baseline and the safest studio default.
+# The knobs are the §2 principles-as-config: WHEN to reach out (initiative_balance,
+# baseline_cadence, outreach_substance_threshold, followup_propensity), WHETHER now
+# (attunement_sensitivity [deferred], contact_cost, cost_recovery_rate), HOW
+# (warmth_intensity, intimacy_pacing, candor_vs_affirmation), NON-RESPONSE
+# (backoff_steepness). Presets set the WHOLE bundle so a studio user tunes one dial;
+# raw knobs are the advanced override (decision #2). All are [0,1] scalars; the
+# consuming slice is noted per field (C1 only RESOLVES + persists them on the
+# Relationship — the drive/composer/presence-budget wiring is C2-C4).
+_COMPANION_TEMPERAMENT_PRESETS = {
+    "reserved": {
+        "companion_initiative_balance": 0.2, "companion_baseline_cadence": 0.2,
+        "companion_outreach_substance_threshold": 0.7, "companion_followup_propensity": 0.4,
+        "companion_attunement_sensitivity": 0.7, "companion_contact_cost": 0.6,
+        "companion_cost_recovery_rate": 0.35, "companion_warmth_intensity": 0.3,
+        "companion_intimacy_pacing": 0.2, "companion_candor_vs_affirmation": 0.6,
+        "companion_backoff_steepness": 0.7,
+    },
+    "balanced": {  # secure & lightly-present — the default
+        "companion_initiative_balance": 0.3, "companion_baseline_cadence": 0.35,
+        "companion_outreach_substance_threshold": 0.6, "companion_followup_propensity": 0.6,
+        "companion_attunement_sensitivity": 0.7, "companion_contact_cost": 0.4,
+        "companion_cost_recovery_rate": 0.5, "companion_warmth_intensity": 0.55,
+        "companion_intimacy_pacing": 0.35, "companion_candor_vs_affirmation": 0.55,
+        "companion_backoff_steepness": 0.6,
+    },
+    "warm": {
+        "companion_initiative_balance": 0.45, "companion_baseline_cadence": 0.55,
+        "companion_outreach_substance_threshold": 0.45, "companion_followup_propensity": 0.8,
+        "companion_attunement_sensitivity": 0.7, "companion_contact_cost": 0.25,
+        "companion_cost_recovery_rate": 0.6, "companion_warmth_intensity": 0.8,
+        "companion_intimacy_pacing": 0.5, "companion_candor_vs_affirmation": 0.5,
+        "companion_backoff_steepness": 0.5,
+    },
+}
+_COMPANION_KNOB_AXES = tuple(_COMPANION_TEMPERAMENT_PRESETS["balanced"].keys())
+
+
+def _companion_preset_from_persona(descriptor: Any) -> str | None:
+    """Seed a companion temperament preset from an ABSTRACT persona descriptor (decision #3).
+
+    The descriptor is host-supplied and deliberately un-coupled to where the persona lives
+    (dj-twin today, an nmem persona package later): a free-text blurb, or a dict whose values
+    are joined into one. A "warm mentor" persona → ``warm``; a "terse analyst" → ``reserved``;
+    anything unclear → None (the caller falls back to ``balanced``). Pure keyword heuristic — no
+    I/O, no coupling — so the model never depends on the persona's origin; a richer descriptor
+    parser can replace this without touching the drive/relationship code.
+    """
+    if descriptor is None:
+        return None
+    if isinstance(descriptor, dict):
+        text = " ".join(str(v) for v in descriptor.values())
+    else:
+        text = str(descriptor)
+    text = text.lower().strip()
+    if not text:
+        return None
+    warm_cues = ("warm", "mentor", "friend", "companion", "nurtur", "affection",
+                 "caring", "playful", "supportive", "gentle")
+    reserved_cues = ("terse", "analyst", "formal", "reserved", "professional", "clinical",
+                     "concise", "detached", "cool", "matter-of-fact", "no-nonsense")
+    if any(cue in text for cue in warm_cues):
+        return "warm"
+    if any(cue in text for cue in reserved_cues):
+        return "reserved"
+    return None
+
+
+def companion_temperament_snapshot() -> dict:
+    """The resolved companion temperament (preset name + full knob bundle) as a plain dict.
+
+    This is the snapshot persisted PER-RELATIONSHIP (design §5) so a companion's manner toward a
+    person is durable and stays stable even if the global default is later retuned. Reads the live
+    ``settings`` at call time."""
+    return {"preset": settings.companion_temperament,
+            **{axis: getattr(settings, axis) for axis in _COMPANION_KNOB_AXES}}
+
 
 class SymSettings(BaseSettings):
     """All env-tunable nmem-sym configuration. env var = NMEM_SYM_<FIELD_UPPER>."""
@@ -414,6 +496,37 @@ class SymSettings(BaseSettings):
     failure_drive: float = Field(default=0.3, description="-1..+1: response to accumulated failure (overcompensate vs withdraw). Defaults from the temperament preset.")
     self_care_floor: float = Field(default=0.4, description="0..1: share of attention reserved for intrinsic drives. Defaults from the temperament preset.")
 
+    # ── Companion social drive (opt-in relational lane, C1) ──
+    # A PARALLEL lane for nmem-studio users building a companion. It deliberately adds the genuine
+    # social drive the business comms lane (desire-to-communicate) refused — so it is gated behind
+    # `companion_mode` and byte-identical when off: the `social` drive is constructed ONLY when on
+    # (drives.DriveAccumulator, mirroring communication_drive_enabled), so the arbiter never sees it
+    # and the business drives are untouched. Like communication it is HOST-ACTUATED (outreach goes
+    # out via a host ChannelSink) and SETPOINT-CAPPED (Law 3): it may signal but never dominate.
+    companion_mode: bool = Field(default=False, description="Master switch for the opt-in companion/relational lane. OFF (default) = the `social` drive is never constructed and every relational branch is inert (byte-identical to the business-only agent). ON = construct the setpoint-capped, host-actuated `social` drive + the relational lane (C1: drive + Relationship model + temperament presets; outreach is C2+).")
+    social_setpoint: float = Field(default=0.9, description="The `social` drive's ABSOLUTE arbitration setpoint (§7.3a / Law 3) — the ceiling on its TOTAL pressure in the winner-take-all arbiter. social is HOST-ACTUATED (the built-in `socialize` handler emits viz only and reports 0.0; genuine relief comes ONLY when the host reports a reciprocated response via discharge_drive — the non-instrumentality invariant: relief binds to reciprocated connection, never to sending). With no in-repo discharge, an uncapped social drive fed by the cadence clock could accumulate to max_pressure (3.0) and let a loneliness spiral dominate the arbiter on pressure it can't relieve — the Law-3 open-loop hazard the design's §7.2 pathology warns of. Capping JUST above threshold (0.9 = threshold 0.8 + 0.1 headroom, mirroring communication) lets it SIGNAL but never DOMINATE the business drives. Only bites when threshold < setpoint < max_pressure; set >= 3.0 to restore an uncapped drive.")
+    # social backoff (Law 5) — DECLARATIVE metadata in C1 (the BackoffPolicy handle is named on the
+    # spec so social's negative-result policy is visible in one place; the on-non-response wiring
+    # over drive_backoff lands in C3/C4). Contract flag defaults OFF — nothing reads the policy yet.
+    drives_contract_social: bool = Field(default=False, description="The social-drive backoff contract (Law 5, relational analogue of the recall/competence contracts). When on (C3/C4): repeated UNRECIPROCATED outreach accrues exponential backoff in drive_backoff keyed on the person, lengthening the cadence and raising the presence cost so the companion backs off gracefully instead of escalating (the anti-clinginess invariant). OFF (default) = the BackoffPolicy is declared metadata only; no backoff is applied (C1 has no outreach). Gates nothing until the C3/C4 wiring reads it.")
+    social_backoff_base_seconds: int = Field(default=3600, description="Social backoff base delay (1h) after an unreciprocated outreach; grows exponentially per repeat (base*2^(n-1)) capped at social_backoff_cap_seconds. Declarative until the C3/C4 wiring; gated by drives_contract_social.")
+    social_backoff_cap_seconds: int = Field(default=86400, description="Social backoff ceiling (24h): max interval between re-attempts to a person who hasn't reciprocated — the companion still stays gently reachable, it just stops initiating (never gives up, never guilts). Declarative until C3/C4; gated by drives_contract_social.")
+
+    # Companion temperament: a preset seeds the whole knob bundle; persona seeds the preset.
+    companion_temperament: str = Field(default="balanced", description="Companion temperament preset seeding the relational knob bundle (reserved/balanced/warm). Default 'balanced' = secure & lightly-present. When left unset AND companion_persona is provided, the preset is SEEDED from the persona (decision #3: a 'warm mentor' → warm; a 'terse analyst' → reserved). Needs companion_mode to have any effect.")
+    companion_persona: str = Field(default="", description="Abstract, host-supplied persona descriptor (free text, e.g. 'warm mentor' / 'terse analyst') used ONLY to seed companion_temperament when no preset is explicitly set (decision #3/#6). Deliberately un-coupled to where the persona lives (dj-twin today, nmem later); the drive/relationship code never reads it directly.")
+    companion_initiative_balance: float = Field(default=0.3, description="0..1: fraction of exchanges the companion INITIATES (§2.1 reciprocity balance). Low = human-led (default); one party always chasing reads as needy. Consumed: C3 (reciprocity ledger). Defaults from the companion temperament preset.")
+    companion_baseline_cadence: float = Field(default=0.35, description="0..1: normalized baseline outreach frequency — the natural rhythm (§2.2), higher = reaches out more often. THE key anti-clinginess dial (more is NOT better). Consumed: C1 diffuse cadence clock is fixed; per-person learned cadence is C3. Defaults from the companion temperament preset.")
+    companion_outreach_substance_threshold: float = Field(default=0.6, description="0..1: minimum substance/hook required before reaching out (§2.3) — higher = stricter, never an empty 'hey'. Consumed: C2 (worth gate at delivery). Defaults from the companion temperament preset.")
+    companion_followup_propensity: float = Field(default=0.6, description="0..1: tendency to remember and RETURN to what matters to the person (§2.4) — the core of companionship. Consumed: C2 (follow-up producer). Defaults from the companion temperament preset.")
+    companion_attunement_sensitivity: float = Field(default=0.7, description="0..1: sensitivity to the person's state/availability — don't intrude on stress/focus (§2.5). DEFERRED past v1 (needs the emotion subsystem); present in the bundle so presets are complete when attunement lands. Defaults from the companion temperament preset.")
+    companion_contact_cost: float = Field(default=0.4, description="0..1: initial presence-budget cost per outreach (§2.6) — higher = backs off faster / more reluctant to initiate. Consumed: C3 (presence budget). Defaults from the companion temperament preset.")
+    companion_cost_recovery_rate: float = Field(default=0.5, description="0..1: how fast the presence cost recovers with reciprocation/time (§2.6). Consumed: C3 (presence budget). Defaults from the companion temperament preset.")
+    companion_warmth_intensity: float = Field(default=0.55, description="0..1: warmth of relational contact (§2.7) — proportionate, not performative; clamped in-persona. Consumed: C2 (warmth composer). Defaults from the companion temperament preset.")
+    companion_intimacy_pacing: float = Field(default=0.35, description="0..1: speed at which closeness deepens (§2.8) — higher = faster, still gated on MUTUAL disclosure; no instant over-intimacy. Consumed: C4. Defaults from the companion temperament preset.")
+    companion_candor_vs_affirmation: float = Field(default=0.55, description="0..1: caring candor vs affirmation (§2.9) — higher = more willing to disagree/hold gently accountable. The FLOOR (never pure flattery) is a fixed invariant; this dials only within an honest band. Consumed: C4 (candor stance). Defaults from the companion temperament preset.")
+    companion_backoff_steepness: float = Field(default=0.6, description="0..1: how quickly the companion backs off on non-response (§2.10) — higher = quicker. Silence is accepted, never punished (no guilt/escalation — a fixed invariant). Consumed: C3/C4. Defaults from the companion temperament preset.")
+
     # ── Hypothesis surfacing (search augmentation C1) ────────
     hypotheses_enabled: bool = Field(default=True, description="Append speculative/grounded graph hypotheses overlapping the activated subgraph.")
 
@@ -609,6 +722,36 @@ class SymSettings(BaseSettings):
                 chosen = os.environ.get("NMEM_SYM_TEMPERAMENT", "conscientious")
             preset = _TEMPERAMENT_PRESETS.get(str(chosen), _TEMPERAMENT_PRESETS["conscientious"])
             for axis in _TEMPERAMENT_AXES:
+                if data.get(axis) is None:
+                    data[axis] = preset[axis]
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
+    def _seed_companion_temperament(cls, data: Any) -> Any:
+        """Seed the companion relational knob bundle from its preset (decision #2), and the preset
+        itself from the persona when unset (decision #3).
+
+        Resolution order for the preset: explicit ``companion_temperament`` > env
+        ``NMEM_SYM_COMPANION_TEMPERAMENT`` > persona-derived (``companion_persona``) > ``balanced``.
+        Any knob not explicitly provided defaults from the resolved preset (per-knob env still
+        overrides, because we only fill ``None``s). We also write the resolved preset name back to
+        ``companion_temperament`` so the persisted/logged temperament reflects the persona seed.
+        Independent of ``companion_mode`` — resolving the bundle is harmless when the lane is off.
+        """
+        if isinstance(data, dict):
+            chosen = data.get("companion_temperament")
+            if chosen is None:
+                chosen = os.environ.get("NMEM_SYM_COMPANION_TEMPERAMENT")
+            if chosen is None:
+                chosen = _companion_preset_from_persona(
+                    data.get("companion_persona")
+                    or os.environ.get("NMEM_SYM_COMPANION_PERSONA"))
+            if chosen is None or str(chosen) not in _COMPANION_TEMPERAMENT_PRESETS:
+                chosen = "balanced"
+            data["companion_temperament"] = str(chosen)
+            preset = _COMPANION_TEMPERAMENT_PRESETS[str(chosen)]
+            for axis in _COMPANION_KNOB_AXES:
                 if data.get(axis) is None:
                     data[axis] = preset[axis]
         return data

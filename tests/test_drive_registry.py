@@ -26,18 +26,18 @@ from nmem_sym.drives import DriveAccumulator, DriveParams
 EXPECTED_DRIVE_ACTIONS = {
     "coherence": "dreamstate", "novelty": "explore", "uncertainty": "verify",
     "competence": "extract", "integration": "ground_sensory",
-    "communication": "communicate", "recall": "recall", "guilt": "reckon",
+    "communication": "communicate", "social": "socialize", "recall": "recall", "guilt": "reckon",
 }
 EXPECTED_DRIVE_DEFAULT_RELIEF = {
     "coherence": "reconcile", "novelty": "explore", "uncertainty": "verify",
     "competence": "extract", "integration": "ground_sensory",
-    "communication": "communicate", "recall": "recall", "guilt": "reckon",
+    "communication": "communicate", "social": "socialize", "recall": "recall", "guilt": "reckon",
 }
 EXPECTED_PASSIVE_PRESSURES = {
     "novelty": 0.002, "coherence": 0.001, "uncertainty": 0.001,
-    "integration": 0.0005, "competence": 0.0005, "communication": 0.001,
+    "integration": 0.0005, "competence": 0.0005, "communication": 0.001, "social": 0.004,
 }
-EXPECTED_HOST_ACTUATED = frozenset({"ground_sensory", "communicate"})
+EXPECTED_HOST_ACTUATED = frozenset({"ground_sensory", "communicate", "socialize"})
 EXPECTED_CONCERN_KIND_RELIEF = {
     "hypothesis": "reconcile", "edge_pair": "reconcile", "prediction": "verify",
     "speculation": "verify",  # Phase-1 Uncertainty: reservoir → targeted verify
@@ -50,6 +50,7 @@ EXPECTED_PARAMS = {
     "coherence": (0.8, 0.003, 0.5, 60, 3.0), "novelty": (0.7, 0.004, 0.4, 45, 3.0),
     "uncertainty": (0.9, 0.003, 0.5, 90, 3.0), "competence": (1.0, 0.002, 0.4, 60, 3.0),
     "integration": (0.8, 0.002, 0.5, 120, 3.0), "communication": (0.8, 0.002, 0.4, 30, 3.0),
+    "social": (0.8, 0.002, 0.4, 120, 3.0),
     "recall": (0.9, 0.004, 0.3, 60, 3.0), "guilt": (0.6, 0.0002, 0.5, 90, 3.0),
 }
 
@@ -93,6 +94,7 @@ def all_drives_acc(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "communication_drive_enabled", True)
     monkeypatch.setattr(sym_config.settings, "recall_drive_enabled", True)
     monkeypatch.setattr(sym_config.settings, "drives_affective_integrity", True)
+    monkeypatch.setattr(sym_config.settings, "companion_mode", True)
     # The cap-formula cross-check tests the BASE setpoint gate, which the §7.3b maturity schedule
     # (default-ON in production) modulates on top of; pin it OFF here so `_arbitration_cap` equals the
     # fixed setpoint the independent oracle reproduces. Maturity's dynamic caps are tested separately
@@ -112,7 +114,7 @@ def test_default_construction_is_exactly_the_always_on_drives(monkeypatch):
     """With every optional flag OFF, exactly the un-gated drives are built — proving each declared
     `optional_flag` actually gates construction (a wrong flag would let a drive slip in/out)."""
     for flag in ("communication_drive_enabled", "recall_drive_enabled",
-                 "drives_affective_integrity"):
+                 "drives_affective_integrity", "companion_mode"):
         monkeypatch.setattr(sym_config.settings, flag, False)
     acc = DriveAccumulator()
     assert set(acc.drives) == ALWAYS_ON
@@ -128,12 +130,13 @@ def test_default_construction_is_exactly_the_always_on_drives(monkeypatch):
     ("communication_drive_enabled", "communication"),
     ("recall_drive_enabled", "recall"),
     ("drives_affective_integrity", "guilt"),
+    ("companion_mode", "social"),
 ])
 def test_optional_flag_gates_exactly_its_drive(monkeypatch, flag, drive):
     """Toggling ONE optional flag adds EXACTLY its one drive (codex): detects a mis-assigned
     optional_flag that a construct-everything fixture would miss."""
     for f in ("communication_drive_enabled", "recall_drive_enabled",
-              "drives_affective_integrity"):
+              "drives_affective_integrity", "companion_mode"):
         monkeypatch.setattr(sym_config.settings, f, False)
     monkeypatch.setattr(sym_config.settings, flag, True)
     acc = DriveAccumulator()
@@ -167,7 +170,8 @@ def test_declared_passive_rate_matches_live_drives(all_drives_acc):
 # competence: Phase-1 flood caps (contradiction / speculation-backlog / capability). See
 # drives-feed-discharge-map.md §5. A per-drive session appends its drive here; every drive NOT
 # listed must resolve to None.
-CAPPED_DRIVES = {"novelty", "communication", "coherence", "integration", "uncertainty", "competence"}
+CAPPED_DRIVES = {"novelty", "communication", "coherence", "integration", "uncertainty",
+                 "competence", "social"}
 
 
 def test_setpoint_only_capped_drives_have_a_setpoint(monkeypatch):
@@ -178,12 +182,14 @@ def test_setpoint_only_capped_drives_have_a_setpoint(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "integration_setpoint", 0.85)
     monkeypatch.setattr(sym_config.settings, "uncertainty_setpoint", 1.5)
     monkeypatch.setattr(sym_config.settings, "competence_setpoint", 2.0)
+    monkeypatch.setattr(sym_config.settings, "social_setpoint", 0.9)
     assert reg.setpoint_for("novelty") == pytest.approx(1.2)
     assert reg.setpoint_for("communication") == pytest.approx(0.9)
     assert reg.setpoint_for("coherence") == pytest.approx(1.5)
     assert reg.setpoint_for("integration") == pytest.approx(0.85)
     assert reg.setpoint_for("uncertainty") == pytest.approx(1.5)
     assert reg.setpoint_for("competence") == pytest.approx(2.0)
+    assert reg.setpoint_for("social") == pytest.approx(0.9)
     for name in reg.DRIVE_REGISTRY:
         if name not in CAPPED_DRIVES:
             assert reg.setpoint_for(name) is None, name
@@ -218,8 +224,8 @@ def test_relief_exports_preserved():
 def _expected_arbitration_cap(name, drive):
     """The expected `_arbitration_cap` value, reimplemented independently as the reference: each
     capped drive's live setpoint subject to the `threshold < sp < max_pressure` sanity gate, else
-    max_pressure. novelty (Phase-0, flag-gated) + communication + integration (Law-3 host-actuated)
-    + coherence + uncertainty + competence (Phase-1, §5); all others uncapped."""
+    max_pressure. novelty (Phase-0, flag-gated) + communication + integration + social (Law-3
+    host-actuated) + coherence + uncertainty + competence (Phase-1, §5); all others uncapped."""
     sp = None
     if name == "novelty" and sym_config.settings.novelty_concern_cap:
         sp = sym_config.settings.approach_novelty_setpoint
@@ -233,6 +239,8 @@ def _expected_arbitration_cap(name, drive):
         sp = sym_config.settings.uncertainty_setpoint
     elif name == "competence":
         sp = sym_config.settings.competence_setpoint
+    elif name == "social":
+        sp = sym_config.settings.social_setpoint
     if sp is not None and drive.params.threshold < sp < drive.params.max_pressure:
         return sp
     return drive.params.max_pressure
@@ -267,9 +275,11 @@ def test_kind_relief_covers_every_mapped_kind():
 
 # ── Step 6: BackoffPolicy handles name the existing drive_backoff config ──────
 
-def test_only_recall_competence_uncertainty_declare_backoff():
+def test_only_recall_competence_uncertainty_social_declare_backoff():
+    # social's BackoffPolicy is DECLARATIVE metadata in C1 (its drives_contract_social flag defaults
+    # OFF and nothing reads the handle yet); the on-non-response wiring over drive_backoff is C3/C4.
     have = {n for n, s in reg.DRIVE_REGISTRY.items() if s.backoff is not None}
-    assert have == {"recall", "competence", "uncertainty"}
+    assert have == {"recall", "competence", "uncertainty", "social"}
 
 
 @pytest.mark.parametrize("drive,action,base,cap,flag", [
@@ -279,6 +289,8 @@ def test_only_recall_competence_uncertainty_declare_backoff():
      "competence_backoff_cap_seconds", "drives_contract_competence"),
     ("uncertainty", "verify", "uncertainty_backoff_base_seconds",
      "uncertainty_backoff_cap_seconds", "drives_contract_uncertainty"),
+    ("social", "socialize", "social_backoff_base_seconds",
+     "social_backoff_cap_seconds", "drives_contract_social"),
 ])
 def test_backoff_policy_names_real_config_and_resolves(drive, action, base, cap, flag):
     bp = reg.DRIVE_REGISTRY[drive].backoff

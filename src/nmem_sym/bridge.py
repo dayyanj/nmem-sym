@@ -4093,6 +4093,18 @@ class SymbolBridge:
             if config.settings.drives_honest_discharge:
                 strength = 0.0  # bridge only emits viz; real speech is host's job
 
+        elif action == 'socialize':
+            # Social drive fires (companion_mode). C1 has no built-in outreach — relational
+            # outreach (the `relate` producer + warmth composer → host ChannelSink) is C2. The
+            # bridge emits a viz event so the pressure isn't consumed silently, and reports 0.0:
+            # firing relieves NOTHING (the non-instrumentality invariant — relief binds to a
+            # reciprocated response the host reports via discharge_drive, never to reaching out).
+            log.info("Drive socialize: no built-in handler (C1) — "
+                     "host application should subscribe via drives.on_intent")
+            ok = await self._safe("drive_socialize", self._do_social(intent))
+            if config.settings.drives_honest_discharge:
+                strength = 0.0  # bridge only emits viz; relief is re-earned by reciprocation (C2)
+
         elif action == 'reconcile':
             # A6 coherence relief (replaces coherence→dreamstate): resolve a NAMED contradiction
             # by evidence-gated belief revision, generating nothing. Reports an honest strength
@@ -5214,6 +5226,23 @@ class SymbolBridge:
             'drive': intent.drive_name if intent else None,
         })
         await self._maybe_mint_ask(intent)
+
+    async def _do_social(self, intent) -> None:
+        """Drive-triggered relational (companion) intent — C1 stub.
+
+        The companion lane's `social` drive fired. C1 has NO built-in relational outreach: the
+        `relate` producer + warmth/persona composer that turn this pressure into a warm check-in,
+        and its delivery via the host ChannelSink, are C2. We emit a viz event so the intent is
+        observable and the pressure isn't consumed silently, but produce nothing — and the dispatch
+        branch reports strength 0.0, so firing relieves nothing (the non-instrumentality invariant:
+        a healthy companion doesn't soothe its own drive by reaching out; relief is re-earned only
+        when the host reports a reciprocated response via discharge_drive). Deliberately does NOT
+        mint an utterance (contrast _do_communicate's _maybe_mint_ask) — no outreach in C1.
+        """
+        await viz_emit('bridge.social', {
+            'pressure': round(intent.pressure, 3) if intent else None,
+            'drive': intent.drive_name if intent else None,
+        })
 
     async def _maybe_mint_ask(self, intent) -> None:
         """Mint an ASK utterance for an outward-seeking curiosity concern (slice 3a). Best-effort

@@ -77,6 +77,23 @@ def _communication_setpoint(_name: str) -> Optional[float]:
 COMMUNICATION_SETPOINT = SetpointResolver(_communication_setpoint)
 
 
+def _social_setpoint(_name: str) -> Optional[float]:
+    """The `social` drive's live arbitration setpoint (Companion C1, §7.3a / Law 3). Read from
+    config on every call. social is the companion lane's relational drive — HOST-ACTUATED (its
+    `socialize` handler is a viz-only stub reporting 0.0; genuine relief comes ONLY when the host
+    reports a reciprocated response via discharge_drive, the non-instrumentality invariant) and
+    constructed only when companion_mode is on. With no in-repo discharge, an uncapped social drive
+    fed by the diffuse cadence clock could accumulate to max_pressure and let a loneliness spiral
+    dominate the arbiter on pressure it can't relieve; the cap (just above threshold, like
+    communication) lets it SIGNAL but never DOMINATE the business drives. Returns the raw config
+    value; `_arbitration_cap`'s `threshold < sp < max_pressure` sanity gate treats a misconfigured
+    setpoint >= max_pressure as uncapped."""
+    return config.settings.social_setpoint
+
+
+SOCIAL_SETPOINT = SetpointResolver(_social_setpoint)
+
+
 def _competence_setpoint(_name: str) -> Optional[float]:
     """Competence's ABSOLUTE arbitration setpoint (§7.3a / Phase-1 Competence). Read live from
     config so Phase-2 balance work can tune it without a code change. Unconditional (not flag-
@@ -639,6 +656,35 @@ DRIVE_REGISTRY: dict[str, DriveSpec] = {
                                           # threshold so it can signal but never dominate (§7.3a)
         optional_flag="communication_drive_enabled",
         feeds=_COMMUNICATION_FEEDS,
+    ),
+    "social": DriveSpec(
+        name="social",
+        params_kwargs=dict(threshold=0.8, decay_rate=0.002, satisfaction=0.4, cooldown=120),
+        passive_rate=0.004,               # C1 diffuse cadence clock: a gentle baseline social drift
+                                          # (companion "time-since-contact"). Deliberately EXCEEDS
+                                          # decay_rate (0.002) so it is NET-POSITIVE and genuinely
+                                          # accrues toward the setpoint cap (unlike communication,
+                                          # whose passive < decay and which relies on event feeds) —
+                                          # social has no event feeds in C1, so the clock IS the
+                                          # passive drift. The per-relationship learned cadence
+                                          # (scaled to last_contact / baseline_cadence) is C3; C1
+                                          # proves the mechanism + setpoint cap. Only applied when the
+                                          # drive is constructed (companion_mode on) — byte-identical off.
+        relief_action="socialize",
+        legacy_action="socialize",
+        host_actuated=True,               # viz-only stub (bridge._do_social reports 0.0); real
+                                          # outreach is the host's ChannelSink (C2). Open loop by
+                                          # design — the setpoint caps it (Law 3) until reciprocation
+                                          # discharges it (non-instrumentality invariant).
+        setpoint=SOCIAL_SETPOINT,         # Phase-1 Law 3: cap the host-actuated open loop just above
+                                          # threshold so a loneliness spiral can signal but never
+                                          # dominate the business drives (§7.3a / design §8).
+        optional_flag="companion_mode",   # constructed ONLY when the companion lane is on
+        backoff=BackoffPolicy("socialize", "social_backoff_base_seconds",
+                              "social_backoff_cap_seconds", "drives_contract_social"),
+        # DECLARATIVE in C1 (Phase-0 backoff-handle pattern — nothing reads it yet): names social's
+        # Law-5 negative-result policy (unreciprocated outreach → graceful backoff, never escalation)
+        # in one place; the on-non-response wiring over drive_backoff lands in C3/C4.
     ),
     "recall": DriveSpec(
         name="recall",

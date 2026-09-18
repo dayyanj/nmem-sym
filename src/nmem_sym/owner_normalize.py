@@ -36,6 +36,14 @@ _TABLES = [
     ("symbol_interaction_events", "owner_agent"),
     ("symbol_relational_edges", "owner_agent"),
     ("symbol_concerns", "owner_agent"),
+    # NOTE: symbol_relationships (companion C1) is deliberately NOT folded here. It is born
+    # owner-scoped (upsert_relationship always writes the caller's owner_agent), so there is never
+    # legacy ''-owned data to migrate — a fold entry would be pure speculation. It also carries a
+    # collision-capable UNIQUE (owner_agent, person_ref) index, so a ''→owner move is all-or-nothing
+    # (one collision strands every ''-owned row, unlike the collision-free interaction_events fold),
+    # and adding it would make normalize_owner_scope touch a possibly-not-yet-migrated table on an
+    # isolated boot when the lane is off. If a genuine legacy-fold need ever arises, add it with the
+    # episodes-style INSERT-ON-CONFLICT-DO-NOTHING + DELETE dedup, not this simple UPDATE.
 ]
 
 

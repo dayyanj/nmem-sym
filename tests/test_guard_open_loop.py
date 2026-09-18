@@ -25,7 +25,7 @@ from nmem_sym.bridge import SymbolBridge
 from tests.test_bridge import make_mock_graph
 
 
-STUB_ACTIONS = {"ground_sensory", "communicate"}
+STUB_ACTIONS = {"ground_sensory", "communicate", "socialize"}
 HOST_ACTUATED_DRIVES = [n for n, s in reg.DRIVE_REGISTRY.items() if s.host_actuated]
 
 
@@ -49,6 +49,7 @@ def test_stub_routing_and_flag_agree_both_directions():
 @pytest.mark.parametrize("action,drive", [
     ("ground_sensory", "integration"),
     ("communicate", "communication"),
+    ("socialize", "social"),
 ])
 async def test_stub_actions_are_genuinely_zero_discharge(monkeypatch, action, drive):
     monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)

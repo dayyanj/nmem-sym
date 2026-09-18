@@ -317,6 +317,20 @@ class DriveAccumulator:
                 ),
             ))
 
+        # Social drive: the opt-in companion/relational lane (companion_mode). Constructed ONLY
+        # when on — so the arbiter never sees it and the business drives are byte-identical when
+        # off (mirrors communication_drive_enabled). Host-actuated (its `socialize` relief is a
+        # viz-only stub reporting 0.0; genuine relief comes only when the host reports a
+        # reciprocated response) and setpoint-capped (drive_registry.SOCIAL_SETPOINT / Law 3) so a
+        # loneliness spiral can signal but never dominate. Its C1 pressure is the diffuse cadence
+        # clock (PASSIVE_PRESSURES['social']); outreach + the Relationship-scaled cadence are C2/C3.
+        if _sym_cfg.settings.companion_mode:
+            self.drives['social'] = Drive('social', params=defaults.get(
+                'social', DriveParams(
+                    threshold=0.8, decay_rate=0.002, satisfaction=0.4, cooldown=120,
+                ),
+            ))
+
         # Recall drive: amplifies nmem's autonomous retrieve. Conservative params
         # (high threshold, low satisfaction) so it never dominates intrinsic
         # drives — it just occasionally asks nmem to surface relevant memory.

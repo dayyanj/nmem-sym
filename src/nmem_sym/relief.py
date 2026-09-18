@@ -42,6 +42,7 @@ VERIFY = "verify"               # ground an overdue prediction / low-confidence 
 EXTRACT = "extract"             # close a competence/knowledge gap by extracting from LTM (existing)
 GROUND_SENSORY = "ground_sensory"  # (re)ground a link / sensory cluster (existing, host-actuated)
 COMMUNICATE = "communicate"      # produce speech / reach a peer (existing, host-actuated)
+SOCIALIZE = "socialize"          # companion lane — relational outreach (host-actuated stub in C1)
 RECALL = "recall"               # ask nmem to surface memory/skills for a query (existing)
 DEFER = "defer"                 # NEW — no good action now; the pressure honestly persists
 RECKON = "reckon"               # A7 — face a papered-over contradiction (guilt's only honest relief)
@@ -50,8 +51,8 @@ IMPROVE_CAPABILITY = "improve_capability"  # §6.4 competence contract — impro
                                 # on VERIFIED recovery (the competence projection), not on the action.
 
 RELIEF_ACTIONS: frozenset[str] = frozenset({
-    RECONCILE, SEEK_EXPLORE, VERIFY, EXTRACT, GROUND_SENSORY, COMMUNICATE, RECALL, DEFER, RECKON,
-    IMPROVE_CAPABILITY,
+    RECONCILE, SEEK_EXPLORE, VERIFY, EXTRACT, GROUND_SENSORY, COMMUNICATE, SOCIALIZE, RECALL, DEFER,
+    RECKON, IMPROVE_CAPABILITY,
 })
 
 
