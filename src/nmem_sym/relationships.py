@@ -165,6 +165,22 @@ async def upsert_relationship(
         return None
     if not await _ensure_table(pool):
         return None
+    # Key by the canonical person ref (person:<id> via alias), so a create/update under any of a
+    # person's id-strings converges on the ONE row (see canonical_person_ref). No-op until an alias
+    # exists → additive.
+    person_ref = await canonical_person_ref(pool, owner_agent=owner_agent, ref=person_ref)
+    # Lazy migration: if this person's row still sits under a stranded non-canonical key (reconcile
+    # pending/failed/pre-existing alias), rename it to the canonical key BEFORE the upsert — else a
+    # partial upsert (e.g. _maybe_mint_relate writing only cost/time) would create a SEPARATE empty
+    # canonical row that shadows the real one, losing its open threads (codex). Best-effort.
+    try:
+        existing = await _existing_key_for(pool, owner_agent=owner_agent, canon=person_ref)
+        if existing is not None and existing != person_ref:
+            await pool.execute(
+                "UPDATE symbol_relationships SET person_ref = $1, updated_at = NOW() "
+                "WHERE owner_agent = $2 AND person_ref = $3", person_ref, owner_agent, existing)
+    except Exception as e:  # noqa: BLE001 — migration is best-effort; the upsert still proceeds
+        log.debug("upsert lazy key-migration skipped (non-fatal): %s", e)
     if temperament is None:
         # Seed a new relationship's manner from the resolved companion temperament. Only bites at
         # creation: temperament is absent from the upsert's DO UPDATE SET (created-once), so passing
@@ -223,20 +239,177 @@ def _row_to_relationship(row) -> Relationship:
     )
 
 
+async def canonical_person_ref(pool, *, owner_agent: str, ref: str) -> str:
+    """The canonical key for a person: their nmem-identity ``person:<id>`` when the person-alias
+    substrate ties ``ref`` to one, else ``ref`` unchanged.
+
+    The companion knows one human under several id-strings — a voice match resolves ``person:<id>``,
+    a self-introduction gives a declared name, an obligation keys ``requestor:<id>`` — and a relate
+    addressed under one is invisible when the person is later addressed by another. Keying the
+    relationships lane by the canonical ``person:<id>`` makes those shadows converge to ONE
+    Relationship AND makes the relate the voice ChannelSink delivers carry the same ``person:<id>``
+    the on-call speaker resolves to — so its addressee guard actually matches (the SEAM that lets
+    voice recognition feed the social drive). Reuses ``person_alias`` (the obligation gate's existing
+    convergence mechanism); prefers ``person:<id>`` because identity is the stable, mergeable key.
+
+    A ``person:<id>`` is ALREADY the canonical identity — it is returned unchanged (identity is the
+    terminal key). Only a NON-identity ref (a declared name, ``requestor:<id>``, …) resolves to a
+    directly-aliased ``person:<id>``. This keeps resolution CONSISTENT and terminal: a `person:` key
+    never hops to another `person:` (two person-ids aliased together is a deeper identity merge, not
+    a canonicalisation — resolving one to the other would make different refs pick different keys and
+    orphan rows, codex). Bounded to the alias substrate's one-hop union (no transitive closure).
+
+    ADDITIVE + fail-open: for a non-identity ref with no directly-aliased ``person:<id>`` (the case
+    until the voice identity layer seeds one) this returns ``ref`` unchanged, so byte-identical to
+    today; any error returns ``ref``."""
+    ref = str(ref or "").strip()                     # normalise like person_alias._norm (a stored
+    if not ref:                                      # alias is stripped) so " alice " ≡ "alice"
+        return ref
+    if ref.startswith("person:"):
+        return ref                                   # an identity id is already terminal-canonical
+    try:
+        from nmem_sym.person_alias import aliases_of
+        persons = sorted(c for c in await aliases_of(pool, owner_agent=owner_agent, ref=ref)
+                         if isinstance(c, str) and c.startswith("person:"))
+        return persons[0] if persons else ref
+    except Exception:  # noqa: BLE001 — canonicalisation is a soft convergence, never a hard gate
+        log.debug("canonical_person_ref failed (non-fatal)", exc_info=True)
+        return ref
+
+
+def _merge_open_threads(a, b) -> list:
+    """Union two open_threads lists by thread id, keeping the FIRST seen per id (pass the row we're
+    keeping first, so its thread entry wins a conflict). Parses a JSON string or a list."""
+    def _parse(v):
+        if isinstance(v, str):
+            try:
+                return json.loads(v)
+            except (ValueError, TypeError):
+                return []
+        return list(v or [])
+    out: dict = {}
+    for t in list(_parse(a)) + list(_parse(b)):
+        tid = t.get("id") if isinstance(t, dict) else None
+        if tid and tid not in out:
+            out[tid] = t
+    return list(out.values())
+
+
+async def reconcile_relationship_keys(pool, *, owner_agent: str, ref_a: str, ref_b: str) -> bool:
+    """After an alias ties ``ref_a`` and ``ref_b`` to one person, migrate any Relationship stored
+    under the NON-canonical ref onto the canonical ``person:<id>`` key — so state written BEFORE the
+    alias existed (contact history, budget, temperament, open threads) isn't stranded when reads/
+    writes switch to the canonical key (the canonical-at-write+read hazard: without this, a row
+    written under ``alice`` becomes unreachable once ``alice↔person:7`` is known — codex). Call it
+    right after recording the alias. If only the non-canonical row exists → a plain rename; if BOTH
+    exist → union the open threads onto the canonical row (its thread wins an id conflict) and drop
+    the other (scalar budget/temperament keep the canonical row's — merging those is ill-defined).
+    Additive + fail-open: no non-canonical row → no-op; any error → False, never raises.
+
+    Only converges onto a real ``person:<id>`` identity anchor: an alias between two NON-identity
+    refs (e.g. two nicknames, no ``person:`` yet) is NOT a canonicalisation and must never move state
+    destructively (codex) — it's a no-op until an identity id joins the set.
+
+    SCOPE / bounded limitations (all unreachable until the thread-capture producer + alias-seeding
+    land, and consistent with this table's existing "not concurrency-hardened" stance — the producer
+    keying by the resolved ``person:<id>`` from the start avoids them entirely):
+      * pre-alias thread ids: a commitment re-noted across an alias boundary keeps its name-derived
+        id, so it can duplicate rather than refresh;
+      * a SPLIT double-row (both canonical AND alias rows exist because a prior reconcile merge failed
+        transiently) is only partially reconciled — the read path (``_existing_key_for``) prefers the
+        canonical row, so the stranded alias row's threads can stay hidden until a manual re-reconcile;
+      * concurrent alias registrations merging into the same canonical row are not serialised (no row
+        lock) and can lose a source's threads — same low-frequency, best-effort contract as the rest
+        of this module (see the ``note_thread`` read-modify-write note).
+    All are follow-ups for when the producer lands; harmless until then (no production relationships)."""
+    if not _enabled() or not await _ensure_table(pool):
+        return False
+    # Normalise like person_alias.record_alias (which stores stripped refs), so the row lookup below
+    # keys the same string the alias was stored under (codex).
+    ref_a, ref_b = str(ref_a or "").strip(), str(ref_b or "").strip()
+    try:
+        # The destination is the person:<id> identity anchor either ref resolves to.
+        canon = await canonical_person_ref(pool, owner_agent=owner_agent, ref=ref_a)
+        if not canon.startswith("person:"):
+            canon = await canonical_person_ref(pool, owner_agent=owner_agent, ref=ref_b)
+        if not canon.startswith("person:"):
+            return False                             # no identity anchor → nothing to converge
+        migrated = False
+        for other in {ref_a, ref_b}:
+            if not other or other == canon:
+                continue
+            # Migrate ONLY a ref that ITSELF canonicalises to this destination — else (one-hop
+            # aliasing, or two distinct person-ids) the moved row would be unreachable by its own key
+            # (codex). A ref that doesn't resolve here is left untouched.
+            if await canonical_person_ref(pool, owner_agent=owner_agent, ref=other) != canon:
+                continue
+            row_other = await pool.fetchrow(
+                "SELECT * FROM symbol_relationships WHERE owner_agent=$1 AND person_ref=$2",
+                owner_agent, other)
+            if row_other is None:
+                continue
+            row_canon = await pool.fetchrow(
+                "SELECT * FROM symbol_relationships WHERE owner_agent=$1 AND person_ref=$2",
+                owner_agent, canon)
+            if row_canon is None:
+                await pool.execute(
+                    "UPDATE symbol_relationships SET person_ref=$1, updated_at=NOW() "
+                    "WHERE owner_agent=$2 AND person_ref=$3", canon, owner_agent, other)
+            else:
+                merged = _merge_open_threads(row_canon["open_threads"], row_other["open_threads"])
+                await pool.execute(
+                    "UPDATE symbol_relationships SET open_threads=$1::jsonb, updated_at=NOW() "
+                    "WHERE owner_agent=$2 AND person_ref=$3", json.dumps(merged), owner_agent, canon)
+                await pool.execute(
+                    "DELETE FROM symbol_relationships WHERE owner_agent=$1 AND person_ref=$2",
+                    owner_agent, other)
+            migrated = True
+        return migrated
+    except Exception as e:  # noqa: BLE001 — a durable-state migration; visible but never raises
+        log.warning("reconcile_relationship_keys failed (non-fatal; state may be split): %s", e)
+        return False
+
+
+async def _existing_key_for(pool, *, owner_agent: str, canon: str) -> str | None:
+    """The key a person's row CURRENTLY lives under: ``canon`` if a row exists there, else a stranded
+    alias key that ITSELF canonicalises to ``canon`` (reconcile not yet applied / it failed / a
+    pre-existing alias), else None. Only ever returns a key that resolves to ``canon`` — so it never
+    mixes in a DIFFERENT terminal identity's row (e.g. a separately-aliased ``person:1`` when asked
+    for ``person:7`` — codex). This is the single "where is this person's row" resolver shared by the
+    read-repair and the write-path lazy migration, so both agree on the row."""
+    row = await pool.fetchrow(
+        "SELECT 1 FROM symbol_relationships WHERE owner_agent = $1 AND person_ref = $2",
+        owner_agent, canon)
+    if row is not None:
+        return canon
+    from nmem_sym.person_alias import aliases_of
+    for alt in sorted(a for a in await aliases_of(pool, owner_agent=owner_agent, ref=canon) if a):
+        if await canonical_person_ref(pool, owner_agent=owner_agent, ref=alt) != canon:
+            continue                                 # a distinct identity — never its row
+        r = await pool.fetchrow(
+            "SELECT 1 FROM symbol_relationships WHERE owner_agent = $1 AND person_ref = $2",
+            owner_agent, alt)
+        if r is not None:
+            return alt
+    return None
+
+
 async def get_relationship(
     pool, *, owner_agent: str, person_ref: str,
 ) -> Relationship | None:
-    """Load one person's Relationship, or None (not found / disabled / error). Best-effort."""
+    """Load one person's Relationship, or None (not found / disabled / error). Best-effort. Keys by
+    the CANONICAL person ref (``person:<id>`` via alias); if the row still sits under a non-canonical
+    key (reconcile pending / failed / pre-existing alias) it is still found via ``_existing_key_for``,
+    so state is never stranded just because its key isn't canonical yet — but a DIFFERENT identity's
+    row is never returned."""
     if not _enabled() or not person_ref or not await _ensure_table(pool):
         return None
     try:
+        canon = await canonical_person_ref(pool, owner_agent=owner_agent, ref=person_ref)
+        key = await _existing_key_for(pool, owner_agent=owner_agent, canon=canon) or canon
         row = await pool.fetchrow(
-            """
-            SELECT * FROM symbol_relationships
-            WHERE owner_agent = $1 AND person_ref = $2
-            """,
-            owner_agent, person_ref,
-        )
+            "SELECT * FROM symbol_relationships WHERE owner_agent = $1 AND person_ref = $2",
+            owner_agent, key)
         return _row_to_relationship(row) if row is not None else None
     except Exception as e:  # noqa: BLE001
         log.debug("get_relationship failed (non-fatal): %s", e)
@@ -297,6 +470,10 @@ async def note_thread(
     """
     if not _enabled() or not person_ref or not summary:
         return None
+    # Canonicalise BEFORE deriving the thread id so the thread key and the Relationship key agree
+    # (both person:<id> when an alias exists) — else a thread noted under a declared name and one
+    # under the resolved person:<id> would be different threads for the same commitment.
+    person_ref = await canonical_person_ref(pool, owner_agent=owner_agent, ref=person_ref)
     # Defensive coercion (fail-soft, matching the module contract): a bad salience/due_at must not
     # raise into the host, nor let a non-JSON-serializable due_at (e.g. a datetime) reach json.dumps
     # and silently lose the WHOLE relationship write. An unparseable due_at → None (treated as due now).

@@ -1098,6 +1098,14 @@ class SymbolBridge:
         thread_id = sub.get("thread_id")
         if not person_ref or not thread_id:
             return
+        # Canonicalise the stored ref up front: a relate minted BEFORE the person was aliased carries
+        # the old key (e.g. a declared name) in its substance, but the Relationship + its standing
+        # concern are now under the canonical person:<id>. Without this, the concern match below and
+        # the exact-key streak-clear would target the stale key — leaving the drive un-discharged and
+        # the non-response backoff running despite the reply (codex). No-op until an alias exists.
+        from nmem_sym import relationships as _rel_canon
+        person_ref = await _rel_canon.canonical_person_ref(
+            pool, owner_agent=self.effective_owner(), ref=person_ref)
         # (a) resolve the live standing concern for this thread — person+thread scoped so one
         # person's reply never resolves another person's same-named thread. (The projection would
         # also resolve it next tick once the thread is no longer open; do it now for prompt relief.)
@@ -2634,9 +2642,24 @@ class SymbolBridge:
             return False
         try:
             from nmem_sym.person_alias import record_alias
-            return await record_alias(
+            ok = await record_alias(
                 self._graph.pool, owner_agent=self.effective_owner(),
                 ref_a=person_ref, ref_b=alias_ref, source=source)
+            if ok:
+                # Now that these two ids are known to be one person, migrate any Relationship state
+                # stranded under the non-canonical key onto the canonical person:<id> — so contact
+                # history / threads / budget written before the alias existed aren't lost when the
+                # relationships lane switches to the canonical key (codex). Best-effort; never blocks
+                # the alias record.
+                try:
+                    from nmem_sym.relationships import reconcile_relationship_keys
+                    await reconcile_relationship_keys(
+                        self._graph.pool, owner_agent=self.effective_owner(),
+                        ref_a=person_ref, ref_b=alias_ref)
+                except Exception:  # noqa: BLE001
+                    log.debug("reconcile_relationship_keys after alias failed (non-fatal)",
+                              exc_info=True)
+            return ok
         except Exception:  # noqa: BLE001 — a host-facing seam must never raise into the host
             log.debug("record_person_alias failed (non-fatal)", exc_info=True)
             return False
@@ -5485,6 +5508,11 @@ class SymbolBridge:
         from datetime import datetime, timezone
         pool = self._graph.pool
         owner = self.effective_owner()
+        # Canonicalise to the person's stable identity (person:<id> via alias) up front, so EVERY
+        # downstream use keys the same person: the Relationship read/write, the streak ops, AND the
+        # relate's addressee (recipient_name below) — which is what the voice ChannelSink matches
+        # against the on-call speaker. No-op until the voice-identity layer has seeded an alias.
+        person_ref = await relationships.canonical_person_ref(pool, owner_agent=owner, ref=person_ref)
         rel = await relationships.get_relationship(
             pool, owner_agent=owner, person_ref=person_ref)
         # ── C3 presence-budget / cadence / reciprocity gate (anti-clinginess, §2.3/§2.6/§4b/§4c) ──
