@@ -619,7 +619,8 @@ async def clear_unreciprocated_streak(
 # person_ref (like the streak ops); this is a pure atomic write, no canonicalisation.
 
 async def record_affect(
-    pool, *, owner_agent: str, person_ref: str, reading: dict, ewma_alpha: float | None = None,
+    pool, *, owner_agent: str, person_ref: str, reading: dict,
+    ewma_alpha: float | None = None, long_alpha: float | None = None,
 ) -> None:
     """Merge the latest prosody-derived affect ``reading`` into a person's Relationship affect (atomic
     single-statement ``affect = affect || $3`` — no read-modify-write race with a concurrent relationship
@@ -662,12 +663,24 @@ async def record_affect(
                 # measured against the person's PRIOR norm — not a baseline already pulled toward the dip
                 # (which would attenuate every deviation by ≈(1−alpha); review F1).
                 "  'ewma_valence_prev', COALESCE((affect->>'ewma_valence')::double precision, $6::double precision),"
+                # Slow long-horizon valence baseline (§13.6 generative trend): the check-in trigger is
+                # (ewma_valence_long − ewma_valence) — the medium baseline dropping below the slow one =
+                # a sustained recent decline. $7 = long_alpha. SEED (when the slow baseline is absent) from
+                # the EXISTING MEDIUM baseline ewma_valence, NOT this single reading — so enabling the
+                # generative lane on a person who already has an established medium baseline starts the two
+                # aligned (gap ≈ 0), instead of seeding the slow one to one noisy reading and mis-firing a
+                # spurious "you've seemed down" on rollout (review). Falls back to $6 only for a brand-new
+                # person with no baseline at all. (long_alpha=0 would FREEZE this at the seed — the
+                # projection disables itself when long_alpha<=0; see _sync_checkin_threads_from_affect.)
+                "  'ewma_valence_long', $7::double precision * $6::double precision + (1 - $7::double precision) *"
+                "    COALESCE((affect->>'ewma_valence_long')::double precision, (affect->>'ewma_valence')::double precision, $6::double precision),"
                 # ::numeric::int tolerates a samples value ever stored as a JSON float (defensive; today
                 # it is always written as an int by this same statement).
                 "  'samples', COALESCE((affect->>'samples')::numeric::int, 0) + 1"
                 "), updated_at = NOW() WHERE owner_agent = $1 AND person_ref = $2",
                 owner_agent, person_ref, json.dumps(reading),
                 float(ewma_alpha), float(reading.get("arousal", 0.0)), float(reading.get("valence", 0.0)),
+                float(long_alpha if long_alpha is not None else 0.0),
             )
     except Exception as e:  # noqa: BLE001
         log.debug("record_affect failed (non-fatal): %s", e)

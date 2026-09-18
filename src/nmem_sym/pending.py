@@ -278,17 +278,37 @@ def _relate_prompt(payload: dict, template: str, substance: dict | None = None,
     warmth = _clamp01(sub.get("warmth"), 0.55)
     closeness = _clamp01(sub.get("intimacy_level"), 0.0)
     persona = (sub.get("persona") or "").strip()
-    prompt = (
-        "You are an AI companion checking in with "
-        f"{('' + who) if who else 'someone you know'} about something that matters to them. "
-        f"Be {_warmth_band(warmth)}. Reach out ONCE, briefly — one natural first-person sentence, "
-        "no preamble, no quotes.\n"
-    )
+    checkin = bool(sub.get("checkin"))
+    if checkin:
+        # §13.6 generative check-in: the companion felt moved to reach out (internally: a sensed downturn
+        # in the person's recent tone) — but that sensing is the PRIVATE reason to make contact, NEVER an
+        # outward claim. Honesty floor (§3): the message must NOT assert anything about the person's state
+        # (they can't be told "you've seemed down" — we can't actually know that), must NOT diagnose or
+        # name a feeling, and must NOT reference having observed/analysed them. It is simply a warm, open,
+        # no-agenda "how are you" — easy to ignore, making no claim.
+        prompt = (
+            "You are an AI companion who simply felt like reaching out to "
+            f"{('' + who) if who else 'someone you know'} to see how they're doing — a warm, open, "
+            f"no-agenda hello. Be {_warmth_band(warmth)} and light. Reach out ONCE, briefly — one natural "
+            "first-person sentence, no preamble, no quotes.\n"
+            "- make NO claim about how they've seemed or how they feel; you do not actually know their "
+            "state — do NOT say 'you've seemed down/quiet/subdued', do NOT diagnose or name an emotion\n"
+            "- do NOT reference noticing, observing, tracking, or analysing them in any way\n"
+            "- just genuine, gentle presence and an open door — completely easy to ignore\n"
+        )
+    else:
+        prompt = (
+            "You are an AI companion checking in with "
+            f"{('' + who) if who else 'someone you know'} about something that matters to them. "
+            f"Be {_warmth_band(warmth)}. Reach out ONCE, briefly — one natural first-person sentence, "
+            "no preamble, no quotes.\n"
+        )
     # One voice (§3) / clamped in-persona (§4d): compose in the agent's established character, so the
     # companion check-in is the same someone as the business voice — the warmth knob modulates WITHIN it.
     if persona:
         prompt += f"- stay in your established voice/character: {persona[:200]}\n"
-    prompt += f"- what you're checking in about (the thread you remembered): {hook}\n"
+    if not checkin:
+        prompt += f"- what you're checking in about (the thread you remembered): {hook}\n"
     # Closeness gates disclosure depth — keep it light unless the relationship has genuinely deepened
     # (intimacy_level grows slowly + reciprocally; its growth is C4).
     if closeness < 0.34:
@@ -529,7 +549,7 @@ def _request_substance(payload: dict) -> dict:
 # candor-vs-affirmation stance the composer clamps at the candor floor; `intimacy_level` is the current
 # closeness the composer gates disclosure on (its PACING/growth on mutual reciprocation is bridge-side).
 _RELATE_SUBSTANCE_FIELDS = ("person_ref", "recipient_name", "thread_id", "thread_summary",
-                            "persona", "warmth", "candor", "intimacy_level")
+                            "persona", "warmth", "candor", "intimacy_level", "checkin")
 
 
 def _relate_substance(payload: dict) -> dict:

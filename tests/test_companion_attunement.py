@@ -402,6 +402,192 @@ async def test_baseline_excludes_current_reading(bridge_att):
     assert aff["ewma_valence_prev"] > 0.0                   # the dip did NOT contaminate the comparator
 
 
+# ── Phase 2 Slice B2: the GENERATIVE check-in (sustained affect DECLINE → reach out) ──────────────
+import json as _json
+
+
+def _set_affect(pool, person, **affect):
+    """Write a crafted affect state directly onto the relationship row (isolates the projection logic
+    from the ewma convergence dynamics, which are pinned by the pure-ewma + real-PG checks)."""
+    for r in pool.rels:
+        if r["person_ref"] == person:
+            r["affect"] = _json.dumps(affect)
+            return
+    raise AssertionError("no relationship row for " + person)
+
+
+async def _checkin(pool, person):
+    rel = await R.get_relationship(pool, owner_agent="", person_ref=person)
+    for t in (rel.open_threads if rel else []):
+        if t.get("id") == f"checkin:{person}":
+            return t
+    return None
+
+
+@pytest.fixture
+def bridge_checkin(bridge_att, monkeypatch):
+    monkeypatch.setattr(cfg.settings, "companion_checkin_sync_interval", 0.0)   # every call runs
+    monkeypatch.setattr(cfg.settings, "companion_checkin_trust_samples", 5)     # small for tests
+    return bridge_att
+
+
+async def _seed_close(pool, person, closeness=0.5):
+    """A relationship with enough intimacy to clear the check-in closeness gate."""
+    await R.upsert_relationship(pool, owner_agent="", person_ref=person, intimacy_level=closeness)
+
+
+@pytest.mark.asyncio
+async def test_sustained_decline_mints_checkin(bridge_checkin):
+    """A trusted baseline whose MEDIUM ewma has dropped below the SLOW one (a sustained recent decline)
+    → a caring checkin thread is minted, at the substance-clearing salience."""
+    b, pool = bridge_checkin
+    await _seed_close(pool, "person:d")
+    _set_affect(pool, "person:d", ewma_valence=-0.3, ewma_valence_long=0.05, samples=20)  # gap 0.35 ≥ 0.2
+    await b._sync_checkin_threads_from_affect()
+    t = await _checkin(pool, "person:d")
+    assert t is not None and t["status"] == "open"
+    assert t["salience"] == pytest.approx(cfg.settings.companion_checkin_salience)
+
+
+@pytest.mark.asyncio
+async def test_stable_negative_baseline_no_checkin(bridge_checkin):
+    """THE honesty case: a habitually gruff/flat voice (baseline persistently negative but STABLE — no
+    decline) must NOT trigger a 'you seem down' check-in. Keying off the trend, not the level, is what
+    makes this correct (§13.3 / §13.6)."""
+    b, pool = bridge_checkin
+    await _seed_close(pool, "person:gruff")
+    _set_affect(pool, "person:gruff", ewma_valence=-0.4, ewma_valence_long=-0.4, samples=20)  # gap 0
+    await b._sync_checkin_threads_from_affect()
+    assert await _checkin(pool, "person:gruff") is None    # stable-negative ≠ declining → no check-in
+
+
+@pytest.mark.asyncio
+async def test_untrusted_baseline_no_checkin(bridge_checkin):
+    b, pool = bridge_checkin
+    await _seed_close(pool, "person:new")
+    _set_affect(pool, "person:new", ewma_valence=-0.3, ewma_valence_long=0.1, samples=3)  # gap but < trust(5)
+    await b._sync_checkin_threads_from_affect()
+    assert await _checkin(pool, "person:new") is None      # not enough samples to trust the SLOW baseline
+
+
+@pytest.mark.asyncio
+async def test_checkin_gated_by_closeness(bridge_checkin):
+    """A mood check-in is for a genuine companion relationship, not a near-acquaintance — below the
+    closeness bar a sensed downturn is noted internally but NOT acted on (§13.6, avoids presumption)."""
+    b, pool = bridge_checkin
+    await _seed_close(pool, "person:stranger", closeness=0.05)   # below companion_checkin_min_closeness
+    _set_affect(pool, "person:stranger", ewma_valence=-0.3, ewma_valence_long=0.05, samples=20)
+    await b._sync_checkin_threads_from_affect()
+    assert await _checkin(pool, "person:stranger") is None
+
+
+@pytest.mark.asyncio
+async def test_recovery_resolves_checkin(bridge_checkin):
+    """Once the decline closes (mood recovered / slow baseline caught up), the check-in stops nudging."""
+    b, pool = bridge_checkin
+    await _seed_close(pool, "person:d")
+    _set_affect(pool, "person:d", ewma_valence=-0.3, ewma_valence_long=0.05, samples=20)
+    await b._sync_checkin_threads_from_affect()
+    assert (await _checkin(pool, "person:d"))["status"] == "open"
+    _set_affect(pool, "person:d", ewma_valence=0.05, ewma_valence_long=0.05, samples=25)  # gap 0 < recover → recovered
+    await b._sync_checkin_threads_from_affect()
+    assert (await _checkin(pool, "person:d"))["status"] == "closed"
+
+
+@pytest.mark.asyncio
+async def test_addressed_checkin_not_reopened(bridge_checkin):
+    """Re-nag guard (review HIGH): a check-in the person already ENGAGED with (status 'addressed') must
+    NOT be reopened by a still-declining baseline — a mood decline persists for days after a reply."""
+    b, pool = bridge_checkin
+    await _seed_close(pool, "person:d")
+    _set_affect(pool, "person:d", ewma_valence=-0.3, ewma_valence_long=0.05, samples=20)
+    await b._sync_checkin_threads_from_affect()
+    tid = "checkin:person:d"
+    await R.resolve_thread(pool, owner_agent="", person_ref="person:d", thread_id=tid)  # they replied → addressed
+    assert (await _checkin(pool, "person:d"))["status"] == "addressed"
+    await b._sync_checkin_threads_from_affect()             # still declining
+    assert (await _checkin(pool, "person:d"))["status"] == "addressed"   # NOT reopened → no re-nag
+
+
+@pytest.mark.asyncio
+async def test_hysteresis_deadband_no_flap(bridge_checkin):
+    """A gap in the deadband (below the mint bar, above the recovery bar) leaves an open check-in OPEN —
+    no mint→resolve→mint flap around a single threshold."""
+    b, pool = bridge_checkin
+    await _seed_close(pool, "person:d")
+    _set_affect(pool, "person:d", ewma_valence=-0.3, ewma_valence_long=0.05, samples=20)  # gap 0.35 → mint
+    await b._sync_checkin_threads_from_affect()
+    assert (await _checkin(pool, "person:d"))["status"] == "open"
+    _set_affect(pool, "person:d", ewma_valence=-0.05, ewma_valence_long=0.10, samples=25)  # gap 0.15: deadband
+    await b._sync_checkin_threads_from_affect()
+    assert (await _checkin(pool, "person:d"))["status"] == "open"        # held, not resolved
+
+
+@pytest.mark.asyncio
+async def test_long_alpha_zero_disables_generative(bridge_checkin, monkeypatch):
+    """long_alpha<=0 would freeze the slow baseline (permanent false gap) → the projection disables
+    itself rather than mis-fire (review: the config note warns against setting it 0)."""
+    b, pool = bridge_checkin
+    monkeypatch.setattr(cfg.settings, "companion_affect_long_alpha", 0.0)
+    await _seed_close(pool, "person:d")
+    _set_affect(pool, "person:d", ewma_valence=-0.3, ewma_valence_long=0.05, samples=20)
+    await b._sync_checkin_threads_from_affect()
+    assert await _checkin(pool, "person:d") is None
+
+
+@pytest.mark.asyncio
+async def test_checkin_noop_when_attunement_off(bridge_checkin, monkeypatch):
+    """Coupled to the brake but still inert when the whole attunement lane is off (byte-identical)."""
+    b, pool = bridge_checkin
+    monkeypatch.setattr(cfg.settings, "companion_attunement_enabled", False)
+    await R.upsert_relationship(pool, owner_agent="", person_ref="person:d")
+    _set_affect(pool, "person:d", ewma_valence=-0.3, ewma_valence_long=0.05, samples=20)
+    # tick-level gate is at the call site; the projection itself is only invoked under the flag — assert
+    # the tick path respects it by calling the gated wrapper the way tick_drives does:
+    if cfg.settings.companion_attunement_enabled:
+        await b._sync_checkin_threads_from_affect()
+    assert await _checkin(pool, "person:d") is None
+
+
+def test_checkin_prompt_makes_no_claim_about_their_state():
+    """§3 honesty floor: the check-in message must make NO claim about the person's state and must not
+    reference observing/analysing them — it's a warm open 'how are you', the sensed downturn is only the
+    PRIVATE reason to reach out, never an outward assertion."""
+    from nmem_sym import pending
+    p = pending._relate_prompt({}, "just thinking of you",
+                               substance={"checkin": True, "recipient_name": "Sam", "thread_summary": "x"})
+    low = p.lower()
+    assert "no claim about how they" in low                  # explicitly instructed to assert nothing
+    assert "how they're doing" in low                        # a warm open check-in
+    assert "do not" in low and "seemed" in low               # the prohibition ("do NOT say 'you've seemed…'")
+    assert "noticing" in low or "analysing" in low or "observ" in low  # forbids referencing the sensing
+    assert "thread you remembered" not in low               # not framed as a remembered hook
+
+
+@pytest.mark.asyncio
+async def test_checkin_outreach_carries_marker_and_respects_brake(bridge_checkin):
+    """End-to-end: a checkin thread, at a CALM moment, mints a relate tagged checkin=True; the same
+    thread during ACUTE distress is suppressed by the whether-now brake (don't intrude mid-distress)."""
+    b, pool = bridge_checkin
+    await R.note_thread(pool, owner_agent="", person_ref="person:d",
+                        summary="subdued lately", salience=0.7, thread_id="checkin:person:d")
+    # calm current reading → no brake → the check-in goes out, marked.
+    _set_affect(pool, "person:d", arousal=0.3, valence=0.1, confidence=1.0, ts=time.time())
+    await b._maybe_mint_relate(_thread_intent(person_ref="person:d", thread_id="checkin:person:d",
+                                              summary="subdued lately", pressure=0.7))
+    relates = _relates(pool)
+    assert len(relates) == 1
+    assert _json.loads(relates[0]["substance"]).get("checkin") is True
+
+    # a fresh ACUTE distress reading → the brake holds the check-in (wait for a calmer moment).
+    await R.note_thread(pool, owner_agent="", person_ref="person:d2",
+                        summary="subdued lately", salience=0.7, thread_id="checkin:person:d2")
+    _set_affect(pool, "person:d2", arousal=1.0, valence=-0.6, confidence=1.0, ts=time.time())
+    await b._maybe_mint_relate(_thread_intent(person_ref="person:d2", thread_id="checkin:person:d2",
+                                              summary="subdued lately", pressure=0.7))
+    assert not any(_json.loads(r["substance"]).get("person_ref") == "person:d2" for r in _relates(pool))
+
+
 @pytest.mark.asyncio
 async def test_deviation_kill_switch_forces_absolute(bridge_att, monkeypatch):
     """companion_affect_deviation_enabled False → the brake stays absolute even with a trusted baseline

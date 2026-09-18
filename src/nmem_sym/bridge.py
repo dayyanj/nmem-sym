@@ -2071,6 +2071,83 @@ class SymbolBridge:
         await self._safe("soft_thread_prune_write", relationships.upsert_relationship(
             pool, owner_agent=owner, person_ref=person_ref, open_threads=kept))
 
+    async def _sync_checkin_threads_from_affect(self) -> None:
+        """Companion GENERATIVE lane (§13.5/§13.6) — the exit from suppress-only: turn a person's
+        SUSTAINED affect DECLINE into a caring check-in thread ("presence matters here").
+
+        For each trusted relationship, the trigger is a TREND, not a level: the medium affect baseline
+        (ewma_valence) sitting ``companion_checkin_decline_threshold`` below the slow one
+        (ewma_valence_long) — i.e. they've become more subdued than their OWN recent norm. Keying off the
+        trend (not absolute negativity) is what lets this fire for a genuine downturn while NEVER firing
+        for a habitually gruff/flat voice (stable baseline → no gap) — the honest resolution of the
+        valence-only limitation the brake can't escape (§13.3).
+
+        Mints/refreshes one ``checkin:<person>`` thread (salience clears the substance bar — a real
+        check-in is substantive, §2.5, not an empty ping §2.3); the existing projection + gate carry it
+        to outreach, so it still respects the whether-now brake (won't intrude during ACUTE distress —
+        waits for a calmer moment), the cadence/backoff, and the dedup. Reconciles (resolves) the thread
+        once the decline has closed (mood recovered / the slow baseline caught up). Rate-limited; gated
+        companion_mode + companion_outreach_enabled + companion_attunement_enabled (call site);
+        best-effort; dormant until a baseline is trusted."""
+        if self._graph is None:
+            return
+        # long_alpha<=0 would FREEZE the slow baseline at its seed (never converging), so the trend gap
+        # never closes → permanent false triggers. Treat it as "generative disabled" (honest; the config
+        # note warns against it) rather than mis-firing.
+        if float(config.settings.companion_affect_long_alpha) <= 0.0:
+            return
+        import time as _time
+        now = _time.monotonic()
+        if now - getattr(self, "_last_checkin_sync", 0.0) < config.settings.companion_checkin_sync_interval:
+            return
+        self._last_checkin_sync = now
+        from nmem_sym import relationships
+        pool = self._graph.pool
+        owner = self.effective_owner()
+        try:
+            rels = await relationships.all_relationships(pool, owner_agent=owner)
+        except Exception:  # noqa: BLE001
+            return
+        # The trigger keys off the SLOW baseline, so it uses its OWN (larger) trust bar, not the brake's.
+        trust = max(1, int(config.settings.companion_checkin_trust_samples))
+        mint_gap = float(config.settings.companion_checkin_decline_threshold)
+        recover_gap = float(config.settings.companion_checkin_recovery_threshold)
+        min_closeness = float(config.settings.companion_checkin_min_closeness)
+        salience = max(0.0, min(1.0, float(config.settings.companion_checkin_salience)))
+        for rel in rels:
+            aff = rel.affect or {}
+            tid = f"checkin:{rel.person_ref}"
+            existing = next((t for t in (rel.open_threads or [])
+                             if isinstance(t, dict) and t.get("id") == tid), None)
+            status = existing.get("status") if existing else None
+            try:
+                trusted = int(aff.get("samples", 0)) >= trust
+                gap = float(aff.get("ewma_valence_long")) - float(aff.get("ewma_valence")) if trusted else 0.0
+            except (TypeError, ValueError):
+                trusted, gap = False, 0.0
+            # Hysteresis: MINT only on a clear decline (gap ≥ mint_gap); RESOLVE only once clearly
+            # recovered (gap < recover_gap); in the deadband between, leave the thread as it is.
+            if trusted and gap >= mint_gap:
+                # Closeness gate (§13.6): a mood check-in is for a genuine companion relationship, not a
+                # near-acquaintance. Below the bar we note nothing (the downturn is in the affect state,
+                # not acted on) — no presumptuous outreach to someone we barely know.
+                if float(rel.intimacy_level or 0.0) < min_closeness:
+                    continue
+                # No-reopen (mirrors the sibling producers): don't resurrect a check-in the person already
+                # ENGAGED with (status 'addressed') — re-arming waits for a recovery→fresh-decline cycle
+                # (the 'closed'/absent case below). And skip a redundant rewrite if it's already open.
+                if status in ("open", "addressed"):
+                    continue
+                await self._safe("checkin_note", relationships.note_thread(
+                    pool, owner_agent=owner, person_ref=rel.person_ref,
+                    summary="A gentle check-in — their recent tone has trended a little lower than usual",
+                    salience=salience, due_at=None, thread_id=tid))
+            elif status == "open" and gap < recover_gap:
+                # Recovered → stop nudging. status='closed' (a state change, not the person engaging —
+                # 'addressed' is set only by their actual reciprocation in the return loop).
+                await self._safe("checkin_resolve", relationships.resolve_thread(
+                    pool, owner_agent=owner, person_ref=rel.person_ref, thread_id=tid, status="closed"))
+
     async def _refresh_relational_threads(self) -> None:
         """Companion C2 follow-up projection (mirrors the §6.4 competence projection).
 
@@ -2197,6 +2274,16 @@ class SymbolBridge:
                 and config.settings.companion_soft_threads_enabled):
             await self._safe("relational_soft_thread_producer",
                              self._sync_relational_threads_from_person_content())
+
+        # Companion GENERATIVE check-in projection (§13.6): turn a person's SUSTAINED affect DECLINE into
+        # a caring `checkin:` thread ("presence matters here") — the exit from suppress-only. Coupled to
+        # the brake (owner decision): active under companion_attunement_enabled (which needs companion_mode
+        # + outreach), no separate gate. Runs BEFORE the projection so a freshly-noted check-in projects
+        # the same tick. Rate-limited; dormant until an affect baseline is trusted; inert (byte-identical)
+        # unless attunement is on.
+        if (config.settings.companion_mode and config.settings.companion_outreach_enabled
+                and config.settings.companion_attunement_enabled):
+            await self._safe("relational_checkin_producer", self._sync_checkin_threads_from_affect())
 
         # Companion C2 follow-up projection: turn each person's DUE open thread into a standing
         # `relational_thread` concern on the `social` drive (the 'remember + return' core). Same shape
@@ -5903,7 +5990,8 @@ class SymbolBridge:
             pass
         await self._safe("record_affect", relationships.record_affect(
             pool, owner_agent=owner, person_ref=person_ref, reading=reading,
-            ewma_alpha=config.settings.companion_affect_ewma_alpha))   # §13 phase 2: advance the baseline
+            ewma_alpha=config.settings.companion_affect_ewma_alpha,      # §13 phase 2: medium baseline (brake)
+            long_alpha=config.settings.companion_affect_long_alpha))     # §13.6: slow baseline (check-in trend)
 
     async def _maybe_mint_relate(self, intent) -> None:
         """Mint a `relate` utterance for a due relational-thread concern (companion C2 — the 'return'
@@ -6074,6 +6162,11 @@ class SymbolBridge:
             "candor": temper.get("companion_candor_vs_affirmation"),
             "intimacy_level": float(rel.intimacy_level) if rel is not None else 0.0,
         }
+        # §13.6 generative: a `checkin:` thread is a care check-in prompted by a sustained affect decline
+        # (not a remembered hook) → the composer uses a gentle, non-presumptuous framing. Set ONLY when
+        # true, so an ordinary C2 relate's persisted substance is byte-identical to pre-§13 (review).
+        if str(tid).startswith("checkin:"):
+            payload["checkin"] = True
         result = await consider_utterance(
             pool, payload, embedder=embedder, llm=(backends, model),
             speech_act="relate", recipient_kind="human", expects="none",

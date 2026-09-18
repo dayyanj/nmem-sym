@@ -152,10 +152,13 @@ class RelPool:
                 cur.update(json.loads(a[2]))                              # instant reading
                 if "ewma_arousal" in sql:                                 # phase-2 variant: advance baseline
                     alpha, ar, va = float(a[3]), float(a[4]), float(a[5])
+                    long_alpha = float(a[6]) if len(a) > 6 else 0.0
                     pa, pv = cur.get("ewma_arousal"), cur.get("ewma_valence")
+                    pl = cur.get("ewma_valence_long")
                     cur["ewma_valence_prev"] = va if pv is None else pv    # baseline EXCLUDING this reading
                     cur["ewma_arousal"] = ar if pa is None else alpha * ar + (1 - alpha) * pa
                     cur["ewma_valence"] = va if pv is None else alpha * va + (1 - alpha) * pv
+                    cur["ewma_valence_long"] = va if pl is None else long_alpha * va + (1 - long_alpha) * pl
                     cur["samples"] = int(cur.get("samples", 0)) + 1
                 row["affect"] = json.dumps(cur)
             return None
