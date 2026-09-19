@@ -588,6 +588,167 @@ async def test_checkin_outreach_carries_marker_and_respects_brake(bridge_checkin
     assert not any(_json.loads(r["substance"]).get("person_ref") == "person:d2" for r in _relates(pool))
 
 
+# ── Phase 2 Slice B3: OUTCOME-GROUNDED brake learning (act→observe→learn) ─────────────────────────
+from tests.test_companion_c2b import RelPendPool
+
+
+def test_update_brake_efficacy_warm_dampens_cold_strengthens():
+    # a read-bad moment received WARMLY → the brake over-read this person → efficacy DOWN
+    assert A.update_brake_efficacy(1.0, read_neg=0.8, warm=True, lr=0.5) == pytest.approx(0.6)
+    # a read-bad moment received COLDLY → validated → efficacy UP
+    assert A.update_brake_efficacy(1.0, read_neg=0.8, warm=False, lr=0.5) == pytest.approx(1.4)  # capped
+
+
+def test_update_brake_efficacy_ignores_weak_read_and_clamps():
+    assert A.update_brake_efficacy(1.0, read_neg=0.05, warm=True, lr=0.5) == pytest.approx(1.0)  # below min → no signal
+    assert A.update_brake_efficacy(None, read_neg=0.5, warm=False, lr=0.5) == pytest.approx(1.25)  # prev None→1.0, +0.25
+    lowered = 1.0
+    for _ in range(20):
+        lowered = A.update_brake_efficacy(lowered, read_neg=1.0, warm=True, lr=0.5)
+    assert lowered == pytest.approx(A._EFFICACY_FLOOR)          # bounded — never disables the brake
+
+
+@pytest.mark.asyncio
+async def test_learn_brake_efficacy_storage(on):
+    pool = RelPool()
+    await R.upsert_relationship(pool, owner_agent="", person_ref="person:a")
+    await R.learn_brake_efficacy(pool, owner_agent="", person_ref="person:a", delta=-0.3)
+    rel = await R.get_relationship(pool, owner_agent="", person_ref="person:a")
+    assert rel.affect["brake_efficacy"] == pytest.approx(0.7)
+    await R.learn_brake_efficacy(pool, owner_agent="", person_ref="person:a", delta=-5.0)   # clamps
+    rel = await R.get_relationship(pool, owner_agent="", person_ref="person:a")
+    assert rel.affect["brake_efficacy"] == pytest.approx(0.4)   # floor
+    # no-op without a relationship row
+    await R.learn_brake_efficacy(pool, owner_agent="", person_ref="person:ghost", delta=-0.3)
+    assert await R.get_relationship(pool, owner_agent="", person_ref="person:ghost") is None
+
+
+@pytest.mark.asyncio
+async def test_outreach_stamps_raw_read_neg(bridge_att):
+    """A relate sent during a read-bad moment carries the raw bad-moment read for the reception to learn
+    from (independent of the current efficacy). A high-value thread survives the brake so it's minted."""
+    b, pool = bridge_att
+    await _seed_thread(pool)
+    await b.record_prosody("alice", _loud_agitated(), at=time.time())
+    await b._maybe_mint_relate(_thread_intent(summary="the interview", pressure=0.95))
+    r = _relates(pool)[0]
+    assert _json.loads(r["substance"])["attune_read_neg"] > 0.1
+
+
+def test_update_brake_efficacy_asymmetric_dampening():
+    """Safety asymmetry: the DOWN step (dampening protection) is smaller than the UP step (restoring it)
+    for the same read — it takes more evidence to erode protection than to restore it."""
+    down = 1.0 - A.update_brake_efficacy(1.0, read_neg=0.8, warm=True, lr=0.5, dampen_ratio=0.5)
+    up = A.update_brake_efficacy(1.0, read_neg=0.8, warm=False, lr=0.5, dampen_ratio=0.5) - 1.0
+    assert down == pytest.approx(0.2) and up == pytest.approx(0.4)
+    assert down < up
+
+
+@pytest.mark.asyncio
+async def test_kill_switch_ignores_stored_efficacy(bridge_att, monkeypatch):
+    """companion_attune_learning_enabled=False truly restores the CONFIGURED sensitivity: a stored
+    (learned) low efficacy is IGNORED, not frozen in (review HIGH — the documented kill-switch contract)."""
+    b, pool = bridge_att
+    monkeypatch.setattr(cfg.settings, "companion_attune_learning_enabled", False)
+    await _seed_thread(pool, person="lo")
+    _set_affect(pool, "lo", arousal=1.0, valence=-0.6, confidence=1.0, ts=time.time(), brake_efficacy=0.4)
+    await b._maybe_mint_relate(_thread_intent(person_ref="lo", summary="the interview", pressure=0.6))
+    # with learning off the stored 0.4 is ignored → brake at full configured sensitivity → suppressed
+    # (contrast test_learned_efficacy_scales_the_brake, where the same 0.4 dampens and lets it through)
+    assert not any(_json.loads(r["substance"]).get("person_ref") == "lo" for r in _relates(pool))
+
+
+@pytest.mark.asyncio
+async def test_checkin_relate_does_not_stamp_read_neg(bridge_att):
+    """A check-in never teaches the brake (its warm reply means the CARE landed, not that the moment-read
+    was wrong) — so a `checkin:` relate carries no attune_read_neg (review: it would invert the signal)."""
+    b, pool = bridge_att
+    await R.note_thread(pool, owner_agent="", person_ref="alice", summary="subdued",
+                        salience=0.7, thread_id="checkin:alice")
+    _set_affect(pool, "alice", arousal=0.9, valence=-0.4, confidence=1.0, ts=time.time())
+    await b._maybe_mint_relate(_thread_intent(person_ref="alice", thread_id="checkin:alice",
+                                              summary="subdued", pressure=0.95))
+    r = _relates(pool)
+    assert len(r) == 1
+    sub = _json.loads(r[0]["substance"])
+    assert sub.get("checkin") is True and "attune_read_neg" not in sub
+
+
+@pytest.mark.asyncio
+async def test_learned_efficacy_scales_the_brake(bridge_att):
+    """A LOW learned efficacy dampens a person's brake (a moderate distress outreach now goes through);
+    a HIGH efficacy strengthens it (the same outreach is suppressed)."""
+    b, pool = bridge_att
+    # dampened brake (efficacy 0.4): outreach that would otherwise be braked goes out
+    await _seed_thread(pool, person="lo")
+    _set_affect(pool, "lo", arousal=1.0, valence=-0.6, confidence=1.0, ts=time.time(), brake_efficacy=0.4)
+    await b._maybe_mint_relate(_thread_intent(person_ref="lo", summary="the interview", pressure=0.6))
+    assert any(_json.loads(r["substance"]).get("person_ref") == "lo" for r in _relates(pool))
+
+    # strengthened brake (efficacy 1.4): the same reading suppresses
+    await _seed_thread(pool, person="hi")
+    _set_affect(pool, "hi", arousal=1.0, valence=-0.6, confidence=1.0, ts=time.time(), brake_efficacy=1.4)
+    await b._maybe_mint_relate(_thread_intent(person_ref="hi", thread_id="t_hi", summary="the interview", pressure=0.6))
+    assert not any(_json.loads(r["substance"]).get("person_ref") == "hi" for r in _relates(pool))
+
+
+@pytest.fixture
+def bridge_learn(monkeypatch):
+    monkeypatch.setattr(cfg.settings, "companion_mode", True)
+    monkeypatch.setattr(cfg.settings, "companion_outreach_enabled", True)
+    monkeypatch.setattr(cfg.settings, "companion_attunement_enabled", True)
+    monkeypatch.setattr(cfg.settings, "companion_attune_learning_enabled", True)
+    monkeypatch.setattr(cfg.settings, "companion_attune_learning_rate", 0.5)
+    monkeypatch.setattr(cfg.settings, "recall_agent_id", "", raising=False)
+    monkeypatch.setattr(R, "_table_ready", False)
+    b = SymbolBridge(make_mock_graph())
+    b._agent_id = ""
+    b._drives = DriveAccumulator()
+    pool = RelPendPool()
+    b._graph = SimpleNamespace(pool=pool, _embedder=None, vllm_backends=None, vllm_model=None)
+    return b, pool
+
+
+async def _relate_reply(b, pool, *, read_neg, outcome_strength, person="alice"):
+    await R.upsert_relationship(pool, owner_agent="", person_ref=person)
+    sub = {"thread_id": "t_1", "person_ref": person}
+    if read_neg is not None:
+        sub["attune_read_neg"] = read_neg
+    pool.by_id[9] = {"speech_act": "relate", "substance": sub}
+    await b._integrate_relate_reciprocation(pool, 9, outcome_strength=outcome_strength)
+    rel = await R.get_relationship(pool, owner_agent="", person_ref=person)
+    return (rel.affect or {}).get("brake_efficacy")
+
+
+@pytest.mark.asyncio
+async def test_reception_loop_warm_dampens_brake(bridge_learn):
+    """The closed loop: a WARM reply to an outreach sent during a read-bad moment dampens the person's brake."""
+    b, pool = bridge_learn
+    eff = await _relate_reply(b, pool, read_neg=0.8, outcome_strength=0.8)   # warm
+    assert eff is not None and eff < 1.0
+
+
+@pytest.mark.asyncio
+async def test_reception_loop_cold_strengthens_brake(bridge_learn):
+    b, pool = bridge_learn
+    eff = await _relate_reply(b, pool, read_neg=0.8, outcome_strength=0.0)   # cold (answered, score 0)
+    assert eff is not None and eff > 1.0
+
+
+@pytest.mark.asyncio
+async def test_reception_loop_no_learn_without_read_neg(bridge_learn):
+    """A relate with no stamped read (no fresh reading at send) teaches nothing."""
+    b, pool = bridge_learn
+    assert await _relate_reply(b, pool, read_neg=None, outcome_strength=0.8) is None
+
+
+@pytest.mark.asyncio
+async def test_reception_loop_learning_disabled(bridge_learn, monkeypatch):
+    b, pool = bridge_learn
+    monkeypatch.setattr(cfg.settings, "companion_attune_learning_enabled", False)
+    assert await _relate_reply(b, pool, read_neg=0.8, outcome_strength=0.8) is None   # no update
+
+
 @pytest.mark.asyncio
 async def test_deviation_kill_switch_forces_absolute(bridge_att, monkeypatch):
     """companion_affect_deviation_enabled False → the brake stays absolute even with a trusted baseline

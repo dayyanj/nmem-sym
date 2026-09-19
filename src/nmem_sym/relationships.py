@@ -686,6 +686,31 @@ async def record_affect(
         log.debug("record_affect failed (non-fatal): %s", e)
 
 
+async def learn_brake_efficacy(
+    pool, *, owner_agent: str, person_ref: str, delta: float, floor: float = 0.4, cap: float = 1.4,
+) -> None:
+    """Outcome-grounded update of a person's learned brake efficacy (§13). ``delta`` is the ALREADY-SIGNED,
+    already-scaled step the caller computed (lr × read_neg × ±1) — kept out of SQL so the (confounded)
+    learning rule lives in one place (attunement.update_brake_efficacy, which this mirrors). Atomic
+    clamp-in-place: ``brake_efficacy = clamp(COALESCE(prev,1.0) + delta, floor, cap)`` — no read-modify-
+    write race with a concurrent affect/prosody write, and it stays bounded (never disables the brake).
+    UPDATE-only (a no-op without a Relationship); best-effort."""
+    if not _enabled() or not person_ref or not delta:
+        return
+    if not await _ensure_table(pool):
+        return
+    try:
+        await pool.execute(
+            "UPDATE symbol_relationships SET affect = jsonb_set(affect, '{brake_efficacy}', "
+            "to_jsonb(GREATEST($4::double precision, LEAST($5::double precision, "
+            "COALESCE((affect->>'brake_efficacy')::double precision, 1.0) + $3::double precision))), true), "
+            "updated_at = NOW() WHERE owner_agent = $1 AND person_ref = $2",
+            owner_agent, person_ref, float(delta), float(floor), float(cap),
+        )
+    except Exception as e:  # noqa: BLE001
+        log.debug("learn_brake_efficacy failed (non-fatal): %s", e)
+
+
 async def resolve_thread(
     pool, *, owner_agent: str, person_ref: str, thread_id: str, status: str = "addressed",
 ) -> bool:

@@ -139,6 +139,10 @@ _DEFAULT_ON = {
     # brake is default-on UNDER companion_attunement_enabled (itself default-OFF), so the whole lane is
     # inert by default; this is the kill switch to fall back to absolute braking. Not a wild-test flip.
     "companion_affect_deviation_enabled",
+    # Companion attunement §13 outcome-grounded learning: the brake calibrates per-person from reception
+    # outcomes. Default-on UNDER companion_attunement_enabled (default-OFF) → inert by default; kill
+    # switch to freeze the brake at the configured sensitivity for everyone.
+    "companion_attune_learning_enabled",
 }
 
 

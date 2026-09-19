@@ -131,6 +131,39 @@ def ewma(prev: float | None, new: float, alpha: float) -> float:
     return a * new + (1.0 - a) * prev
 
 
+# Per-person BRAKE EFFICACY (§13 outcome-grounded learning): a learned multiplier on the brake's
+# sensitivity, updated from how outreach sent during a read-as-bad moment was actually RECEIVED. Bounded
+# so learning can dampen a mis-calibrated brake or strengthen a validated one, but never disable it
+# (floor > 0) nor let it run away (cap). Neutral default 1.0.
+_EFFICACY_FLOOR = 0.4
+_EFFICACY_CAP = 1.4
+_EFFICACY_MIN_READ = 0.1          # below this the brake wasn't meaningfully engaged → no learning signal
+
+
+def update_brake_efficacy(prev: float | None, read_neg: float, warm: bool, lr: float,
+                          dampen_ratio: float = 1.0) -> float:
+    """One outcome-grounded update of a person's brake efficacy (§13). ``read_neg`` = the RAW
+    bad-moment magnitude the brake read at send time (0..1, independent of the current efficacy, so
+    learning can't lock in). ``warm`` = the reception (True = warm reply, False = cold). Rule: a
+    read-bad moment that was received WARMLY is evidence the brake OVER-reads this person → efficacy
+    DOWN; a read-bad moment received COLDLY validates it → efficacy UP. A read that wasn't meaningfully
+    bad (``read_neg`` below the floor) carries no signal (the brake wasn't the reason) → unchanged.
+
+    ASYMMETRY (safety, ``dampen_ratio`` < 1): the DOWN step (dampening — reducing a person's protection)
+    is scaled by ``dampen_ratio`` while the UP step (restoring protection) is full. Reception is a
+    confounded signal (a warm reply may be about the message, not the timing), and UNDER-protecting a
+    genuinely distressed person is the worse error than being occasionally too quiet — so it takes MORE
+    consistent warm-despite-bad-read evidence to erode protection than to restore it. Bounded to [floor,
+    cap] (floor > 0 → the brake is never fully learned away). Pure — mirrors the SQL delta in the bridge
+    learning hook + relationships.learn_brake_efficacy's clamp."""
+    base = 1.0 if prev is None else prev
+    rn = _clamp(read_neg, 0.0, 1.0)
+    if rn < _EFFICACY_MIN_READ:
+        return _clamp(base, _EFFICACY_FLOOR, _EFFICACY_CAP)
+    step = rn * (-_clamp(dampen_ratio, 0.0, 1.0) if warm else 1.0)   # warm → down (damped); cold → up (full)
+    return _clamp(base + _clamp(lr, 0.0, 1.0) * step, _EFFICACY_FLOOR, _EFFICACY_CAP)
+
+
 def whether_now(arousal: float, valence: float, confidence: float, sensitivity: float,
                 *, baseline_valence: float | None = None) -> float:
     """The whether-now BRAKE (§2.5): how appropriate is proactive outreach GIVEN the person's read

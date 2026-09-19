@@ -144,6 +144,15 @@ class RelPool:
                 meta.pop("unreciprocated_since", None)
                 row["metadata"] = json.dumps(meta)
             return None
+        if "jsonb_set" in sql and "brake_efficacy" in sql:                # outcome-grounded brake learning
+            row = self._find(a[0], a[1])
+            if row is not None:                                           # clamp(prev + delta, floor, cap)
+                cur = row.get("affect")
+                cur = json.loads(cur) if isinstance(cur, str) else dict(cur or {})
+                prev = float(cur.get("brake_efficacy", 1.0))
+                cur["brake_efficacy"] = max(float(a[3]), min(float(a[4]), prev + float(a[2])))
+                row["affect"] = json.dumps(cur)
+            return None
         if "affect = affect ||" in sql:                                   # attunement affect merge
             row = self._find(a[0], a[1])
             if row is not None:                                           # UPDATE-ONLY (no-op if absent)

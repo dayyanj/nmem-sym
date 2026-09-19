@@ -549,7 +549,7 @@ def _request_substance(payload: dict) -> dict:
 # candor-vs-affirmation stance the composer clamps at the candor floor; `intimacy_level` is the current
 # closeness the composer gates disclosure on (its PACING/growth on mutual reciprocation is bridge-side).
 _RELATE_SUBSTANCE_FIELDS = ("person_ref", "recipient_name", "thread_id", "thread_summary",
-                            "persona", "warmth", "candor", "intimacy_level", "checkin")
+                            "persona", "warmth", "candor", "intimacy_level", "checkin", "attune_read_neg")
 
 
 def _relate_substance(payload: dict) -> dict:

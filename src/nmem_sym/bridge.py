@@ -1133,6 +1133,29 @@ class SymbolBridge:
         if config.settings.drives_contract_social:
             await self._safe("social_streak_clear", relationships.clear_unreciprocated_streak(
                 pool, owner_agent=owner, person_ref=person_ref))
+        # §13 OUTCOME-GROUNDED LEARNING (act→observe→learn): calibrate this person's brake from how this
+        # outreach — sent during a moment the brake read as `attune_read_neg`-bad — was actually received.
+        # WARM (outcome_strength>0) despite a bad read → the brake over-reads them → dampen; COLD → the
+        # read was right → strengthen. Keyed on the RAW read (stamped at send, efficacy-independent), a
+        # slow bounded step. Gated; only fires when a fresh reading existed at send (attune_read_neg set).
+        if (config.settings.companion_attunement_enabled and config.settings.companion_attune_learning_enabled):
+            from nmem_sym import attunement as _attune
+            try:
+                read_neg = float(sub.get("attune_read_neg"))
+            except (TypeError, ValueError):
+                read_neg = None
+            if read_neg is not None and read_neg >= _attune._EFFICACY_MIN_READ:
+                lr = float(config.settings.companion_attune_learning_rate)
+                # Asymmetric (safety, §13): the DOWN step (warm → dampen protection) is scaled by
+                # companion_attune_dampen_ratio; the UP step (cold → restore protection) is full — it
+                # takes more evidence to erode protection than to restore it (confounded signal).
+                if outcome_strength > 0:
+                    delta = -lr * read_neg * float(config.settings.companion_attune_dampen_ratio)
+                else:
+                    delta = lr * read_neg
+                await self._safe("attune_learn", relationships.learn_brake_efficacy(
+                    pool, owner_agent=owner, person_ref=person_ref, delta=delta,
+                    floor=_attune._EFFICACY_FLOOR, cap=_attune._EFFICACY_CAP))
         # (c)+(d) reciprocity ledger + presence-budget update on the reply QUALITY (C3, §4b.3/§4c):
         # a WARM reply (score>0) relieves the drive, earns reciprocity credit, refunds the presence
         # cost, and counts as reciprocation; a COLD (answered, score-0) reply erodes the credit but
@@ -6091,6 +6114,7 @@ class SymbolBridge:
         # than companion_prosody_ttl_seconds) → whether = 1.0 (byte-identical). It modulates the timing/
         # presence band (the worth gate), NOT the substance bar above (band A stays intrinsic to the thread).
         whether = 1.0
+        attune_read_neg = None       # raw bad-moment magnitude at send (for outcome-grounded learning)
         if config.settings.companion_attunement_enabled and rel is not None and rel.affect:
             aff = rel.affect
             ats = aff.get("ts")
@@ -6121,10 +6145,30 @@ class SymbolBridge:
                             baseline_valence = float(aff.get("ewma_valence_prev")) * w
                     except (TypeError, ValueError):
                         baseline_valence = None
-                whether = attunement.whether_now(
-                    aff.get("arousal", 0.3), aff.get("valence", 0.0), aff.get("confidence", 0.0),
-                    config.settings.companion_attunement_sensitivity,
-                    baseline_valence=baseline_valence)
+                ar, va, cf = aff.get("arousal", 0.3), aff.get("valence", 0.0), aff.get("confidence", 0.0)
+                # §13 outcome-grounded learning: the RAW bad-moment magnitude — the brake read at unit
+                # sensitivity, INDEPENDENT of the learned efficacy/config sensitivity — so the learning
+                # signal reflects "how bad we read the moment", not the (learned) response to it, and can't
+                # lock in.
+                raw_read_neg = 1.0 - attunement.whether_now(ar, va, cf, 1.0, baseline_valence=baseline_valence)
+                # Apply + stamp the learned efficacy ONLY when learning is enabled — so the kill switch
+                # (companion_attune_learning_enabled=False) truly restores the CONFIGURED sensitivity for
+                # everyone (a stored multiplier is ignored, not frozen in — review HIGH), and stored bytes
+                # stay byte-identical when off.
+                efficacy = 1.0
+                if config.settings.companion_attune_learning_enabled:
+                    try:
+                        efficacy = float(aff.get("brake_efficacy", 1.0))
+                    except (TypeError, ValueError):
+                        efficacy = 1.0
+                    # Stamp a MEANINGFUL read for the reception to learn from — but NOT for a check-in:
+                    # a `checkin:` relate is DESIGNED to fire during a downturn, so a warm reply means the
+                    # CARE landed, not that the moment-read was wrong; letting it teach the brake would
+                    # invert the signal (review). So check-in receptions never touch brake_efficacy.
+                    if raw_read_neg >= attunement._EFFICACY_MIN_READ and not str(tid).startswith("checkin:"):
+                        attune_read_neg = round(raw_read_neg, 4)
+                sensitivity = config.settings.companion_attunement_sensitivity * efficacy
+                whether = attunement.whether_now(ar, va, cf, sensitivity, baseline_valence=baseline_valence)
         # presence-budget + initiative-balance worth gate: worth = relational_value − effective_cost.
         cost_age = self._epoch_seconds(rel.contact_cost_at) if rel is not None else None
         elapsed = (now_s - cost_age) if cost_age is not None else 0.0
@@ -6167,6 +6211,12 @@ class SymbolBridge:
         # true, so an ordinary C2 relate's persisted substance is byte-identical to pre-§13 (review).
         if str(tid).startswith("checkin:"):
             payload["checkin"] = True
+        # §13 learning: carry the raw bad-moment read so the reception (record_comms_response →
+        # _integrate_relate_reciprocation) can update this person's brake_efficacy. Set only when learning
+        # is on AND the read was meaningful AND this isn't a check-in (see the brake block); absent
+        # otherwise → byte-identical substance.
+        if attune_read_neg is not None:
+            payload["attune_read_neg"] = attune_read_neg
         result = await consider_utterance(
             pool, payload, embedder=embedder, llm=(backends, model),
             speech_act="relate", recipient_kind="human", expects="none",
