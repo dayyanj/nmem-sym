@@ -99,8 +99,10 @@ async def test_unfalsifiable_rate_is_none_when_unanswerable():
     0.0 here would read as "nothing is unfalsifiable", the opposite of the truth.
     """
     pool = _Pool(fetch_map={"DISTINCT edge_type": [], "expected_edge_type": [{"et": "x"}]})
-    rate, _, _ = await unfalsifiable_predicate_rate(pool)
+    rate, bad, total = await unfalsifiable_predicate_rate(pool)
     assert rate is None
+    # Counts are None too: "0 unmatchable" asserts an answer we do not have.
+    assert (bad, total) == (None, None)
 
 
 @pytest.mark.asyncio
@@ -153,23 +155,47 @@ async def test_no_grounded_evidence_reports_none():
 @pytest.mark.asyncio
 async def test_deployment_without_a_self_model_scores_zero():
     """The whole metric must be inert for an agent that has no self-model."""
-    pool = _Pool(row_map={"node_type LIKE": {"total": 40, "self_ep": 0}})
-    rate, count, total = await self_model_endpoint_rate(pool)
-    assert (rate, count, total) == (0.0, 0, 40)
+    pool = _Pool(row_map={"node_type LIKE": {
+        "total": 40, "self_ep": 0, "unresolvable": 0}})
+    rate, count, total, unresolvable = await self_model_endpoint_rate(pool)
+    assert (rate, count, total, unresolvable) == (0.0, 0, 40, 0)
 
 
 @pytest.mark.asyncio
 async def test_self_model_endpoint_rate_counts_either_endpoint():
-    pool = _Pool(row_map={"node_type LIKE": {"total": 1716, "self_ep": 1034}})
-    rate, _, _ = await self_model_endpoint_rate(pool)
+    pool = _Pool(row_map={"node_type LIKE": {
+        "total": 1716, "self_ep": 1034, "unresolvable": 0}})
+    rate, _, total, _ = await self_model_endpoint_rate(pool)
     assert rate == pytest.approx(0.603, abs=1e-3)
+    assert total == 1716          # the denominator is auditable
 
 
 @pytest.mark.asyncio
 async def test_empty_graph_reports_none_not_zero():
-    pool = _Pool(row_map={"node_type LIKE": {"total": 0, "self_ep": 0}})
-    rate, _, _ = await self_model_endpoint_rate(pool)
+    pool = _Pool(row_map={"node_type LIKE": {
+        "total": 0, "self_ep": 0, "unresolvable": 0}})
+    rate, count, total, _ = await self_model_endpoint_rate(pool)
     assert rate is None
+    # The read SUCCEEDED and found nothing, so 0 counts are real here...
+    assert (count, total) == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_endpoint_rate_outage_reports_none_counts_not_zero():
+    """...whereas a FAILED read must not claim "0 of 0"."""
+    rate, count, total, unresolvable = await self_model_endpoint_rate(_Pool(fail=True))
+    assert (rate, count, total, unresolvable) == (None, None, None, None)
+
+
+@pytest.mark.asyncio
+async def test_unresolvable_endpoints_leave_the_denominator():
+    """A row the ledger records as endpoint_class=NULL must not be counted as
+    "not self-model" here — that diverged from the ledger and biased the rate
+    DOWN, understating self-model contamination."""
+    pool = _Pool(row_map={"node_type LIKE": {
+        "total": 8, "self_ep": 4, "unresolvable": 2}})
+    rate, count, total, unresolvable = await self_model_endpoint_rate(pool)
+    assert (rate, count, total, unresolvable) == (0.5, 4, 8, 2)
 
 
 # ── endpoint classification ──
@@ -383,6 +409,8 @@ async def test_unexpected_row_shape_never_raises():
     assert (await unfalsifiable_predicate_rate(pool))[0] is None
     assert (await self_confirmation_stats(pool))["self_confirmed_rate"] is None
     assert (await self_model_endpoint_rate(pool))[0] is None
+    # An outage is distinguishable from an empty result everywhere.
+    assert (await self_confirmation_stats(pool))["unavailable"] is True
     assert (await ledger_rates(pool))["ledger_hit_rate"] is None
 
 

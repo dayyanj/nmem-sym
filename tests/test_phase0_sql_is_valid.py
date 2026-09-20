@@ -234,3 +234,73 @@ async def test_one_malformed_row_cannot_lose_a_whole_batch_of_verdicts():
         assert got[2] is None and got[3] is None and got[4] is None
     finally:
         await conn.close()
+
+
+async def test_read_side_metrics_survive_a_malformed_row():
+    """The READ side must survive what the write side survives.
+
+    This is the gap that let a real defect through three review rounds. The
+    fixture above proves record_verdicts_bulk is resilient, but the metrics
+    that READ these rows had their own guard —
+    `jsonb_typeof(x)='array' AND jsonb_array_length(x) …` in a WHERE clause —
+    which LOOKS equivalent and is not: Postgres does not guarantee
+    short-circuit AND there and empirically evaluates both quals, so one
+    malformed row raised and took the metric dark deployment-wide. PREPARE
+    cannot catch it because it fails at execution, not plan time, and the fake
+    pool cannot catch it because it never runs SQL. Only this shape can.
+    """
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _schema(conn)
+        await conn.execute("DELETE FROM symbol_hypotheses")
+        await conn.execute("""
+            INSERT INTO symbol_nodes (id, label, node_type, normalized_label)
+            VALUES (1, 'self thing', 'self_coverage', 'self thing'),
+                   (2, 'real thing', 'entity', 'real thing')
+            ON CONFLICT DO NOTHING
+        """)
+        await conn.execute("""
+            INSERT INTO symbol_hypotheses
+                (id, description, path_nodes, evidence_ids, status, surprise_level)
+            VALUES
+                (1, 'well formed',  '[1,2]'::jsonb,    '[1]'::jsonb,     'grounded', 'moderate'),
+                -- each of these poisoned a read-side metric deployment-wide
+                (2, 'pn not array', '{"a":1}'::jsonb,  '[]'::jsonb,      'grounded', 'moderate'),
+                (3, 'ev not array', '[1,2]'::jsonb,    '{"b":2}'::jsonb, 'grounded', 'moderate'),
+                (4, 'pn scalar',    '7'::jsonb,        '[]'::jsonb,      'speculative', 'moderate')
+        """)
+
+        class _RealPool:
+            async def fetch(self, sql, *args):
+                return await conn.fetch(sql, *args)
+
+            async def fetchrow(self, sql, *args):
+                return await conn.fetchrow(sql, *args)
+
+            async def fetchval(self, sql, *args):
+                return await conn.fetchval(sql, *args)
+
+        pool = _RealPool()
+
+        # self_confirmation_stats: the Phase-1 ACCEPTANCE metric. A permanent
+        # `unavailable` here would read as a PASS.
+        sc = await H.self_confirmation_stats(pool)
+        assert sc["unavailable"] is False, (
+            "one malformed evidence_ids row took the acceptance metric dark")
+
+        # self_model_endpoint_rate must classify the good row, not go None.
+        rate, count, total, unresolvable = await H.self_model_endpoint_rate(pool)
+        assert total is not None, "one malformed path_nodes nulled the metric"
+        # Rows 1 and 3 both have a well-formed path_nodes of [1,2] (row 3's
+        # malformed field is evidence_ids), so two rows are classifiable and
+        # both touch node 1, which is self_coverage. Rows 2 and 4 are excluded
+        # by the guard rather than aborting the query.
+        assert total == 2 and count == 2 and rate == 1.0
+        assert unresolvable == 0
+
+        # And the whole stats surface must come back populated.
+        stats = await H.hypothesis_stats(pool)
+        assert stats["self_model_endpoint_rate"] == 1.0
+        assert stats["self_confirmation_unavailable"] is False
+    finally:
+        await conn.close()

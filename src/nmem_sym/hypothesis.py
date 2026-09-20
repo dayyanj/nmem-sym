@@ -1759,7 +1759,9 @@ async def unfalsifiable_predicate_rate(pool: asyncpg.Pool) -> tuple[float | None
         return round(bad / total, 3), bad, total
     except Exception as e:  # noqa: BLE001
         log.debug("unfalsifiable_predicate_rate failed: %s", e)
-        return None, 0, 0
+        # (None, None, None), matching the vocabulary-failure branch: an outage
+        # must stay distinguishable from a computed-empty result.
+        return None, None, None
 
 
 async def self_confirmation_stats(pool: asyncpg.Pool) -> dict:
@@ -1800,11 +1802,20 @@ async def self_confirmation_stats(pool: asyncpg.Pool) -> dict:
                        (jsonb_array_elements_text(h.evidence_ids))::bigint AS ltm_id
                 FROM symbol_hypotheses h
                 WHERE h.status = 'grounded'
-                  -- Container type checked before length: jsonb_array_length
-                  -- errors on a non-array, and one malformed row must not
-                  -- abort the acceptance metric for the whole deployment.
-                  AND jsonb_typeof(h.evidence_ids) = 'array'
-                  AND jsonb_array_length(h.evidence_ids) > 0
+                  -- MUST be a CASE, not `jsonb_typeof(x)='array' AND
+                  -- jsonb_array_length(x) > 0`.
+                  --
+                  -- Postgres does NOT guarantee short-circuit AND in a WHERE
+                  -- clause: it may evaluate both quals in either order, and
+                  -- empirically it does. So the guarded-looking form still
+                  -- raises "cannot get array length of a non-array" on the
+                  -- first malformed row and takes this metric — the Phase-1
+                  -- ACCEPTANCE metric — permanently dark at debug level. That
+                  -- ordering IS safe inside a CASE (which is lazy by
+                  -- definition), which is why record_verdicts_bulk was fine
+                  -- and this was not. Three review rounds read this as correct.
+                  AND CASE WHEN jsonb_typeof(h.evidence_ids) = 'array'
+                           THEN jsonb_array_length(h.evidence_ids) ELSE 0 END > 0
                   AND h.created_at > NOW() - make_interval(days => $1)
             ),
             j AS (
@@ -1833,21 +1844,31 @@ async def self_confirmation_stats(pool: asyncpg.Pool) -> dict:
         )
         if not row:
             return out
-        # The read SUCCEEDED even when it found nothing.
+        # Read every field BEFORE clearing `unavailable`. Clearing it first
+        # (the earlier cut) meant a row that came back with an unexpected
+        # shape — a KeyError below — returned unavailable=False, asserting the
+        # metric was fine when the read had in fact failed halfway. Caught by
+        # test_unexpected_row_shape_never_raises.
+        unjoined = max(row["unjoined_evidence"] or 0, 0)
+        evidence_rows = row["evidence_rows"]
+        if evidence_rows:
+            self_derived = row["self_derived"]
+            own_journal = row["own_journal"]
+            affected = row["affected_hypotheses"]
+
         out["unavailable"] = False
-        out["unjoined_evidence"] = max(row["unjoined_evidence"] or 0, 0)
-        if not row["evidence_rows"]:
-            # No joined evidence, but unjoined_evidence may be non-zero and is
-            # exactly what explains the empty result — the earlier cut returned
-            # here and published a hard 0 for it.
+        # unjoined_evidence may be non-zero even with no joined evidence, and
+        # is exactly what explains an empty result — an earlier cut returned
+        # before publishing it.
+        out["unjoined_evidence"] = unjoined
+        if not evidence_rows:
             return out
         out.update(
-            evidence_rows=row["evidence_rows"],
-            unjoined_evidence=max(row["unjoined_evidence"] or 0, 0),
-            self_derived=row["self_derived"],
-            own_journal=row["own_journal"],
-            affected_hypotheses=row["affected_hypotheses"],
-            self_confirmed_rate=round(row["self_derived"] / row["evidence_rows"], 3),
+            evidence_rows=evidence_rows,
+            self_derived=self_derived,
+            own_journal=own_journal,
+            affected_hypotheses=affected,
+            self_confirmed_rate=round(self_derived / evidence_rows, 3),
         )
         return out
     except Exception as e:  # noqa: BLE001 — nmem may not be co-located
@@ -1855,7 +1876,7 @@ async def self_confirmation_stats(pool: asyncpg.Pool) -> dict:
         return out
 
 
-async def self_model_endpoint_rate(pool: asyncpg.Pool) -> tuple[float | None, int, int]:
+async def self_model_endpoint_rate(pool: asyncpg.Pool) -> tuple[float | None, int, int, int | None]:
     """Share of hypotheses whose CLAIM endpoints are the agent's own self-model.
 
     Classified on `node_type` prefix `self` only. That is exact and portable:
@@ -1873,40 +1894,66 @@ async def self_model_endpoint_rate(pool: asyncpg.Pool) -> tuple[float | None, in
     try:
         row = await pool.fetchrow(
             """
-            WITH ep AS (
-                SELECT h.id,
-                       (h.path_nodes->>0)::bigint AS a,
-                       (h.path_nodes->>(jsonb_array_length(h.path_nodes)-1))::bigint AS b
+            WITH usable AS (
+                -- One CASE decides usability, for the same reason as above:
+                -- WHERE-clause AND does not short-circuit, so a `jsonb_typeof`
+                -- qual cannot protect a later `jsonb_array_length` or a
+                -- `::bigint` cast. Nesting the checks makes the laziness
+                -- explicit and guaranteed.
+                SELECT h.id, h.path_nodes
                 FROM symbol_hypotheses h
-                WHERE h.path_nodes IS NOT NULL
-                  -- jsonb_array_length() ERRORS on a non-array and ::bigint
-                  -- ERRORS on a non-numeric element, so a single malformed row
-                  -- would abort the query and null this metric for the whole
-                  -- deployment. Exclude such rows instead — and use the SAME
-                  -- element-type predicate the ledger CASE uses, so the two
-                  -- surfaces agree about which hypotheses are classifiable.
-                  AND jsonb_typeof(h.path_nodes) = 'array'
-                  AND jsonb_array_length(h.path_nodes) >= 1
-                  AND jsonb_typeof(h.path_nodes->0) = 'number'
-                  AND jsonb_typeof(
-                          h.path_nodes->(jsonb_array_length(h.path_nodes)-1)) = 'number'
-                  AND h.created_at > NOW() - make_interval(days => $1)
+                WHERE h.created_at > NOW() - make_interval(days => $1)
+                  AND CASE
+                        WHEN h.path_nodes IS NULL THEN FALSE
+                        WHEN jsonb_typeof(h.path_nodes) <> 'array' THEN FALSE
+                        WHEN jsonb_array_length(h.path_nodes) < 1 THEN FALSE
+                        -- Endpoints must be numbers or the cast below raises.
+                        -- Same predicate the ledger CASE uses, so the two
+                        -- surfaces agree on which rows are classifiable.
+                        WHEN jsonb_typeof(h.path_nodes->0) <> 'number' THEN FALSE
+                        WHEN jsonb_typeof(h.path_nodes->(
+                                 jsonb_array_length(h.path_nodes)-1)) <> 'number'
+                             THEN FALSE
+                        ELSE TRUE
+                      END
+            ),
+            ep AS (
+                SELECT u.id,
+                       (u.path_nodes->>0)::bigint AS a,
+                       (u.path_nodes->>(jsonb_array_length(u.path_nodes)-1))::bigint AS b
+                FROM usable u
             )
-            SELECT COUNT(*) AS total,
-                   COUNT(*) FILTER (WHERE na.node_type LIKE 'self%'
-                                       OR nb.node_type LIKE 'self%') AS self_ep
+            SELECT
+                -- Denominator counts only rows whose BOTH endpoints resolve.
+                -- An unresolvable endpoint used to land in the denominator as
+                -- "not self-model", diverging from the ledger (which records
+                -- endpoint_class=NULL for the same row) and biasing the rate
+                -- DOWN — understating self-model contamination again.
+                COUNT(*) FILTER (WHERE na.id IS NOT NULL AND nb.id IS NOT NULL)
+                    AS total,
+                COUNT(*) FILTER (WHERE na.node_type LIKE 'self%'
+                                    OR nb.node_type LIKE 'self%') AS self_ep,
+                COUNT(*) FILTER (WHERE na.id IS NULL OR nb.id IS NULL)
+                    AS unresolvable
             FROM ep
             LEFT JOIN symbol_nodes na ON na.id = ep.a
             LEFT JOIN symbol_nodes nb ON nb.id = ep.b
             """,
             config.settings.hypothesis_metrics_window_days,
         )
-        if not row or not row["total"]:
-            return None, 0, 0
-        return round(row["self_ep"] / row["total"], 3), row["self_ep"], row["total"]
+        if not row:
+            return None, None, None, None
+        unresolvable = row["unresolvable"] or 0
+        if not row["total"]:
+            # Read succeeded, nothing classifiable. 0 counts are real here.
+            return None, 0, 0, unresolvable
+        return (round(row["self_ep"] / row["total"], 3),
+                row["self_ep"], row["total"], unresolvable)
     except Exception as e:  # noqa: BLE001
         log.debug("self_model_endpoint_rate failed: %s", e)
-        return None, 0, 0
+        # None for the counts too: an outage must not read as "0 self-model
+        # endpoints out of 0 hypotheses".
+        return None, None, None, None
 
 
 TERMINAL_VERDICTS: frozenset[str] = frozenset({
@@ -2122,6 +2169,12 @@ async def ledger_rates(pool: asyncpg.Pool, window_days: int | None = None) -> di
         g, d, u = row["grounded"] or 0, row["disputed"] or 0, row["unfalsified"] or 0
         resolved = g + d
         out.update(ledger_grounded=g, ledger_disputed=d, ledger_unfalsified=u,
+                   # NB an UNDERCOUNT by design: the precedence collapse ranks
+                   # superseded last, so a hypothesis that was disputed or
+                   # grounded before being superseded is counted under that
+                   # earlier verdict. Read this as "terminated ONLY by
+                   # supersession", not "ever superseded" — ledger_rows and
+                   # ledger_reversals describe the rest.
                    ledger_superseded=row["superseded"] or 0,
                    ledger_resolved=resolved,
                    # Rows vs hypotheses: a gap means reversals happened, which is
@@ -2309,7 +2362,7 @@ async def hypothesis_stats(pool: asyncpg.Pool) -> dict:
     unfalsifiable_rate, unmatchable_predicates, edge_predicates = (
         await unfalsifiable_predicate_rate(pool))
     self_conf = await self_confirmation_stats(pool)
-    sm_rate, sm_count, _sm_total = await self_model_endpoint_rate(pool)
+    sm_rate, sm_count, sm_total, sm_unresolvable = await self_model_endpoint_rate(pool)
     ledger = await ledger_rates(pool)
 
     return {
@@ -2350,6 +2403,11 @@ async def hypothesis_stats(pool: asyncpg.Pool) -> dict:
         "self_confirmation_unavailable": self_conf["unavailable"],
         "self_model_endpoint_rate": sm_rate,
         "self_model_endpoint_count": sm_count,
+        # The denominator, so the rate is auditable, plus the rows that could
+        # not be classified at all (endpoint no longer resolves). None on both
+        # means the query itself failed.
+        "self_model_endpoint_total": sm_total,
+        "self_model_endpoint_unresolvable": sm_unresolvable,
         "min_resolved_sample": config.settings.hypothesis_min_resolved_sample,
         **ledger,
     }
@@ -3628,7 +3686,17 @@ async def supersede_competitors(
     try:
         moved_ids = [r["id"] for r in moved]
     except Exception:  # noqa: BLE001 — defensive against a fake/legacy pool
+        # The UPDATE already COMMITTED, so returning 0 here would understate a
+        # real supersession and cost the caller its drive relief and posterior
+        # renormalisation. Fall back to the row count we can still observe.
+        log.debug("supersession RETURNING unreadable for winner #%d",
+                  winning_hypothesis_id)
         moved_ids = []
+        try:
+            count = len(moved)
+        except Exception:  # noqa: BLE001
+            count = 0
+        return count
     count = len(moved_ids)
     if count:
         # Phase 0: superseded is terminal too, and shares the 14d TTL with

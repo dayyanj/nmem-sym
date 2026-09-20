@@ -5574,9 +5574,15 @@ class SymbolBridge:
                 winner_id, loser_ids)
             try:
                 moved_loser_ids = [r["id"] for r in moved]
+                n = len(moved_loser_ids)
             except Exception:  # noqa: BLE001 — defensive against a fake pool
+                # The UPDATE committed; reporting n=0 would skip the relief
+                # credit and posterior renormalisation for work that DID happen.
                 moved_loser_ids = []
-            n = len(moved_loser_ids)
+                try:
+                    n = len(moved)
+                except Exception:  # noqa: BLE001
+                    n = 0
             if n <= 0:
                 log.info("Reconcile(hypothesis): #%s had decisive evidence but superseded 0 "
                          "competitors (no-op / write failed) — no relief credited", winner_id)
