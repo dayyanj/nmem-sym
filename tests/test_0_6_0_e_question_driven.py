@@ -217,6 +217,11 @@ class TestSymbolGraphHypothesize:
 def _make_bridge_for_query():
     from nmem_sym.bridge import SymbolBridge, BridgeStats, BridgeConfig
     bridge = SymbolBridge.__new__(SymbolBridge)
+    # Bypassing __init__ means every attribute a helper touches must be set here. `_agent_id`
+    # is one: the memory-write paths resolve their agent identity through effective_owner(),
+    # and an unset attribute raises AttributeError into a swallowing `except` — which shows up
+    # as a helper silently doing nothing rather than as an error.
+    bridge._agent_id = ""
     bridge._memory = None
     bridge._graph = MagicMock()
     bridge._stats = BridgeStats()

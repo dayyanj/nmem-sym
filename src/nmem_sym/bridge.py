@@ -6798,7 +6798,9 @@ class SymbolBridge:
                 continue
             try:
                 await self._memory.cognitive.emit_curiosity(
-                    source_agent="nmem-sym",
+                    # nmem-sym is THIS agent's inference layer, not a second correspondent — see
+                    # api.memory_agent_id. The literal is kept only as the anonymous fallback.
+                    source_agent=self.effective_owner() or "nmem-sym",
                     trigger_type="graph_hypothesis",
                     summary=row["description"],
                     novelty_score=row["novelty_score"],
@@ -6870,7 +6872,7 @@ class SymbolBridge:
             source = self._classify_hypothesis_source(row)
             try:
                 entry = await self._memory.journal.add(
-                    agent_id="nmem-sym",
+                    agent_id=self.effective_owner() or "nmem-sym",
                     entry_type="hypothesis",
                     title=description[:120],
                     content=description,
@@ -6965,7 +6967,9 @@ class SymbolBridge:
         updated = 0
         for row in rows:
             try:
-                tier_result = await get_tier(agent_id="nmem-sym",
+                # MUST use the same expression as the journal write above: a readback under a
+                # different key is the write≠read split effective_owner() exists to prevent.
+                tier_result = await get_tier(agent_id=self.effective_owner() or "nmem-sym",
                                              entry_id=row["journal_entry_id"])
             except Exception:
                 log.debug("Bridge: tier readback failed for journal entry %d",
@@ -7046,7 +7050,7 @@ class SymbolBridge:
             for c in candidates:
                 try:
                     await self._memory.cognitive.emit_curiosity(
-                        source_agent="nmem-sym",
+                        source_agent=self.effective_owner() or "nmem-sym",
                         trigger_type="question_seeded",
                         summary=c.description,
                         novelty_score=c.novelty_score,

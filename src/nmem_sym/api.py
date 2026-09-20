@@ -45,6 +45,34 @@ from nmem_sym.plasticity import (
 )
 
 
+def memory_agent_id() -> str:
+    """The identity nmem-sym presents to **nmem's memory** when it writes there.
+
+    nmem-sym is an inference layer over ONE agent's mind, not a separate correspondent. Writing
+    under a literal ``"nmem-sym"`` made every journal entry, curiosity signal and LTM row it
+    produced look like a second party — which matters concretely in two places:
+
+    * ``nmem.conflicts`` detects contradictions ACROSS agents, so an agent disagreeing with its own
+      symbolic layer registered as two parties in dispute.
+    * ``nmem_agent_trust`` is keyed by agent_id, so on a hive EVERY agent's symbolic layer would
+      share one trust record and one agent's bad inferences would move another's reputation.
+
+    The "this was machine-inferred" provenance those writes need is already carried three other
+    ways — ``grounding="inferred"``, ``record_type="judgment"`` and the ``source:`` tag — so the
+    agent name does not need to carry it, and a compound identity (``michelle:sym``) would not help:
+    it would still be a second party to conflict detection and to trust.
+
+    Falls back to the old literal ONLY for a truly anonymous agent — which is RARE in practice,
+    because ``recall_agent_id`` itself defaults to ``"default"``. So in the common case this
+    resolves to the agent's own recall identity, the SAME key its goals, concerns and capability
+    rows already use; the fallback exists so an explicitly-blanked identity does not produce an
+    empty agent_id, which would be worse than a generic one. The bridge prefers its own
+    ``effective_owner()``, which additionally knows a hive agency id; the two agree for an isolated
+    agent, which is what ``recall_agent_id`` identifies.
+    """
+    return getattr(config.settings, "recall_agent_id", "") or "nmem-sym"
+
+
 class SymbolGraph:
     """Typed knowledge graph with spreading activation.
 
@@ -670,7 +698,7 @@ class SymbolGraph:
         key: str,
         category: str,
         metadata: dict,
-        agent_id: str = "nmem-sym",
+        agent_id: str | None = None,
         record_type: str = "evidence",
     ) -> int:
         """Insert a row into nmem_long_term_memory with sensible defaults
@@ -680,6 +708,7 @@ class SymbolGraph:
         when nmem ships Postgres-side DEFAULT clauses, these become
         redundant overrides that produce the same result.
         """
+        agent_id = agent_id or memory_agent_id()
         embedding = self.embedder.embed(content)
         row = await self.pool.fetchrow(
             """

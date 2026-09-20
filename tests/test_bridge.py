@@ -286,7 +286,10 @@ class TestBridgeCuriosity:
         # Only hypothesis #1 should emit (confidence 0.42 > 0.3)
         # Hypothesis #2 should be skipped (confidence 0.20 < 0.3)
         assert len(mem.cognitive.signals) == 1
-        assert mem.cognitive.signals[0]["source_agent"] == "nmem-sym"
+        # Attributed to THE AGENT (its recall identity, 'default' in tests), not to a generic
+        # "nmem-sym" — nmem-sym is this agent's inference layer, not a second correspondent.
+        # See api.memory_agent_id / tests/test_memory_attribution.py.
+        assert mem.cognitive.signals[0]["source_agent"] == sym_config.settings.recall_agent_id
         assert mem.cognitive.signals[0]["trigger_type"] == "graph_hypothesis"
         assert bridge.stats.curiosity_signals_emitted == 1
 

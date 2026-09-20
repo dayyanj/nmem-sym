@@ -20,6 +20,11 @@ class _Graph:
 
 def _bridge(threshold, fraction=0.15):
     b = SymbolBridge.__new__(SymbolBridge)
+    # Bypassing __init__ means every attribute a helper touches must be set here. `_agent_id`
+    # is one: the memory-write paths resolve their agent identity through effective_owner(),
+    # and an unset attribute raises AttributeError into a swallowing `except` — which shows up
+    # as a helper silently doing nothing rather than as an error.
+    b._agent_id = ""
     b._config = BridgeConfig(dream_node_backlog=threshold, dream_node_backlog_fraction=fraction)
     b._last_dream_node_count = 0
     b._graph = _Graph()

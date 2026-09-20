@@ -203,7 +203,8 @@ class TestObserveHypothesisEvidence:
         #    promoted_to_shared, source, record_type, grounding,
         #    status, version)
         # = $1..$6 from caller + $7 for record_type (rest hardcoded).
-        assert args[0] == "nmem-sym"           # agent_id
+        # agent_id — the AGENT's recall identity, not a generic "nmem-sym".
+        assert args[0] == config.settings.recall_agent_id
         assert args[1] == "hypothesis_evidence"  # category
         assert "42" in args[2]                  # key contains the hypothesis id
         assert args[3] == "the gravity test matched the prediction"  # content
