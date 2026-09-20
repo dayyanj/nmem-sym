@@ -186,6 +186,14 @@ CREATE INDEX IF NOT EXISTS idx_hypotheses_surprise
 -- 0.6.0 indexes (also in migrations/010_hypothesis_architecture.sql)
 CREATE INDEX IF NOT EXISTS idx_hypotheses_type_status
     ON symbol_hypotheses (hypothesis_type, status);
+-- Gives the planner a cheaper option for the unwindowed
+-- `SELECT DISTINCT edge_type FROM symbol_edges` behind Phase 0's
+-- unfalsifiable_predicate_rate. Insurance for large graphs, NOT a hot-query
+-- fix: measured at 8.4k edges the planner still (correctly) seq-scans.
+-- See migrations/033_edge_type_index.sql.
+CREATE INDEX IF NOT EXISTS idx_symbol_edges_edge_type
+    ON symbol_edges (edge_type);
+
 -- Append-only terminal-verdict ledger. Exists because run_retention prunes
 -- disputed rows 6.4x faster than grounded ones, which biases every
 -- grounded/(grounded+disputed) rate toward 1.0. Write-only observability:

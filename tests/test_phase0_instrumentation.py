@@ -29,6 +29,7 @@ class _Pool:
         self._fetch = fetch_map or {}
         self._rows = row_map or {}
         self.executed = []
+        self.last_fetchrow_sql = ""
         self._fail = fail
 
     def _match(self, table, sql):
@@ -43,6 +44,7 @@ class _Pool:
         return self._match(self._fetch, sql) or []
 
     async def fetchrow(self, sql, *args):
+        self.last_fetchrow_sql = sql
         return self._match(self._rows, sql)
 
     async def execute(self, sql, *args):
@@ -117,7 +119,7 @@ async def test_case_and_whitespace_do_not_create_false_unfalsifiables():
 @pytest.mark.asyncio
 async def test_self_confirmation_rate_measured_structurally():
     pool = _Pool(row_map={"source_journal_id": {
-        "evidence_rows": 579, "self_derived": 536,
+        "evidence_rows": 579, "unjoined_evidence": 0, "self_derived": 536,
         "own_journal": 44, "affected_hypotheses": 179,
     }})
     out = await self_confirmation_stats(pool)
@@ -141,8 +143,8 @@ async def test_missing_linkage_reports_none_not_zero():
 @pytest.mark.asyncio
 async def test_no_grounded_evidence_reports_none():
     pool = _Pool(row_map={"source_journal_id": {
-        "evidence_rows": 0, "self_derived": 0, "own_journal": 0,
-        "affected_hypotheses": 0,
+        "evidence_rows": 0, "unjoined_evidence": 0, "self_derived": 0,
+        "own_journal": 0, "affected_hypotheses": 0,
     }})
     assert (await self_confirmation_stats(pool))["self_confirmed_rate"] is None
 
@@ -334,7 +336,8 @@ async def test_ledger_rates_none_below_minimum_sample():
     that had never revised a belief.
     """
     pool = _Pool(row_map={"symbol_hypothesis_verdicts": {
-        "grounded": 19, "disputed": 0, "unfalsified": 0}})
+        "grounded": 19, "disputed": 0, "unfalsified": 0, "superseded": 0,
+        "ledger_rows": 19, "self_confirmed": 0, "self_known": 0}})
     out = await ledger_rates(pool)
     assert out["ledger_resolved"] == 19
     assert out["ledger_hit_rate"] is None
@@ -344,7 +347,8 @@ async def test_ledger_rates_none_below_minimum_sample():
 @pytest.mark.asyncio
 async def test_ledger_rates_reported_at_sample():
     pool = _Pool(row_map={"symbol_hypothesis_verdicts": {
-        "grounded": 15, "disputed": 5, "unfalsified": 3}})
+        "grounded": 15, "disputed": 5, "unfalsified": 3, "superseded": 0,
+        "ledger_rows": 23, "self_confirmed": 2, "self_known": 20}})
     out = await ledger_rates(pool)
     assert out["ledger_resolved"] == 20
     assert out["ledger_hit_rate"] == pytest.approx(0.75)
@@ -360,7 +364,8 @@ async def test_ledger_hit_rate_suppressed_when_nothing_was_ever_refuted():
     refutation_rate stays visible because a zero there is the finding.
     """
     pool = _Pool(row_map={"symbol_hypothesis_verdicts": {
-        "grounded": 25, "disputed": 0, "unfalsified": 0}})
+        "grounded": 25, "disputed": 0, "unfalsified": 0, "superseded": 0,
+        "ledger_rows": 25, "self_confirmed": 0, "self_known": 0}})
     out = await ledger_rates(pool)
     assert out["ledger_resolved"] == 25
     assert out["ledger_hit_rate"] is None
@@ -428,3 +433,115 @@ async def test_hypothesis_stats_survives_every_metric_failing():
     assert stats["by_status"] == {"grounded": 3}
     assert stats["self_confirmed_rate"] is None
     assert stats["unfalsifiable_rate"] is None
+
+
+# ── Review round 2: the ledger's own honesty ──
+
+@pytest.mark.asyncio
+async def test_reversal_is_not_double_counted():
+    """A hypothesis can go disputed -> superseded (bridge's reconcile path does
+    exactly this). The ledger is keyed (hypothesis_id, verdict) so BOTH rows
+    survive — counting rows would add that hypothesis to the denominator twice
+    and pull ledger_hit_rate upward, reintroducing the bias the ledger exists
+    to remove. Rates must collapse to each hypothesis's LATEST verdict.
+    """
+    pool = _Pool(row_map={"symbol_hypothesis_verdicts": {
+        # 30 distinct hypotheses by latest verdict, but 34 ledger rows:
+        # 4 hypotheses were revised.
+        "grounded": 18, "disputed": 6, "unfalsified": 0, "superseded": 6,
+        "ledger_rows": 34, "self_confirmed": 3, "self_known": 24}})
+    out = await ledger_rates(pool)
+    assert out["ledger_resolved"] == 24          # 18 + 6, not 34
+    assert out["ledger_hit_rate"] == pytest.approx(0.75)
+    assert out["ledger_reversals"] == 4          # rows - distinct verdicts
+    assert out["ledger_rows"] == 34
+
+
+@pytest.mark.asyncio
+async def test_latest_verdict_wins_in_sql():
+    """Collapsing must happen in SQL, per hypothesis, newest first."""
+    pool = _Pool(row_map={"symbol_hypothesis_verdicts": {
+        "grounded": 1, "disputed": 0, "unfalsified": 0, "superseded": 0,
+        "ledger_rows": 1, "self_confirmed": 0, "self_known": 0}})
+    await ledger_rates(pool)
+    sql = pool.last_fetchrow_sql
+    assert "DISTINCT ON (hypothesis_id)" in sql
+    assert "ORDER BY hypothesis_id, decided_at DESC" in sql
+
+
+@pytest.mark.asyncio
+async def test_ledger_self_confirmed_rate_is_retention_neutral():
+    """Frozen at verdict time, so retention cannot flatter the Phase-1 metric."""
+    pool = _Pool(row_map={"symbol_hypothesis_verdicts": {
+        "grounded": 20, "disputed": 5, "unfalsified": 0, "superseded": 0,
+        "ledger_rows": 25, "self_confirmed": 23, "self_known": 25}})
+    out = await ledger_rates(pool)
+    assert out["ledger_self_confirmed_rate"] == pytest.approx(0.92)
+
+
+@pytest.mark.asyncio
+async def test_self_confirmation_written_at_verdict_time():
+    pool = _Pool()
+    await record_verdicts_bulk(pool, [1], "grounded")
+    sql, _ = pool.executed[0]
+    assert "self_confirmed" in sql and "self_confirmed_own" in sql
+    # NULL, not FALSE, when the linkage cannot be resolved: absence of the
+    # join is not evidence of purity.
+    assert "WHEN COUNT(*) = 0 THEN NULL" in sql
+
+
+@pytest.mark.asyncio
+async def test_bulk_writer_reports_rows_inserted_not_ids_offered():
+    """The status filter and ON CONFLICT both legitimately write nothing.
+    Reporting success for a no-op write is the same class of dishonesty as a
+    fabricated rate."""
+    class _NoRows(_Pool):
+        async def execute(self, sql, *args):
+            self.executed.append((sql, args))
+            return "INSERT 0 0"
+
+    assert await record_verdicts_bulk(_NoRows(), [1, 2, 3], "grounded") == 0
+    assert await record_verdict(_NoRows(), 1, "grounded") is False
+
+    class _TwoRows(_Pool):
+        async def execute(self, sql, *args):
+            self.executed.append((sql, args))
+            return "INSERT 0 2"
+
+    assert await record_verdicts_bulk(_TwoRows(), [1, 2, 3], "grounded") == 2
+
+
+@pytest.mark.asyncio
+async def test_malformed_id_list_cannot_raise_into_the_caller():
+    """competes_with is caller-supplied JSONB; a bad element must not strip the
+    protection supersede_competitors' own UPDATE has."""
+    pool = _Pool()
+    assert await record_verdicts_bulk(pool, ["not-an-int"], "superseded") == 0
+    assert await record_verdicts_bulk(pool, [None], "superseded") == 0
+
+
+@pytest.mark.asyncio
+async def test_vocabulary_comparison_is_case_insensitive_on_both_sides():
+    """The predicate side is .strip().lower()'d. If the vocabulary were raw, a
+    MixedCase edge type would make every testable predicate for it count as
+    unfalsifiable."""
+    pool = _Pool(fetch_map={
+        "DISTINCT edge_type": [{"edge_type": "Metabolises_To"}],
+        "expected_edge_type": [{"et": "metabolises_to"}],
+    })
+    assert await live_edge_vocabulary(pool) == {"metabolises_to"}
+    rate, bad, total = await unfalsifiable_predicate_rate(pool)
+    assert (rate, bad, total) == (0.0, 0, 1)
+
+
+@pytest.mark.asyncio
+async def test_unjoined_evidence_is_reported():
+    """The inner LTM join drops unresolvable evidence ids silently, shrinking
+    the denominator. Surface the gap so the rate stays interpretable."""
+    pool = _Pool(row_map={"source_journal_id": {
+        "evidence_rows": 500, "unjoined_evidence": 79, "self_derived": 400,
+        "own_journal": 10, "affected_hypotheses": 120,
+    }})
+    out = await self_confirmation_stats(pool)
+    assert out["unjoined_evidence"] == 79
+    assert out["self_confirmed_rate"] == pytest.approx(0.8)

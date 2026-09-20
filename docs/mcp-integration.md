@@ -55,7 +55,9 @@ Success (empty graph is fine — the shape is what matters):
 {
   "total": 0,
   "by_type": {},
-  "hit_rate_v06": 0.0,
+  "hit_rate_v06": null,
+  "hit_rate_v06_reason": "uncomputable",
+  "refutation_rate": null,
   "competition_count": 0
 }
 ```
@@ -97,7 +99,9 @@ Belief health snapshot — how well the system's speculations hold up over time.
 |-----------|------|---------|-------------|
 | _(none)_ | | | |
 
-Returns `total`, `by_status`, `by_type`, `hit_rate_v06` (grounded / (grounded + disputed)), `average_evidence_score` (belief strength of speculative hypotheses), `competition_count` (speculative hypotheses with rivals).
+Returns `total`, `by_status`, `by_type`, `hit_rate`, `average_evidence_score` (belief strength of speculative hypotheses), `competition_count` (speculative hypotheses with rivals), plus belief-revision health: `refutation_rate`, `self_confirmed_rate`, `unfalsifiable_rate`, `self_model_endpoint_rate` and the retention-neutral `ledger_*` family.
+
+**`hit_rate_v06` is nullable.** It is `null` until the loop has produced at least `hypothesis_min_resolved_sample` terminal verdicts *and* at least one refutation; `hit_rate_v06_reason` reports which guard fired. A revision rate containing no revisions cannot distinguish "always right" from "cannot detect wrong" — it read a flawless `1.000` on precisely that basis before this guard existed. Prefer `refutation_rate` (never suppressed) and the `ledger_*` fields, which are computed over an append-only verdict ledger and so are not skewed by the status-asymmetric retention TTLs.
 
 ### `memory_hypothesis_list`
 
@@ -179,7 +183,7 @@ Use these tools when reasoning needs *typed connections*, not just recall.
   what it competes with
 
 **When you want to check the system's belief health:**
-- `memory_hypothesis_stats()` → hit_rate_v06, evidence strength
+- `memory_hypothesis_stats()` → belief-revision health (refutation/self-confirmation/unfalsifiable rates), evidence strength
 
 **When you have a verdict on a claim:**
 - `memory_hypothesis_evaluate(id, "confirms")` → one vote toward N=3

@@ -1692,11 +1692,27 @@ async def live_edge_vocabulary(pool: asyncpg.Pool) -> set[str]:
     "could the watcher EVER see this edge type here?".
     """
     try:
+        # NB unwindowed BY DESIGN: the question is "could this edge type ever
+        # appear here", so restricting to recent edges would wrongly brand a
+        # predicate for a long-established type as unfalsifiable.
+        #
+        # idx_symbol_edges_edge_type (migration 033) exists to give the planner
+        # a cheaper option at scale. It does NOT make this free, and measurement
+        # says the planner ignores it at small sizes: on michelle_ai (8,381
+        # edges, 56 distinct types) it still picks Seq Scan + HashAggregate at
+        # 0.99ms, which is the right call. Postgres has no loose/skip index
+        # scan, so the win at scale is a narrow index-only scan instead of a
+        # wide heap scan — a constant-factor improvement, not a change in
+        # complexity. This remains O(edges) and runs on the snapshot path.
         rows = await pool.fetch("SELECT DISTINCT edge_type FROM symbol_edges")
         # Row ACCESS is inside the guard too: a caller-supplied pool (or a
         # schema drift) can hand back rows without the column, and a metric
         # must never raise into the stats caller.
-        return {r["edge_type"] for r in rows if r["edge_type"]}
+        # Normalised the same way the predicate side is (.strip().lower()).
+        # Comparing a lowercased predicate against a raw vocabulary would mark
+        # every predicate for a MixedCase edge type as unfalsifiable.
+        return {r["edge_type"].strip().lower()
+                for r in rows if r["edge_type"]}
     except Exception as e:  # noqa: BLE001 — a metric must never break a caller
         log.debug("live_edge_vocabulary failed: %s", e)
         return set()
@@ -1761,6 +1777,7 @@ async def self_confirmation_stats(pool: asyncpg.Pool) -> dict:
     """
     out = {
         "evidence_rows": 0,
+        "unjoined_evidence": 0,
         "self_derived": 0,
         "own_journal": 0,
         "self_confirmed_rate": None,
@@ -1784,6 +1801,11 @@ async def self_confirmation_stats(pool: asyncpg.Pool) -> dict:
             )
             SELECT
                 COUNT(*)                                          AS evidence_rows,
+                -- Evidence ids that did NOT join to an LTM row (pruned or
+                -- cross-database). The inner join drops them silently, so the
+                -- denominator shrinks without saying so; surfacing the gap
+                -- keeps the rate interpretable.
+                (SELECT COUNT(*) FROM ev) - COUNT(*)              AS unjoined_evidence,
                 COUNT(*) FILTER (WHERE l.source_journal_id IN (SELECT jid FROM j))
                                                                   AS self_derived,
                 COUNT(*) FILTER (WHERE l.source_journal_id IS NOT NULL
@@ -1801,6 +1823,7 @@ async def self_confirmation_stats(pool: asyncpg.Pool) -> dict:
             return out
         out.update(
             evidence_rows=row["evidence_rows"],
+            unjoined_evidence=max(row["unjoined_evidence"] or 0, 0),
             self_derived=row["self_derived"],
             own_journal=row["own_journal"],
             affected_hypotheses=row["affected_hypotheses"],
@@ -1922,15 +1945,19 @@ async def record_verdicts_bulk(
 
     Write-only observability: returns 0 and logs at debug on any failure.
     """
-    ids = [int(h) for h in (hypothesis_ids or [])]
-    if not ids:
-        return 0
     try:
-        await pool.execute(
+        # Coercion INSIDE the guard: a malformed competes_with element (the list
+        # is caller-supplied JSONB) would otherwise let observability raise into
+        # supersede_competitors, stripping the protection its own UPDATE has.
+        ids = [int(h) for h in (hypothesis_ids or [])]
+        if not ids:
+            return 0
+        result = await pool.execute(
             """
             INSERT INTO symbol_hypothesis_verdicts
                 (hypothesis_id, hypothesis_type, verdict, surprise_level,
-                 evidence_confirming, evidence_refuting, endpoint_class)
+                 evidence_confirming, evidence_refuting, endpoint_class,
+                 self_confirmed, self_confirmed_own)
             SELECT h.id,
                    COALESCE(h.hypothesis_type, 'path_bridge'),
                    $2,
@@ -1969,7 +1996,34 @@ async def record_verdicts_bulk(
                              )
                        ) THEN 'self_model'
                        ELSE 'domain'
-                   END
+                   END,
+                   -- Self-confirmation, resolved AT VERDICT TIME.
+                   --
+                   -- self_confirmation_stats() computes this over the live
+                   -- table, which makes it decay with uptime: retention prunes
+                   -- the hypothesis rows whose journal entries identify
+                   -- evidence as self-derived, so old self-confirmed verdicts
+                   -- silently start looking externally confirmed. Since this is
+                   -- the Phase-1 acceptance metric, that drift would flatter
+                   -- exactly the number Phase 1 is judged on. Freezing it here
+                   -- makes it retention-neutral like the rest of the ledger.
+                   --
+                   -- NULL (not FALSE) when the linkage cannot be resolved on
+                   -- this deployment — absence of the join is not evidence of
+                   -- purity.
+                   (SELECT CASE WHEN COUNT(*) = 0 THEN NULL
+                                ELSE BOOL_OR(l.source_journal_id IN (
+                                    SELECT journal_entry_id FROM symbol_hypotheses
+                                    WHERE journal_entry_id IS NOT NULL)) END
+                    FROM jsonb_array_elements_text(
+                             COALESCE(h.evidence_ids, '[]'::jsonb)) e(lid)
+                    JOIN nmem_long_term_memory l ON l.id = e.lid::bigint),
+                   (SELECT CASE WHEN COUNT(*) = 0 THEN NULL
+                                ELSE BOOL_OR(l.source_journal_id IS NOT NULL
+                                             AND l.source_journal_id = h.journal_entry_id) END
+                    FROM jsonb_array_elements_text(
+                             COALESCE(h.evidence_ids, '[]'::jsonb)) e(lid)
+                    JOIN nmem_long_term_memory l ON l.id = e.lid::bigint)
             FROM symbol_hypotheses h
             WHERE h.id = ANY($1::bigint[])
               -- Only ledger rows that ACTUALLY hold this verdict now. The
@@ -1983,7 +2037,14 @@ async def record_verdicts_bulk(
             """,
             ids, verdict,
         )
-        return len(ids)
+        # Rows actually written, not ids offered. The status filter and ON
+        # CONFLICT both legitimately write nothing, and a caller that reports
+        # success for a no-op write is the same class of dishonesty as a
+        # fabricated rate.
+        try:
+            return int(str(result).split()[-1])
+        except (ValueError, AttributeError, IndexError):
+            return 0
     except Exception as e:  # noqa: BLE001 — observability must not break cognition
         log.debug("record_verdicts_bulk(%s) failed: %s", verdict, e)
         return 0
@@ -2008,19 +2069,42 @@ async def ledger_rates(pool: asyncpg.Pool, window_days: int | None = None) -> di
     # the population. Do not build an alert on this field before Phase 3.
     out = {
         "ledger_grounded": 0, "ledger_disputed": 0, "ledger_unfalsified": 0,
-        "ledger_resolved": 0, "ledger_hit_rate": None, "ledger_refutation_rate": None,
+        "ledger_superseded": 0, "ledger_resolved": 0,
+        "ledger_hit_rate": None, "ledger_refutation_rate": None,
         "ledger_window_days": window,
         "ledger_unfalsified_implemented": False,
+        "ledger_rows": 0, "ledger_reversals": 0,
+        "ledger_self_confirmed_rate": None,
     }
     try:
         row = await pool.fetchrow(
             """
+            -- One row per HYPOTHESIS, not per ledger row.
+            --
+            -- The ledger is append-only and keyed (hypothesis_id, verdict), so a
+            -- REVERSAL leaves both rows behind: bridge's reconcile path really
+            -- does move a hypothesis disputed -> superseded, and counting rows
+            -- would then add it to the denominator twice and pull
+            -- ledger_hit_rate upward — reintroducing the very bias this ledger
+            -- exists to remove. Keep the full history (it is the audit trail)
+            -- and collapse to each hypothesis's LATEST verdict for the rates.
+            WITH latest AS (
+                SELECT DISTINCT ON (hypothesis_id)
+                       hypothesis_id, verdict, self_confirmed
+                FROM symbol_hypothesis_verdicts
+                WHERE decided_at > NOW() - make_interval(days => $1)
+                ORDER BY hypothesis_id, decided_at DESC, id DESC
+            )
             SELECT
                 COUNT(*) FILTER (WHERE verdict = 'grounded')     AS grounded,
                 COUNT(*) FILTER (WHERE verdict = 'disputed')     AS disputed,
-                COUNT(*) FILTER (WHERE verdict = 'unfalsified')  AS unfalsified
-            FROM symbol_hypothesis_verdicts
-            WHERE decided_at > NOW() - make_interval(days => $1)
+                COUNT(*) FILTER (WHERE verdict = 'unfalsified')  AS unfalsified,
+                COUNT(*) FILTER (WHERE verdict = 'superseded')   AS superseded,
+                (SELECT COUNT(*) FROM symbol_hypothesis_verdicts
+                 WHERE decided_at > NOW() - make_interval(days => $1)) AS ledger_rows,
+                COUNT(*) FILTER (WHERE self_confirmed IS TRUE)   AS self_confirmed,
+                COUNT(*) FILTER (WHERE self_confirmed IS NOT NULL) AS self_known
+            FROM latest
             """,
             window,
         )
@@ -2029,7 +2113,18 @@ async def ledger_rates(pool: asyncpg.Pool, window_days: int | None = None) -> di
         g, d, u = row["grounded"] or 0, row["disputed"] or 0, row["unfalsified"] or 0
         resolved = g + d
         out.update(ledger_grounded=g, ledger_disputed=d, ledger_unfalsified=u,
-                   ledger_resolved=resolved)
+                   ledger_superseded=row["superseded"] or 0,
+                   ledger_resolved=resolved,
+                   # Rows vs hypotheses: a gap means reversals happened, which is
+                   # itself a signal that belief revision is occurring.
+                   ledger_rows=row["ledger_rows"] or 0,
+                   ledger_reversals=max((row["ledger_rows"] or 0) - (
+                       g + d + u + (row["superseded"] or 0)), 0))
+        # Retention-neutral counterpart to self_confirmation_stats().
+        _known = row["self_known"] or 0
+        if _known:
+            out["ledger_self_confirmed_rate"] = round(
+                (row["self_confirmed"] or 0) / _known, 3)
         if resolved >= config.settings.hypothesis_min_resolved_sample:
             # Same two guards as hit_rate_v06: a revision rate is undefined
             # until a revision has been observed in both directions.
@@ -2186,6 +2281,12 @@ async def hypothesis_stats(pool: asyncpg.Pool) -> dict:
         # Pre-0.6.0 schema — silently skip the new metrics.
         pass
 
+    # Terminal-but-not-resolved statuses. These are NOT pending: the verdict
+    # ledger records superseded as terminal, so counting them as unresolved
+    # would make the two surfaces contradict each other.
+    terminal_other = (by_status.get("superseded", 0) or 0) + (
+        by_status.get("archived", 0) or 0)
+
     # Phase 0 additions. Each is best-effort: a metric that cannot be computed
     # on this deployment reports None, never a fabricated 0.0.
     unfalsifiable_rate, unmatchable_predicates, edge_predicates = (
@@ -2205,14 +2306,17 @@ async def hypothesis_stats(pool: asyncpg.Pool) -> dict:
         "average_evidence_score": average_evidence_score,
         "competition_count": competition_count,
         # ── Phase 0: is this loop actually learning? ──
-        # Both are over the GRADABLE population, matching hit_rate_v06's
-        # denominator. The first cut subtracted a gradable `resolved` from the
-        # whole-population `total`, so on a deployment with many hole-bridge
-        # rows (tagged 'low', excluded from gradable) `unresolved` silently
-        # counted rows that were never candidates for resolution.
+        # Both over the GRADABLE population, matching hit_rate_v06's
+        # denominator. Two earlier cuts were wrong: subtracting a gradable
+        # `resolved` from a whole-population `total`, and then counting
+        # superseded/archived rows as still-pending even though the ledger
+        # records them as terminal. `unresolved` now means what it says —
+        # gradable rows with no terminal outcome of any kind.
         "resolved": resolved,
-        "unresolved": max(gradable - resolved, 0),
-        "gradable_population_note": "resolved/unresolved are over `gradable`",
+        "unresolved": max(gradable - resolved - terminal_other, 0),
+        "gradable_population_note": (
+            "resolved/unresolved are over `gradable`; `resolved` is "
+            "grounded+disputed, `unresolved` excludes superseded/archived"),
         "refutation_rate": refutation_rate,
         # Why hit_rate_v06 is None, so an operator never has to guess:
         # 'insufficient_sample' | 'no_refutation_observed' | None (reported).
@@ -2225,6 +2329,7 @@ async def hypothesis_stats(pool: asyncpg.Pool) -> dict:
         "self_confirmed_own_journal": self_conf["own_journal"],
         "self_confirmed_hypotheses": self_conf["affected_hypotheses"],
         "grounding_evidence_rows": self_conf["evidence_rows"],
+        "grounding_evidence_unjoined": self_conf["unjoined_evidence"],
         "self_model_endpoint_rate": sm_rate,
         "self_model_endpoint_count": sm_count,
         "min_resolved_sample": config.settings.hypothesis_min_resolved_sample,

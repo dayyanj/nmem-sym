@@ -431,9 +431,19 @@ def register(mcp_server: Any, state: Any) -> list[str]:
 
         Returns:
             JSON with: total, by_status, by_type, gradable, hit_rate,
-            hit_rate_v06 (grounded / (grounded + disputed)),
             average_evidence_score (belief strength of speculative
             hypotheses), competition_count.
+
+            hit_rate_v06 (grounded / (grounded + disputed)) is NULLABLE.
+            It is null unless the loop has produced at least
+            hypothesis_min_resolved_sample terminal verdicts AND at least one
+            of them was a refutation; hit_rate_v06_reason then says which
+            guard fired ('insufficient_sample' | 'no_refutation_observed' |
+            'uncomputable'). A revision rate with no revision in it cannot
+            distinguish "always right" from "cannot detect wrong", and it
+            reported a flawless 1.000 on exactly that basis before 0.9.x.
+            Use refutation_rate (never suppressed) and the retention-neutral
+            ledger_* fields for belief-revision health.
         """
         return await _memory_hypothesis_stats(state)
     registered.append("memory_hypothesis_stats")

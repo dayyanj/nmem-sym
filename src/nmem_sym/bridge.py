@@ -5518,6 +5518,12 @@ class SymbolBridge:
                     "evaluated_at = NOW() WHERE id = $2 AND status = 'disputed'",
                     int(best['id']), target_id)
                 if self._rowcount(status) > 0:
+                    # Phase 0: this is a raw-SQL terminal transition, so it does
+                    # not pass through update_hypothesis_status' verdict ledger.
+                    # It also happens to be a REVERSAL (disputed -> superseded),
+                    # which is exactly the case ledger_rates has to de-duplicate.
+                    from .hypothesis import record_verdict
+                    await record_verdict(pool, target_id, "superseded")
                     if config.settings.hypothesis_posterior_enabled:
                         from .hypothesis import renormalize_competitor_posteriors
                         await renormalize_competitor_posteriors(pool, int(best['id']))
@@ -5565,6 +5571,11 @@ class SymbolBridge:
                 log.info("Reconcile(hypothesis): #%s had decisive evidence but superseded 0 "
                          "competitors (no-op / write failed) — no relief credited", winner_id)
                 return 0.0
+            # Phase 0: raw-SQL terminal transition — ledger it (see above). Set-based,
+            # and the writer re-reads committed status so only rows the UPDATE actually
+            # moved are recorded.
+            from .hypothesis import record_verdicts_bulk
+            await record_verdicts_bulk(pool, loser_ids, "superseded")
             # Re-normalise the posterior over the winner's surviving competing set so superseded
             # members' stale posteriors don't linger (exposed by the hypothesis MCP tools and
             # consumed by select_discriminating_experiment) — same as the grounding path does.
