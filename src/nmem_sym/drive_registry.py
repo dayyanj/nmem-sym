@@ -654,6 +654,10 @@ DRIVE_REGISTRY: dict[str, DriveSpec] = {
         host_actuated=True,               # viz only; host produces speech (open loop by design, §5)
         setpoint=COMMUNICATION_SETPOINT,  # Phase-1 Law 3: cap the host-actuated open loop just above
                                           # threshold so it can signal but never dominate (§7.3a)
+        # Constructed only when the host has a vocal tract (nmem-sym-sensor connected). Disabled
+        # by default: the drive is INERT without a handler, and constructing it anyway would
+        # pollute the arbiter with a drive that can never act. (Migrated from the
+        # DriveAccumulator.__init__ literal when construction moved to this registry.)
         optional_flag="communication_drive_enabled",
         feeds=_COMMUNICATION_FEEDS,
     ),
@@ -695,9 +699,18 @@ DRIVE_REGISTRY: dict[str, DriveSpec] = {
     "recall": DriveSpec(
         name="recall",
         params_kwargs=dict(threshold=0.9, decay_rate=0.004, satisfaction=0.3, cooldown=60),
+        # Amplifies nmem's autonomous retrieve. CONSERVATIVE params (high threshold 0.9, low
+        # satisfaction 0.3) so it never dominates the intrinsic drives — it just occasionally asks
+        # nmem to surface relevant memory.
         passive_rate=0.0,                 # no passive drift — recall needs a target
+        # It fires ONLY on recall pressure carrying a TARGET (a concern/description to surface
+        # for), injected by the host via inject_pressure() or a recall-routed concern. It is
+        # deliberately NOT wired to diffuse, target-less pressure: with no query there is nothing
+        # to surface, and the deferred relief would keep re-firing it (see bridge._do_recall).
         relief_action="recall",
         legacy_action="recall",
+        # Off by default; inert without a connected nmem exposing request_surface. (This and the
+        # two notes above migrated from the DriveAccumulator.__init__ literal.)
         optional_flag="recall_drive_enabled",
         has_outcome_predicate=True,        # homed below: the pure re-gate; live verdict in _do_recall
         kind_relief={"recall_query": "recall"},
@@ -734,6 +747,11 @@ DRIVE_REGISTRY: dict[str, DriveSpec] = {
     #     Law-5 persistence is the durable ferment ledger itself, not a target-keyed no-match ledger.
     "guilt": DriveSpec(
         name="guilt",
+        # Params encode the conscience's character: a LOW threshold (0.6) and a near-zero decay
+        # (0.0002) so accumulated guilt LINGERS and eventually out-competes the intrinsic drives to
+        # seize the wheel and force a reckoning. Its pressure is the aggregate of 'papered_over'
+        # concerns, which are native and persist to symbol_concerns — so guilt survives restart.
+        # (Migrated from the DriveAccumulator.__init__ literal.)
         params_kwargs=dict(threshold=0.6, decay_rate=0.0002, satisfaction=0.5, cooldown=90),
         passive_rate=0.0,                 # no passive drift — guilt accrues only from self-deception
         relief_action="reckon",

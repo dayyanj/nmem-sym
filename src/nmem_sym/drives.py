@@ -287,77 +287,32 @@ class DriveAccumulator:
 
     def __init__(self, params: dict[str, DriveParams] | None = None):
         defaults = params or {}
-        self.drives: dict[str, Drive] = {
-            'coherence': Drive('coherence', params=defaults.get('coherence', DriveParams(
-                threshold=0.8, decay_rate=0.003, satisfaction=0.5, cooldown=60,
-            ))),
-            'novelty': Drive('novelty', params=defaults.get('novelty', DriveParams(
-                threshold=0.7, decay_rate=0.004, satisfaction=0.4, cooldown=45,
-            ))),
-            'uncertainty': Drive('uncertainty', params=defaults.get('uncertainty', DriveParams(
-                threshold=0.9, decay_rate=0.003, satisfaction=0.5, cooldown=90,
-            ))),
-            'competence': Drive('competence', params=defaults.get('competence', DriveParams(
-                threshold=1.0, decay_rate=0.002, satisfaction=0.4, cooldown=60,
-            ))),
-            'integration': Drive('integration', params=defaults.get('integration', DriveParams(
-                threshold=0.8, decay_rate=0.002, satisfaction=0.5, cooldown=120,
-            ))),
-        }
-
-        # Communication drive: only added when nmem-sym-sensor is connected
-        # and has a vocal tract. Disabled by default — the drive is inert
-        # without a handler, but we avoid polluting the drive system when
-        # the sensory system isn't present.
         from nmem_sym import config as _sym_cfg
-        if _sym_cfg.settings.communication_drive_enabled:
-            self.drives['communication'] = Drive('communication', params=defaults.get(
-                'communication', DriveParams(
-                    threshold=0.8, decay_rate=0.002, satisfaction=0.4, cooldown=30,
-                ),
-            ))
 
-        # Social drive: the opt-in companion/relational lane (companion_mode). Constructed ONLY
-        # when on — so the arbiter never sees it and the business drives are byte-identical when
-        # off (mirrors communication_drive_enabled). Host-actuated (its `socialize` relief is a
-        # viz-only stub reporting 0.0; genuine relief comes only when the host reports a
-        # reciprocated response) and setpoint-capped (drive_registry.SOCIAL_SETPOINT / Law 3) so a
-        # loneliness spiral can signal but never dominate. Its C1 pressure is the diffuse cadence
-        # clock (PASSIVE_PRESSURES['social']); outreach + the Relationship-scaled cadence are C2/C3.
-        if _sym_cfg.settings.companion_mode:
-            self.drives['social'] = Drive('social', params=defaults.get(
-                'social', DriveParams(
-                    threshold=0.8, decay_rate=0.002, satisfaction=0.4, cooldown=120,
-                ),
-            ))
-
-        # Recall drive: amplifies nmem's autonomous retrieve. Conservative params
-        # (high threshold, low satisfaction) so it never dominates intrinsic
-        # drives — it just occasionally asks nmem to surface relevant memory.
-        # Off by default; inert without a connected nmem exposing request_surface.
-        # It fires on recall pressure that carries a TARGET (a concern/description
-        # to surface for) — injected by the host via inject_pressure() or a
-        # recall-routed concern. It is deliberately not wired to diffuse,
-        # target-less pressure: with no query there is nothing to surface, and
-        # deferred relief would keep re-firing it (see _do_recall).
-        if _sym_cfg.settings.recall_drive_enabled:
-            self.drives['recall'] = Drive('recall', params=defaults.get(
-                'recall', DriveParams(
-                    threshold=0.9, decay_rate=0.004, satisfaction=0.3, cooldown=60,
-                ),
-            ))
-
-        # A7 guilt drive: the affective-integrity conscience. Accrues ONLY from self-deception
-        # (no passive drift), decays VERY slowly so it lingers, and has a low threshold so
-        # accumulated guilt eventually out-competes the intrinsic drives and seizes the wheel to
-        # force a reckoning. Its pressure = the aggregate of 'papered_over' concerns (native → they
-        # persist to symbol_concerns, so guilt survives restart). Its action is 'reckon'.
-        if _sym_cfg.settings.drives_affective_integrity:
-            self.drives['guilt'] = Drive('guilt', params=defaults.get(
-                'guilt', DriveParams(
-                    threshold=0.6, decay_rate=0.0002, satisfaction=0.5, cooldown=90,
-                ),
-            ))
+        # Drives are constructed FROM `drive_registry.DRIVE_REGISTRY` — the single source of drive
+        # definition since Phase-0 Stage B, which already generates EVENT_PRESSURE_MAP /
+        # PASSIVE_PRESSURES / DRIVE_ACTIONS / CONCERN_KIND_RELIEF / HOST_ACTUATED_ACTIONS. This
+        # constructor previously re-declared every drive's DriveParams and optional_flag as
+        # literals; a guard test asserted the two agreed, so they never drifted, but adding a drive
+        # meant a three-place edit — exactly the collision surface Phase 0 set out to remove. The
+        # spec is now the only place a drive is declared.
+        #
+        # ORDER IS LOAD-BEARING. Registry insertion order is preserved here because dict order is
+        # the arbiter's final stable-sort tiebreak when BOTH `_arbitration_rank` and the genuine
+        # `_fire_pressure` tie (see tick() / peek_ready()). Registry order already matched this
+        # constructor's previous order, so arbitration is unchanged; reordering the registry would
+        # be a behaviour change, not a cosmetic one.
+        #
+        # `params` still overrides per drive (tests and hosts inject their own), and a spec with an
+        # `optional_flag` is constructed only when that config flag is truthy — byte-identical to
+        # the per-drive `if` blocks this replaces. A drive whose per-drive rationale used to live in
+        # a comment here now carries it in its spec.
+        self.drives: dict[str, Drive] = {}
+        for _name, _spec in drive_registry.DRIVE_REGISTRY.items():
+            if _spec.optional_flag and not getattr(_sym_cfg.settings, _spec.optional_flag, False):
+                continue
+            self.drives[_name] = Drive(
+                _name, params=defaults.get(_name, DriveParams(**_spec.params_kwargs)))
 
         # Per-problem pressure (0.8.0). Only constructed when enabled — when
         # None, every code path below collapses to the 0.7.0 diffuse behaviour.

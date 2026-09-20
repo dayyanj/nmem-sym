@@ -146,6 +146,14 @@ def test_optional_flag_gates_exactly_its_drive(monkeypatch, flag, drive):
 
 
 def test_declared_params_match_live_drives(all_drives_acc):
+    """WEAKENED BY DESIGN once DriveAccumulator started constructing FROM the registry: the
+    accumulator now builds its params from `spec.params_kwargs`, so this is close to a tautology.
+    It is kept because it still catches a constructor that TRANSFORMS a spec's params on the way in
+    (a coercion, a clamp, a stale override path) rather than passing them through.
+
+    The load-bearing guard against a wrong VALUE is
+    `test_declared_params_match_frozen_including_max_pressure`, which compares the specs against
+    EXPECTED_PARAMS — an INDEPENDENT frozen oracle that is not derived from the registry."""
     for name, spec in reg.DRIVE_REGISTRY.items():
         assert DriveParams(**spec.params_kwargs) == all_drives_acc.drives[name].params, name
 
