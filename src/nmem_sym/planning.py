@@ -50,6 +50,15 @@ CREATE TABLE IF NOT EXISTS capability_registry (
 -- knowledge sandbox) that a goal may be bound to as a single-step plan when the goal's source_type
 -- is in parameters.accepts_source_types. Backfill for a pre-§30 table.
 ALTER TABLE capability_registry ADD COLUMN IF NOT EXISTS catch_all BOOLEAN NOT NULL DEFAULT FALSE;
+-- Reversibility: whether this actuator's effect can be UNDONE. Independent of `authority` (how far
+-- it reaches) — a deploy with a rollback is wide but recoverable; one email is narrow and
+-- permanent. Host-DECLARED, never inferred: asking the planner how reversible its own proposed
+-- action is would be the model self-certifying its own safety (cf. the §26 "never trust the
+-- planner" rule). Mirrors nmem_act.Reversibility; 'unknown' is the default and is treated as
+-- IRREVERSIBLE by a gate configured to check it (an undeclared effect is exactly the one you
+-- cannot promise to undo). Backfill for a pre-reversibility table.
+ALTER TABLE capability_registry ADD COLUMN IF NOT EXISTS
+    reversibility TEXT NOT NULL DEFAULT 'unknown';
 -- Exactly one LIVE descriptor per (agent, actuator name) → supports resolve-current-by-name (§23.7).
 -- COALESCE so an unscoped (NULL agent) registry still enforces uniqueness.
 CREATE UNIQUE INDEX IF NOT EXISTS uq_capreg_live_name
@@ -95,7 +104,23 @@ CREATE INDEX IF NOT EXISTS idx_plan_steps_plan ON goal_plan_steps (plan_id);
 # Semantic fields that define a descriptor's identity (canonical hash — codex §26 P3). A change to any
 # of these supersedes the live row; cosmetic/timestamp fields are excluded.
 _HASH_FIELDS = ("name", "action_schema", "authority", "parameters", "quota",
-                "approval_required", "availability", "outcome_verifier", "catch_all")
+                "approval_required", "availability", "outcome_verifier", "catch_all",
+                "reversibility")
+
+# NOTE ON THE ONE-TIME CHURN THIS CAUSED (see _design/core-agent-drives-design.md §7.2).
+# `descriptor_hash` hashes `{k: desc.get(k) for k in _HASH_FIELDS}`, so ADDING "reversibility"
+# changed EVERY pre-existing descriptor's hash. On the first boot after that change each live row
+# was superseded and re-inserted at registry_version+1. That is noisy but not harmful, and it was
+# verified rather than assumed:
+#   * resolve-current-by-name (§23.7) stays valid across a supersede+insert.
+#   * `goal_plans.registry_generation` feeds `goals._feasibility_fingerprint` ("reg{gen}|caps{n}"),
+#     so the bump INVALIDATES feasibility fingerprints and forces re-assessment — the desired
+#     direction, not a regression.
+#   * `goal_plan_steps.expected_hash` is WRITTEN here and read by NOTHING: G2b execution does not
+#     exist yet, so no consumer could observe the stale snapshot. FORWARD OBLIGATION for whoever
+#     builds G2b: every expected_hash written before this field existed predates it and must not be
+#     trusted as a bind-time match.
+# Adding a field here is never cosmetic. Weigh the same three points before doing it again.
 
 
 async def ensure_tables(pool) -> None:
@@ -105,9 +130,34 @@ async def ensure_tables(pool) -> None:
     await pool.execute(GOAL_PLAN_STEPS_TABLE_SQL)
 
 
+_REVERSIBILITY_VALUES = frozenset({"reversible", "recoverable", "irreversible", "unknown"})
+
+
+def _norm_reversibility(value) -> str:
+    """Coerce a host-supplied reversibility to a known value. Anything unrecognised — absent, a
+    typo, a new vocabulary this build does not know — becomes 'unknown', which a gate checking this
+    axis treats as IRREVERSIBLE.
+
+    The fallback direction is deliberate and must not be flipped: an unreadable declaration is the
+    SAME epistemic state as no declaration, and defaulting it to 'reversible' would let a typo buy
+    an actuator unattended permission to do something permanent."""
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in _REVERSIBILITY_VALUES:
+            return v
+    return "unknown"
+
+
 def descriptor_hash(desc: dict) -> str:
-    """Canonical content hash over the semantic fields only (stable across key order)."""
+    """Canonical content hash over the semantic fields only (stable across key order).
+
+    `reversibility` is hashed in its NORMALIZED form — the same value `register_actuators` stores.
+    Hashing the raw input instead would let identity diverge from what is on disk: two descriptors
+    that store identically ('REVERSIBLE' and 'reversible', or two different typos that both fall
+    back to 'unknown') would hash differently, and a host that alternated between them would
+    supersede + re-insert the row on every boot for no semantic change."""
     payload = {k: desc.get(k) for k in _HASH_FIELDS}
+    payload["reversibility"] = _norm_reversibility(payload.get("reversibility"))
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:32]
 
@@ -146,8 +196,8 @@ async def register_actuators(pool, agent_id: str | None, descriptors: list[dict]
                     INSERT INTO capability_registry
                         (agent_id, name, action_schema, authority, parameters, quota,
                          approval_required, availability, outcome_verifier, catch_all,
-                         descriptor_hash, registry_version)
-                    VALUES ($1,$2,$3::jsonb,$4,$5::jsonb,$6::jsonb,$7,$8,$9,$10,$11,$12)
+                         reversibility, descriptor_hash, registry_version)
+                    VALUES ($1,$2,$3::jsonb,$4,$5::jsonb,$6::jsonb,$7,$8,$9,$10,$11,$12,$13)
                 """, agent_id, name,
                     json.dumps(desc.get("action_schema") or {}),
                     desc.get("authority") or "",
@@ -157,6 +207,7 @@ async def register_actuators(pool, agent_id: str | None, descriptors: list[dict]
                     desc.get("availability") or "available",
                     desc.get("outcome_verifier") or "",
                     bool(desc.get("catch_all", False)),
+                    _norm_reversibility(desc.get("reversibility")),
                     h, next_ver)
                 stats["updated" if live else "registered"] += 1
     return stats
@@ -183,7 +234,8 @@ async def live_descriptors(pool, agent_id: str | None) -> list[dict]:
     try:
         rows = await pool.fetch("""
             SELECT id, name, action_schema, authority, parameters, quota,
-                   approval_required, availability, outcome_verifier, catch_all, descriptor_hash
+                   approval_required, availability, outcome_verifier, catch_all,
+                   reversibility, descriptor_hash
             FROM capability_registry
             WHERE COALESCE(agent_id,'') = COALESCE($1,'') AND superseded_at IS NULL
               AND availability = 'available'

@@ -13,7 +13,8 @@ import pytest
 
 from nmem_sym import config as sym_config
 from nmem_sym import planning
-from nmem_sym.planning import descriptor_hash, validate_plan, try_plan_goal, register_actuators
+from nmem_sym.planning import (descriptor_hash, validate_plan, try_plan_goal,
+                               register_actuators, _norm_reversibility)
 
 
 # ── pure: descriptor hash ──────────────────────────────────
@@ -392,3 +393,63 @@ async def test_register_actuators_new_is_registered():
     stats = await register_actuators(pool, "agent-a",
                                      [{"name": "web", "action_schema": {}}])
     assert stats == {"registered": 1, "updated": 0, "unchanged": 0}
+
+
+# ── Reversibility on the descriptor (host-declared; unknown is treated as irreversible) ──
+# Mirrors nmem_act.Reversibility. See _design/core-agent-drives-design.md §7.
+
+def test_norm_reversibility_falls_back_to_unknown_never_to_safe():
+    """The fallback DIRECTION is the safety property. An unreadable declaration is the same
+    epistemic state as no declaration; defaulting it to 'reversible' would let a typo buy an
+    actuator unattended permission to do something permanent."""
+    for good in ("reversible", "recoverable", "irreversible", "unknown"):
+        assert _norm_reversibility(good) == good
+    assert _norm_reversibility("  IRREVERSIBLE  ") == "irreversible"      # case/space tolerated
+    for bad in (None, "", "reversable", "sort-of", 42, [], {"a": 1}, True):
+        assert _norm_reversibility(bad) == "unknown", bad
+
+
+def test_descriptor_hash_is_sensitive_to_reversibility():
+    """It is in _HASH_FIELDS, so changing it must supersede the live row — a host that corrects a
+    wrong declaration needs the new value to actually take effect."""
+    a = {"name": "send", "reversibility": "reversible"}
+    b = {"name": "send", "reversibility": "irreversible"}
+    assert descriptor_hash(a) != descriptor_hash(b)
+
+
+def test_descriptor_hash_uses_the_normalized_reversibility():
+    """Identity must match what is STORED, not what was typed. Hashing the raw value would make a
+    host that alternated between two forms that store identically supersede + re-insert the row on
+    every boot, for no semantic change."""
+    assert descriptor_hash({"name": "s", "reversibility": "IRREVERSIBLE"}) == \
+           descriptor_hash({"name": "s", "reversibility": "irreversible"})
+    # Two DIFFERENT typos both store as 'unknown', so they must share one identity.
+    assert descriptor_hash({"name": "s", "reversibility": "reversable"}) == \
+           descriptor_hash({"name": "s", "reversibility": "nonsense"})
+    # An absent field and an explicit 'unknown' are the same state.
+    assert descriptor_hash({"name": "s"}) == \
+           descriptor_hash({"name": "s", "reversibility": "unknown"})
+
+
+@pytest.mark.asyncio
+async def test_register_actuators_persists_normalized_reversibility():
+    desc = {"name": "send", "authority": "write", "reversibility": "IRREVERSIBLE"}
+    pool = _Pool(live_row=None)
+    stats = await register_actuators(pool, "agent-a", [desc])
+    assert stats == {"registered": 1, "updated": 0, "unchanged": 0}
+    ins = [(s, a) for s, a in pool.execute_calls if "INSERT INTO capability_registry" in s]
+    assert len(ins) == 1
+    sql, args = ins[0]
+    assert "reversibility" in sql
+    assert "irreversible" in args, "the normalized value was not bound into the INSERT"
+
+
+@pytest.mark.asyncio
+async def test_register_actuators_undeclared_reversibility_stores_unknown():
+    """The common case: an un-migrated host that has never heard of this field. It must land as
+    'unknown' (treated as irreversible when gated), never as permissive."""
+    pool = _Pool(live_row=None)
+    await register_actuators(pool, "agent-a", [{"name": "legacy", "authority": "write"}])
+    sql, args = next((s, a) for s, a in pool.execute_calls
+                     if "INSERT INTO capability_registry" in s)
+    assert "unknown" in args
