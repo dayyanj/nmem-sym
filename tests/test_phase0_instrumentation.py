@@ -90,7 +90,7 @@ async def test_predicate_naming_an_absent_edge_type_counts_as_unfalsifiable():
             {"et": "modulates"},
         ],
     })
-    rate, bad, total = await unfalsifiable_predicate_rate(pool)
+    rate, bad, total, _unavail = await unfalsifiable_predicate_rate(pool)
     assert (bad, total) == (2, 3)
     assert rate == pytest.approx(0.667, abs=1e-3)
 
@@ -102,10 +102,12 @@ async def test_unfalsifiable_rate_is_none_when_unanswerable():
     0.0 here would read as "nothing is unfalsifiable", the opposite of the truth.
     """
     pool = _Pool(fetch_map={"DISTINCT edge_type": [], "expected_edge_type": [{"et": "x"}]})
-    rate, bad, total = await unfalsifiable_predicate_rate(pool)
+    rate, bad, total, unavailable = await unfalsifiable_predicate_rate(pool)
     assert rate is None
     # Counts are None too: "0 unmatchable" asserts an answer we do not have.
     assert (bad, total) == (None, None)
+    # ...and an edgeless graph is NOT an outage: we asked and got an answer.
+    assert unavailable is False
 
 
 @pytest.mark.asyncio
@@ -114,7 +116,7 @@ async def test_case_and_whitespace_do_not_create_false_unfalsifiables():
         "DISTINCT edge_type": [{"edge_type": "causes"}],
         "expected_edge_type": [{"et": "  CAUSES "}],
     })
-    rate, bad, _ = await unfalsifiable_predicate_rate(pool)
+    rate, bad, _, _ = await unfalsifiable_predicate_rate(pool)
     assert (rate, bad) == (0.0, 0)
 
 
@@ -410,6 +412,7 @@ async def test_unexpected_row_shape_never_raises():
     pool = _WrongShapePool()
     assert await live_edge_vocabulary(pool) is None
     assert (await unfalsifiable_predicate_rate(pool))[0] is None
+    assert (await unfalsifiable_predicate_rate(pool))[3] is True  # outage
     assert (await self_confirmation_stats(pool))["self_confirmed_rate"] is None
     assert (await self_model_endpoint_rate(pool))[0] is None
     # An outage is distinguishable from an empty result everywhere.
@@ -542,7 +545,7 @@ async def test_vocabulary_mirrors_the_watchers_case_sensitivity():
     # satisfy a 'metabolises_to' predicate, and calling that falsifiable would
     # understate unfalsifiability — the flattering direction.
     assert await live_edge_vocabulary(pool) == {"Metabolises_To"}
-    rate, bad, total = await unfalsifiable_predicate_rate(pool)
+    rate, bad, total, _unavail = await unfalsifiable_predicate_rate(pool)
     assert (rate, bad, total) == (1.0, 1, 1)
 
 
@@ -557,3 +560,30 @@ async def test_unjoined_evidence_is_reported():
     out = await self_confirmation_stats(pool)
     assert out["unjoined_evidence"] == 79
     assert out["self_confirmed_rate"] == pytest.approx(0.8)
+
+
+@pytest.mark.asyncio
+async def test_ledger_unavailable_is_not_cleared_before_the_row_is_read():
+    """The asymmetry fixed in self_confirmation_stats and missed here.
+
+    Clearing the flag first meant a mid-read failure returned
+    ledger_unavailable=False beside all-zero counts — asserting the ledger was
+    healthy when the read had failed halfway. Exactly the "outage looks like
+    empty" shape this slice exists to eliminate.
+    """
+    out = await ledger_rates(_WrongShapePool())
+    assert out["ledger_unavailable"] is True
+    assert out["ledger_hit_rate"] is None
+
+
+@pytest.mark.asyncio
+async def test_absent_expected_edge_type_is_not_counted_unmatchable():
+    """The watcher falls back to CAUSAL_EDGE_TYPES when the predicate omits the
+    type, so an absent value is matchable — counting it inflated the rate."""
+    pool = _Pool(fetch_map={
+        "DISTINCT edge_type": [{"edge_type": "causes"}],
+        "expected_edge_type": [{"et": None}, {"et": "  "}, {"et": "constrains"}],
+    })
+    rate, bad, total, _ = await unfalsifiable_predicate_rate(pool)
+    assert (bad, total) == (1, 3)          # only 'constrains' is unreachable
+    assert rate == pytest.approx(0.333, abs=1e-3)

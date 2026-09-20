@@ -99,7 +99,7 @@ Belief health snapshot — how well the system's speculations hold up over time.
 |-----------|------|---------|-------------|
 | _(none)_ | | | |
 
-Returns `total`, `by_status`, `by_type`, `hit_rate`, `average_evidence_score` (belief strength of speculative hypotheses), `competition_count` (speculative hypotheses with rivals), plus belief-revision health: `refutation_rate`, `self_confirmed_rate`, `unfalsifiable_rate`, `self_model_endpoint_rate` and the retention-neutral `ledger_*` family.
+Returns `total`, `by_status`, `by_type`, `hit_rate`, `hit_rate_v06` (nullable — see below), `average_evidence_score` (belief strength of speculative hypotheses), `competition_count` (speculative hypotheses with rivals), plus belief-revision health: `refutation_rate`, `self_confirmed_rate`, `unfalsifiable_rate`, `self_model_endpoint_rate` and the retention-neutral `ledger_*` family.
 
 **`hit_rate_v06` is nullable.** It is `null` until the loop has produced at least `hypothesis_min_resolved_sample` terminal verdicts *and* at least one refutation; `hit_rate_v06_reason` reports which guard fired. A revision rate containing no revisions cannot distinguish "always right" from "cannot detect wrong" — it read a flawless `1.000` on precisely that basis before this guard existed. Prefer `refutation_rate` (never suppressed) and the `ledger_*` fields, which are computed over an append-only verdict ledger and so are not skewed by the status-asymmetric retention TTLs.
 

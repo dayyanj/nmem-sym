@@ -1725,7 +1725,9 @@ async def live_edge_vocabulary(pool: asyncpg.Pool) -> set[str] | None:
         return None
 
 
-async def unfalsifiable_predicate_rate(pool: asyncpg.Pool) -> tuple[float | None, int, int]:
+async def unfalsifiable_predicate_rate(
+    pool: asyncpg.Pool,
+) -> tuple[float | None, int | None, int | None, bool]:
     """Share of edge_appearance predicates naming an edge type that cannot occur.
 
     An `edge_appearance` predicate whose `expected_edge_type` is outside the
@@ -1739,11 +1741,10 @@ async def unfalsifiable_predicate_rate(pool: asyncpg.Pool) -> tuple[float | None
     cases the question is unanswerable rather than zero.
     """
     vocab = await live_edge_vocabulary(pool)
-    if vocab is None or not vocab:
-        # None for the COUNTS too, not 0. A failed vocabulary lookup means we
-        # could not ask the question; reporting "0 unmatchable predicates"
-        # asserts an answer we do not have.
-        return None, None, None
+    if vocab is None:
+        return None, None, None, True      # could not ask
+    if not vocab:
+        return None, None, None, False     # asked; the graph has no edges
     try:
         rows = await pool.fetch(
             # Scope to the ONLY kind whose expected_edge_type a watcher reads.
@@ -1761,14 +1762,27 @@ async def unfalsifiable_predicate_rate(pool: asyncpg.Pool) -> tuple[float | None
         )
         total = len(rows)
         if not total:
-            return None, 0, 0
-        bad = sum(1 for r in rows if (r["et"] or "").strip().lower() not in vocab)
-        return round(bad / total, 3), bad, total
+            return None, 0, 0, False
+        # An ABSENT/empty expected_edge_type is matchable: _check_edge_appearance
+        # falls back to CAUSAL_EDGE_TYPES when the predicate omits it, so
+        # counting it unmatchable inflated this rate. Only a type that is
+        # PRESENT and outside the vocabulary is genuinely unreachable.
+        # Mirror _check_edge_appearance EXACTLY: it lowercases the predicate and
+        # matches `e.edge_type = ANY(...)` case-sensitively against raw
+        # edge_type. So the test is "lowercased predicate present in the RAW
+        # vocabulary" — '  CAUSES ' matches a 'causes' edge (the watcher would
+        # find it), while 'metabolises_to' does NOT match a 'Metabolises_To'
+        # edge (the watcher would not). Adding a case-insensitive fallback here
+        # undoes that mirroring and understates unfalsifiability.
+        bad = 0
+        for r in rows:
+            et = (r["et"] or "").strip()
+            if et and et.lower() not in vocab:
+                bad += 1
+        return round(bad / total, 3), bad, total, False
     except Exception as e:  # noqa: BLE001
         log.debug("unfalsifiable_predicate_rate failed: %s", e)
-        # (None, None, None), matching the vocabulary-failure branch: an outage
-        # must stay distinguishable from a computed-empty result.
-        return None, None, None
+        return None, None, None, True
 
 
 async def self_confirmation_stats(pool: asyncpg.Pool) -> dict:
@@ -1817,7 +1831,7 @@ async def self_confirmation_stats(pool: asyncpg.Pool) -> dict:
                     -- one place the symmetry was not applied.
                     SELECT COALESCE(jsonb_agg(el), '[]'::jsonb) AS v
                     FROM jsonb_array_elements(h.evidence_ids) el
-                    WHERE jsonb_typeof(el) = 'number'
+                    WHERE (el #>> '{}') ~ '^-?[0-9]+$'
                 ) e
                 WHERE h.status = 'grounded'
                   -- MUST be a CASE, not `jsonb_typeof(x)='array' AND
@@ -1932,9 +1946,13 @@ async def self_model_endpoint_rate(pool: asyncpg.Pool) -> tuple[float | None, in
                         -- Endpoints must be numbers or the cast below raises.
                         -- Same predicate the ledger CASE uses, so the two
                         -- surfaces agree on which rows are classifiable.
-                        WHEN jsonb_typeof(h.path_nodes->0) <> 'number' THEN FALSE
-                        WHEN jsonb_typeof(h.path_nodes->(
-                                 jsonb_array_length(h.path_nodes)-1)) <> 'number'
+                        WHEN (h.path_nodes->>0) IS NULL THEN FALSE
+                        WHEN (h.path_nodes->>(
+                                 jsonb_array_length(h.path_nodes)-1)) IS NULL
+                             THEN FALSE
+                        WHEN (h.path_nodes->>0) !~ '^-?[0-9]+$' THEN FALSE
+                        WHEN (h.path_nodes->>(
+                                 jsonb_array_length(h.path_nodes)-1)) !~ '^-?[0-9]+$'
                              THEN FALSE
                         ELSE TRUE
                       END
@@ -2066,10 +2084,23 @@ async def record_verdicts_bulk(
                        -- verified 3 ids in, 0 ledger rows out. Since the
                        -- ledger is append-only with no retry, those verdicts
                        -- would be lost permanently.
-                       WHEN jsonb_typeof(h.path_nodes->0) <> 'number'
-                         OR jsonb_typeof(
-                                h.path_nodes->(jsonb_array_length(h.path_nodes)-1)
-                            ) <> 'number'
+                       -- NULL endpoints rejected EXPLICITLY, before the regex.
+                       -- `NULL !~ '…'` evaluates to NULL, not TRUE, so a JSON
+                       -- null would NOT trip the regex branch — and the resolve
+                       -- check below cannot catch it either, because
+                       -- COUNT(DISTINCT) ignores NULLs on both sides and the
+                       -- counts match. Relying on the regex alone silently
+                       -- restored '[null,2]' -> 'domain', the fold-in this
+                       -- column forbids. Caught by the batch-resilience test.
+                       WHEN (h.path_nodes->>0) IS NULL
+                         OR (h.path_nodes->>(
+                                jsonb_array_length(h.path_nodes)-1)) IS NULL
+                           THEN NULL
+                       -- INTEGER text, not merely jsonb 'number': ::bigint
+                       -- still raises on 1.5.
+                       WHEN (h.path_nodes->>0) !~ '^-?[0-9]+$'
+                         OR (h.path_nodes->>(
+                                jsonb_array_length(h.path_nodes)-1)) !~ '^-?[0-9]+$'
                            THEN NULL
                        WHEN (
                            SELECT COUNT(DISTINCT n.id) FROM symbol_nodes n
@@ -2200,9 +2231,16 @@ async def ledger_rates(pool: asyncpg.Pool, window_days: int | None = None) -> di
         )
         if not row:
             return out
-        out["ledger_unavailable"] = False
+        # Read EVERY column before clearing the flag — the same asymmetry that
+        # was fixed in self_confirmation_stats and missed here. Clearing first
+        # meant a mid-read failure (an unexpected row shape) returned
+        # ledger_unavailable=False alongside all-zero counts, asserting the
+        # ledger was fine when the read had failed halfway.
         g, d, u = row["grounded"] or 0, row["disputed"] or 0, row["unfalsified"] or 0
+        _superseded = row["superseded"] or 0
+        _rows = row["ledger_rows"] or 0
         resolved = g + d
+        out["ledger_unavailable"] = False
         out.update(ledger_grounded=g, ledger_disputed=d, ledger_unfalsified=u,
                    # NB an UNDERCOUNT by design: the precedence collapse ranks
                    # superseded last, so a hypothesis that was disputed or
@@ -2210,13 +2248,12 @@ async def ledger_rates(pool: asyncpg.Pool, window_days: int | None = None) -> di
                    # earlier verdict. Read this as "terminated ONLY by
                    # supersession", not "ever superseded" — ledger_rows and
                    # ledger_reversals describe the rest.
-                   ledger_superseded=row["superseded"] or 0,
+                   ledger_superseded=_superseded,
                    ledger_resolved=resolved,
                    # Rows vs hypotheses: a gap means reversals happened, which is
                    # itself a signal that belief revision is occurring.
-                   ledger_rows=row["ledger_rows"] or 0,
-                   ledger_reversals=max((row["ledger_rows"] or 0) - (
-                       g + d + u + (row["superseded"] or 0)), 0))
+                   ledger_rows=_rows,
+                   ledger_reversals=max(_rows - (g + d + u + _superseded), 0))
         if resolved >= config.settings.hypothesis_min_resolved_sample:
             # Same two guards as hit_rate_v06: a revision rate is undefined
             # until a revision has been observed in both directions.
@@ -2398,8 +2435,8 @@ async def hypothesis_stats(pool: asyncpg.Pool) -> dict:
 
     # Phase 0 additions. Each is best-effort: a metric that cannot be computed
     # on this deployment reports None, never a fabricated 0.0.
-    unfalsifiable_rate, unmatchable_predicates, edge_predicates = (
-        await unfalsifiable_predicate_rate(pool))
+    (unfalsifiable_rate, unmatchable_predicates, edge_predicates,
+     unfalsifiable_unavailable) = await unfalsifiable_predicate_rate(pool)
     self_conf = await self_confirmation_stats(pool)
     sm_rate, sm_count, sm_total, sm_unresolvable = await self_model_endpoint_rate(pool)
     ledger = await ledger_rates(pool)
@@ -2431,6 +2468,7 @@ async def hypothesis_stats(pool: asyncpg.Pool) -> dict:
         # 'insufficient_sample' | 'no_refutation_observed' | None (reported).
         "hit_rate_v06_reason": hit_rate_v06_reason,
         "unfalsifiable_rate": unfalsifiable_rate,
+        "unfalsifiable_unavailable": unfalsifiable_unavailable,
         "unmatchable_predicates": unmatchable_predicates,
         "edge_appearance_predicates": edge_predicates,
         "self_confirmed_rate": self_conf["self_confirmed_rate"],
