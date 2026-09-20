@@ -35,17 +35,37 @@ pytestmark = [
 
 
 class _CapturingPool:
-    """Records every SQL string, returns shapes plausible enough to proceed."""
+    """Records every SQL string, returning shapes that let callers PROCEED.
+
+    The return values matter as much as the capture. An earlier version
+    returned [] from fetch(), which made live_edge_vocabulary() yield an empty
+    set — so unfalsifiable_predicate_rate() short-circuited and NEVER ISSUED
+    its own query. That query was therefore invisible to this validator, and a
+    syntax error injected into it passed the entire suite: the exact blind spot
+    this file exists to close, reproduced inside the fix for it.
+
+    So every stub returns the minimum shape that keeps its caller walking
+    forward, and test_capture_is_exhaustive below fails if a known query stops
+    appearing.
+    """
 
     def __init__(self):
         self.sql: list[tuple[str, tuple]] = []
 
     async def fetch(self, sql, *args):
         self.sql.append((sql, args))
+        if "DISTINCT edge_type" in sql:
+            # Non-empty, or unfalsifiable_predicate_rate never runs its query.
+            return [{"edge_type": "causes"}]
+        if "RETURNING id" in sql:
+            return [{"id": 1}]
         return []
 
     async def fetchrow(self, sql, *args):
         self.sql.append((sql, args))
+        if "competes_with" in sql:
+            # Non-empty, or supersede_competitors returns before its UPDATE.
+            return {"competes_with": [2, 3]}
         return None
 
     async def fetchval(self, sql, *args):
@@ -64,7 +84,24 @@ async def _capture_all() -> list[tuple[str, tuple]]:
     await H.ledger_rates(pool)
     await H.record_verdicts_bulk(pool, [1, 2], "grounded")
     await H.update_hypothesis_status(pool, 1, "grounded")
+    await H.supersede_competitors(pool, 1)  # its UPDATE ... RETURNING id
     return pool.sql
+
+
+# Fingerprints of every statement this slice ships or modified. If a helper
+# short-circuits and stops issuing its query, the validator silently stops
+# covering it — which already happened once. Assert coverage explicitly.
+_MUST_CAPTURE = [
+    "DISTINCT edge_type",                      # live_edge_vocabulary
+    "expected_edge_type",                      # unfalsifiable_predicate_rate
+    "source_journal_id",                       # self_confirmation_stats
+    "node_type LIKE 'self%'",                  # self_model_endpoint_rate
+    "symbol_hypothesis_verdicts",              # ledger_rates + the writer
+    "DISTINCT ON (hypothesis_id)",             # the precedence collapse
+    "INSERT INTO symbol_hypothesis_verdicts",  # record_verdicts_bulk
+    "UPDATE symbol_hypotheses",                # update_hypothesis_status
+    "RETURNING id",                            # supersede_competitors
+]
 
 
 async def _schema(conn):
@@ -111,6 +148,19 @@ async def test_every_shipped_query_parses_and_plans():
         await conn.close()
 
 
+async def test_capture_is_exhaustive():
+    """Every shipped statement must actually reach the validator.
+
+    Without this, a helper that returns early leaves its query unvalidated and
+    nothing says so. That is how a trailing-comma syntax error survived a full
+    green suite.
+    """
+    captured = " || ".join(sql for sql, _ in await _capture_all())
+    missing = [f for f in _MUST_CAPTURE if f not in captured]
+    assert not missing, (
+        f"these statements were never issued, so they are UNVALIDATED: {missing}")
+
+
 async def test_ledger_rates_reports_unavailable_when_its_query_fails():
     """The flag that would have made the shipped syntax error loud.
 
@@ -138,6 +188,49 @@ async def test_ledger_rates_clears_unavailable_on_a_real_read():
         out = await H.ledger_rates(_RealPool())
         assert out["ledger_unavailable"] is False, (
             "the shipped ledger_rates query did not execute against real Postgres")
-        assert out["ledger_rows"] == 0          # empty, but genuinely read
+        # Deliberately NOT asserting ledger_rows == 0: a reused DSN may hold
+        # rows from an earlier run, and failing there would blame a broken
+        # query for leftover data. What matters is that the read SUCCEEDED.
+        assert isinstance(out["ledger_rows"], int)
+    finally:
+        await conn.close()
+
+
+async def test_one_malformed_row_cannot_lose_a_whole_batch_of_verdicts():
+    """A bad path_nodes must not abort the INSERT for its neighbours.
+
+    ::bigint on a non-numeric element raises "invalid input syntax for type
+    bigint", which aborts the whole statement — verified 3 ids in, 0 ledger
+    rows out. The ledger is append-only with no retry, so those verdicts would
+    be lost permanently. Malformed rows must be classified NULL, not fatal.
+    """
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _schema(conn)
+        await conn.execute("DELETE FROM symbol_hypothesis_verdicts")
+        await conn.execute("DELETE FROM symbol_hypotheses")
+        await conn.execute("""
+            INSERT INTO symbol_hypotheses (id, description, path_nodes, status)
+            VALUES (1, 'good',        '[1,2]'::jsonb,       'grounded'),
+                   (2, 'non-numeric', '["a","b"]'::jsonb,   'grounded'),
+                   (3, 'null endp',   '[null,2]'::jsonb,    'grounded'),
+                   (4, 'not array',   '{"a":1}'::jsonb,     'grounded'),
+                   (5, 'also good',   '[3,4]'::jsonb,       'grounded')
+        """)
+
+        class _RealPool:
+            async def execute(self, sql, *args):
+                return await conn.execute(sql, *args)
+
+        written = await H.record_verdicts_bulk(_RealPool(), [1, 2, 3, 4, 5], "grounded")
+        assert written == 5, "a malformed neighbour swallowed the batch"
+
+        rows = await conn.fetch(
+            "SELECT hypothesis_id, endpoint_class FROM symbol_hypothesis_verdicts "
+            "ORDER BY hypothesis_id")
+        got = {r["hypothesis_id"]: r["endpoint_class"] for r in rows}
+        assert set(got) == {1, 2, 3, 4, 5}
+        # The three malformed shapes are unknown, never folded into 'domain'.
+        assert got[2] is None and got[3] is None and got[4] is None
     finally:
         await conn.close()

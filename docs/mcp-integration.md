@@ -56,7 +56,7 @@ Success (empty graph is fine — the shape is what matters):
   "total": 0,
   "by_type": {},
   "hit_rate_v06": null,
-  "hit_rate_v06_reason": "uncomputable",
+  "hit_rate_v06_reason": "insufficient_sample",
   "refutation_rate": null,
   "competition_count": 0
 }

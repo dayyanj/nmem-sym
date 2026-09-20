@@ -1733,7 +1733,10 @@ async def unfalsifiable_predicate_rate(pool: asyncpg.Pool) -> tuple[float | None
     """
     vocab = await live_edge_vocabulary(pool)
     if not vocab:
-        return None, 0, 0
+        # None for the COUNTS too, not 0. A failed vocabulary lookup means we
+        # could not ask the question; reporting "0 unmatchable predicates"
+        # asserts an answer we do not have.
+        return None, None, None
     try:
         rows = await pool.fetch(
             # Scope to the ONLY kind whose expected_edge_type a watcher reads.
@@ -1775,6 +1778,10 @@ async def self_confirmation_stats(pool: asyncpg.Pool) -> dict:
     Returns zeros with rate=None when the deployment has no linkage columns
     (older nmem) — absence of the join is not evidence of purity.
     """
+    # `unavailable` starts TRUE, cleared only on a successful read. Without it
+    # a detached nmem or a malformed row is indistinguishable from "this graph
+    # has no self-confirmation" — and since this is the Phase-1 ACCEPTANCE
+    # metric, that failure mode reads as a pass.
     out = {
         "evidence_rows": 0,
         "unjoined_evidence": 0,
@@ -1782,6 +1789,7 @@ async def self_confirmation_stats(pool: asyncpg.Pool) -> dict:
         "own_journal": 0,
         "self_confirmed_rate": None,
         "affected_hypotheses": 0,
+        "unavailable": True,
     }
     try:
         row = await pool.fetchrow(
@@ -1792,6 +1800,10 @@ async def self_confirmation_stats(pool: asyncpg.Pool) -> dict:
                        (jsonb_array_elements_text(h.evidence_ids))::bigint AS ltm_id
                 FROM symbol_hypotheses h
                 WHERE h.status = 'grounded'
+                  -- Container type checked before length: jsonb_array_length
+                  -- errors on a non-array, and one malformed row must not
+                  -- abort the acceptance metric for the whole deployment.
+                  AND jsonb_typeof(h.evidence_ids) = 'array'
                   AND jsonb_array_length(h.evidence_ids) > 0
                   AND h.created_at > NOW() - make_interval(days => $1)
             ),
@@ -1819,7 +1831,15 @@ async def self_confirmation_stats(pool: asyncpg.Pool) -> dict:
             """,
             config.settings.hypothesis_metrics_window_days,
         )
-        if not row or not row["evidence_rows"]:
+        if not row:
+            return out
+        # The read SUCCEEDED even when it found nothing.
+        out["unavailable"] = False
+        out["unjoined_evidence"] = max(row["unjoined_evidence"] or 0, 0)
+        if not row["evidence_rows"]:
+            # No joined evidence, but unjoined_evidence may be non-zero and is
+            # exactly what explains the empty result — the earlier cut returned
+            # here and published a hard 0 for it.
             return out
         out.update(
             evidence_rows=row["evidence_rows"],
@@ -1859,12 +1879,17 @@ async def self_model_endpoint_rate(pool: asyncpg.Pool) -> tuple[float | None, in
                        (h.path_nodes->>(jsonb_array_length(h.path_nodes)-1))::bigint AS b
                 FROM symbol_hypotheses h
                 WHERE h.path_nodes IS NOT NULL
-                  -- jsonb_array_length() ERRORS on a non-array, so a single
-                  -- malformed row would abort the query and null the metric
-                  -- for the whole deployment. Exclude the row instead; the
-                  -- ledger CASE already guards this way.
+                  -- jsonb_array_length() ERRORS on a non-array and ::bigint
+                  -- ERRORS on a non-numeric element, so a single malformed row
+                  -- would abort the query and null this metric for the whole
+                  -- deployment. Exclude such rows instead — and use the SAME
+                  -- element-type predicate the ledger CASE uses, so the two
+                  -- surfaces agree about which hypotheses are classifiable.
                   AND jsonb_typeof(h.path_nodes) = 'array'
                   AND jsonb_array_length(h.path_nodes) >= 1
+                  AND jsonb_typeof(h.path_nodes->0) = 'number'
+                  AND jsonb_typeof(
+                          h.path_nodes->(jsonb_array_length(h.path_nodes)-1)) = 'number'
                   AND h.created_at > NOW() - make_interval(days => $1)
             )
             SELECT COUNT(*) AS total,
@@ -1946,13 +1971,23 @@ async def record_verdicts_bulk(
                        -- Both endpoints must resolve to a live node. If either
                        -- is missing we cannot rule out a self_* endpoint, so
                        -- the honest answer is "unknown", not 'domain'.
-                       -- A JSON null endpoint casts to SQL NULL, and
-                       -- COUNT(DISTINCT) ignores NULLs on BOTH sides of the
-                       -- comparison — so [null, 7] counted 1 = 1 and recorded
-                       -- 'domain', the fold-in this column's contract forbids.
-                       -- Reject a NULL endpoint outright first.
-                       WHEN (h.path_nodes->>0) IS NULL
-                         OR (h.path_nodes->>(jsonb_array_length(h.path_nodes)-1)) IS NULL
+                       -- Endpoints must be NUMBERS, checked before any cast.
+                       --
+                       -- Two defects collapse into this one predicate. A JSON
+                       -- null endpoint casts to SQL NULL and COUNT(DISTINCT)
+                       -- ignores NULLs on BOTH sides, so [null,7] counted
+                       -- 1 = 1 and recorded 'domain' — the fold-in this
+                       -- column's contract forbids, in the flattering
+                       -- direction. And a non-numeric element such as
+                       -- ["a","b"] makes ::bigint raise "invalid input syntax
+                       -- for type bigint", which aborts the ENTIRE batch:
+                       -- verified 3 ids in, 0 ledger rows out. Since the
+                       -- ledger is append-only with no retry, those verdicts
+                       -- would be lost permanently.
+                       WHEN jsonb_typeof(h.path_nodes->0) <> 'number'
+                         OR jsonb_typeof(
+                                h.path_nodes->(jsonb_array_length(h.path_nodes)-1)
+                            ) <> 'number'
                            THEN NULL
                        WHEN (
                            SELECT COUNT(DISTINCT n.id) FROM symbol_nodes n
@@ -2312,6 +2347,7 @@ async def hypothesis_stats(pool: asyncpg.Pool) -> dict:
         "self_confirmed_hypotheses": self_conf["affected_hypotheses"],
         "grounding_evidence_rows": self_conf["evidence_rows"],
         "grounding_evidence_unjoined": self_conf["unjoined_evidence"],
+        "self_confirmation_unavailable": self_conf["unavailable"],
         "self_model_endpoint_rate": sm_rate,
         "self_model_endpoint_count": sm_count,
         "min_resolved_sample": config.settings.hypothesis_min_resolved_sample,
