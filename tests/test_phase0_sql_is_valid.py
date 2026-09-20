@@ -296,7 +296,11 @@ async def test_read_side_metrics_survive_a_malformed_row():
         # both touch node 1, which is self_coverage. Rows 2 and 4 are excluded
         # by the guard rather than aborting the query.
         assert total == 2 and count == 2 and rate == 1.0
-        assert unresolvable == 0
+        # Rows 2 and 4 (non-array and scalar path_nodes) are excluded from the
+        # rate but still ACCOUNTED FOR. Previously they vanished from both
+        # numbers, so nothing said the metric had skipped anything.
+        assert unresolvable == 2
+        assert total + unresolvable == 4, "every row must be accounted for"
 
         # And the whole stats surface must come back populated.
         stats = await H.hypothesis_stats(pool)

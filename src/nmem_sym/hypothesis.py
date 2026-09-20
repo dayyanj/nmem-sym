@@ -1683,7 +1683,7 @@ async def _emit_hypothesis_event(
 # self-confirmation join and 3.3ms for the endpoint double-join.
 
 
-async def live_edge_vocabulary(pool: asyncpg.Pool) -> set[str]:
+async def live_edge_vocabulary(pool: asyncpg.Pool) -> set[str] | None:
     """Edge types this deployment actually has, read from the graph.
 
     Deliberately NOT config.DEFAULT_EDGE_TYPES: a deployment may extend the
@@ -1708,14 +1708,21 @@ async def live_edge_vocabulary(pool: asyncpg.Pool) -> set[str]:
         # Row ACCESS is inside the guard too: a caller-supplied pool (or a
         # schema drift) can hand back rows without the column, and a metric
         # must never raise into the stats caller.
-        # Normalised the same way the predicate side is (.strip().lower()).
-        # Comparing a lowercased predicate against a raw vocabulary would mark
-        # every predicate for a MixedCase edge type as unfalsifiable.
-        return {r["edge_type"].strip().lower()
-                for r in rows if r["edge_type"]}
+        # RAW, deliberately. This set is compared against a lowercased
+        # predicate because that is exactly what the watcher does:
+        # _check_edge_appearance binds `expected.strip().lower()` and matches
+        # `e.edge_type = ANY(...)` case-SENSITIVELY. So a 'Causes' edge really
+        # is unreachable for a 'causes' predicate, and lowercasing here (the
+        # earlier cut) scored that unmatchable predicate as falsifiable —
+        # understating unfalsifiability, the flattering direction. Mirror the
+        # watcher rather than being independently reasonable.
+        return {r["edge_type"] for r in rows if r["edge_type"]}
     except Exception as e:  # noqa: BLE001 — a metric must never break a caller
+        # None, not an empty set: "the graph has no edges" and "I could not
+        # ask" are different facts, and only the caller can decide what to do
+        # with each. Every other Phase 0 surface makes this distinction.
         log.debug("live_edge_vocabulary failed: %s", e)
-        return set()
+        return None
 
 
 async def unfalsifiable_predicate_rate(pool: asyncpg.Pool) -> tuple[float | None, int, int]:
@@ -1732,7 +1739,7 @@ async def unfalsifiable_predicate_rate(pool: asyncpg.Pool) -> tuple[float | None
     cases the question is unanswerable rather than zero.
     """
     vocab = await live_edge_vocabulary(pool)
-    if not vocab:
+    if vocab is None or not vocab:
         # None for the COUNTS too, not 0. A failed vocabulary lookup means we
         # could not ask the question; reporting "0 unmatchable predicates"
         # asserts an answer we do not have.
@@ -1799,8 +1806,19 @@ async def self_confirmation_stats(pool: asyncpg.Pool) -> dict:
             WITH ev AS (
                 SELECT h.id AS hyp_id,
                        h.journal_entry_id AS own_journal,
-                       (jsonb_array_elements_text(h.evidence_ids))::bigint AS ltm_id
+                       (jsonb_array_elements_text(e.v))::bigint AS ltm_id
                 FROM symbol_hypotheses h
+                CROSS JOIN LATERAL (
+                    -- Keep only NUMBER elements. ::bigint raises on anything
+                    -- else, which would take this metric — the Phase-1
+                    -- ACCEPTANCE metric, where a permanent `unavailable`
+                    -- reads as a PASS — dark for the whole deployment. The
+                    -- sibling surfaces already guard elements; this was the
+                    -- one place the symmetry was not applied.
+                    SELECT COALESCE(jsonb_agg(el), '[]'::jsonb) AS v
+                    FROM jsonb_array_elements(h.evidence_ids) el
+                    WHERE jsonb_typeof(el) = 'number'
+                ) e
                 WHERE h.status = 'grounded'
                   -- MUST be a CASE, not `jsonb_typeof(x)='array' AND
                   -- jsonb_array_length(x) > 0`.
@@ -1894,16 +1912,20 @@ async def self_model_endpoint_rate(pool: asyncpg.Pool) -> tuple[float | None, in
     try:
         row = await pool.fetchrow(
             """
-            WITH usable AS (
+            WITH scoped AS (
+                SELECT h.id, h.path_nodes
+                FROM symbol_hypotheses h
+                WHERE h.created_at > NOW() - make_interval(days => $1)
+            ),
+            usable AS (
                 -- One CASE decides usability, for the same reason as above:
                 -- WHERE-clause AND does not short-circuit, so a `jsonb_typeof`
                 -- qual cannot protect a later `jsonb_array_length` or a
                 -- `::bigint` cast. Nesting the checks makes the laziness
                 -- explicit and guaranteed.
                 SELECT h.id, h.path_nodes
-                FROM symbol_hypotheses h
-                WHERE h.created_at > NOW() - make_interval(days => $1)
-                  AND CASE
+                FROM scoped h
+                WHERE CASE
                         WHEN h.path_nodes IS NULL THEN FALSE
                         WHEN jsonb_typeof(h.path_nodes) <> 'array' THEN FALSE
                         WHEN jsonb_array_length(h.path_nodes) < 1 THEN FALSE
@@ -1931,10 +1953,23 @@ async def self_model_endpoint_rate(pool: asyncpg.Pool) -> tuple[float | None, in
                 -- DOWN — understating self-model contamination again.
                 COUNT(*) FILTER (WHERE na.id IS NOT NULL AND nb.id IS NOT NULL)
                     AS total,
-                COUNT(*) FILTER (WHERE na.node_type LIKE 'self%'
-                                    OR nb.node_type LIKE 'self%') AS self_ep,
+                -- The numerator MUST carry the same resolve guard as the
+                -- denominator. Round 6 narrowed the denominator and left this
+                -- unguarded, so a row with a self_* first endpoint and an
+                -- unresolvable second counted in self_ep but not in total —
+                -- producing a rate above 1.0 (measured 2.0, count 2 of
+                -- total 1). An impossible number on a surface whose entire
+                -- purpose is being trustworthy.
+                COUNT(*) FILTER (WHERE na.id IS NOT NULL AND nb.id IS NOT NULL
+                                   AND (na.node_type LIKE 'self%'
+                                     OR nb.node_type LIKE 'self%')) AS self_ep,
                 COUNT(*) FILTER (WHERE na.id IS NULL OR nb.id IS NULL)
-                    AS unresolvable
+                    AS unresolvable,
+                -- Rows the usable-CASE excluded (malformed/empty path_nodes).
+                -- Without this they appeared in neither total nor
+                -- unresolvable and simply vanished from the accounting.
+                (SELECT COUNT(*) FROM scoped) - (SELECT COUNT(*) FROM ep)
+                    AS unclassifiable
             FROM ep
             LEFT JOIN symbol_nodes na ON na.id = ep.a
             LEFT JOIN symbol_nodes nb ON nb.id = ep.b
@@ -1943,7 +1978,7 @@ async def self_model_endpoint_rate(pool: asyncpg.Pool) -> tuple[float | None, in
         )
         if not row:
             return None, None, None, None
-        unresolvable = row["unresolvable"] or 0
+        unresolvable = (row["unresolvable"] or 0) + (row["unclassifiable"] or 0)
         if not row["total"]:
             # Read succeeded, nothing classifiable. 0 counts are real here.
             return None, 0, 0, unresolvable
@@ -2357,6 +2392,10 @@ async def hypothesis_stats(pool: asyncpg.Pool) -> dict:
     except Exception as e:  # noqa: BLE001 — pre-0.6.0 schema
         log.debug("gradable terminal_other unavailable: %s", e)
 
+    def _n(d: dict, key: str):
+        """A count is None when its read failed, the value otherwise."""
+        return None if d.get("unavailable") else d.get(key)
+
     # Phase 0 additions. Each is best-effort: a metric that cannot be computed
     # on this deployment reports None, never a fabricated 0.0.
     unfalsifiable_rate, unmatchable_predicates, edge_predicates = (
@@ -2395,11 +2434,13 @@ async def hypothesis_stats(pool: asyncpg.Pool) -> dict:
         "unmatchable_predicates": unmatchable_predicates,
         "edge_appearance_predicates": edge_predicates,
         "self_confirmed_rate": self_conf["self_confirmed_rate"],
-        "self_confirmed_evidence": self_conf["self_derived"],
-        "self_confirmed_own_journal": self_conf["own_journal"],
-        "self_confirmed_hypotheses": self_conf["affected_hypotheses"],
-        "grounding_evidence_rows": self_conf["evidence_rows"],
-        "grounding_evidence_unjoined": self_conf["unjoined_evidence"],
+        # None (not 0) when the read failed, matching the convention the other
+        # Phase 0 surfaces use: a count of 0 asserts an answer.
+        "self_confirmed_evidence": _n(self_conf, "self_derived"),
+        "self_confirmed_own_journal": _n(self_conf, "own_journal"),
+        "self_confirmed_hypotheses": _n(self_conf, "affected_hypotheses"),
+        "grounding_evidence_rows": _n(self_conf, "evidence_rows"),
+        "grounding_evidence_unjoined": _n(self_conf, "unjoined_evidence"),
         "self_confirmation_unavailable": self_conf["unavailable"],
         "self_model_endpoint_rate": sm_rate,
         "self_model_endpoint_count": sm_count,

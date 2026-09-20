@@ -72,7 +72,10 @@ async def test_vocabulary_is_read_from_the_live_graph_not_config():
 
 @pytest.mark.asyncio
 async def test_vocabulary_failure_is_empty_not_raised():
-    assert await live_edge_vocabulary(_Pool(fail=True)) == set()
+    # None, not set(): "the graph has no edges" and "I could not ask" are
+    # different facts.
+    assert await live_edge_vocabulary(_Pool(fail=True)) is None
+    assert await live_edge_vocabulary(_Pool(fetch_map={"DISTINCT edge_type": []})) == set()
 
 
 # ── unfalsifiable_predicate_rate ──
@@ -156,7 +159,7 @@ async def test_no_grounded_evidence_reports_none():
 async def test_deployment_without_a_self_model_scores_zero():
     """The whole metric must be inert for an agent that has no self-model."""
     pool = _Pool(row_map={"node_type LIKE": {
-        "total": 40, "self_ep": 0, "unresolvable": 0}})
+        "total": 40, "self_ep": 0, "unresolvable": 0, "unclassifiable": 0}})
     rate, count, total, unresolvable = await self_model_endpoint_rate(pool)
     assert (rate, count, total, unresolvable) == (0.0, 0, 40, 0)
 
@@ -164,7 +167,7 @@ async def test_deployment_without_a_self_model_scores_zero():
 @pytest.mark.asyncio
 async def test_self_model_endpoint_rate_counts_either_endpoint():
     pool = _Pool(row_map={"node_type LIKE": {
-        "total": 1716, "self_ep": 1034, "unresolvable": 0}})
+        "total": 1716, "self_ep": 1034, "unresolvable": 0, "unclassifiable": 0}})
     rate, _, total, _ = await self_model_endpoint_rate(pool)
     assert rate == pytest.approx(0.603, abs=1e-3)
     assert total == 1716          # the denominator is auditable
@@ -173,7 +176,7 @@ async def test_self_model_endpoint_rate_counts_either_endpoint():
 @pytest.mark.asyncio
 async def test_empty_graph_reports_none_not_zero():
     pool = _Pool(row_map={"node_type LIKE": {
-        "total": 0, "self_ep": 0, "unresolvable": 0}})
+        "total": 0, "self_ep": 0, "unresolvable": 0, "unclassifiable": 0}})
     rate, count, total, _ = await self_model_endpoint_rate(pool)
     assert rate is None
     # The read SUCCEEDED and found nothing, so 0 counts are real here...
@@ -193,7 +196,7 @@ async def test_unresolvable_endpoints_leave_the_denominator():
     "not self-model" here — that diverged from the ledger and biased the rate
     DOWN, understating self-model contamination."""
     pool = _Pool(row_map={"node_type LIKE": {
-        "total": 8, "self_ep": 4, "unresolvable": 2}})
+        "total": 8, "self_ep": 4, "unresolvable": 2, "unclassifiable": 0}})
     rate, count, total, unresolvable = await self_model_endpoint_rate(pool)
     assert (rate, count, total, unresolvable) == (0.5, 4, 8, 2)
 
@@ -405,7 +408,7 @@ class _WrongShapePool:
 @pytest.mark.asyncio
 async def test_unexpected_row_shape_never_raises():
     pool = _WrongShapePool()
-    assert await live_edge_vocabulary(pool) == set()
+    assert await live_edge_vocabulary(pool) is None
     assert (await unfalsifiable_predicate_rate(pool))[0] is None
     assert (await self_confirmation_stats(pool))["self_confirmed_rate"] is None
     assert (await self_model_endpoint_rate(pool))[0] is None
@@ -527,17 +530,20 @@ async def test_malformed_id_list_cannot_raise_into_the_caller():
 
 
 @pytest.mark.asyncio
-async def test_vocabulary_comparison_is_case_insensitive_on_both_sides():
-    """The predicate side is .strip().lower()'d. If the vocabulary were raw, a
-    MixedCase edge type would make every testable predicate for it count as
-    unfalsifiable."""
+async def test_vocabulary_mirrors_the_watchers_case_sensitivity():
+    """This metric must model what the WATCHER can match, not what looks tidy."""
     pool = _Pool(fetch_map={
         "DISTINCT edge_type": [{"edge_type": "Metabolises_To"}],
         "expected_edge_type": [{"et": "metabolises_to"}],
     })
-    assert await live_edge_vocabulary(pool) == {"metabolises_to"}
+    # The vocabulary is RAW because the watcher is case-SENSITIVE:
+    # _check_edge_appearance binds the lowercased predicate and matches
+    # `e.edge_type = ANY(...)`. So a 'Metabolises_To' edge genuinely cannot
+    # satisfy a 'metabolises_to' predicate, and calling that falsifiable would
+    # understate unfalsifiability — the flattering direction.
+    assert await live_edge_vocabulary(pool) == {"Metabolises_To"}
     rate, bad, total = await unfalsifiable_predicate_rate(pool)
-    assert (rate, bad, total) == (0.0, 0, 1)
+    assert (rate, bad, total) == (1.0, 1, 1)
 
 
 @pytest.mark.asyncio
