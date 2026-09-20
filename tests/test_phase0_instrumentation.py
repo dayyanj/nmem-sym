@@ -15,6 +15,7 @@ from nmem_sym.hypothesis import (
     ledger_rates,
     live_edge_vocabulary,
     record_verdict,
+    record_verdicts_bulk,
     self_confirmation_stats,
     self_model_endpoint_rate,
     unfalsifiable_predicate_rate,
@@ -173,43 +174,154 @@ async def test_empty_graph_reports_none_not_zero():
 # ── classify_endpoints ──
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("types,expected", [
-    ([{"node_type": "self_coverage"}, {"node_type": "entity"}], "self_model"),
-    ([{"node_type": "entity"}, {"node_type": "concept"}], "domain"),
+@pytest.mark.parametrize("rows,expected", [
+    ([{"id": 1, "node_type": "self_coverage"}, {"id": 3, "node_type": "entity"}], "self_model"),
+    ([{"id": 1, "node_type": "entity"}, {"id": 3, "node_type": "concept"}], "domain"),
     ([], None),
 ])
-async def test_classify_endpoints(types, expected):
-    pool = _Pool(fetch_map={"node_type FROM symbol_nodes": types})
+async def test_classify_endpoints(rows, expected):
+    pool = _Pool(fetch_map={"node_type FROM symbol_nodes": rows})
     assert await classify_endpoints(pool, [1, 2, 3]) == expected
 
 
 @pytest.mark.asyncio
+async def test_one_unresolvable_endpoint_is_unknown_not_domain():
+    """'domain' is a positive claim about BOTH endpoints.
+
+    If one endpoint is archived or deleted we cannot rule out that it was a
+    self_* node. Calling that 'domain' would understate self-model
+    contamination — biasing the metric Phase 4 is judged by, in the
+    flattering direction.
+    """
+    pool = _Pool(fetch_map={"node_type FROM symbol_nodes": [
+        {"id": 1, "node_type": "entity"},          # endpoint 3 did not resolve
+    ]})
+    assert await classify_endpoints(pool, [1, 2, 3]) is None
+
+
+@pytest.mark.asyncio
+async def test_single_node_path_needs_only_one_resolved_endpoint():
+    """A 1-node path has first == last, so one row IS both endpoints."""
+    pool = _Pool(fetch_map={"node_type FROM symbol_nodes": [
+        {"id": 5, "node_type": "entity"},
+    ]})
+    assert await classify_endpoints(pool, [5]) == "domain"
+
+
+@pytest.mark.asyncio
 async def test_classify_endpoints_handles_empty_and_malformed_paths():
-    pool = _Pool(fetch_map={"node_type FROM symbol_nodes": [{"node_type": "entity"}]})
+    pool = _Pool(fetch_map={"node_type FROM symbol_nodes": [
+        {"id": 1, "node_type": "entity"}]})
     assert await classify_endpoints(pool, []) is None
     assert await classify_endpoints(pool, "not json") is None
 
 
-# ── record_verdict: write-only observability ──
+# ── record_verdict: write-only observability, committed state only ──
 
 @pytest.mark.asyncio
-async def test_record_verdict_writes_idempotently():
-    row = {"id": 7, "hypothesis_type": "path_bridge", "surprise_level": "moderate",
-           "path_nodes": [1, 2], "evidence_confirming": 3, "evidence_refuting": 0}
-    pool = _Pool(fetch_map={"node_type FROM symbol_nodes": [{"node_type": "entity"}]})
-    assert await record_verdict(pool, 7, "grounded", row=row) is True
+async def test_record_verdict_reads_committed_state_not_a_caller_row():
+    """The ledger must agree with the table it summarises.
+
+    The first cut accepted the pre-UPDATE row the grounding loop already had
+    in hand, which recorded evidence_confirming=0 for any hypothesis that
+    accumulated evidence and grounded inside one cycle.
+    """
+    pool = _Pool()
+    assert await record_verdict(pool, 7, "grounded") is True
     sql, args = pool.executed[0]
+    # One set-based INSERT ... SELECT that re-reads the row:
+    assert "INSERT INTO symbol_hypothesis_verdicts" in sql
+    assert "FROM symbol_hypotheses h" in sql
     assert "ON CONFLICT (hypothesis_id, verdict) DO NOTHING" in sql
-    assert args[0] == 7 and args[2] == "grounded"
-    assert args[6] == "domain"           # endpoint_class
+    assert args == ([7], "grounded")
+
+
+@pytest.mark.asyncio
+async def test_verdict_write_only_ledgers_rows_that_hold_that_verdict():
+    """Supersession passes every competes_with id, but the preceding UPDATE
+    only moves rows that were still speculative. Trusting the caller's list
+    would invent 'superseded' verdicts for already-grounded competitors."""
+    pool = _Pool()
+    await record_verdicts_bulk(pool, [10, 20, 30], "superseded")
+    sql, _ = pool.executed[0]
+    assert "AND h.status = $2" in sql
+
+
+@pytest.mark.asyncio
+async def test_null_path_nodes_is_not_recorded_as_domain():
+    """jsonb_array_length(NULL) < 1 is NULL, not TRUE.
+
+    Without an explicit NULL guard the CASE falls through to ELSE 'domain',
+    making an unclassifiable hypothesis look like a domain one.
+    """
+    pool = _Pool()
+    await record_verdicts_bulk(pool, [1], "grounded")
+    sql, _ = pool.executed[0]
+    assert "h.path_nodes IS NULL THEN NULL" in sql
+    assert "jsonb_typeof(h.path_nodes) <> 'array' THEN NULL" in sql
 
 
 @pytest.mark.asyncio
 async def test_record_verdict_never_raises_into_the_grounding_pass():
     """A lost metric is strictly better than a broken grounding transition."""
-    row = {"id": 7, "hypothesis_type": "path_bridge", "surprise_level": None,
-           "path_nodes": [1, 2], "evidence_confirming": 0, "evidence_refuting": 3}
-    assert await record_verdict(_Pool(fail=True), 7, "disputed", row=row) is False
+    assert await record_verdict(_Pool(fail=True), 7, "disputed") is False
+    assert await record_verdicts_bulk(_Pool(fail=True), [1, 2], "grounded") == 0
+
+
+@pytest.mark.asyncio
+async def test_empty_id_list_writes_nothing():
+    pool = _Pool()
+    assert await record_verdicts_bulk(pool, [], "grounded") == 0
+    assert pool.executed == []
+
+
+# ── the choke point: every terminal transition must be ledgered ──
+
+@pytest.mark.asyncio
+async def test_all_terminal_transitions_are_ledgered_at_the_choke_point():
+    """Instrumenting auto_ground's two call sites missed the host-driven
+    verdicts (SymbolGraph.confirm_hypothesis / refute_hypothesis), which on a
+    host-adjudicated deployment are the ONLY source of `disputed`. A ledger
+    blind to them reports a confident refutation_rate of 0.0.
+    """
+    from nmem_sym.hypothesis import TERMINAL_VERDICTS, update_hypothesis_status
+
+    for verdict in sorted(TERMINAL_VERDICTS):
+        pool = _Pool()
+        await update_hypothesis_status(pool, 42, verdict)
+        inserts = [s for s, _ in pool.executed
+                   if "symbol_hypothesis_verdicts" in s]
+        assert inserts, f"{verdict} transition was not ledgered"
+
+
+@pytest.mark.asyncio
+async def test_non_terminal_transition_is_not_ledgered():
+    """'archived' and 'speculative' are not verdicts and must not pad the
+    denominator of a belief-revision rate."""
+    from nmem_sym.hypothesis import update_hypothesis_status
+
+    for status in ("archived", "speculative"):
+        pool = _Pool()
+        await update_hypothesis_status(pool, 42, status)
+        assert not [s for s, _ in pool.executed
+                    if "symbol_hypothesis_verdicts" in s], status
+
+
+@pytest.mark.asyncio
+async def test_ledger_failure_does_not_break_the_status_transition():
+    """The UPDATE is cognition; the ledger is not. The former must win."""
+    from nmem_sym.hypothesis import update_hypothesis_status
+
+    class _UpdateOkLedgerBroken(_Pool):
+        async def execute(self, sql, *args):
+            if "symbol_hypothesis_verdicts" in sql:
+                raise RuntimeError("relation does not exist")
+            self.executed.append((sql, args))
+            return "UPDATE 1"
+
+    pool = _UpdateOkLedgerBroken()
+    await update_hypothesis_status(pool, 42, "grounded")   # must not raise
+    assert any("UPDATE symbol_hypotheses" in s for s, _ in pool.executed)
 
 
 # ── ledger_rates: retention-neutral, honest below sample ──

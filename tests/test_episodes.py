@@ -138,15 +138,27 @@ async def test_bridge_record_ensures_table_and_delegates(monkeypatch):
     b = SymbolBridge(make_mock_graph())
     eid = await b.record_action_outcome(proposal_id="p", status="success")
     assert eid == 7
+
+    def _episodes_ddls():
+        return [c.args[0] for c in b._graph.pool.execute.await_args_list
+                if c.args and "symbol_episodes" in c.args[0]]
+
     # ensured the episodes table exactly once (CREATE TABLE IF NOT EXISTS)
-    assert b._graph.pool.execute.await_count == 1
-    ensured_sql = b._graph.pool.execute.await_args.args[0]
-    assert "symbol_episodes" in ensured_sql
+    assert len(_episodes_ddls()) == 1
+    assert "CREATE TABLE IF NOT EXISTS symbol_episodes" in _episodes_ddls()[0]
     rao.assert_awaited_once()
 
-    # second call does not re-run the DDL (ensured flag)
+    # Second call must not re-run the EPISODES DDL (the ensured flag).
+    #
+    # Previously this asserted on the TOTAL execute count, which made it
+    # depend on what else the bridge happens to do — and status="failure"
+    # legitimately ensures symbol_failures via the failures path. That made
+    # the test pass only when an earlier test in the session had left global
+    # state disabling that path: it failed whenever test_episodes.py ran in
+    # isolation, on this tree and before it. Assert the actual contract (the
+    # episodes DDL is not repeated) instead of a count that is not it.
     await b.record_action_outcome(proposal_id="p2", status="failure")
-    assert b._graph.pool.execute.await_count == 1
+    assert len(_episodes_ddls()) == 1
 
 
 @pytest.mark.asyncio

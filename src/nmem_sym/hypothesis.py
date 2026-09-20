@@ -824,7 +824,21 @@ async def update_hypothesis_status(
     status: str,
     grounded_by: list[int] | None = None,
 ):
-    """Transition hypothesis status: speculative → grounded | disputed | archived."""
+    """Transition hypothesis status: speculative → grounded | disputed | archived.
+
+    Phase 0: this is the single choke point for every terminal transition, so
+    it is where the verdict ledger is written. Instrumenting the two call sites
+    inside auto_ground_hypotheses() instead missed the host-driven verdicts
+    entirely — SymbolGraph.confirm_hypothesis / refute_hypothesis (api.py) come
+    through here, and on a deployment where the host adjudicates evidence those
+    are the ONLY channel that ever produces `disputed`. A ledger blind to them
+    would have reported a confident refutation_rate of 0.0 while refutations
+    were happening, which is the exact failure this whole phase exists to end.
+
+    The ledger write happens AFTER the UPDATE and re-reads committed state, so
+    the recorded evidence counts match the row rather than a stale pre-update
+    snapshot.
+    """
     await pool.execute(
         """
         UPDATE symbol_hypotheses
@@ -835,6 +849,8 @@ async def update_hypothesis_status(
         status,
         json.dumps(grounded_by) if grounded_by else None,
     )
+    if status in TERMINAL_VERDICTS:
+        await record_verdict(pool, hypothesis_id, status)
 
 
 # ── 0.6.0 Stage B: Closed test loop ──────────────────────────
@@ -1060,11 +1076,10 @@ async def auto_ground_hypotheses(
                     pool, row["id"], "disputed", grounded_by=evidence_ids,
                 )
                 stats.disputed += 1
-                # Phase 0: record the verdict in the retention-neutral ledger
-                # BEFORE run_retention can prune this row (disputed TTL is 14d
-                # vs 90d for grounded — the asymmetry that biases every
-                # grounded/(grounded+disputed) rate toward 1.0).
-                await record_verdict(pool, row["id"], "disputed", row=row)
+                # NB the verdict ledger is written by update_hypothesis_status
+                # above — the choke point every transition path shares. Do not
+                # re-add a write here: it would use this loop's stale
+                # pre-UPDATE row and record evidence_confirming=0.
                 ltd_count = await _apply_plasticity(pool, row, apply_ltd=True)
                 stats.ltd_edges_applied += ltd_count
                 await _emit_hypothesis_event(
@@ -1079,7 +1094,6 @@ async def auto_ground_hypotheses(
                     pool, row["id"], "grounded", grounded_by=evidence_ids,
                 )
                 stats.confirmed += 1
-                await record_verdict(pool, row["id"], "grounded", row=row)
                 ltp_count = await _apply_plasticity(pool, row, apply_ltd=False)
                 stats.ltp_edges_applied += ltp_count
                 await _emit_hypothesis_event(
@@ -1659,6 +1673,14 @@ async def _emit_hypothesis_event(
 #      None, not 0.0 and not 1.0. The pre-Phase-0 hit_rate_v06 returned 1.000
 #      from 20 grounded and 0 disputed, which read as "perfect" when the truth
 #      was "this loop has never once changed its mind".
+#
+# COST. These run on the self-model snapshot path (dreamstate cadence, not
+# per-tick), and the snapshot is what the appraiser reads — so they must not
+# grow without bound as a deployment accumulates history. Each diagnostic query
+# is therefore bounded by hypothesis_metrics_window_days, making cost track
+# RECENT activity rather than lifetime volume. Measured unbounded on
+# michelle_ai (1,716 hypotheses / 1,648 nodes / 520 LTM rows): 1.3ms for the
+# self-confirmation join and 3.3ms for the endpoint double-join.
 
 
 async def live_edge_vocabulary(pool: asyncpg.Pool) -> set[str]:
@@ -1698,9 +1720,18 @@ async def unfalsifiable_predicate_rate(pool: asyncpg.Pool) -> tuple[float | None
         return None, 0, 0
     try:
         rows = await pool.fetch(
+            # Scope to the ONLY kind whose expected_edge_type a watcher reads.
+            # An ltm_observation or prediction_outcome predicate may carry the
+            # key (the LLM is not prevented from emitting it) but nothing ever
+            # queries on it, so counting those as "unfalsifiable because the
+            # edge type is absent" attributes a failure to the wrong cause and
+            # inflates the rate.
             "SELECT test_predicate->>'expected_edge_type' AS et "
             "FROM symbol_hypotheses "
-            "WHERE test_predicate ? 'expected_edge_type'"
+            "WHERE test_predicate->>'kind' = 'edge_appearance' "
+            "  AND test_predicate ? 'expected_edge_type' "
+            "  AND created_at > NOW() - make_interval(days => $1)",
+            config.settings.hypothesis_metrics_window_days,
         )
         total = len(rows)
         if not total:
@@ -1745,6 +1776,7 @@ async def self_confirmation_stats(pool: asyncpg.Pool) -> dict:
                 FROM symbol_hypotheses h
                 WHERE h.status = 'grounded'
                   AND jsonb_array_length(h.evidence_ids) > 0
+                  AND h.created_at > NOW() - make_interval(days => $1)
             ),
             j AS (
                 SELECT DISTINCT journal_entry_id AS jid
@@ -1762,7 +1794,8 @@ async def self_confirmation_stats(pool: asyncpg.Pool) -> dict:
                                                                   AS affected_hypotheses
             FROM ev
             JOIN nmem_long_term_memory l ON l.id = ev.ltm_id
-            """
+            """,
+            config.settings.hypothesis_metrics_window_days,
         )
         if not row or not row["evidence_rows"]:
             return out
@@ -1803,6 +1836,7 @@ async def self_model_endpoint_rate(pool: asyncpg.Pool) -> tuple[float | None, in
                        (h.path_nodes->>(jsonb_array_length(h.path_nodes)-1))::bigint AS b
                 FROM symbol_hypotheses h
                 WHERE jsonb_array_length(h.path_nodes) >= 1
+                  AND h.created_at > NOW() - make_interval(days => $1)
             )
             SELECT COUNT(*) AS total,
                    COUNT(*) FILTER (WHERE na.node_type LIKE 'self%'
@@ -1810,7 +1844,8 @@ async def self_model_endpoint_rate(pool: asyncpg.Pool) -> tuple[float | None, in
             FROM ep
             LEFT JOIN symbol_nodes na ON na.id = ep.a
             LEFT JOIN symbol_nodes nb ON nb.id = ep.b
-            """
+            """,
+            config.settings.hypothesis_metrics_window_days,
         )
         if not row or not row["total"]:
             return None, 0, 0
@@ -1833,74 +1868,46 @@ async def classify_endpoints(pool: asyncpg.Pool, path_nodes) -> str | None:
     if not ids:
         return None
     try:
+        endpoints = {int(ids[0]), int(ids[-1])}   # a 1-node path collapses to 1
         rows = await pool.fetch(
-            "SELECT node_type FROM symbol_nodes WHERE id = ANY($1::bigint[])",
-            [int(ids[0]), int(ids[-1])],
+            "SELECT id, node_type FROM symbol_nodes WHERE id = ANY($1::bigint[])",
+            list(endpoints),
         )
         if not rows:
             return None
-        return ("self_model"
-                if any((r["node_type"] or "").startswith("self") for r in rows)
-                else "domain")
+        if any((r["node_type"] or "").startswith("self") for r in rows):
+            return "self_model"
+        # 'domain' is a positive claim about BOTH endpoints. If one did not
+        # resolve (archived, deleted, cascaded) we cannot rule out that it was
+        # a self_* node, so the honest answer is "unknown". Returning 'domain'
+        # here would understate self-model contamination — biasing the one
+        # metric Phase 4 is judged by, in the flattering direction.
+        if len({r["id"] for r in rows}) < len(endpoints):
+            return None
+        return "domain"
     except Exception as e:  # noqa: BLE001 — row shape included, see above
         log.debug("classify_endpoints failed: %s", e)
         return None
 
 
-async def record_verdict(
-    pool: asyncpg.Pool,
-    hypothesis_id: int,
-    verdict: str,
-    *,
-    row=None,
-) -> bool:
-    """Append a terminal verdict to the retention-neutral ledger.
+TERMINAL_VERDICTS: frozenset[str] = frozenset({
+    "grounded", "disputed", "superseded", "unfalsified",
+})
 
-    Called at the moment of transition. WRITE-ONLY observability: nothing in
-    the stack reads this table to make a decision, so a failure here must never
-    propagate — a lost metric is strictly better than a broken grounding pass.
 
-    Idempotent on (hypothesis_id, verdict) so a re-transition to the same
-    verdict cannot inflate the denominator.
+async def record_verdict(pool: asyncpg.Pool, hypothesis_id: int, verdict: str) -> bool:
+    """Append one terminal verdict to the retention-neutral ledger.
+
+    Reads the hypothesis's COMMITTED state rather than accepting a caller-
+    supplied row. The first cut took the pre-UPDATE row the grounding loop
+    already had in hand, which recorded `evidence_confirming=0` for any
+    hypothesis that accumulated its evidence and grounded within a single
+    cycle — the ledger disagreed with the table it was summarising.
+
+    WRITE-ONLY observability: nothing reads this table to make a decision, so a
+    failure must never propagate. A lost metric beats a broken transition.
     """
-    try:
-        if row is None:
-            row = await pool.fetchrow(
-                "SELECT id, hypothesis_type, surprise_level, path_nodes, "
-                "evidence_confirming, evidence_refuting "
-                "FROM symbol_hypotheses WHERE id = $1",
-                int(hypothesis_id),
-            )
-        if row is None:
-            return False
-
-        def _get(key, default=None):
-            try:
-                return row[key]
-            except (KeyError, IndexError, TypeError):
-                return default
-
-        endpoint_class = await classify_endpoints(pool, _get("path_nodes"))
-        await pool.execute(
-            """
-            INSERT INTO symbol_hypothesis_verdicts
-                (hypothesis_id, hypothesis_type, verdict, surprise_level,
-                 evidence_confirming, evidence_refuting, endpoint_class)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
-            ON CONFLICT (hypothesis_id, verdict) DO NOTHING
-            """,
-            int(hypothesis_id),
-            _get("hypothesis_type") or "path_bridge",
-            verdict,
-            _get("surprise_level"),
-            int(_get("evidence_confirming") or 0),
-            int(_get("evidence_refuting") or 0),
-            endpoint_class,
-        )
-        return True
-    except Exception as e:  # noqa: BLE001 — observability must not break cognition
-        log.debug("record_verdict(%s, %s) failed: %s", hypothesis_id, verdict, e)
-        return False
+    return await record_verdicts_bulk(pool, [hypothesis_id], verdict) > 0
 
 
 async def record_verdicts_bulk(
@@ -1931,7 +1938,28 @@ async def record_verdicts_bulk(
                    COALESCE(h.evidence_confirming, 0),
                    COALESCE(h.evidence_refuting, 0),
                    CASE
+                       -- jsonb_array_length(NULL) is NULL, and `NULL < 1` is
+                       -- NULL, not TRUE — so a bare `< 1` test would fall
+                       -- through to ELSE and silently record an unclassifiable
+                       -- hypothesis as 'domain'. That is precisely the fold-in
+                       -- classify_endpoints() refuses to make.
+                       WHEN h.path_nodes IS NULL THEN NULL
+                       WHEN jsonb_typeof(h.path_nodes) <> 'array' THEN NULL
                        WHEN jsonb_array_length(h.path_nodes) < 1 THEN NULL
+                       -- Both endpoints must resolve to a live node. If either
+                       -- is missing we cannot rule out a self_* endpoint, so
+                       -- the honest answer is "unknown", not 'domain'.
+                       WHEN (
+                           SELECT COUNT(DISTINCT n.id) FROM symbol_nodes n
+                           WHERE n.id IN (
+                               (h.path_nodes->>0)::bigint,
+                               (h.path_nodes->>(jsonb_array_length(h.path_nodes)-1))::bigint)
+                       ) < (
+                           SELECT COUNT(DISTINCT x) FROM (VALUES
+                               ((h.path_nodes->>0)::bigint),
+                               ((h.path_nodes->>(jsonb_array_length(h.path_nodes)-1))::bigint)
+                           ) v(x)
+                       ) THEN NULL
                        WHEN EXISTS (
                            SELECT 1 FROM symbol_nodes n
                            WHERE n.node_type LIKE 'self%'
@@ -1944,6 +1972,13 @@ async def record_verdicts_bulk(
                    END
             FROM symbol_hypotheses h
             WHERE h.id = ANY($1::bigint[])
+              -- Only ledger rows that ACTUALLY hold this verdict now. The
+              -- caller may pass a candidate list (e.g. every competes_with id)
+              -- while the preceding UPDATE only moved a subset — supersession
+              -- skips already-grounded competitors. Reading the committed
+              -- status instead of trusting the caller's list keeps the ledger
+              -- from inventing verdicts that never happened.
+              AND h.status = $2
             ON CONFLICT (hypothesis_id, verdict) DO NOTHING
             """,
             ids, verdict,
@@ -1965,10 +2000,17 @@ async def ledger_rates(pool: asyncpg.Pool, window_days: int | None = None) -> di
     """
     window = (window_days if window_days is not None
               else config.settings.hypothesis_metrics_window_days)
+    # NOTE ledger_unfalsified will read 0 until Phase 3 introduces the
+    # terminal `unfalsified` status (decision D4). Until then a never-resolved
+    # hypothesis is DELETED by run_retention at the speculative TTL and is
+    # never ledgered at all, so a 0 here means "not yet implemented", NOT
+    # "nothing went unfalsified" — on current data the true figure is most of
+    # the population. Do not build an alert on this field before Phase 3.
     out = {
         "ledger_grounded": 0, "ledger_disputed": 0, "ledger_unfalsified": 0,
         "ledger_resolved": 0, "ledger_hit_rate": None, "ledger_refutation_rate": None,
         "ledger_window_days": window,
+        "ledger_unfalsified_implemented": False,
     }
     try:
         row = await pool.fetchrow(
@@ -2055,7 +2097,10 @@ async def hypothesis_stats(pool: asyncpg.Pool) -> dict:
     # rows that have at least one competitor — visible in the stats so
     # operators can see how many hypotheses are explanation-alternatives.
     hit_rate_v06: float | None = None
-    hit_rate_v06_reason: str | None = "insufficient_sample"
+    # Default assumes the v06 query never ran (pre-0.6.0 schema / query error).
+    # "I could not compute this" is a different statement from "I computed it
+    # and the sample was too small", and an operator needs to tell them apart.
+    hit_rate_v06_reason: str | None = "uncomputable"
     refutation_rate: float | None = None
     resolved = 0
     disputed = 0
@@ -2160,8 +2205,14 @@ async def hypothesis_stats(pool: asyncpg.Pool) -> dict:
         "average_evidence_score": average_evidence_score,
         "competition_count": competition_count,
         # ── Phase 0: is this loop actually learning? ──
+        # Both are over the GRADABLE population, matching hit_rate_v06's
+        # denominator. The first cut subtracted a gradable `resolved` from the
+        # whole-population `total`, so on a deployment with many hole-bridge
+        # rows (tagged 'low', excluded from gradable) `unresolved` silently
+        # counted rows that were never candidates for resolution.
         "resolved": resolved,
-        "unresolved": max(total - resolved, 0),
+        "unresolved": max(gradable - resolved, 0),
+        "gradable_population_note": "resolved/unresolved are over `gradable`",
         "refutation_rate": refutation_rate,
         # Why hit_rate_v06 is None, so an operator never has to guess:
         # 'insufficient_sample' | 'no_refutation_observed' | None (reported).
