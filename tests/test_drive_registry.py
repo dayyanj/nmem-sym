@@ -27,11 +27,13 @@ EXPECTED_DRIVE_ACTIONS = {
     "coherence": "dreamstate", "novelty": "explore", "uncertainty": "verify",
     "competence": "extract", "integration": "ground_sensory",
     "communication": "communicate", "social": "socialize", "recall": "recall", "guilt": "reckon",
+    "maintain": "restore_capability",
 }
 EXPECTED_DRIVE_DEFAULT_RELIEF = {
     "coherence": "reconcile", "novelty": "explore", "uncertainty": "verify",
     "competence": "extract", "integration": "ground_sensory",
     "communication": "communicate", "social": "socialize", "recall": "recall", "guilt": "reckon",
+    "maintain": "restore_capability",
 }
 EXPECTED_PASSIVE_PRESSURES = {
     "novelty": 0.002, "coherence": 0.001, "uncertainty": 0.001,
@@ -45,6 +47,7 @@ EXPECTED_CONCERN_KIND_RELIEF = {
     "sensory_cluster": "ground_sensory", "recall_query": "recall",
     "curiosity_signal": "explore", "papered_over": "reckon",
     "relational_thread": "socialize",  # companion C2: due open-thread → relate
+    "actuator_availability": "restore_capability",  # A8 maintain: a needed actuator went dark
 }
 # (threshold, decay_rate, satisfaction, cooldown, max_pressure)
 EXPECTED_PARAMS = {
@@ -53,6 +56,7 @@ EXPECTED_PARAMS = {
     "integration": (0.8, 0.002, 0.5, 120, 3.0), "communication": (0.8, 0.002, 0.4, 30, 3.0),
     "social": (0.8, 0.002, 0.4, 120, 3.0),
     "recall": (0.9, 0.004, 0.3, 60, 3.0), "guilt": (0.6, 0.0002, 0.5, 90, 3.0),
+    "maintain": (0.8, 0.002, 0.4, 300, 3.0),
 }
 
 
@@ -96,6 +100,7 @@ def all_drives_acc(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "recall_drive_enabled", True)
     monkeypatch.setattr(sym_config.settings, "drives_affective_integrity", True)
     monkeypatch.setattr(sym_config.settings, "companion_mode", True)
+    monkeypatch.setattr(sym_config.settings, "maintain_drive_enabled", True)
     # The cap-formula cross-check tests the BASE setpoint gate, which the §7.3b maturity schedule
     # (default-ON in production) modulates on top of; pin it OFF here so `_arbitration_cap` equals the
     # fixed setpoint the independent oracle reproduces. Maturity's dynamic caps are tested separately
@@ -115,7 +120,7 @@ def test_default_construction_is_exactly_the_always_on_drives(monkeypatch):
     """With every optional flag OFF, exactly the un-gated drives are built — proving each declared
     `optional_flag` actually gates construction (a wrong flag would let a drive slip in/out)."""
     for flag in ("communication_drive_enabled", "recall_drive_enabled",
-                 "drives_affective_integrity", "companion_mode"):
+                 "drives_affective_integrity", "companion_mode", "maintain_drive_enabled"):
         monkeypatch.setattr(sym_config.settings, flag, False)
     acc = DriveAccumulator()
     assert set(acc.drives) == ALWAYS_ON
@@ -132,12 +137,13 @@ def test_default_construction_is_exactly_the_always_on_drives(monkeypatch):
     ("recall_drive_enabled", "recall"),
     ("drives_affective_integrity", "guilt"),
     ("companion_mode", "social"),
+    ("maintain_drive_enabled", "maintain"),
 ])
 def test_optional_flag_gates_exactly_its_drive(monkeypatch, flag, drive):
     """Toggling ONE optional flag adds EXACTLY its one drive (codex): detects a mis-assigned
     optional_flag that a construct-everything fixture would miss."""
     for f in ("communication_drive_enabled", "recall_drive_enabled",
-              "drives_affective_integrity", "companion_mode"):
+              "drives_affective_integrity", "companion_mode", "maintain_drive_enabled"):
         monkeypatch.setattr(sym_config.settings, f, False)
     monkeypatch.setattr(sym_config.settings, flag, True)
     acc = DriveAccumulator()
@@ -180,7 +186,7 @@ def test_declared_passive_rate_matches_live_drives(all_drives_acc):
 # drives-feed-discharge-map.md §5. A per-drive session appends its drive here; every drive NOT
 # listed must resolve to None.
 CAPPED_DRIVES = {"novelty", "communication", "coherence", "integration", "uncertainty",
-                 "competence", "social"}
+                 "competence", "social", "maintain"}
 
 
 def test_setpoint_only_capped_drives_have_a_setpoint(monkeypatch):
@@ -192,6 +198,7 @@ def test_setpoint_only_capped_drives_have_a_setpoint(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "uncertainty_setpoint", 1.5)
     monkeypatch.setattr(sym_config.settings, "competence_setpoint", 2.0)
     monkeypatch.setattr(sym_config.settings, "social_setpoint", 0.9)
+    monkeypatch.setattr(sym_config.settings, "maintain_setpoint", 1.5)
     assert reg.setpoint_for("novelty") == pytest.approx(1.2)
     assert reg.setpoint_for("communication") == pytest.approx(0.9)
     assert reg.setpoint_for("coherence") == pytest.approx(1.5)
@@ -234,7 +241,8 @@ def _expected_arbitration_cap(name, drive):
     """The expected `_arbitration_cap` value, reimplemented independently as the reference: each
     capped drive's live setpoint subject to the `threshold < sp < max_pressure` sanity gate, else
     max_pressure. novelty (Phase-0, flag-gated) + communication + integration + social (Law-3
-    host-actuated) + coherence + uncertainty + competence (Phase-1, §5); all others uncapped."""
+    host-actuated) + coherence + uncertainty + competence (Phase-1, §5) + maintain (A8, the
+    many-actuators-at-once flood); all others uncapped."""
     sp = None
     if name == "novelty" and sym_config.settings.novelty_concern_cap:
         sp = sym_config.settings.approach_novelty_setpoint
@@ -250,6 +258,8 @@ def _expected_arbitration_cap(name, drive):
         sp = sym_config.settings.competence_setpoint
     elif name == "social":
         sp = sym_config.settings.social_setpoint
+    elif name == "maintain":
+        sp = sym_config.settings.maintain_setpoint
     if sp is not None and drive.params.threshold < sp < drive.params.max_pressure:
         return sp
     return drive.params.max_pressure

@@ -49,10 +49,18 @@ RECKON = "reckon"               # A7 — face a papered-over contradiction (guil
 IMPROVE_CAPABILITY = "improve_capability"  # §6.4 competence contract — improve a weak capability via
                                 # remedy (workaround → acquisition); deferred-outward, discharges only
                                 # on VERIFIED recovery (the competence projection), not on the action.
+RESTORE_CAPABILITY = "restore_capability"  # A8 maintain — an actuator the agent NEEDS has gone
+                                # unavailable: ask remedy for an owned workaround. Deliberately a
+                                # SEPARATE action from improve_capability even though both delegate to
+                                # remedy: the handler records discharge + backoff under its OWN drive,
+                                # and sharing the action would credit maintain's attempts to
+                                # competence's success EWMA and backoff ledger. Deferred-outward —
+                                # discharges only when the maintain projection verifies availability
+                                # returned, never on the action.
 
 RELIEF_ACTIONS: frozenset[str] = frozenset({
     RECONCILE, SEEK_EXPLORE, VERIFY, EXTRACT, GROUND_SENSORY, COMMUNICATE, SOCIALIZE, RECALL, DEFER,
-    RECKON, IMPROVE_CAPABILITY,
+    RECKON, IMPROVE_CAPABILITY, RESTORE_CAPABILITY,
 })
 
 

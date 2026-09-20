@@ -2279,6 +2279,17 @@ class SymbolBridge:
                 and config.settings.self_capability_enabled):
             await self._safe("competence_projection", self._refresh_competence_projection())
 
+        # A8 maintain: re-derive the actuator-availability standing-pressure projection from the live
+        # source (capability_registry). Same stack dependency as the competence contract, for the same
+        # reasons: the is_contract concern reaches restore_capability ONLY via select_relief_action
+        # (consulted only when the relief engine is on) — with the engine off it would re-fire every
+        # cooldown with no convergent action. And goal_registry_enabled gates the SOURCE table, which
+        # register_actuators creates lazily, so without it the SELECT would fail every tick instead of
+        # being dormant. Inert (byte-identical) unless maintain_drive_enabled constructed the drive.
+        if (config.settings.maintain_drive_enabled and config.settings.drives_relief_engine
+                and config.settings.goal_registry_enabled):
+            await self._safe("maintain_projection", self._refresh_maintain_projection())
+
         # Companion follow-up-thread PRODUCER: project nmem memory's open commitments (already
         # LLM-extracted from conversation) into the relationships lane's open_threads — the WRITER
         # that gives the projection below real hooks to return to. Runs BEFORE the projection so a
@@ -4769,6 +4780,14 @@ class SymbolBridge:
             ok = await self._safe("drive_improve_capability", self._do_improve_capability(intent))
             strength = 0.0
 
+        elif action == 'restore_capability':
+            # A8 maintain: delegate the convergent action to the remedy arm (workaround →
+            # acquisition). Deferred-outward exactly like improve_capability: the actuator comes
+            # back LATER (or not), so this ALWAYS reports 0.0 — the maintain concern discharges only
+            # when the projection verifies availability returned, never on this dispatch.
+            ok = await self._safe("drive_restore_capability", self._do_restore_capability(intent))
+            strength = 0.0
+
         elif action == 'ground_sensory':
             # Trigger sensory cluster grounding
             ok = await self._safe("drive_ground", self._do_sensory_grounding(target))
@@ -5052,6 +5071,110 @@ class SymbolBridge:
         retry = row.get("next_retry_at") if isinstance(row, dict) else None
         if retry is not None:
             self._competence_backoff_suspended[cap] = retry
+
+    async def _do_restore_capability(self, intent) -> bool:
+        """A8 maintain ACTION: an actuator the agent NEEDS has gone unavailable → ask the remedy arm
+        for an owned WORKAROUND (then acquisition, worth-it + autonomy gated as always). The drive
+        owns pressure/outcome; this owns only the convergent action and returns what it did.
+
+        DELIBERATELY NOT `_do_improve_capability`, even though both delegate to the same remedy
+        entry point: that handler hardcodes `_record_discharge('competence', ...)` and
+        `_record_competence_attempt`, so sharing it would credit maintain's attempts to COMPETENCE's
+        success EWMA and backoff ledger — silently corrupting the maturity signal of a drive that
+        did nothing. Each drive records its own 4-tuple.
+
+        Deferred-outward: remedy emits its own sub-goals and the actuator comes back (or does not)
+        LATER, so this ALWAYS reports strength 0.0 — the concern discharges only when the maintain
+        projection VERIFIES availability returned to 'available'."""
+        tgt = (intent.context or {}).get('target') or {}
+        ref = tgt.get('ref') or {}
+        actuator = (ref.get('actuator') or "").strip()
+        if not actuator:
+            return False
+        backends = getattr(self._graph, "vllm_backends", None) or config.settings.vllm_backends
+        model = getattr(self._graph, "vllm_model", None) or config.settings.vllm_model
+        benefit = float(intent.pressure) * float(config.settings.maintain_benefit_scale)
+        from nmem_sym import remedy
+        outcome = await remedy.apply_capability_remedy(
+            self._graph.pool, self._graph._embedder, backends=backends, model=model,
+            agent_id=self.effective_owner(), capability=actuator, reason="maintain",
+            benefit_floor=benefit)
+        log.info("maintain: restore '%s' (pressure=%.2f, benefit_floor=%.2f) → remedy: %s",
+                 actuator, intent.pressure, benefit, outcome)
+        await viz_emit("maintain.remedy", {"actuator": actuator, "outcome": outcome})
+        # Mirrors the competence handler: a TERMINAL unsuccessful remedy launches no recovering work
+        # and no later completion will arrive, so record it HERE as churn (0.0) under MAINTAIN —
+        # otherwise repeated un-remediable attempts would never lower maintain's success EWMA.
+        # Deferred work / non-attempts are not recorded; a real restoration is credited at the
+        # projection's verified discharge.
+        if (outcome or "").split(":", 1)[0] in self._COMPETENCE_TERMINAL_FAILURE \
+                and self._drives is not None:
+            self._drives._record_discharge('maintain', 0.0)
+        return True
+
+    async def _refresh_maintain_projection(self) -> None:
+        """A8 maintain: source-derived STANDING pressure over the agent's OWN option set. Re-derived
+        each tick from the live source (`capability_registry`) so it is idempotent and never stale —
+        the same envelope-free projection shape as the §6.4 competence contract.
+
+        For each LIVE registered actuator whose `availability` is not 'available', mirror a standing
+        maintain concern (target_kind='actuator_availability', is_contract so R5 isolation protects
+        it from legacy relief). A concern whose actuator is measured AND now 'available' again is
+        discharged by an AUTHORIZED resolve — a VERIFIED source-state transition, never a handler
+        boolean. An actuator that merely STOPS being registered is NOT discharged (no false
+        'restored' credit); its concern persists for the action to handle. Fail-open."""
+        drives = self._drives
+        if drives is None or getattr(drives, "concerns", None) is None:
+            return
+        drive = drives.drives.get('maintain')
+        if drive is None:                       # flag off → never constructed → dormant
+            return
+        owner = self.effective_owner()
+        try:
+            rows = await self._graph.pool.fetch(
+                """
+                SELECT name, availability FROM capability_registry
+                WHERE COALESCE(agent_id,'') = COALESCE($1,'') AND superseded_at IS NULL
+                ORDER BY name
+                """,
+                owner or None,
+            )
+        except Exception as e:  # noqa: BLE001
+            # capability_registry is created LAZILY by register_actuators, so on a fresh DB (the
+            # drive on but no host has registered an actuator yet) the table may not exist. Treat
+            # its absence as "no registered actuators" → dormant, WITHOUT churning the error counter
+            # every tick. Only undefined_table (42P01) is swallowed; real errors re-raise to _safe.
+            if getattr(e, "sqlstate", None) == "42P01":
+                return
+            raise
+        max_p = drive.params.max_pressure
+        available, unavailable = set(), []
+        for r in rows:
+            (available.add(r["name"]) if (r["availability"] or "") == "available"
+             else unavailable.append(r))
+        # Bounded: a registry where MANY actuators go dark at once (a deploy, an expired credential)
+        # should raise ONE clear pressure, not flood past concern_max_per_drive and evict other
+        # drives' work. Deterministic — `rows` is ORDER BY name.
+        for r in unavailable[:max(0, int(config.settings.maintain_max_concerns))]:
+            cc = drives.concerns.mirror(
+                'maintain', 'actuator_availability', {'actuator': r["name"]},
+                min(max_p, 1.0), f"Actuator unavailable: {r['name']} ({r['availability']})",
+                max_p, is_contract=True)
+            # Like competence: discharge ONLY on the projection's verified restoration, never via
+            # resolve_on_action — else a remedy call "succeeding" would clear the concern while the
+            # actuator is still dark, and the next projection would re-mint it (churn).
+            cc.resolve_on_action = False
+        for c in list(drives.concerns.all()):
+            if not (c.drive == 'maintain' and c.target_kind == 'actuator_availability'
+                    and c.is_contract):
+                continue
+            name = (c.target_ref or {}).get('actuator')
+            if name is not None and name in available:
+                drives.concerns.resolve(c.key, authorized=True)     # VERIFIED restoration
+                # The restoration IS maintain's genuine discharge; the feed-only predicate forces
+                # the tick() outcome to 0 (Law 6), so without recording it here the §7.3b maturity
+                # signal would never see maintain succeed and would classify it as pure churn.
+                drives._record_discharge('maintain', 1.0)
 
     async def _do_exploration(self, target: dict | None = None) -> float | None:
         """Drive-triggered exploration.

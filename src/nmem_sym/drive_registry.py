@@ -150,6 +150,20 @@ def _uncertainty_setpoint(_name: str) -> Optional[float]:
 UNCERTAINTY_SETPOINT = SetpointResolver(_uncertainty_setpoint)
 
 
+def _maintain_setpoint(_name: str) -> Optional[float]:
+    """A8 maintain's live arbitration setpoint (§7.3a). Read from config on every call. maintain's
+    intake is the §A8 projection over `capability_registry.availability`, which mints ONE standing
+    concern per unavailable actuator — so a single host event (a deploy, an expired credential, a
+    degraded upstream) can mint many at once and pin its aggregate at max_pressure, starving every
+    other drive. The cap keeps it able to WIN when the agent's option set has genuinely shrunk, yet
+    always overtakeable by a drive with real pressure above the setpoint. `_arbitration_cap`'s
+    `threshold < sp < max_pressure` sanity gate still applies."""
+    return config.settings.maintain_setpoint
+
+
+MAINTAIN_SETPOINT = SetpointResolver(_maintain_setpoint)
+
+
 
 # ── Outcome-predicate seam (Law 1/6 / Phase-0 step 4) ────────────────────────
 # The single, typed place a drive declares WHAT observable source-state transition authorizes its
@@ -309,6 +323,20 @@ RECALL_SURFACE_PREDICATE = OutcomePredicate(
 # hardcoded 0.0 — defense in depth, and the single declarative statement of the invariant.
 def _competence_capability_feed_only(*, reported, **_ctx) -> float:
     return 0.0
+
+
+def _maintain_availability_feed_only(*, reported, **_ctx) -> float:
+    return 0.0
+
+
+MAINTAIN_AVAILABILITY_PREDICATE = OutcomePredicate(
+    fn=_maintain_availability_feed_only,
+    description="A8: availability discharge is re-earned ONLY by the maintain projection's verified "
+                "return to availability='available'; `restore_capability` is deferred-outward (it "
+                "asks remedy for a workaround) and never discharges on its own strength (Law 6). "
+                "Mirrors the competence feed-only belt — the pure seam structurally forbids a "
+                "phantom discharge even if a future handler reported non-zero.",
+)
 
 
 COMPETENCE_CAPABILITY_PREDICATE = OutcomePredicate(
@@ -759,6 +787,53 @@ DRIVE_REGISTRY: dict[str, DriveSpec] = {
         optional_flag="drives_affective_integrity",
         kind_relief={"papered_over": "reckon"},
         # setpoint=None, outcome_predicates={}, backoff=None — all deliberate (see the block above).
+    ),
+    # A8 maintain — "keep the systems required for effective operation within acceptable bounds"
+    # (charter #2), and the home for PRESERVE AGENCY's HOMEOSTATIC half (#7, drives design §7.4):
+    # an actuator that has gone unavailable is foreclosed agency, and it is MEASURABLE. The
+    # prospective half of #7 — don't take irreversible actions under uncertainty — is deliberately
+    # NOT here; it is the nmem_act reversibility axis + autonomy gate, because agency loss is a
+    # property of a candidate action, not a pressure that accrues.
+    #
+    # APPENDED, NOT INSERTED. Registry insertion order is the arbiter's final stable-sort tiebreak
+    # (drives.DriveAccumulator.__init__ preserves it); appending leaves every existing drive's
+    # relative order untouched, so with the flag off this whole spec is inert and arbitration is
+    # byte-identical.
+    #
+    # FIRST SLICE = actuator availability ONLY. The charter's other MAINTAIN intakes (interoception
+    # stability, error rates, resource limits) are later slices that add CONCERN KINDS to this same
+    # drive — they are not built, and this spec does not pretend they are.
+    #
+    #   • INTAKE (Law 2): NO `feeds` — envelope-free by design, exactly like the §6.4 competence
+    #     contract. The source is a PROJECTION over `capability_registry` re-derived each tick
+    #     (bridge._refresh_maintain_projection), so it is idempotent and never stale. An event-minted
+    #     concern would be a second, unverifiable opinion about state the projection reads directly.
+    #   • DISCHARGE (Law 1): authorized resolve when the actuator's availability returns to
+    #     'available' — a verified source-state transition, never a handler boolean. An actuator that
+    #     merely STOPS being registered is NOT discharged (no false "restored" credit); its concern
+    #     persists.
+    #   • DISJOINT FROM COMPETENCE (the §5 double-mint trap, written down so it cannot drift):
+    #     competence owns "a capability I HAVE performs badly", keyed by capability name, sourced
+    #     from self_capability_stats.mean_task_success. maintain owns "a capability I NEED is gone",
+    #     keyed by actuator name, sourced from capability_registry.availability. Different keys,
+    #     different sources, different concern kinds. They share the remedy ARM but not the ledger:
+    #     `restore_capability` records its discharge/backoff under 'maintain', never 'competence'.
+    #   • NO BackoffPolicy: this slice wires no `drive_backoff` calls, and declaring a handle for a
+    #     mechanism the drive does not use would falsely advertise it (the same reason social
+    #     declares none). Re-attempt spacing rides the drive cooldown for now; a later slice that
+    #     wires the ledger adds the policy then.
+    "maintain": DriveSpec(
+        name="maintain",
+        params_kwargs=dict(threshold=0.8, decay_rate=0.002, satisfaction=0.4, cooldown=300),
+        passive_rate=0.0,                 # no passive drift — maintain needs a named degradation
+        relief_action="restore_capability",
+        legacy_action="restore_capability",
+        setpoint=MAINTAIN_SETPOINT,       # cap the many-actuators-at-once flood (§7.3a / §7.2 gap 1)
+        optional_flag="maintain_drive_enabled",
+        llm_feed_action=True,             # remedy's acquisition arm can reach the LLM seam …
+        has_outcome_predicate=True,       # … so discharge is re-earned by the projection (Law 6)
+        kind_relief={"actuator_availability": "restore_capability"},
+        outcome_predicates={"actuator_availability": MAINTAIN_AVAILABILITY_PREDICATE},
     ),
 }
 

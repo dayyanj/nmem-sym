@@ -65,6 +65,7 @@ PHASE1_HOMED_PREDICATES = {
     ("uncertainty", "speculation"),      #   "
     ("recall", "recall_query"),          # Recall Phase-1 (the reference loop): pure surface re-gate
     ("competence", "capability"),        # Competence Phase-1: Law-6 capability feed-not-discharge belt
+    ("maintain", "actuator_availability"),  # A8 maintain: Law-6 availability feed-not-discharge belt
 }
 
 
