@@ -328,52 +328,51 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
         'hebbian_shortcuts': hebbian,
     }
 
-    # Hypothesis stats
-    # 0.5.5 codex P2: align with hypothesis.hypothesis_stats() — hit_rate
-    # is computed over the *gradable* subset (surprise_level IS DISTINCT
-    # FROM 'low'). Dreamstate hole-bridge hypotheses are tagged 'low'
-    # because they're structural pointers, not testable claims; including
-    # them in hit_rate drags the figure toward zero and feeds the appraiser
-    # a misleading signal — which is exactly the situation follow-up 2 was
-    # supposed to resolve. Fixed the public hypothesis_stats() helper in
-    # the original 0.5.5 batch but missed this duplicate calculation in
-    # self_model.collect_stats() that powers the snapshot the appraiser
-    # actually reads.
-    hyp_rows = await pool.fetch("""
-        SELECT status, count(*) AS cnt
-        FROM symbol_hypotheses
-        GROUP BY status
-    """)
-    hyp_by_status = {r['status']: r['cnt'] for r in hyp_rows}
-    total_hyp = sum(hyp_by_status.values())
-    grounded = hyp_by_status.get('grounded', 0)
-
-    # Gradable subset (matches hypothesis.hypothesis_stats()'s logic).
-    # Older DBs without the surprise_level column → fall back to the
-    # legacy whole-population calculation.
+    # Hypothesis stats — DELEGATED, not recomputed.
+    #
+    # This used to be a second, hand-maintained copy of hypothesis_stats()'s
+    # arithmetic, and it is the copy the appraiser actually consumes
+    # (collect_stats -> self_model_snapshot -> interoception.signals
+    # ['hypothesis_hit_rate'] -> appraisal 'track_record'). The two drifted
+    # exactly as duplicated logic always does: the 0.5.5 gradable-subset fix
+    # landed in the public helper and was missed here, so the appraiser read a
+    # different number from every operator-facing surface for a whole release.
+    #
+    # Phase 0 collapses them onto one implementation. The public helper is the
+    # single source of truth; this block only reshapes its output to the key
+    # names collect_stats' consumers already expect. Any future metric change
+    # is now written once.
+    #
+    # Fail-open: a metrics failure must never break snapshot collection, so a
+    # broken helper degrades to an empty block rather than raising.
     try:
-        gradable_row = await pool.fetchrow("""
-            SELECT
-                COUNT(*) FILTER (WHERE surprise_level IS DISTINCT FROM 'low') AS gradable,
-                COUNT(*) FILTER (WHERE surprise_level IS DISTINCT FROM 'low'
-                                 AND status = 'grounded')                     AS grounded_gradable
-            FROM symbol_hypotheses
-        """)
-        gradable = (gradable_row['gradable'] or 0) if gradable_row else 0
-        grounded_gradable = (gradable_row['grounded_gradable'] or 0) if gradable_row else 0
-        hit_rate = round(grounded_gradable / gradable, 3) if gradable else 0
-    except Exception:
-        gradable = total_hyp
-        grounded_gradable = grounded
-        hit_rate = round(grounded / max(total_hyp, 1), 3)
-
-    stats['hypotheses'] = {
-        'by_status': hyp_by_status,
-        'total': total_hyp,
-        'gradable': gradable,
-        'grounded_gradable': grounded_gradable,
-        'hit_rate': hit_rate,
-    }
+        from nmem_sym.hypothesis import hypothesis_stats
+        _hyp = await hypothesis_stats(pool)
+        stats['hypotheses'] = {
+            'by_status': _hyp.get('by_status', {}),
+            'total': _hyp.get('total', 0),
+            'gradable': _hyp.get('gradable', 0),
+            'grounded_gradable': _hyp.get('grounded_gradable', 0),
+            # Consumers (interoception, the degradation trend below) expect a
+            # float. hit_rate is defined over the gradable population and is
+            # 0 on an empty graph, so it never legitimately returns None —
+            # unlike the Phase-0 rates, which are deliberately nullable and
+            # are therefore passed through untouched for operator surfaces.
+            'hit_rate': _hyp.get('hit_rate', 0),
+            # Phase 0: carried through so a self-observation can be raised on
+            # a loop that is confirming itself (see F18) rather than learning.
+            'self_confirmed_rate': _hyp.get('self_confirmed_rate'),
+            'refutation_rate': _hyp.get('refutation_rate'),
+            'ledger_refutation_rate': _hyp.get('ledger_refutation_rate'),
+            'unfalsifiable_rate': _hyp.get('unfalsifiable_rate'),
+            'self_model_endpoint_rate': _hyp.get('self_model_endpoint_rate'),
+        }
+    except Exception as e:  # noqa: BLE001 — snapshot collection must not fail
+        log.warning("collect_stats: hypothesis stats unavailable: %s", e)
+        stats['hypotheses'] = {
+            'by_status': {}, 'total': 0, 'gradable': 0,
+            'grounded_gradable': 0, 'hit_rate': 0,
+        }
 
     # Prediction stats (if table exists)
     try:

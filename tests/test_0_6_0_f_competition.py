@@ -166,6 +166,23 @@ class TestMarkCompetitors:
 # ──────────────────────────────────────────────────────────────
 
 
+def _find_execute(pool, fragment: str) -> str:
+    """Return the executed SQL containing `fragment`.
+
+    Tests that asserted on `pool.execute.await_args` (the LAST call) were
+    coupled to the number of statements a function issues. Matching on intent
+    keeps them honest when unrelated, additive statements are introduced.
+    """
+    for call in pool.execute.await_args_list:
+        sql = call.args[0] if call.args else ""
+        if fragment in sql:
+            return sql
+    raise AssertionError(
+        f"no executed statement contained {fragment!r}; got: "
+        + repr([c.args[0][:60] if c.args else "" for c in pool.execute.await_args_list])
+    )
+
+
 class TestSupersedeCompetitors:
 
     @pytest.mark.asyncio
@@ -184,8 +201,12 @@ class TestSupersedeCompetitors:
         pool.execute = AsyncMock(return_value="UPDATE 3")
         result = await hypothesis.supersede_competitors(pool, 42)
         assert result == 3
-        # UPDATE must use status='superseded' and superseded_by
-        sql = pool.execute.await_args.args[0]
+        # UPDATE must use status='superseded' and superseded_by.
+        # Locate the UPDATE among the executed statements rather than
+        # assuming it is the last one — Phase 0 appends a verdict-ledger
+        # INSERT after it, and that is observability, not the behaviour
+        # under test here.
+        sql = _find_execute(pool, "UPDATE symbol_hypotheses")
         assert "superseded" in sql
         assert "superseded_by" in sql
 
@@ -200,7 +221,7 @@ class TestSupersedeCompetitors:
         })
         pool.execute = AsyncMock(return_value="UPDATE 1")
         await hypothesis.supersede_competitors(pool, 42)
-        sql = pool.execute.await_args.args[0]
+        sql = _find_execute(pool, "UPDATE symbol_hypotheses")
         assert "status = 'speculative'" in sql
 
 

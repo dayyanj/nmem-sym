@@ -16,7 +16,7 @@ Three follow-ups:
 No real LLM or DB required.
 """
 import json
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -286,55 +286,83 @@ class TestEdgeDistributionByType:
 
 
 class TestSelfModelHitRateAlignment:
-    """0.5.5 codex P2 regression. self_model.collect_stats() had a
-    duplicate hit_rate calculation that didn't apply the gradable
-    filter. Whatever the public hypothesis_stats() helper reports,
-    the snapshot fed to the appraiser MUST match — otherwise the
-    very signal follow-up 2 was supposed to give the appraiser is
-    silently overridden by the duplicate calc.
+    """0.5.5 codex P2 regression, upgraded by Phase 0.
+
+    History: self_model.collect_stats() carried a SECOND, hand-maintained copy
+    of hypothesis_stats()'s arithmetic — and it is the copy the appraiser
+    consumes (collect_stats -> snapshot -> interoception -> appraisal
+    'track_record'). The two drifted: the 0.5.5 gradable-subset fix landed in
+    the public helper and was missed in the duplicate, so for a whole release
+    the appraiser read a different number from every operator-facing surface.
+
+    The original tests here defended alignment by RE-SIMULATING both SQL
+    shapes, which meant they could only ever catch drift they were updated to
+    know about. Phase 0 deletes the duplicate outright, so alignment is now
+    structural and these tests assert THAT instead: collect_stats must
+    delegate, and must surface what the helper returns. A future metric change
+    is written once and cannot drift by construction.
     """
 
     @pytest.mark.asyncio
-    async def test_self_model_hit_rate_excludes_surprise_low(self):
+    async def test_collect_stats_delegates_to_the_single_source_of_truth(self):
+        """No second implementation: whatever the helper says, the snapshot says."""
         pool = MagicMock()
+        pool.fetch = AsyncMock(return_value=[])
+        pool.fetchrow = AsyncMock(return_value=None)
+        pool.fetchval = AsyncMock(return_value=0)
 
-        # Track which query is called so we can return the right shape
-        async def fake_fetch(sql, *args):
-            if "FROM symbol_hypotheses" in sql and "GROUP BY status" in sql:
-                # 100 speculative + 5 grounded, total = 105
-                return [
-                    {"status": "speculative", "cnt": 100},
-                    {"status": "grounded", "cnt": 5},
-                ]
-            # The other fetches inside collect_stats (graph stats, etc.)
-            return []
+        canned = {
+            "total": 105, "by_status": {"speculative": 100, "grounded": 5},
+            "gradable": 75, "grounded_gradable": 5, "hit_rate": round(5 / 75, 3),
+            "self_confirmed_rate": 0.926, "refutation_rate": None,
+            "ledger_refutation_rate": 0.25, "unfalsifiable_rate": 0.75,
+            "self_model_endpoint_rate": 0.603,
+        }
+        with patch("nmem_sym.hypothesis.hypothesis_stats",
+                   AsyncMock(return_value=canned)) as spy:
+            stats = await self_model.collect_stats(pool)
 
-        async def fake_fetchrow(sql, *args):
-            if "FILTER (WHERE surprise_level" in sql:
-                # 75 of the 105 are gradable; all 5 grounded are gradable
-                return {"gradable": 75, "grounded_gradable": 5}
-            return None
-
-        async def fake_fetchval(sql, *args):
-            return 0
-
-        pool.fetch = fake_fetch
-        pool.fetchrow = fake_fetchrow
-        pool.fetchval = fake_fetchval
-
-        stats = await self_model.collect_stats(pool)
+        spy.assert_awaited_once()
         h = stats["hypotheses"]
         assert h["total"] == 105
         assert h["gradable"] == 75
         assert h["grounded_gradable"] == 5
-        # Must match the gradable hit_rate, not the legacy whole-population
-        # 5/105 = 0.048
+        # The gradable hit_rate, not the legacy whole-population 5/105.
         assert h["hit_rate"] == round(5 / 75, 3)
+        # Phase 0 signals reach the snapshot so a self-observation can be
+        # raised on a loop that is confirming itself rather than learning.
+        assert h["self_confirmed_rate"] == 0.926
+        assert h["unfalsifiable_rate"] == 0.75
+        assert h["self_model_endpoint_rate"] == 0.603
 
     @pytest.mark.asyncio
-    async def test_self_model_hit_rate_falls_back_on_missing_column(self):
-        """Older DBs without the surprise_level column must not crash
-        collect_stats. Falls back to legacy whole-population hit_rate."""
+    async def test_snapshot_keys_the_appraiser_reads_are_always_present(self):
+        """interoception reads ['hypotheses']['hit_rate'] with a 0.2 default.
+
+        If collect_stats ever omitted the key the appraiser would silently
+        switch to that default and report a plausible-looking track record for
+        a subsystem that is failing — the exact class of blindness Phase 0
+        exists to remove. A metrics failure must degrade LOUDLY (logged) but
+        must not omit the contract keys or break snapshot collection.
+        """
+        pool = MagicMock()
+        pool.fetch = AsyncMock(return_value=[])
+        pool.fetchrow = AsyncMock(return_value=None)
+        pool.fetchval = AsyncMock(return_value=0)
+
+        with patch("nmem_sym.hypothesis.hypothesis_stats",
+                   AsyncMock(side_effect=RuntimeError("relation does not exist"))):
+            stats = await self_model.collect_stats(pool)
+
+        h = stats["hypotheses"]
+        for key in ("by_status", "total", "gradable", "grounded_gradable", "hit_rate"):
+            assert key in h, f"consumer contract key {key!r} missing"
+        assert isinstance(h["hit_rate"], (int, float))
+
+    @pytest.mark.asyncio
+    async def test_older_db_without_surprise_level_does_not_crash(self):
+        """Pre-0.6.0 schema: the helper's own fallback path still yields a
+        legacy whole-population hit_rate, and collect_stats passes it through."""
         pool = MagicMock()
 
         async def fake_fetch(sql, *args):
@@ -350,15 +378,11 @@ class TestSelfModelHitRateAlignment:
                 raise RuntimeError('column "surprise_level" does not exist')
             return None
 
-        async def fake_fetchval(sql, *args):
-            return 0
-
         pool.fetch = fake_fetch
         pool.fetchrow = fake_fetchrow
-        pool.fetchval = fake_fetchval
+        pool.fetchval = AsyncMock(return_value=0)
 
         stats = await self_model.collect_stats(pool)
-        # Legacy whole-population hit_rate
         assert stats["hypotheses"]["hit_rate"] == round(5 / 105, 3)
 
 

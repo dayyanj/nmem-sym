@@ -186,6 +186,43 @@ CREATE INDEX IF NOT EXISTS idx_hypotheses_surprise
 -- 0.6.0 indexes (also in migrations/010_hypothesis_architecture.sql)
 CREATE INDEX IF NOT EXISTS idx_hypotheses_type_status
     ON symbol_hypotheses (hypothesis_type, status);
+-- Append-only terminal-verdict ledger. Exists because run_retention prunes
+-- disputed rows 6.4x faster than grounded ones, which biases every
+-- grounded/(grounded+disputed) rate toward 1.0. Write-only observability:
+-- no cognition reads it. See migrations/032_hypothesis_verdict_ledger.sql.
+CREATE TABLE IF NOT EXISTS symbol_hypothesis_verdicts (
+    id                  BIGSERIAL PRIMARY KEY,
+    hypothesis_id       BIGINT NOT NULL,
+    hypothesis_type     TEXT   NOT NULL DEFAULT 'path_bridge',
+    -- 'grounded' | 'disputed' | 'superseded' | 'unfalsified'
+    verdict             TEXT   NOT NULL,
+    surprise_level      TEXT,
+    -- Was the verdict reached on the agent's OWN prior output? Resolved via
+    -- nmem_long_term_memory.source_journal_id -> symbol_hypotheses.journal_entry_id,
+    -- NOT a content-prefix match (that is host-format-specific). NULL = could
+    -- not be determined on this deployment.
+    self_confirmed      BOOLEAN,
+    -- TRUE only when the evidence traces to THIS hypothesis's own journal entry.
+    self_confirmed_own  BOOLEAN,
+    evidence_confirming INTEGER NOT NULL DEFAULT 0,
+    evidence_refuting   INTEGER NOT NULL DEFAULT 0,
+    -- 'self_model' when either claim endpoint is a self_* node; 'domain' when
+    -- neither is; NULL when endpoints are unresolvable. Deliberately NOT a
+    -- label heuristic — see hypothesis.classify_endpoints().
+    endpoint_class      TEXT,
+    decided_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- One ledger row per hypothesis per verdict: a re-transition to the same
+-- verdict must not double-count the denominator.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_hyp_verdicts_unique
+    ON symbol_hypothesis_verdicts (hypothesis_id, verdict);
+
+-- Supports the windowed rate queries (metrics are computed over a trailing
+-- window so a long-running deployment's ancient history doesn't dominate).
+CREATE INDEX IF NOT EXISTS idx_hyp_verdicts_decided
+    ON symbol_hypothesis_verdicts (decided_at DESC);
+
 CREATE INDEX IF NOT EXISTS idx_hypotheses_journal_entry
     ON symbol_hypotheses (journal_entry_id)
     WHERE journal_entry_id IS NOT NULL;

@@ -726,7 +726,7 @@ class TestStatsMetrics:
             if "resolved" in sql:
                 # The v06 query
                 return {
-                    "grounded": 10, "disputed": 5, "resolved": 15,
+                    "grounded": 20, "disputed": 10, "resolved": 30,
                     "avg_evidence_score": 1.2,
                 }
             return None
@@ -735,11 +735,70 @@ class TestStatsMetrics:
         pool.fetchrow = fake_fetchrow
 
         stats = await hypothesis.hypothesis_stats(pool)
-        assert stats["hit_rate_v06"] == round(10 / 15, 3)
+        assert stats["hit_rate_v06"] == round(20 / 30, 3)
+        assert stats["refutation_rate"] == round(10 / 30, 3)
         assert stats["average_evidence_score"] == 1.2
         assert stats["by_type"] == {"path_bridge": 40, "abductive": 25}
         # Legacy field still works
         assert "hit_rate" in stats
+
+    @pytest.mark.asyncio
+    async def test_hit_rate_v06_is_none_below_the_minimum_sample(self):
+        """Phase 0 regression guard: 20 grounded / 0 disputed must not report 1.000.
+
+        That is the literal number Michelle reported on 2026-09-20 — a
+        "perfect" belief-revision rate from a loop that had never once
+        revised a belief, because `disputed` was structurally unreachable.
+        A confident rate over a degenerate denominator is worse than no rate.
+        """
+        pool = MagicMock()
+
+        async def fake_fetch(sql, *args):
+            if "GROUP BY status" in sql:
+                return [{"status": "grounded", "cnt": 20}]
+            return []
+
+        async def fake_fetchrow(sql, *args):
+            if "FILTER (WHERE surprise_level IS DISTINCT FROM 'low')" in sql \
+               and "grounded" in sql and "disputed" not in sql:
+                return {"gradable": 20, "grounded": 20}
+            if "resolved" in sql:
+                return {"grounded": 20, "disputed": 0, "resolved": 20,
+                        "avg_evidence_score": 0.0}
+            return None
+
+        pool.fetch = fake_fetch
+        pool.fetchrow = fake_fetchrow
+        pool.fetchval = AsyncMock(return_value=0)
+
+        from nmem_sym import config as _cfg
+        assert _cfg.settings.hypothesis_min_resolved_sample == 20
+        # This is Michelle's EXACT live shape on 2026-09-20: 20 grounded,
+        # 0 disputed. It clears the sample floor, so a floor alone would let
+        # it report a flawless 1.000. It must not: with no refutation ever
+        # observed the ratio cannot tell "always right" from "cannot detect
+        # wrong", and on this deployment it was demonstrably the latter.
+        stats = await hypothesis.hypothesis_stats(pool)
+        assert stats["hit_rate_v06"] is None
+        assert stats["hit_rate_v06_reason"] == "no_refutation_observed"
+        # refutation_rate is NOT suppressed — a zero rate over a real sample
+        # is the finding itself, and hiding it would defeat the purpose.
+        assert stats["refutation_rate"] == 0.0
+        # One verdict short of the floor, it must refuse to answer.
+        async def fake_fetchrow_19(sql, *args):
+            if "FILTER (WHERE surprise_level IS DISTINCT FROM 'low')" in sql \
+               and "grounded" in sql and "disputed" not in sql:
+                return {"gradable": 19, "grounded": 19}
+            if "resolved" in sql:
+                return {"grounded": 19, "disputed": 0, "resolved": 19,
+                        "avg_evidence_score": 0.0}
+            return None
+
+        pool.fetchrow = fake_fetchrow_19
+        stats = await hypothesis.hypothesis_stats(pool)
+        assert stats["hit_rate_v06"] is None
+        assert stats["hit_rate_v06_reason"] == "insufficient_sample"
+        assert stats["refutation_rate"] is None
 
     @pytest.mark.asyncio
     async def test_pre_0_6_0_schema_degrades_gracefully(self):
@@ -766,7 +825,10 @@ class TestStatsMetrics:
 
         stats = await hypothesis.hypothesis_stats(pool)
         # Falls back gracefully
-        assert stats["hit_rate_v06"] == 0.0
+        # Phase 0: an uncomputable rate is None, never a fabricated 0.0 —
+        # 0.0 reads as "this loop never grounds anything", which is a
+        # claim we have no basis for on a schema we could not query.
+        assert stats["hit_rate_v06"] is None
         assert stats["average_evidence_score"] == 0.0
         assert stats["by_type"] == {}
         # Legacy fields still populated
