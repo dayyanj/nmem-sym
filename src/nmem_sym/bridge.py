@@ -5562,11 +5562,21 @@ class SymbolBridge:
         # evidence-gated belief revision, never merely to reduce dissonance.
         if top_score > 0.0 and margin >= config.settings.reconcile_evidence_margin:
             loser_ids = [int(m['id']) for m in competing_losers]
-            status = await pool.execute(
+            # RETURNING so the ledger records exactly the rows this UPDATE
+            # moved. The writer's `h.status = $2` filter is NOT sufficient on
+            # its own: a loser superseded in an earlier cycle by a DIFFERENT
+            # winner already has status='superseded' and would be restamped
+            # and misattributed here.
+            moved = await pool.fetch(
                 "UPDATE symbol_hypotheses SET status = 'superseded', superseded_by = $1, "
-                "evaluated_at = NOW() WHERE id = ANY($2::bigint[]) AND status = 'speculative'",
+                "evaluated_at = NOW() WHERE id = ANY($2::bigint[]) AND status = 'speculative' "
+                "RETURNING id",
                 winner_id, loser_ids)
-            n = self._rowcount(status)
+            try:
+                moved_loser_ids = [r["id"] for r in moved]
+            except Exception:  # noqa: BLE001 — defensive against a fake pool
+                moved_loser_ids = []
+            n = len(moved_loser_ids)
             if n <= 0:
                 log.info("Reconcile(hypothesis): #%s had decisive evidence but superseded 0 "
                          "competitors (no-op / write failed) — no relief credited", winner_id)
@@ -5575,7 +5585,7 @@ class SymbolBridge:
             # and the writer re-reads committed status so only rows the UPDATE actually
             # moved are recorded.
             from .hypothesis import record_verdicts_bulk
-            await record_verdicts_bulk(pool, loser_ids, "superseded")
+            await record_verdicts_bulk(pool, moved_loser_ids, "superseded")
             # Re-normalise the posterior over the winner's surviving competing set so superseded
             # members' stale posteriors don't linger (exposed by the hypothesis MCP tools and
             # consumed by select_discriminating_experiment) — same as the grounding path does.

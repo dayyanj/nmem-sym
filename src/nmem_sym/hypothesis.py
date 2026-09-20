@@ -1858,7 +1858,13 @@ async def self_model_endpoint_rate(pool: asyncpg.Pool) -> tuple[float | None, in
                        (h.path_nodes->>0)::bigint AS a,
                        (h.path_nodes->>(jsonb_array_length(h.path_nodes)-1))::bigint AS b
                 FROM symbol_hypotheses h
-                WHERE jsonb_array_length(h.path_nodes) >= 1
+                WHERE h.path_nodes IS NOT NULL
+                  -- jsonb_array_length() ERRORS on a non-array, so a single
+                  -- malformed row would abort the query and null the metric
+                  -- for the whole deployment. Exclude the row instead; the
+                  -- ledger CASE already guards this way.
+                  AND jsonb_typeof(h.path_nodes) = 'array'
+                  AND jsonb_array_length(h.path_nodes) >= 1
                   AND h.created_at > NOW() - make_interval(days => $1)
             )
             SELECT COUNT(*) AS total,
@@ -1940,6 +1946,14 @@ async def record_verdicts_bulk(
                        -- Both endpoints must resolve to a live node. If either
                        -- is missing we cannot rule out a self_* endpoint, so
                        -- the honest answer is "unknown", not 'domain'.
+                       -- A JSON null endpoint casts to SQL NULL, and
+                       -- COUNT(DISTINCT) ignores NULLs on BOTH sides of the
+                       -- comparison — so [null, 7] counted 1 = 1 and recorded
+                       -- 'domain', the fold-in this column's contract forbids.
+                       -- Reject a NULL endpoint outright first.
+                       WHEN (h.path_nodes->>0) IS NULL
+                         OR (h.path_nodes->>(jsonb_array_length(h.path_nodes)-1)) IS NULL
+                           THEN NULL
                        WHEN (
                            SELECT COUNT(DISTINCT n.id) FROM symbol_nodes n
                            WHERE n.id IN (
@@ -2004,6 +2018,12 @@ async def ledger_rates(pool: asyncpg.Pool, window_days: int | None = None) -> di
     # never ledgered at all, so a 0 here means "not yet implemented", NOT
     # "nothing went unfalsified" — on current data the true figure is most of
     # the population. Do not build an alert on this field before Phase 3.
+    # `ledger_unavailable` starts TRUE and is cleared only on a successful
+    # read. Without it the fail-open's hard zeros are indistinguishable from a
+    # genuinely empty ledger — which is exactly how a syntax error in this
+    # query (shipped in round 3, caught in round 4) stayed silent: the surface
+    # the docs tell operators to PREFER reported 0/None forever and looked
+    # merely new. Mirrors the stats_unavailable flag collect_stats adopted.
     out = {
         "ledger_grounded": 0, "ledger_disputed": 0, "ledger_unfalsified": 0,
         "ledger_superseded": 0, "ledger_resolved": 0,
@@ -2011,6 +2031,7 @@ async def ledger_rates(pool: asyncpg.Pool, window_days: int | None = None) -> di
         "ledger_window_days": window,
         "ledger_unfalsified_implemented": False,
         "ledger_rows": 0, "ledger_reversals": 0,
+        "ledger_unavailable": True,
     }
     try:
         row = await pool.fetchrow(
@@ -2055,13 +2076,14 @@ async def ledger_rates(pool: asyncpg.Pool, window_days: int | None = None) -> di
                 COUNT(*) FILTER (WHERE verdict = 'unfalsified')  AS unfalsified,
                 COUNT(*) FILTER (WHERE verdict = 'superseded')   AS superseded,
                 (SELECT COUNT(*) FROM symbol_hypothesis_verdicts
-                 WHERE decided_at > NOW() - make_interval(days => $1)) AS ledger_rows,
+                 WHERE decided_at > NOW() - make_interval(days => $1)) AS ledger_rows
             FROM latest
             """,
             window,
         )
         if not row:
             return out
+        out["ledger_unavailable"] = False
         g, d, u = row["grounded"] or 0, row["disputed"] or 0, row["unfalsified"] or 0
         resolved = g + d
         out.update(ledger_grounded=g, ledger_disputed=d, ledger_unfalsified=u,
