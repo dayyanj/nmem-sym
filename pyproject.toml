@@ -32,6 +32,16 @@ dependencies = [
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
+    # Required to RUN the suite, not just to import the package:
+    #   asyncpg  — the DB-gated real-SQL tests (NMEM_SYM_TEST_DSN) connect directly.
+    #   numpy    — imported at module level by several tests.
+    #   scipy    — self_model.cluster_concept_nodes degrades gracefully without it (logs
+    #              "scipy / numpy not installed — skipping"), so it is optional at RUNTIME but
+    #              REQUIRED for tests/test_self_model_concept_clusters.py to pass. It was only
+    #              ever present transitively via sentence-transformers -> scikit-learn.
+    "asyncpg>=0.29",
+    "numpy>=1.24",
+    "scipy>=1.10",
 ]
 
 [tool.hatch.build.targets.wheel]

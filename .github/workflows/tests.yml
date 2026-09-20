@@ -1,0 +1,92 @@
+# Test gate for nmem-sym.
+#
+# WHY THIS EXISTS (see _design/core-agent-drives-design.md §9.3): every phase gate in this project
+# was previously stated as "full suite green, N skipped". 16 of those skips were environment-gated
+# tests that never ran — including ALL 8 of tests/test_drive_backoff.py, the only coverage of the
+# Law-5 backoff ledger's SQL (make_interval/power exponential math, the keyed ON CONFLICT upsert,
+# the corpus-revision reopen predicate, cap saturation). That math is pure SQL, so no Python unit
+# test can catch a regression in it, and nothing in the repo provisioned a database. This workflow
+# provisions one, so "green" means green.
+#
+# DEPENDENCY SET is deliberately NOT `pip install -e .[dev]`. The package declares `nmem>=1.0`
+# (a sibling private package, not on PyPI) and `sentence-transformers` (pulls torch + CUDA wheels).
+# Neither is needed to run the suite — verified 2026-09-20 by running the full suite in a clean venv
+# with exactly the list below and `-e . --no-deps`: 2214 passed, 24 skipped, 0 failed.
+
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.12 is validated locally. 3.11 is DECLARED supported by pyproject's
+        # `requires-python = ">=3.11"` but has never been verified — a failure here is a genuine
+        # finding about that claim, not a CI defect. Fix the claim or fix the code; do not silently
+        # drop 3.11 from the matrix.
+        python-version: ["3.11", "3.12"]
+
+    services:
+      postgres:
+        # pgvector, not plain postgres: tests/test_prediction_deadline_resolution.py needs the
+        # vector extension.
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: nmem
+          POSTGRES_PASSWORD: throwaway
+          POSTGRES_DB: nmem_sym_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nmem -d nmem_sym_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      # Both names are used: test_drive_backoff.py / test_prediction_deadline_resolution.py read
+      # NMEM_SYM_TEST_DSN; test_firing_thresholds.py reads NMEM_SYM_TEST_DB_DSN.
+      NMEM_SYM_TEST_DSN: postgresql://nmem:throwaway@localhost:5432/nmem_sym_test
+      NMEM_SYM_TEST_DB_DSN: postgresql://nmem:throwaway@localhost:5432/nmem_sym_test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Enable pgvector
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client
+          PGPASSWORD=throwaway psql -h localhost -U nmem -d nmem_sym_test \
+            -c "CREATE EXTENSION IF NOT EXISTS vector;"
+
+      - name: Install
+        run: |
+          python -m pip install -q --upgrade pip
+          # See the DEPENDENCY SET note at the top before changing this list.
+          python -m pip install -q pytest pytest-asyncio asyncpg pydantic-settings httpx numpy scipy
+          python -m pip install -q -e . --no-deps
+
+      - name: Assert the DB-gated tests actually run
+        # Without this, a broken DSN silently reverts the suite to the old skip-and-call-it-green
+        # state — the exact failure this workflow exists to prevent. `--collect-only -q` would not
+        # catch it (skips still collect), so assert on the skip count at RUN time.
+        run: |
+          python -m pytest tests/test_drive_backoff.py -q -p no:randomly -rs 2>&1 | tee /tmp/backoff.txt
+          if grep -q "NMEM_SYM_TEST_DSN" /tmp/backoff.txt; then
+            echo "::error::Law-5 backoff tests SKIPPED — the Postgres service or DSN is not wired."
+            exit 1
+          fi
+
+      - name: Full suite
+        run: python -m pytest tests/ -q -p no:randomly -rs
