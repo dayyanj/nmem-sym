@@ -336,14 +336,23 @@ class TestSelfModelHitRateAlignment:
         assert h["self_model_endpoint_rate"] == 0.603
 
     @pytest.mark.asyncio
-    async def test_snapshot_keys_the_appraiser_reads_are_always_present(self):
-        """interoception reads ['hypotheses']['hit_rate'] with a 0.2 default.
+    async def test_snapshot_degrades_to_a_neutral_prior_not_a_fabricated_rate(self):
+        """On a metrics failure, omit hit_rate rather than invent one.
 
-        If collect_stats ever omitted the key the appraiser would silently
-        switch to that default and report a plausible-looking track record for
-        a subsystem that is failing — the exact class of blindness Phase 0
-        exists to remove. A metrics failure must degrade LOUDLY (logged) but
-        must not omit the contract keys or break snapshot collection.
+        An earlier version of this test asserted the opposite — that hit_rate
+        must ALWAYS be present, on the reasoning that omitting it lets
+        interoception fall back to its 0.2 default and report a
+        plausible-looking track record for a failing subsystem. That reasoning
+        was wrong, because the alternative is worse: the fabricated value was
+        0, which is not neutral but maximally bad, and
+        detect_self_observations() turns it into a PERSISTED belief that the
+        agent's hypothesis ability has collapsed. Given a choice between a
+        neutral prior and a fabricated extreme that writes cognition, take the
+        prior. `stats_unavailable` keeps the outage legible, which was the
+        legitimate half of the original concern.
+
+        Snapshot collection must still not break, and the structural keys
+        stay so downstream shape assumptions hold.
         """
         pool = MagicMock()
         pool.fetch = AsyncMock(return_value=[])
@@ -355,9 +364,61 @@ class TestSelfModelHitRateAlignment:
             stats = await self_model.collect_stats(pool)
 
         h = stats["hypotheses"]
-        for key in ("by_status", "total", "gradable", "grounded_gradable", "hit_rate"):
-            assert key in h, f"consumer contract key {key!r} missing"
-        assert isinstance(h["hit_rate"], (int, float))
+        for key in ("by_status", "total", "gradable", "grounded_gradable"):
+            assert key in h, f"structural key {key!r} missing"
+        assert "hit_rate" not in h
+        assert h["stats_unavailable"] is True
+
+    @pytest.mark.asyncio
+    async def test_metrics_outage_does_not_manufacture_a_self_belief(self):
+        """An observability failure must not write cognition.
+
+        The fail-open branch used to fill in hit_rate=0 to keep the dict shape
+        stable. detect_self_observations() then compared that against the
+        previous snapshot, concluded the rate had collapsed, and PERSISTED a
+        "My hypothesis hit rate dropped from X% to 0%" self_observation node
+        with the valence that rides along. A failed query would have created a
+        durable false belief about the self — the one thing this slice must
+        never do.
+        """
+        pool = MagicMock()
+        pool.fetch = AsyncMock(return_value=[])
+        pool.fetchrow = AsyncMock(return_value=None)
+        pool.fetchval = AsyncMock(return_value=0)
+
+        with patch("nmem_sym.hypothesis.hypothesis_stats",
+                   AsyncMock(side_effect=RuntimeError("relation does not exist"))):
+            stats = await self_model.collect_stats(pool)
+
+        h = stats["hypotheses"]
+        # No fabricated rate at all, and the outage is legible.
+        assert h["stats_unavailable"] is True
+        assert "hit_rate" not in h, "a metrics outage must not assert a hit rate"
+
+        # A healthy previous snapshot + this outage must raise NO degradation
+        # observation. (0.6 -> absent would trip `curr < prev * 0.7` if the
+        # absent value were read as 0 via .get().)
+        embedder = MagicMock()
+        embedder.embed = MagicMock(return_value=[0.0] * 384)
+        obs_pool = MagicMock()
+        obs_pool.fetch = AsyncMock(return_value=[])
+        obs_pool.fetchrow = AsyncMock(return_value=None)
+        obs_pool.fetchval = AsyncMock(return_value=1)
+        obs_pool.execute = AsyncMock(return_value="INSERT 0 1")
+        healthy_prev = {"hypotheses": {"hit_rate": 0.6}}
+
+        obs = await self_model.record_observations(
+            obs_pool, stats, embedder, healthy_prev)
+        assert not [o for o in obs if o.trigger == "hypothesis_degradation"]
+
+        # The check must still fire on a REAL drop — the guard suppresses
+        # outages, not the signal.
+        real_drop = dict(stats)
+        real_drop["hypotheses"] = {"hit_rate": 0.1, "total": 1, "by_status": {},
+                                   "gradable": 1, "grounded_gradable": 0}
+        obs = await self_model.record_observations(
+            obs_pool, real_drop, embedder, healthy_prev)
+        assert [o for o in obs if o.trigger == "hypothesis_degradation"]
 
     @pytest.mark.asyncio
     async def test_older_db_without_surprise_level_does_not_crash(self):

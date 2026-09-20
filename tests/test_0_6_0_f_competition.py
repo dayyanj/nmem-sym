@@ -166,21 +166,24 @@ class TestMarkCompetitors:
 # ──────────────────────────────────────────────────────────────
 
 
-def _find_execute(pool, fragment: str) -> str:
-    """Return the executed SQL containing `fragment`.
+def _find_sql(pool, fragment: str) -> str:
+    """Return the SQL containing `fragment`, from either execute() or fetch().
 
     Tests that asserted on `pool.execute.await_args` (the LAST call) were
-    coupled to the number of statements a function issues. Matching on intent
-    keeps them honest when unrelated, additive statements are introduced.
+    coupled to both the number AND the shape of the statements a function
+    issues — they broke when an additive ledger INSERT was added, and again
+    when the supersession UPDATE moved to fetch(... RETURNING id) so it could
+    ledger exactly the rows it moved. Matching on intent across both call
+    shapes keeps them testing the contract instead of the plumbing.
     """
-    for call in pool.execute.await_args_list:
-        sql = call.args[0] if call.args else ""
-        if fragment in sql:
-            return sql
-    raise AssertionError(
-        f"no executed statement contained {fragment!r}; got: "
-        + repr([c.args[0][:60] if c.args else "" for c in pool.execute.await_args_list])
-    )
+    seen = []
+    for mock in (pool.execute, pool.fetch):
+        for call in getattr(mock, "await_args_list", []):
+            sql = call.args[0] if call.args else ""
+            seen.append(sql[:60])
+            if fragment in sql:
+                return sql
+    raise AssertionError(f"no statement contained {fragment!r}; got: {seen!r}")
 
 
 class TestSupersedeCompetitors:
@@ -198,7 +201,11 @@ class TestSupersedeCompetitors:
         pool.fetchrow = AsyncMock(return_value={
             "competes_with": [10, 20, 30],
         })
-        pool.execute = AsyncMock(return_value="UPDATE 3")
+        # supersede_competitors now uses `UPDATE ... RETURNING id` so it can
+        # ledger exactly the rows it moved (passing the whole competes_with
+        # list would restamp competitors an earlier cycle already superseded).
+        pool.fetch = AsyncMock(return_value=[{"id": 10}, {"id": 20}, {"id": 30}])
+        pool.execute = AsyncMock(return_value="INSERT 0 3")
         result = await hypothesis.supersede_competitors(pool, 42)
         assert result == 3
         # UPDATE must use status='superseded' and superseded_by.
@@ -206,9 +213,10 @@ class TestSupersedeCompetitors:
         # assuming it is the last one — Phase 0 appends a verdict-ledger
         # INSERT after it, and that is observability, not the behaviour
         # under test here.
-        sql = _find_execute(pool, "UPDATE symbol_hypotheses")
+        sql = _find_sql(pool, "UPDATE symbol_hypotheses")
         assert "superseded" in sql
         assert "superseded_by" in sql
+        assert "RETURNING id" in sql
 
     @pytest.mark.asyncio
     async def test_only_speculative_competitors_superseded(self):
@@ -219,9 +227,10 @@ class TestSupersedeCompetitors:
         pool.fetchrow = AsyncMock(return_value={
             "competes_with": [10, 20],
         })
-        pool.execute = AsyncMock(return_value="UPDATE 1")
+        pool.fetch = AsyncMock(return_value=[{"id": 10}])
+        pool.execute = AsyncMock(return_value="INSERT 0 1")
         await hypothesis.supersede_competitors(pool, 42)
-        sql = _find_execute(pool, "UPDATE symbol_hypotheses")
+        sql = _find_sql(pool, "UPDATE symbol_hypotheses")
         assert "status = 'speculative'" in sql
 
 

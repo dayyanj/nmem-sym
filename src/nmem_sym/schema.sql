@@ -205,18 +205,19 @@ CREATE TABLE IF NOT EXISTS symbol_hypothesis_verdicts (
     -- 'grounded' | 'disputed' | 'superseded' | 'unfalsified'
     verdict             TEXT   NOT NULL,
     surprise_level      TEXT,
-    -- Was the verdict reached on the agent's OWN prior output? Resolved via
-    -- nmem_long_term_memory.source_journal_id -> symbol_hypotheses.journal_entry_id,
-    -- NOT a content-prefix match (that is host-format-specific). NULL = could
-    -- not be determined on this deployment.
+    -- RESERVED, not written. See migrations/032_hypothesis_verdict_ledger.sql:
+    -- a write-time implementation was reverted because it made the ledger
+    -- write hard-depend on a co-located nmem_long_term_memory.
     self_confirmed      BOOLEAN,
-    -- TRUE only when the evidence traces to THIS hypothesis's own journal entry.
     self_confirmed_own  BOOLEAN,
     evidence_confirming INTEGER NOT NULL DEFAULT 0,
     evidence_refuting   INTEGER NOT NULL DEFAULT 0,
-    -- 'self_model' when either claim endpoint is a self_* node; 'domain' when
-    -- neither is; NULL when endpoints are unresolvable. Deliberately NOT a
-    -- label heuristic — see hypothesis.classify_endpoints().
+    -- 'self_model' when either claim endpoint is a self_* node; 'domain' only
+    -- when BOTH endpoints resolve and neither is; NULL when path_nodes is
+    -- absent/malformed or an endpoint no longer resolves. Deliberately NOT a
+    -- label heuristic. The rule lives in ONE place — the CASE expression in
+    -- hypothesis.record_verdicts_bulk() — on purpose: a readable Python twin
+    -- is the duplicate-logic trap this work removed from collect_stats.
     endpoint_class      TEXT,
     decided_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

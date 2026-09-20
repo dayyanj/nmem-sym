@@ -11,7 +11,6 @@ import pytest
 
 from nmem_sym import config
 from nmem_sym.hypothesis import (
-    classify_endpoints,
     ledger_rates,
     live_edge_vocabulary,
     record_verdict,
@@ -173,49 +172,26 @@ async def test_empty_graph_reports_none_not_zero():
     assert rate is None
 
 
-# ── classify_endpoints ──
+# ── endpoint classification ──
+#
+# The rule lives ONLY in the CASE expression inside record_verdicts_bulk. A
+# readable Python twin existed briefly and was deleted: it drifted out of use
+# the moment the SQL became authoritative, which is the duplicate-logic trap
+# this slice removed from collect_stats. Assert the SQL encodes the rule.
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rows,expected", [
-    ([{"id": 1, "node_type": "self_coverage"}, {"id": 3, "node_type": "entity"}], "self_model"),
-    ([{"id": 1, "node_type": "entity"}, {"id": 3, "node_type": "concept"}], "domain"),
-    ([], None),
-])
-async def test_classify_endpoints(rows, expected):
-    pool = _Pool(fetch_map={"node_type FROM symbol_nodes": rows})
-    assert await classify_endpoints(pool, [1, 2, 3]) == expected
+async def test_endpoint_classification_rule_is_single_sourced():
+    pool = _Pool()
+    await record_verdicts_bulk(pool, [1], "grounded")
+    sql, _ = pool.executed[0]
+    # self_* on either endpoint wins
+    assert "n.node_type LIKE 'self%'" in sql
+    # 'domain' is a positive claim about BOTH endpoints: if either fails to
+    # resolve the answer is unknown, never 'domain'. Understating self-model
+    # contamination would flatter the metric Phase 4 is judged by.
+    assert "COUNT(DISTINCT n.id)" in sql
+    assert "h.path_nodes IS NULL THEN NULL" in sql
 
-
-@pytest.mark.asyncio
-async def test_one_unresolvable_endpoint_is_unknown_not_domain():
-    """'domain' is a positive claim about BOTH endpoints.
-
-    If one endpoint is archived or deleted we cannot rule out that it was a
-    self_* node. Calling that 'domain' would understate self-model
-    contamination — biasing the metric Phase 4 is judged by, in the
-    flattering direction.
-    """
-    pool = _Pool(fetch_map={"node_type FROM symbol_nodes": [
-        {"id": 1, "node_type": "entity"},          # endpoint 3 did not resolve
-    ]})
-    assert await classify_endpoints(pool, [1, 2, 3]) is None
-
-
-@pytest.mark.asyncio
-async def test_single_node_path_needs_only_one_resolved_endpoint():
-    """A 1-node path has first == last, so one row IS both endpoints."""
-    pool = _Pool(fetch_map={"node_type FROM symbol_nodes": [
-        {"id": 5, "node_type": "entity"},
-    ]})
-    assert await classify_endpoints(pool, [5]) == "domain"
-
-
-@pytest.mark.asyncio
-async def test_classify_endpoints_handles_empty_and_malformed_paths():
-    pool = _Pool(fetch_map={"node_type FROM symbol_nodes": [
-        {"id": 1, "node_type": "entity"}]})
-    assert await classify_endpoints(pool, []) is None
-    assert await classify_endpoints(pool, "not json") is None
 
 
 # ── record_verdict: write-only observability, committed state only ──
@@ -337,7 +313,7 @@ async def test_ledger_rates_none_below_minimum_sample():
     """
     pool = _Pool(row_map={"symbol_hypothesis_verdicts": {
         "grounded": 19, "disputed": 0, "unfalsified": 0, "superseded": 0,
-        "ledger_rows": 19, "self_confirmed": 0, "self_known": 0}})
+        "ledger_rows": 19}})
     out = await ledger_rates(pool)
     assert out["ledger_resolved"] == 19
     assert out["ledger_hit_rate"] is None
@@ -348,7 +324,7 @@ async def test_ledger_rates_none_below_minimum_sample():
 async def test_ledger_rates_reported_at_sample():
     pool = _Pool(row_map={"symbol_hypothesis_verdicts": {
         "grounded": 15, "disputed": 5, "unfalsified": 3, "superseded": 0,
-        "ledger_rows": 23, "self_confirmed": 2, "self_known": 20}})
+        "ledger_rows": 23}})
     out = await ledger_rates(pool)
     assert out["ledger_resolved"] == 20
     assert out["ledger_hit_rate"] == pytest.approx(0.75)
@@ -365,7 +341,7 @@ async def test_ledger_hit_rate_suppressed_when_nothing_was_ever_refuted():
     """
     pool = _Pool(row_map={"symbol_hypothesis_verdicts": {
         "grounded": 25, "disputed": 0, "unfalsified": 0, "superseded": 0,
-        "ledger_rows": 25, "self_confirmed": 0, "self_known": 0}})
+        "ledger_rows": 25}})
     out = await ledger_rates(pool)
     assert out["ledger_resolved"] == 25
     assert out["ledger_hit_rate"] is None
@@ -408,7 +384,6 @@ async def test_unexpected_row_shape_never_raises():
     assert (await self_confirmation_stats(pool))["self_confirmed_rate"] is None
     assert (await self_model_endpoint_rate(pool))[0] is None
     assert (await ledger_rates(pool))["ledger_hit_rate"] is None
-    assert await classify_endpoints(pool, [1, 2]) is None
 
 
 @pytest.mark.asyncio
@@ -449,7 +424,7 @@ async def test_reversal_is_not_double_counted():
         # 30 distinct hypotheses by latest verdict, but 34 ledger rows:
         # 4 hypotheses were revised.
         "grounded": 18, "disputed": 6, "unfalsified": 0, "superseded": 6,
-        "ledger_rows": 34, "self_confirmed": 3, "self_known": 24}})
+        "ledger_rows": 34}})
     out = await ledger_rates(pool)
     assert out["ledger_resolved"] == 24          # 18 + 6, not 34
     assert out["ledger_hit_rate"] == pytest.approx(0.75)
@@ -458,36 +433,39 @@ async def test_reversal_is_not_double_counted():
 
 
 @pytest.mark.asyncio
-async def test_latest_verdict_wins_in_sql():
+async def test_collapse_ranks_by_precedence_not_recency():
     """Collapsing must happen in SQL, per hypothesis, newest first."""
     pool = _Pool(row_map={"symbol_hypothesis_verdicts": {
         "grounded": 1, "disputed": 0, "unfalsified": 0, "superseded": 0,
-        "ledger_rows": 1, "self_confirmed": 0, "self_known": 0}})
+        "ledger_rows": 1}})
     await ledger_rates(pool)
     sql = pool.last_fetchrow_sql
     assert "DISTINCT ON (hypothesis_id)" in sql
-    assert "ORDER BY hypothesis_id, decided_at DESC" in sql
+    # PRECEDENCE, not recency. Recency looks natural and is wrong: a
+    # disputed -> superseded reversal (bridge's reconcile path does exactly
+    # this) would erase the disputed row, pulling hit_rate UP and
+    # refutation_rate DOWN — the same flattering direction the collapse was
+    # added to remove.
+    assert "WHEN 'disputed'    THEN 1" in sql
+    assert sql.index("WHEN 'disputed'") < sql.index("WHEN 'grounded'")
+    assert sql.index("WHEN 'grounded'") < sql.index("WHEN 'superseded'")
 
 
 @pytest.mark.asyncio
-async def test_ledger_self_confirmed_rate_is_retention_neutral():
-    """Frozen at verdict time, so retention cannot flatter the Phase-1 metric."""
-    pool = _Pool(row_map={"symbol_hypothesis_verdicts": {
-        "grounded": 20, "disputed": 5, "unfalsified": 0, "superseded": 0,
-        "ledger_rows": 25, "self_confirmed": 23, "self_known": 25}})
-    out = await ledger_rates(pool)
-    assert out["ledger_self_confirmed_rate"] == pytest.approx(0.92)
+async def test_ledger_write_touches_only_sym_tables():
+    """The ledger must work where nmem is NOT co-located.
 
-
-@pytest.mark.asyncio
-async def test_self_confirmation_written_at_verdict_time():
+    A write-time self-confirmation implementation was reverted for exactly
+    this: joining nmem_long_term_memory on the write path made every ledger
+    write raise on such a deployment, get swallowed as observability, and
+    leave the ledger permanently empty — total blindness traded for a slow,
+    documented bias.
+    """
     pool = _Pool()
     await record_verdicts_bulk(pool, [1], "grounded")
     sql, _ = pool.executed[0]
-    assert "self_confirmed" in sql and "self_confirmed_own" in sql
-    # NULL, not FALSE, when the linkage cannot be resolved: absence of the
-    # join is not evidence of purity.
-    assert "WHEN COUNT(*) = 0 THEN NULL" in sql
+    assert "nmem_long_term_memory" not in sql
+    assert "symbol_hypotheses" in sql
 
 
 @pytest.mark.asyncio

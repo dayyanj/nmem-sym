@@ -1878,41 +1878,6 @@ async def self_model_endpoint_rate(pool: asyncpg.Pool) -> tuple[float | None, in
         return None, 0, 0
 
 
-async def classify_endpoints(pool: asyncpg.Pool, path_nodes) -> str | None:
-    """'self_model' | 'domain' | None for one hypothesis's claim endpoints.
-
-    None when the endpoints cannot be resolved (archived/deleted nodes), which
-    is a real state and must not be silently folded into 'domain'.
-    """
-    try:
-        ids = path_nodes if isinstance(path_nodes, list) else json.loads(path_nodes or "[]")
-    except Exception:  # noqa: BLE001
-        return None
-    if not ids:
-        return None
-    try:
-        endpoints = {int(ids[0]), int(ids[-1])}   # a 1-node path collapses to 1
-        rows = await pool.fetch(
-            "SELECT id, node_type FROM symbol_nodes WHERE id = ANY($1::bigint[])",
-            list(endpoints),
-        )
-        if not rows:
-            return None
-        if any((r["node_type"] or "").startswith("self") for r in rows):
-            return "self_model"
-        # 'domain' is a positive claim about BOTH endpoints. If one did not
-        # resolve (archived, deleted, cascaded) we cannot rule out that it was
-        # a self_* node, so the honest answer is "unknown". Returning 'domain'
-        # here would understate self-model contamination — biasing the one
-        # metric Phase 4 is judged by, in the flattering direction.
-        if len({r["id"] for r in rows}) < len(endpoints):
-            return None
-        return "domain"
-    except Exception as e:  # noqa: BLE001 — row shape included, see above
-        log.debug("classify_endpoints failed: %s", e)
-        return None
-
-
 TERMINAL_VERDICTS: frozenset[str] = frozenset({
     "grounded", "disputed", "superseded", "unfalsified",
 })
@@ -1956,8 +1921,7 @@ async def record_verdicts_bulk(
             """
             INSERT INTO symbol_hypothesis_verdicts
                 (hypothesis_id, hypothesis_type, verdict, surprise_level,
-                 evidence_confirming, evidence_refuting, endpoint_class,
-                 self_confirmed, self_confirmed_own)
+                 evidence_confirming, evidence_refuting, endpoint_class)
             SELECT h.id,
                    COALESCE(h.hypothesis_type, 'path_bridge'),
                    $2,
@@ -1969,7 +1933,7 @@ async def record_verdicts_bulk(
                        -- NULL, not TRUE — so a bare `< 1` test would fall
                        -- through to ELSE and silently record an unclassifiable
                        -- hypothesis as 'domain'. That is precisely the fold-in
-                       -- classify_endpoints() refuses to make.
+                       -- this classification must never make.
                        WHEN h.path_nodes IS NULL THEN NULL
                        WHEN jsonb_typeof(h.path_nodes) <> 'array' THEN NULL
                        WHEN jsonb_array_length(h.path_nodes) < 1 THEN NULL
@@ -1996,34 +1960,7 @@ async def record_verdicts_bulk(
                              )
                        ) THEN 'self_model'
                        ELSE 'domain'
-                   END,
-                   -- Self-confirmation, resolved AT VERDICT TIME.
-                   --
-                   -- self_confirmation_stats() computes this over the live
-                   -- table, which makes it decay with uptime: retention prunes
-                   -- the hypothesis rows whose journal entries identify
-                   -- evidence as self-derived, so old self-confirmed verdicts
-                   -- silently start looking externally confirmed. Since this is
-                   -- the Phase-1 acceptance metric, that drift would flatter
-                   -- exactly the number Phase 1 is judged on. Freezing it here
-                   -- makes it retention-neutral like the rest of the ledger.
-                   --
-                   -- NULL (not FALSE) when the linkage cannot be resolved on
-                   -- this deployment — absence of the join is not evidence of
-                   -- purity.
-                   (SELECT CASE WHEN COUNT(*) = 0 THEN NULL
-                                ELSE BOOL_OR(l.source_journal_id IN (
-                                    SELECT journal_entry_id FROM symbol_hypotheses
-                                    WHERE journal_entry_id IS NOT NULL)) END
-                    FROM jsonb_array_elements_text(
-                             COALESCE(h.evidence_ids, '[]'::jsonb)) e(lid)
-                    JOIN nmem_long_term_memory l ON l.id = e.lid::bigint),
-                   (SELECT CASE WHEN COUNT(*) = 0 THEN NULL
-                                ELSE BOOL_OR(l.source_journal_id IS NOT NULL
-                                             AND l.source_journal_id = h.journal_entry_id) END
-                    FROM jsonb_array_elements_text(
-                             COALESCE(h.evidence_ids, '[]'::jsonb)) e(lid)
-                    JOIN nmem_long_term_memory l ON l.id = e.lid::bigint)
+                   END
             FROM symbol_hypotheses h
             WHERE h.id = ANY($1::bigint[])
               -- Only ledger rows that ACTUALLY hold this verdict now. The
@@ -2074,7 +2011,6 @@ async def ledger_rates(pool: asyncpg.Pool, window_days: int | None = None) -> di
         "ledger_window_days": window,
         "ledger_unfalsified_implemented": False,
         "ledger_rows": 0, "ledger_reversals": 0,
-        "ledger_self_confirmed_rate": None,
     }
     try:
         row = await pool.fetchrow(
@@ -2082,18 +2018,36 @@ async def ledger_rates(pool: asyncpg.Pool, window_days: int | None = None) -> di
             -- One row per HYPOTHESIS, not per ledger row.
             --
             -- The ledger is append-only and keyed (hypothesis_id, verdict), so a
-            -- REVERSAL leaves both rows behind: bridge's reconcile path really
-            -- does move a hypothesis disputed -> superseded, and counting rows
-            -- would then add it to the denominator twice and pull
-            -- ledger_hit_rate upward — reintroducing the very bias this ledger
-            -- exists to remove. Keep the full history (it is the audit trail)
-            -- and collapse to each hypothesis's LATEST verdict for the rates.
+            -- REVERSAL leaves both rows: bridge's reconcile path really does
+            -- move a hypothesis disputed -> superseded. Counting rows would add
+            -- it to the denominator twice and pull ledger_hit_rate upward —
+            -- the bias this ledger exists to remove.
+            --
+            -- Collapse by PRECEDENCE, not recency. Recency looks natural and is
+            -- wrong here: disputed -> superseded would erase the disputed row,
+            -- pulling hit_rate UP and refutation_rate DOWN — the same flattering
+            -- direction, reintroduced by the fix for it. What a belief-revision
+            -- rate is asking is "did this loop ever demonstrate it can be
+            -- wrong?", and a later supersession does not undo that it was
+            -- refuted. Order by informativeness about revision:
+            --
+            --   disputed    (1) the loop revised a belief against itself
+            --   grounded    (2) it committed to one
+            --   unfalsified (3) it ran out of time without either
+            --   superseded  (4) a rival won; says least about THIS hypothesis
             WITH latest AS (
-                SELECT DISTINCT ON (hypothesis_id)
-                       hypothesis_id, verdict, self_confirmed
+                SELECT DISTINCT ON (hypothesis_id) hypothesis_id, verdict
                 FROM symbol_hypothesis_verdicts
                 WHERE decided_at > NOW() - make_interval(days => $1)
-                ORDER BY hypothesis_id, decided_at DESC, id DESC
+                ORDER BY hypothesis_id,
+                         CASE verdict
+                             WHEN 'disputed'    THEN 1
+                             WHEN 'grounded'    THEN 2
+                             WHEN 'unfalsified' THEN 3
+                             WHEN 'superseded'  THEN 4
+                             ELSE 5
+                         END,
+                         decided_at DESC, id DESC
             )
             SELECT
                 COUNT(*) FILTER (WHERE verdict = 'grounded')     AS grounded,
@@ -2102,8 +2056,6 @@ async def ledger_rates(pool: asyncpg.Pool, window_days: int | None = None) -> di
                 COUNT(*) FILTER (WHERE verdict = 'superseded')   AS superseded,
                 (SELECT COUNT(*) FROM symbol_hypothesis_verdicts
                  WHERE decided_at > NOW() - make_interval(days => $1)) AS ledger_rows,
-                COUNT(*) FILTER (WHERE self_confirmed IS TRUE)   AS self_confirmed,
-                COUNT(*) FILTER (WHERE self_confirmed IS NOT NULL) AS self_known
             FROM latest
             """,
             window,
@@ -2120,11 +2072,6 @@ async def ledger_rates(pool: asyncpg.Pool, window_days: int | None = None) -> di
                    ledger_rows=row["ledger_rows"] or 0,
                    ledger_reversals=max((row["ledger_rows"] or 0) - (
                        g + d + u + (row["superseded"] or 0)), 0))
-        # Retention-neutral counterpart to self_confirmation_stats().
-        _known = row["self_known"] or 0
-        if _known:
-            out["ledger_self_confirmed_rate"] = round(
-                (row["self_confirmed"] or 0) / _known, 3)
         if resolved >= config.settings.hypothesis_min_resolved_sample:
             # Same two guards as hit_rate_v06: a revision rate is undefined
             # until a revision has been observed in both directions.
@@ -2284,15 +2231,28 @@ async def hypothesis_stats(pool: asyncpg.Pool) -> dict:
     # Terminal-but-not-resolved statuses. These are NOT pending: the verdict
     # ledger records superseded as terminal, so counting them as unresolved
     # would make the two surfaces contradict each other.
-    terminal_other = (by_status.get("superseded", 0) or 0) + (
-        by_status.get("archived", 0) or 0)
+    #
+    # Must be counted over the GRADABLE population, matching the base it is
+    # subtracted from. A whole-population count here (the first cut) could
+    # exceed `gradable - resolved` on a dreamstate-heavy graph — hole-bridge
+    # rows are surprise_level='low' and so excluded from gradable — clamping
+    # `unresolved` to 0 while hundreds of gradable rows were still pending.
+    terminal_other = 0
+    try:
+        terminal_other = await pool.fetchval(
+            "SELECT COUNT(*) FROM symbol_hypotheses "
+            "WHERE surprise_level IS DISTINCT FROM 'low' "
+            "  AND status IN ('superseded', 'archived')"
+        ) or 0
+    except Exception as e:  # noqa: BLE001 — pre-0.6.0 schema
+        log.debug("gradable terminal_other unavailable: %s", e)
 
     # Phase 0 additions. Each is best-effort: a metric that cannot be computed
     # on this deployment reports None, never a fabricated 0.0.
     unfalsifiable_rate, unmatchable_predicates, edge_predicates = (
         await unfalsifiable_predicate_rate(pool))
     self_conf = await self_confirmation_stats(pool)
-    sm_rate, sm_count, sm_total = await self_model_endpoint_rate(pool)
+    sm_rate, sm_count, _sm_total = await self_model_endpoint_rate(pool)
     ledger = await ledger_rates(pool)
 
     return {
@@ -3586,7 +3546,12 @@ async def supersede_competitors(
         return 0
 
     try:
-        result = await pool.execute(
+        # RETURNING gives the ids this UPDATE actually moved. Passing the whole
+        # competes_with list to the ledger instead would also match competitors
+        # superseded in an EARLIER cycle by a DIFFERENT winner (they are already
+        # status='superseded'), restamping their decided_at and misattributing
+        # them to this winner.
+        moved = await pool.fetch(
             """
             UPDATE symbol_hypotheses
             SET status = 'superseded',
@@ -3594,6 +3559,7 @@ async def supersede_competitors(
                 evaluated_at = NOW()
             WHERE id = ANY($2::bigint[])
               AND status = 'speculative'
+            RETURNING id
             """,
             winning_hypothesis_id, list(competitor_ids),
         )
@@ -3602,14 +3568,15 @@ async def supersede_competitors(
                   winning_hypothesis_id, e)
         return 0
     try:
-        count = int(result.split()[-1]) if result else 0
-    except Exception:
-        count = 0
+        moved_ids = [r["id"] for r in moved]
+    except Exception:  # noqa: BLE001 — defensive against a fake/legacy pool
+        moved_ids = []
+    count = len(moved_ids)
     if count:
         # Phase 0: superseded is terminal too, and shares the 14d TTL with
         # disputed. Ledger it so the shape of belief revision survives
         # retention. One set-based write; never fails the supersession.
-        await record_verdicts_bulk(pool, competitor_ids, "superseded")
+        await record_verdicts_bulk(pool, moved_ids, "superseded")
         log.info(
             "Supersession: #%d won, %d competitors marked superseded",
             winning_hypothesis_id, count,

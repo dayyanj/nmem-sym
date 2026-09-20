@@ -33,18 +33,35 @@ CREATE TABLE IF NOT EXISTS symbol_hypothesis_verdicts (
     -- 'grounded' | 'disputed' | 'superseded' | 'unfalsified'
     verdict             TEXT   NOT NULL,
     surprise_level      TEXT,
-    -- Was the verdict reached on the agent's OWN prior output? Resolved via
-    -- nmem_long_term_memory.source_journal_id -> symbol_hypotheses.journal_entry_id,
-    -- NOT a content-prefix match (that is host-format-specific). NULL = could
-    -- not be determined on this deployment.
+    -- RESERVED, not yet written. Self-confirmation is currently reported by
+    -- hypothesis.self_confirmation_stats() over the LIVE table.
+    --
+    -- A write-time implementation was built and deliberately REVERTED: it made
+    -- this INSERT hard-depend on nmem_long_term_memory, and nmem-sym supports
+    -- deployments where nmem is not co-located (see migration 009 and
+    -- _healthcheck_schema_warnings). There, every ledger write would have
+    -- raised, been swallowed as observability, and left the ledger silently
+    -- empty forever — trading a slow, documented bias for total blindness.
+    -- BOOL_OR over an all-NULL source_journal_id also yields NULL rather than
+    -- FALSE, which inflated the rate by dropping externally-confirmed verdicts
+    -- from the denominator.
+    --
+    -- The live-table rate decays as retention prunes the hypothesis rows whose
+    -- journal entries identify evidence as self-derived. That is real but
+    -- SLOW, and Phase 1 measures against a baseline captured at a point in
+    -- time, so it does not affect the acceptance test. If it ever needs
+    -- fixing, do it with a sym-local provenance marker written at dual-write
+    -- time (decision D2) — never a cross-database join on the write path.
     self_confirmed      BOOLEAN,
-    -- TRUE only when the evidence traces to THIS hypothesis's own journal entry.
     self_confirmed_own  BOOLEAN,
     evidence_confirming INTEGER NOT NULL DEFAULT 0,
     evidence_refuting   INTEGER NOT NULL DEFAULT 0,
-    -- 'self_model' when either claim endpoint is a self_* node; 'domain' when
-    -- neither is; NULL when endpoints are unresolvable. Deliberately NOT a
-    -- label heuristic — see hypothesis.classify_endpoints().
+    -- 'self_model' when either claim endpoint is a self_* node; 'domain' only
+    -- when BOTH endpoints resolve and neither is; NULL when path_nodes is
+    -- absent/malformed or an endpoint no longer resolves. Deliberately NOT a
+    -- label heuristic. The rule lives in ONE place — the CASE expression in
+    -- hypothesis.record_verdicts_bulk() — on purpose: a readable Python twin
+    -- is the duplicate-logic trap this work removed from collect_stats.
     endpoint_class      TEXT,
     decided_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

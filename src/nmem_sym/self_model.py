@@ -369,9 +369,24 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
         }
     except Exception as e:  # noqa: BLE001 — snapshot collection must not fail
         log.warning("collect_stats: hypothesis stats unavailable: %s", e)
+        # Deliberately NO 'hit_rate' key, and an explicit unavailable flag.
+        #
+        # The first cut filled in hit_rate=0 to keep the shape stable. That
+        # turned a metrics OUTAGE into a claim: interoception read 0 as a
+        # catastrophic track record, and detect_self_observations() below
+        # compared it against the previous snapshot, decided the rate had
+        # collapsed, and PERSISTED a "My hypothesis hit rate dropped from
+        # X% to 0%" self_observation node plus the valence that rides with it.
+        # A failed query would have manufactured a durable belief about the
+        # self — an observability-only change writing cognition, which is the
+        # one thing this whole slice must not do.
+        #
+        # Omitting the key lets interoception fall back to its documented
+        # neutral default (0.2) instead of a fabricated extreme, and the flag
+        # makes the outage legible rather than silent.
         stats['hypotheses'] = {
             'by_status': {}, 'total': 0, 'gradable': 0,
-            'grounded_gradable': 0, 'hit_rate': 0,
+            'grounded_gradable': 0, 'stats_unavailable': True,
         }
 
     # Prediction stats (if table exists)
@@ -540,10 +555,21 @@ async def record_observations(
             data=bridge,
         ))
 
-    # Hypothesis hit rate change (if previous snapshot exists)
-    if previous_snapshot:
-        prev_hit = previous_snapshot.get('hypotheses', {}).get('hit_rate', 0)
-        curr_hit = stats.get('hypotheses', {}).get('hit_rate', 0)
+    # Hypothesis hit rate change (if previous snapshot exists).
+    #
+    # Skipped when either snapshot could not compute the stats: a metrics
+    # outage is not a capability regression, and turning one into a persisted
+    # self_observation would let an infrastructure failure rewrite the agent's
+    # belief about itself. Absent hit_rate reads as 0 via .get(), which would
+    # otherwise trip this comparison every time.
+    _prev_h = (previous_snapshot or {}).get('hypotheses', {})
+    _curr_h = stats.get('hypotheses', {})
+    _stats_ok = not (_prev_h.get('stats_unavailable')
+                     or _curr_h.get('stats_unavailable')
+                     or 'hit_rate' not in _prev_h or 'hit_rate' not in _curr_h)
+    if previous_snapshot and _stats_ok:
+        prev_hit = _prev_h.get('hit_rate', 0)
+        curr_hit = _curr_h.get('hit_rate', 0)
         if prev_hit > 0 and curr_hit < prev_hit * 0.7:
             observations.append(SelfObservation(
                 label=f"My hypothesis hit rate dropped from {prev_hit:.0%} to {curr_hit:.0%}",
