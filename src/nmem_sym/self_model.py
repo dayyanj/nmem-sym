@@ -155,7 +155,7 @@ _GOAL_BOOKKEEPING_SQL = (
 #
 # Every entry below is read off this module's git history (the pre-`fcc4417`
 # templates), not guessed.
-_LEGACY_METRIC_SUFFIXES: tuple[tuple[str, str], ...] = (
+_LEGACY_METRIC_SUFFIXES: tuple[tuple[str, str], ...] = (  # (pattern, replacement)
     (r' \([0-9]+ total\)$', ''),                                     # …very few nodes about X (7 total)
     (r' \(accuracy: [0-9]+%\)$', ''),                                # …predictions about X are often wrong (accuracy: 40%)
     (r' \([+-]?[0-9]+% over last [0-9]+ cycles\)$', ''),             # …accuracy on X is improving (+23% over last 4 cycles)
@@ -163,7 +163,16 @@ _LEGACY_METRIC_SUFFIXES: tuple[tuple[str, str], ...] = (
     (r' — pressure was high [0-9]+ times but it never fired$', ''),  # I'm neglecting the X drive — …
     (r' — it accounts for [0-9]+% of all drive firings$', ''),       # My attention is skewed toward X — …
     (r' \([0-9]+ total symbols\)$', ''),                             # Agent 'a' is strong in x, y (30 total symbols)
-    (r' \([0-9]+ symbols\)', 'g'),                                   # …agent 'a' (30 symbols) vs 'b' (4 symbols) — INTERIOR, so global
+    # `Knowledge is heavily concentrated in agent 'a' (30 symbols) vs 'b' (4
+    # symbols)` — the metric appears TWICE and once in the interior. Anchored to
+    # the template's own " vs " rather than stripped globally: a global
+    # ' \([0-9]+ symbols\)' would also fire on a domain that legitimately ends
+    # that way (a cluster label is LLM-extracted, so "Unicode block (128
+    # symbols)" is possible), and two different domains deriving to one canonical
+    # label would make the equality test unsound again — the very defect this
+    # derivation exists to fix.
+    (r' \([0-9]+ symbols\) vs ', ' vs '),
+    (r' \([0-9]+ symbols\)$', ''),
 )
 
 # Two families were RENAMED rather than suffix-stripped, so no amount of
@@ -208,11 +217,9 @@ def legacy_to_canonical_sql(col: str = 'label') -> str:
     parenthesis, is gone.
     """
     expr = col
-    for pattern, flags in _LEGACY_METRIC_SUFFIXES:
-        args = f"{expr}, {_sql_str(pattern)}, ''"
-        if flags:
-            args += f", {_sql_str(flags)}"
-        expr = f"regexp_replace({args})"
+    for pattern, replacement in _LEGACY_METRIC_SUFFIXES:
+        expr = (f"regexp_replace({expr}, {_sql_str(pattern)}, "
+                f"{_sql_str(replacement)})")
     cases = "".join(
         f"\n         WHEN {col} ~ {_sql_str(pat)} THEN {_sql_str(rep)}"
         for pat, rep in _LEGACY_RENAMES

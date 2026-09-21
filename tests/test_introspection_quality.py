@@ -415,3 +415,75 @@ def test_the_legacy_self_label_sweep_archives_and_is_guarded():
         "prefix matching does not establish that two rows are the same observation")
     assert "legacy_to_canonical_sql" in blk, (
         "the derivation must come from the shared definition beside the writers")
+
+
+def test_no_legacy_rule_is_unanchored():
+    """An unanchored strip can make the equality guard unsound again.
+
+    Every rule must be anchored — to end-of-string, or to literal template text
+    around it. A rule that fires anywhere can map two DIFFERENT domains onto one
+    canonical label (a cluster label is LLM-extracted, so a domain ending
+    "(128 symbols)" is possible), and then the equality test archives an
+    unrelated observation — exactly the class of defect the derivation replaced.
+    """
+    from nmem_sym.self_model import _LEGACY_METRIC_SUFFIXES
+    for pattern, _replacement in _LEGACY_METRIC_SUFFIXES:
+        anchored = pattern.endswith('$') or pattern.rstrip().endswith('vs')
+        assert anchored, (
+            f"{pattern!r} is neither end-anchored nor bounded by template text")
+
+
+def test_the_derivation_covers_every_pre_fix_template():
+    """Read off git history, not guessed — and asserted, so a gap is visible.
+
+    A legacy family with no rule survives forever; two of them did, because they
+    were renamed rather than suffix-stripped and no strip could reach them.
+    """
+    import re
+    from nmem_sym.self_model import _LEGACY_METRIC_SUFFIXES, _LEGACY_RENAMES
+
+    # (pre-fix label as written before fcc4417, the label written today)
+    pairs = [
+        ("I have very few nodes about event (3 total)",
+         "I have very few nodes about event"),
+        ("My predictions about concept are often wrong (accuracy: 40%)",
+         "My predictions about concept are often wrong"),
+        ("My predictions about entity are reliable (accuracy: 90%)",
+         "My predictions about entity are reliable"),
+        ("My accuracy on entity is improving (+23% over last 4 cycles)",
+         "My accuracy on entity is improving"),
+        ("My accuracy on entity is degrading (-8% over last 11 cycles)",
+         "My accuracy on entity is degrading"),
+        ("I'm fixated on the curiosity drive — it fired 9 times consecutively",
+         "I'm fixated on the curiosity drive"),
+        ("I'm neglecting the social drive — pressure was high 4 times but it never fired",
+         "I'm neglecting the social drive"),
+        ("My attention is skewed toward curiosity — it accounts for 61% of all drive firings",
+         "My attention is skewed toward curiosity"),
+        ("Agent 'michelle' is strong in a, b (30 total symbols)",
+         "Agent 'michelle' is strong in a, b"),
+        ("Knowledge is heavily concentrated in agent 'a' (30 symbols) vs 'b' (4 symbols)",
+         "Knowledge is heavily concentrated in agent 'a' vs 'b'"),
+        # The two RENAMES — no strip can reach these.
+        ("My integration bridge has 4 errors",
+         "My integration bridge is reporting errors"),
+        ("My hypothesis hit rate dropped from 100% to 50%",
+         "My hypothesis hit rate is dropping"),
+    ]
+
+    def derive(label: str) -> str:
+        for pat, rep in _LEGACY_RENAMES:
+            if re.search(pat, label):
+                return rep
+        out = label
+        for pat, rep in _LEGACY_METRIC_SUFFIXES:
+            out = re.sub(pat, rep, out, count=1)
+        return out
+
+    for legacy, canonical in pairs:
+        assert derive(legacy) == canonical, (
+            f"{legacy!r} derives to {derive(legacy)!r}, expected {canonical!r}")
+        # And the canonical form must be STABLE: deriving it again changes nothing,
+        # or the sweep would treat today's label as legacy and hunt for a twin.
+        assert derive(canonical) == canonical, (
+            f"the current label {canonical!r} is itself treated as legacy")
