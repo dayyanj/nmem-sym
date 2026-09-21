@@ -76,6 +76,7 @@ def test_canonical_env_name_roundtrips(monkeypatch, name):
 # ── default parity ───────────────────────────────────────────
 
 _DEFAULT_ON = {
+    "goal_dedup_enabled",   # graduated 2026-09-21 (§16): validated on michelle's corpus first
     "analogy_reject_alias_pairs", "cluster_on_full_cycle", "dreamstate_on_nightly",
     "emit_curiosity_for_hypotheses", "emotion_regulation_learning", "extract_on_ltm_saved",
     "extraction_bias_causal", "extraction_require_mechanism", "hypotheses_enabled",

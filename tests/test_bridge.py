@@ -917,7 +917,14 @@ class TestObligationGoalsUnification:
         return graph
 
     @pytest.mark.asyncio
-    async def test_create_goal_wires_deadline(self):
+    async def test_create_goal_wires_deadline(self, monkeypatch):
+        """Dedup is pinned OFF here: this test asserts the INSERT's column/value wiring, and a
+        blanket `fetchrow` mock answers the dedup SELECT too — so with dedup on, create_goal
+        legitimately short-circuits and never reaches the INSERT under test. (A real pool returns
+        no duplicate row; only the blanket mock does.) Dedup itself is covered by
+        tests/test_goal_dedup.py against real SQL."""
+        from nmem_sym import config as _cfg
+        monkeypatch.setattr(_cfg.settings, "goal_dedup_enabled", False)
         from nmem_sym.goals import create_goal
         pool = AsyncMock()
         pool.fetchrow = AsyncMock(return_value={"id": 3})
