@@ -400,6 +400,55 @@ async def run_retention(pool) -> dict:
     except Exception as e:
         log.debug("Retention: drive_history sweep skipped (%s)", e)
 
+    # ── Legacy metric-bearing self-model labels (repeatable, twin-guarded) ──
+    #
+    # Self-observation and self-trend labels used to inline a moving metric — an
+    # accuracy, a node count, "(+23% over last 4 cycles)" — which changed
+    # `normalized_label` and so minted a row per snapshot instead of deepening
+    # one. The code now keeps those values in `metadata` behind a stable label
+    # (see self_model and migrations/034), but the rows already written persist.
+    #
+    # This belongs HERE rather than in a migration: a migration runs ONCE, and on
+    # an existing deployment the stable-label twin does not exist until the new
+    # code has completed a cycle — so it would archive nothing on its only run.
+    # This pass is nightly and idempotent, so it retires each legacy row as soon
+    # as its replacement appears.
+    #
+    # ARCHIVES, never deletes: old self-assessments are meant to fade and stay
+    # queryable. Twin-guarded, and only when the twin is at least as grounded, so
+    # the row carrying the real observation history is never the one retired.
+    # `self_trend` matters most — it IS surfaced into the agent's own prompt.
+    try:
+        counts["self_legacy_labels"] = int((await pool.execute(
+            """
+            UPDATE symbol_nodes o
+            SET archived = TRUE, updated_at = NOW()
+            WHERE o.node_type IN ('self_observation', 'self_trend')
+              AND NOT o.archived
+              AND (o.label ~ '\\(accuracy: [0-9]+%\\)$'
+                   OR o.label ~ '\\([0-9]+ total\\)$'
+                   OR o.label ~ ' over last [0-9]+ cycles\\)$'
+                   OR o.label ~ '^My hypothesis hit rate dropped from '
+                   OR o.label ~ '^My integration bridge has [0-9]+ errors$'
+                   OR o.label ~ ' times consecutively$'
+                   OR o.label ~ ' times but it never fired$'
+                   OR o.label ~ ' of all drive firings$')
+              AND EXISTS (
+                  SELECT 1 FROM symbol_nodes canon
+                  WHERE canon.node_type = o.node_type
+                    AND NOT canon.archived
+                    AND canon.id <> o.id
+                    AND canon.groundedness >= o.groundedness
+                    AND canon.label NOT LIKE '%(%'
+                    -- starts_with, not LIKE: canon.label is prose that may
+                    -- contain `_`, which LIKE reads as a wildcard, and a false
+                    -- positive here archives a row.
+                    AND starts_with(o.label, canon.label)
+              )
+            """) or "UPDATE 0").split()[-1])
+    except Exception as e:  # noqa: BLE001 — hygiene must never break the cycle
+        log.debug("Retention: legacy self-label sweep skipped (%s)", e)
+
     total = sum(counts.values())
     if total:
         log.info(

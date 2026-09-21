@@ -253,3 +253,104 @@ def test_the_limitation_window_is_deterministic():
     the stale-clause sweep strips/restores a different subset each pass."""
     src = inspect.getsource(self_model.synthesize_causal_self_understanding)
     assert "ORDER BY salience DESC, id" in src
+
+
+def _src(module_filename: str) -> str:
+    """Source of a shipped module, by file name."""
+    import importlib
+    mod = importlib.import_module("nmem_sym." + module_filename.removesuffix(".py"))
+    return inspect.getsource(mod)
+
+
+# ── Goal-keyed fragmentation (item 1) ───────────────────────────────────────
+
+def test_both_clustering_queries_exclude_goal_keyed_labels():
+    """Clustering has two branches, and both mint assessment domains.
+
+    The over-ceiling branch is the one that only runs on a large graph — i.e.
+    the one a small test graph never exercises — so it is exactly the branch an
+    exclusion gets added to only once. Assert on both.
+    """
+    src = _src("self_model.py")
+    body = src[src.index("async def cluster_concept_nodes"):]
+    body = body[:body.index("\n    if len(rows) < min_size:")]
+    selects = [s for s in body.split("pool.fetch(")[1:]]
+    assert len(selects) == 2, f"expected 2 clustering queries, found {len(selects)}"
+    for i, s in enumerate(selects):
+        assert "label !~* $" in s, (
+            f"clustering query #{i} does not exclude goal-keyed labels; its "
+            f"cluster label becomes a self-assessment domain")
+        assert "_GOAL_REF_SQL" in s
+
+
+def test_the_goal_ref_pattern_catches_the_live_labels_and_spares_content():
+    """Case-by-case, against the labels actually in Michelle's graph.
+
+    The pattern is deliberately unanchored: `extract._SELF_REF_RE` is anchored
+    and that is precisely why it missed `failure of Goal #515`. Unanchored means
+    the false-positive risk is real, so the sparing half of this test matters as
+    much as the catching half — these are content nodes the agent must keep
+    being able to reason about.
+    """
+    import re
+    from nmem_sym.self_model import _GOAL_REF_SQL
+    rx = re.compile(_GOAL_REF_SQL, re.IGNORECASE)
+
+    for label in [
+        "failure of Goal #515", "fulfillment of Goal #102",
+        "predicting Goal #37 failure", "Goal #7", "goal # 88",
+    ]:
+        assert rx.search(label), f"must exclude bookkeeping label {label!r}"
+
+    for label in [
+        "goal_priorities", "goals", "the goal of the project",
+        "goal setting", "Goalkeeper", "my goal is clarity",
+    ]:
+        assert not rx.search(label), f"must NOT exclude content label {label!r}"
+
+
+# ── Duplication metric (item 3) ─────────────────────────────────────────────
+
+def test_duplication_is_measured_on_a_stem_not_on_the_label():
+    """The obvious metric reads 1.00 on a graph with 22 rows and 5 assessments.
+
+    Counting distinct labels cannot see any of the three fragmentation families,
+    because each family VARIES the label: enrichment appends a different BECAUSE
+    clause per row, the metric labels append different parentheses, and the
+    goal-keyed assessments carry different goal ids. A metric that reports
+    healthy on the graph that motivated the workstream is worse than none.
+    """
+    src = _src("self_model.py")
+    blk = src[src.index("stats['introspection'] = {") - 3000:
+              src.index("stats['introspection'] = {")]
+    q = blk[blk.rindex("WITH s AS ("):]
+    assert "COUNT(DISTINCT stem)" in q, "duplication must count stems"
+    assert "COUNT(DISTINCT normalized_label)" not in q, (
+        "distinct-label counting reported 4.40-worth of duplication as 1.00")
+    for rule, family in [
+        ("BECAUSE", "enrichment chains"),
+        (r"\\([^)]*\\)$", "trailing metric parentheses"),
+        ("Goal", "goal ids"),
+    ]:
+        assert rule in q, f"the stem does not collapse {family}"
+
+
+# ── Legacy label sweep (item 2) ─────────────────────────────────────────────
+
+def test_the_legacy_self_label_sweep_archives_and_is_guarded():
+    """Hygiene that DELETES is not hygiene, it is data loss.
+
+    These rows carry the agent's observation history. The sweep must archive,
+    must require a twin to exist, and must require that twin to be at least as
+    grounded — or the row holding the real history is the one retired.
+    """
+    src = _src("dreamstate.py")
+    blk = src[src.index('counts["self_legacy_labels"]'):]
+    blk = blk[:blk.index("log.debug")]
+    assert "archived = TRUE" in blk and "DELETE" not in blk.upper(), (
+        "the sweep must archive, never delete — these rows are the agent's history")
+    assert "EXISTS (" in blk, "unguarded: no twin requirement"
+    assert "canon.groundedness >= o.groundedness" in blk, (
+        "without this the grounded row can be archived in favour of a fresh one")
+    assert "starts_with(" in blk and "LIKE canon.label" not in blk, (
+        "canon.label is prose and may contain `_`, a LIKE wildcard")

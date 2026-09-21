@@ -606,3 +606,235 @@ async def test_enrichment_deepens_one_assessment_instead_of_orphaning_it():
         assert "because" in meta
     finally:
         await conn.close()
+
+
+# ── Introspection quality, at execution time ────────────────────────────────
+#
+# The three items below were all found on live data and none of them is visible
+# to a fake pool: a regex exclusion inside a WHERE, a stem built from three
+# nested regexp_replace calls, and an UPDATE guarded by a correlated EXISTS.
+# Each needs rows and a real planner.
+
+async def _migrations(conn):
+    """Apply every shipped migration, in order.
+
+    `schema.sql` is not the whole schema: columns added by migration — e.g.
+    `symbol_predictions.expected_by` — are missing without this, and
+    `run_retention` sweeps tables far beyond the one under test. Failures are
+    collected rather than raised: several migrations touch the HOST's tables,
+    which this throwaway database does not have. A migration the test under test
+    actually needs still fails it, loudly, at the assertion.
+    """
+    here = os.path.dirname(os.path.dirname(os.path.abspath(H.__file__)))
+    mdir = os.path.join(here, "nmem_sym", "migrations")
+    if not os.path.isdir(mdir):
+        return
+    for name in sorted(os.listdir(mdir)):
+        if not name.endswith(".sql"):
+            continue
+        with open(os.path.join(mdir, name)) as f:
+            sql = f.read()
+        try:
+            await conn.execute(sql)
+        except Exception:  # noqa: BLE001,S110 — host-schema migrations cannot apply here
+            pass
+
+
+async def _fresh(conn):
+    """Empty graph with the id sequence realigned.
+
+    Other tests in this file insert EXPLICIT ids without advancing the sequence,
+    so a plain INSERT collides on the pkey depending on execution order.
+    """
+    await _schema(conn)
+    await _migrations(conn)
+    await conn.execute("DELETE FROM symbol_edges")
+    await conn.execute("DELETE FROM symbol_hypothesis_verdicts")
+    await conn.execute("DELETE FROM symbol_hypotheses")
+    await conn.execute("DELETE FROM symbol_predictions")
+    await conn.execute("DELETE FROM symbol_nodes")
+    await conn.execute(
+        "SELECT setval(pg_get_serial_sequence('symbol_nodes', 'id'), "
+        "GREATEST(COALESCE((SELECT MAX(id) FROM symbol_nodes), 0), 1))")
+
+
+class _Pool:
+    def __init__(self, conn):
+        self._c = conn
+
+    async def execute(self, sql, *a):
+        return await self._c.execute(sql, *a)
+
+    async def fetch(self, sql, *a):
+        return await self._c.fetch(sql, *a)
+
+    async def fetchval(self, sql, *a):
+        return await self._c.fetchval(sql, *a)
+
+    async def fetchrow(self, sql, *a):
+        return await self._c.fetchrow(sql, *a)
+
+
+async def test_goal_keyed_nodes_never_become_a_cluster_label():
+    """A cluster label becomes a self-assessment's DOMAIN.
+
+    Live on Michelle, `event`/`concept` nodes labelled `failure of Goal #515` —
+    one per goal id — clustered together, and the cluster label was reused as a
+    domain. That minted `I'm good at predicting Goal #334 failure outcomes` and
+    `I have sparse coverage of Goal #334 failure`, per goal. SELF_NODE_TYPES
+    cannot catch them: the source nodes are world nodes.
+
+    These are given IDENTICAL embeddings, so if the exclusion fails they are
+    guaranteed to cluster — the test cannot pass by the clustering happening to
+    miss them.
+    """
+    pytest.importorskip("scipy")
+    from nmem_sym import self_model as SM
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+        goal_vec = str([1.0] + [0.0] * 383)
+        content_vec = str([0.0, 1.0] + [0.0] * 382)
+        ids = []
+        for i, gid in enumerate((102, 334, 515, 37)):
+            ids.append(await conn.fetchval(
+                """INSERT INTO symbol_nodes (label, node_type, normalized_label,
+                       embedding, groundedness)
+                   VALUES ($1, 'event', $2, $3::vector, 5) RETURNING id""",
+                f"failure of Goal #{gid}", f"failure of goal #{gid}", goal_vec))
+        # Real content, so the call still has something to cluster and a returned
+        # [] cannot be mistaken for the exclusion working.
+        for name in ("pasta sauce", "pasta recipe", "pasta dough", "goal_priorities"):
+            ids.append(await conn.fetchval(
+                """INSERT INTO symbol_nodes (label, node_type, normalized_label,
+                       embedding, groundedness)
+                   VALUES ($1, 'concept', $1, $2::vector, 5) RETURNING id""",
+                name, content_vec))
+
+        clusters = await SM.cluster_concept_nodes(_Pool(conn), ids)
+        assert clusters, "nothing clustered — the assertions below prove nothing"
+
+        goal_ids = set(ids[:4])
+        for c in clusters:
+            assert "goal #" not in c["label"].lower(), (
+                f"cluster label {c['label']!r} becomes a self-assessment domain")
+            assert not (set(c["node_ids"]) & goal_ids), (
+                "a goal-bookkeeping node reached a cluster")
+        # goal_priorities is CONTENT that mentions goals; the unanchored pattern
+        # must not swallow it.
+        assert any(ids[7] in c["node_ids"] for c in clusters), (
+            "the exclusion is too wide — it dropped a content node")
+    finally:
+        await conn.close()
+
+
+async def test_duplication_metric_sees_all_three_fragmentation_families():
+    """Distinct-label counting rated Michelle's 22-row / 5-assessment graph 1.00.
+
+    Every family varies the label, which is why counting labels cannot see any
+    of them. This reproduces all three at once and asserts the metric reports
+    the duplication — and, as the control, that the naive measure does not.
+    """
+    from nmem_sym import self_model as SM
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+        vec = str([0.0] * 384)
+        labels = [
+            # Family 1: enrichment chains — same assessment, different clause.
+            ("I struggle with concept predictions BECAUSE: avg LTP 0.13", "self_limitation"),
+            ("I struggle with concept predictions BECAUSE: avg LTP 0.21", "self_limitation"),
+            ("I struggle with concept predictions BECAUSE: avg LTP 0.09; n=4", "self_limitation"),
+            # Family 2: trailing metric parentheses.
+            ("My prediction accuracy is climbing (accuracy: 62%)", "self_trend"),
+            ("My prediction accuracy is climbing (accuracy: 71%)", "self_trend"),
+            # Family 3: goal ids.
+            ("I'm good at predicting Goal #102 failure outcomes", "self_capability"),
+            ("I'm good at predicting Goal #334 failure outcomes", "self_capability"),
+            ("I'm good at predicting Goal #515 failure outcomes", "self_capability"),
+            # The one genuine, distinct assessment.
+            ("I'm good at predicting entity outcomes", "self_capability"),
+        ]
+        for label, ntype in labels:
+            await conn.execute(
+                """INSERT INTO symbol_nodes (label, node_type, normalized_label,
+                       embedding, groundedness)
+                   VALUES ($1, $2, lower($1), $3::vector, 1)""",
+                label, ntype, vec)
+
+        naive = await conn.fetchval(
+            """SELECT COUNT(*)::float / COUNT(DISTINCT normalized_label)
+               FROM symbol_nodes WHERE node_type IN
+                 ('self_capability','self_limitation','self_trend') AND NOT archived""")
+        assert naive == 1.0, (
+            "control failed: these labels are meant to be all-distinct, which is "
+            "exactly why the naive metric reported a healthy 1.00 on live data")
+
+        stats = await SM.collect_stats(_Pool(conn))
+        intro = stats["introspection"]
+        assert "unavailable" not in intro, f"the metric query failed: {intro}"
+        assert intro["assessments"] == 9
+        # 3 families collapsed to 1 stem each, plus the genuine one.
+        assert intro["distinct_stems"] == 4, (
+            f"stems: {intro['distinct_stems']} — the stem does not collapse every family")
+        assert intro["duplication"] == 2.25
+        assert intro["legacy_chained"] == 3, "the BECAUSE orphans must stay countable"
+    finally:
+        await conn.close()
+
+
+async def test_the_legacy_self_label_sweep_is_twin_guarded_and_repeatable():
+    """Hygiene that runs every cycle, not a once-only migration.
+
+    A migration archives nothing, because on the day it runs no stable twin
+    exists yet — the twins only appear once the fixed write path has run a few
+    cycles. So the sweep lives in retention and must be safe to repeat: archive
+    only when an at-least-as-grounded twin exists, and be a no-op afterwards.
+    """
+    from nmem_sym import dreamstate as DS
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+        vec = str([0.0] * 384)
+
+        async def add(label, ntype, grounded):
+            return await conn.fetchval(
+                """INSERT INTO symbol_nodes (label, node_type, normalized_label,
+                       embedding, groundedness)
+                   VALUES ($1, $2, lower($1), $3::vector, $4) RETURNING id""",
+                label, ntype, vec, grounded)
+
+        legacy = await add(
+            "My prediction accuracy is climbing (accuracy: 62%)", "self_trend", 3)
+        # An orphan whose twin will never exist: it must survive untouched.
+        lonely = await add(
+            "My integration bridge has 4 errors", "self_observation", 2)
+
+        async def sweep():
+            return (await DS.run_retention(_Pool(conn))).get("self_legacy_labels", 0)
+
+        assert await sweep() == 0, "archived a row with no twin to fall back on"
+
+        # An UNDER-grounded twin must not license the archive either — the row
+        # holding the observation history would be the one retired.
+        weak = await add("My prediction accuracy is climbing", "self_trend", 1)
+        assert await sweep() == 0, "a less-grounded twin licensed the archive"
+
+        await conn.execute(
+            "UPDATE symbol_nodes SET groundedness = 7 WHERE id = $1", weak)
+        assert await sweep() == 1, "a grounded twin exists; the legacy row must retire"
+
+        assert await conn.fetchval(
+            "SELECT archived FROM symbol_nodes WHERE id = $1", legacy) is True
+        assert await conn.fetchval(
+            "SELECT count(*) FROM symbol_nodes WHERE id = $1", legacy) == 1, (
+            "the sweep must ARCHIVE — the row is the agent's observation history")
+        assert await conn.fetchval(
+            "SELECT archived FROM symbol_nodes WHERE id = $1", lonely) is False
+
+        assert await sweep() == 0, "not idempotent — it runs every retention cycle"
+    finally:
+        await conn.close()

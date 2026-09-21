@@ -101,6 +101,22 @@ class SelfObservationStats:
 # ── 0.5.2: Concept-cluster aggregation ─────────────────────────
 
 
+# A node label referencing a SPECIFIC goal id — "failure of Goal #515",
+# "pursued goal #297" — is a transient reference to the agent's own process, not a
+# durable domain concept. Clustering them mints a self-assessment PER GOAL ID:
+# live on Michelle, 8 `self_capability` rows ("I'm good at predicting Goal #334
+# failure outcomes", and in two phrasings) plus a matching `self_coverage` for
+# each, growing without bound as goals accumulate — while the genuinely useful
+# assessment from the node_type path ("I'm good at predicting entity outcomes",
+# groundedness 9) sat among them undifferentiated.
+#
+# SELF_NODE_TYPES cannot catch these: the source nodes are typed `event` and
+# `concept`. extract._SELF_REF_RE does filter bare "goal #N" / "pursuit of goal
+# #N" at extraction, but it is anchored and so misses "failure of Goal #515".
+# Excluded from CLUSTERING only — the nodes stay in the graph for everything else.
+_GOAL_REF_SQL = r'goal\s*#\s*[0-9]+'
+
+
 async def cluster_concept_nodes(
     pool: asyncpg.Pool,
     node_ids: list[int],
@@ -141,6 +157,10 @@ async def cluster_concept_nodes(
 
     if not node_ids:
         return []
+    # Two exclusions, same principle — a cluster label becomes a self-assessment's
+    # domain, so anything self-referential clustered here comes back as an
+    # assessment ABOUT the agent's own bookkeeping.
+    #
     # Exclude the agent's OWN self-model nodes (SELF_NODE_TYPES) from clustering: a self_coverage
     # node labelled "I have sparse coverage of X" must never be re-clustered, or derive_assessments
     # reuses that label as a concept and mints "coverage of [coverage of X]" — an unbounded
@@ -154,10 +174,11 @@ async def cluster_concept_nodes(
             SELECT id, label, embedding, groundedness FROM symbol_nodes
             WHERE id = ANY($1) AND embedding IS NOT NULL AND NOT archived
               AND node_type <> ALL($3::text[])
+              AND label !~* $4
             ORDER BY groundedness DESC
             LIMIT $2
             """,
-            node_ids, HARD_CEILING, list(SELF_NODE_TYPES),
+            node_ids, HARD_CEILING, list(SELF_NODE_TYPES), _GOAL_REF_SQL,
         )
     else:
         rows = await pool.fetch(
@@ -165,8 +186,9 @@ async def cluster_concept_nodes(
             SELECT id, label, embedding, groundedness FROM symbol_nodes
             WHERE id = ANY($1) AND embedding IS NOT NULL AND NOT archived
               AND node_type <> ALL($2::text[])
+              AND label !~* $3
             """,
-            node_ids, list(SELF_NODE_TYPES),
+            node_ids, list(SELF_NODE_TYPES), _GOAL_REF_SQL,
         )
 
     if len(rows) < min_size:
@@ -389,6 +411,68 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
             'by_status': {}, 'total': 0, 'gradable': 0,
             'grounded_gradable': 0, 'stats_unavailable': True,
         }
+
+    # ── Introspection QUALITY, not just volume ──
+    #
+    # Every metric this subsystem had counted self-nodes. A genuine insight and
+    # twelve near-copies of it were therefore indistinguishable, which is exactly
+    # how the label-identity defect survived: node counts went UP while the signal
+    # got harder to read. These separate the two.
+    #
+    # `duplication` is rows per distinct assessment — 1.0 is healthy, and Michelle
+    # measured 12 self_limitation rows for ONE assessment before the fix.
+    # `evidenced` is the share carrying current evidence in metadata, which is what
+    # makes an assessment mechanistic rather than a bare claim. `reobserved` is the
+    # share with groundedness > 1: proof the dedup is actually firing, since a
+    # stable identity is the only way an assessment can deepen.
+    try:
+        # Duplication is measured on a STEM, not on normalized_label. Counting
+        # distinct labels reports a healthy 1.00 for Michelle's actual graph,
+        # because every fragmentation family varies the label: the enrichment
+        # orphans each carry a DIFFERENT BECAUSE clause, and the goal-keyed
+        # capabilities each carry a different goal id. The stem collapses exactly
+        # the three families observed — enrichment chains, trailing metric
+        # parentheses, and goal ids — and on that graph reports 22 assessments
+        # over 5 stems, 4.40. It is a heuristic, deliberately: a new fragmentation
+        # family needs a new rule here, and the metric will read 1.00 until then.
+        q = await pool.fetchrow("""
+            WITH s AS (
+                SELECT label, metadata, groundedness,
+                       regexp_replace(
+                         regexp_replace(
+                           regexp_replace(label, ' BECAUSE:.*$', ''),
+                           ' \\([^)]*\\)$', ''),
+                         'Goal\\s*#\\s*[0-9]+', 'Goal #N', 'gi') AS stem
+                FROM symbol_nodes
+                WHERE node_type IN ('self_capability', 'self_limitation', 'self_trend')
+                  AND NOT archived
+            )
+            SELECT
+                COUNT(*)                                         AS rows,
+                COUNT(DISTINCT stem)                             AS distinct_labels,
+                COUNT(*) FILTER (WHERE metadata ? 'because')     AS evidenced,
+                COUNT(*) FILTER (WHERE groundedness > 1)          AS reobserved,
+                COUNT(*) FILTER (WHERE label LIKE '% BECAUSE:%')  AS legacy_chained
+            FROM s
+        """)
+        rows = (q['rows'] or 0) if q else 0
+        distinct = (q['distinct_labels'] or 0) if q else 0
+        stats['introspection'] = {
+            'assessments': rows,
+            'distinct_stems': distinct,
+            # Rows per distinct assessment. 1.0 is healthy; Michelle measured
+            # 4.40 before this workstream. None rather than a fabricated 1.0 on
+            # an empty set.
+            'duplication': round(rows / distinct, 2) if distinct else None,
+            'evidenced_share': round((q['evidenced'] or 0) / rows, 3) if rows else None,
+            'reobserved_share': round((q['reobserved'] or 0) / rows, 3) if rows else None,
+            # Should fall to 0 as migration 034 and the retention sweep retire the
+            # orphans left by the label-rewriting enrichment.
+            'legacy_chained': (q['legacy_chained'] or 0) if q else 0,
+        }
+    except Exception as e:  # noqa: BLE001 — a metric must never break the snapshot
+        log.warning("collect_stats: introspection quality unavailable: %s", e)
+        stats['introspection'] = {'unavailable': True}
 
     # Prediction stats (if table exists)
     try:
