@@ -54,15 +54,22 @@ WHERE o.node_type IN ('self_limitation', 'self_capability')
         AND canon.groundedness >= o.groundedness
   );
 
--- NOT DONE HERE: the metric-bearing `self_observation` duplicates (labels ending
--- "(accuracy: 20%)", "(3 total)", "... over last 4 cycles)") from the same cause.
+-- NOT DONE HERE: the metric-bearing legacy duplicates from the same cause —
+-- `self_observation` rows ending "(accuracy: 20%)" or "(3 total)", and
+-- `self_trend` rows ending "... over last 4 cycles)".
+--
+-- The self_trend ones matter more than the observations: `self_trend` IS in
+-- format_self_context's node-type list, so a legacy row sits in the agent's own
+-- prompt beside the new stable one until salience decay retires it.
 -- A cleanup for them was written and removed: migrations run ONCE, and on
 -- Michelle ALL 26 live self_observation rows are metric-bearing, so no
 -- stable-label twin exists yet for the twin-guard to find. The statement would
 -- archive nothing on the only run it gets. A migration that depends on the new
 -- code having already run a cycle is the wrong vehicle.
 --
--- Those rows are `self_observation` at salience 0.7 and fade through the normal
--- decay path, and unlike the orphaned ASSESSMENTS they were not polluting the
--- hypothesis seed pool with unbounded BECAUSE-chains. If they need collapsing
--- later it belongs in a maintenance pass that can run repeatedly, not here.
+-- They fade through the normal salience-decay path, and unlike the orphaned
+-- ASSESSMENTS they were not polluting the hypothesis seed pool with unbounded
+-- BECAUSE-chains. The right vehicle for collapsing them is a REPEATABLE pass —
+-- `dreamstate.run_retention` is the nightly, config-gated one this codebase
+-- already has, and a twin-guarded sweep belongs there behind a `retention_*`
+-- setting. Deliberately not bolted on here.

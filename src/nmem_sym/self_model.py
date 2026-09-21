@@ -876,7 +876,14 @@ async def derive_assessments(
             VALUES ($1, $2, $3, $4::vector, 1, $5::jsonb, $6)
             ON CONFLICT (normalized_label, node_type) WHERE NOT archived DO UPDATE SET
                 groundedness = symbol_nodes.groundedness + 1,
-                source_ids = symbol_nodes.source_ids || $5::jsonb,
+                -- REPLACE, not append. While the enrichment bug orphaned this
+                -- node every cycle, `||` was bounded by the row's short life;
+                -- with a stable identity the row lives forever and this grew by
+                -- an entry per cycle, on a hot path that re-reads and json.loads
+                -- the whole array each time. The current provenance is what
+                -- callers want, and `groundedness` already carries the count.
+                -- detect_trends' upsert has always done it this way.
+                source_ids = $5::jsonb,
                 salience = GREATEST(symbol_nodes.salience, $6),
                 updated_at = NOW()
             RETURNING id
@@ -1139,7 +1146,7 @@ async def analyze_attention_patterns(pool: asyncpg.Pool) -> list[SelfObservation
 
         if max_consecutive >= 5:
             observations.append(SelfObservation(
-                label=f"I'm fixated on the {fixated_drive} drive — it fired {max_consecutive} times consecutively",
+                label=f"I'm fixated on the {fixated_drive} drive",
                 trigger='attention_fixation',
                 data={'drive': fixated_drive, 'consecutive': max_consecutive},
             ))
@@ -1579,6 +1586,24 @@ async def synthesize_causal_self_understanding(
         LIMIT 10
     """)
 
+    # Clear any `because` on assessments this pass will NOT revisit. The write
+    # path is bounded (LIMIT 10, salience > 0.2, must have a domain), so a
+    # narrower clear would leave an obsolete mechanism attached to everything
+    # outside that window — and format_self_context and self_node_evidence read
+    # it regardless of how it got there.
+    _visiting = [l['id'] for l in limitations]
+    try:
+        await pool.execute(
+            "UPDATE symbol_nodes "
+            "SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'because') "
+            "                 - 'causal_factors', "
+            "    updated_at = NOW() "
+            "WHERE node_type = 'self_limitation' AND NOT archived "
+            "  AND metadata ? 'because' AND NOT (id = ANY($1::bigint[]))",
+            _visiting)
+    except Exception as e:  # noqa: BLE001 — best-effort hygiene
+        log.debug("stale causal-clause sweep failed: %s", e)
+
     for lim in limitations:
         source_ids = lim['source_ids'] if isinstance(lim['source_ids'], list) else json.loads(lim['source_ids'] or '[]')
 
@@ -1700,7 +1725,9 @@ async def synthesize_causal_self_understanding(
         # existed only because this rewrote the key).
         await pool.execute("""
             UPDATE symbol_nodes
-            SET source_ids = source_ids || $2::jsonb,
+            -- Replace rather than append, for the same reason as the assessment
+            -- upsert: a stable identity means this row is updated forever.
+            SET source_ids = $2::jsonb,
                 metadata = COALESCE(metadata, '{}'::jsonb) || $3::jsonb,
                 salience = LEAST(1.0, salience + 0.05),
                 updated_at = NOW()

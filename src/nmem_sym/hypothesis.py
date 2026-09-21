@@ -628,11 +628,22 @@ async def self_node_evidence(pool, node_ids: list[int]) -> dict:
     try:
         rows = await pool.fetch(
             """
-            SELECT id, metadata->>'because' AS because
+            SELECT id,
+                   -- `because` is the synthesized causal clause on assessments
+                   -- and trends. `evidence` is the observation's own numbers
+                   -- (counts, accuracies, rates) — written by record_observations
+                   -- when they were taken OUT of the label, and read by nothing
+                   -- until now. Without this, stabilising observation labels
+                   -- removed those numbers from the seed text with no read-back:
+                   -- the same write-only regression, one node type over.
+                   COALESCE(
+                       metadata->>'because',
+                       NULLIF(metadata->>'evidence', '{}')
+                   ) AS because
             FROM symbol_nodes
             WHERE id = ANY($1::bigint[])
               AND node_type LIKE 'self%'
-              AND metadata ? 'because'
+              AND (metadata ? 'because' OR metadata ? 'evidence')
             """,
             [int(i) for i in node_ids],
         )

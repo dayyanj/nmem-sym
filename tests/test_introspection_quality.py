@@ -55,7 +55,8 @@ _LABEL_ASSIGN = re.compile(r"""label\s*=\s*f?["'](.*)["']""")
 # ones that MOVE (a count, a rate, a delta, a length). Only the latter break the
 # upsert key.
 _MOVING = re.compile(
-    r"\{[^}]*(count|accuracy|delta|len\(|errors|total|_hit|score|avg|rate)[^}]*\}"
+    r"\{[^}]*(count|accuracy|delta|len\(|errors|total|_hit|score|avg|rate"
+    r"|consecutive|_n\b|times|ratio|pressure)[^}]*\}"
     r"|:\.\d+%|:\.\d+f",
     re.I,
 )
@@ -198,3 +199,40 @@ def test_trend_magnitude_survives_the_label_change():
     assert "trend_meta" in src
     assert '"delta"' in src and '"window_cycles"' in src
     assert "metadata = COALESCE" in src, "and refreshed on each firing"
+
+
+def test_provenance_arrays_do_not_grow_forever():
+    """A regression the identity fix UNMASKED rather than created.
+
+    `source_ids = source_ids || $n` was bounded only because the enrichment bug
+    orphaned the row every cycle. With a stable identity the row lives forever,
+    so an append grew it by an entry per cycle — on a hot path that re-reads and
+    json.loads the whole array each time. `groundedness` already carries the
+    count; the array should carry the CURRENT provenance.
+    """
+    for fn in (self_model.derive_assessments,
+               self_model.synthesize_causal_self_understanding):
+        src = inspect.getsource(fn)
+        assert "source_ids || " not in src, (
+            f"{fn.__name__} appends to source_ids on a now-permanent row")
+
+
+def test_observation_evidence_is_read_back_into_the_seed():
+    """record_observations moved counts/accuracies out of the label into
+    metadata.evidence — which nothing read. That is the same write-only
+    regression as the assessments', one node type over: the seed text lost the
+    numbers with no read-back."""
+    from nmem_sym import hypothesis as H
+    src = inspect.getsource(H.self_node_evidence)
+    assert "metadata->>'evidence'" in src
+    assert "metadata ? 'evidence'" in src
+
+
+def test_stale_clause_sweep_is_as_wide_as_the_write_path():
+    """The write path is bounded (LIMIT 10 / salience > 0.2 / must have a domain).
+    A clear confined to the rows this pass happens to revisit would leave an
+    obsolete mechanism attached to everything outside that window — and both
+    format_self_context and self_node_evidence read it regardless."""
+    src = inspect.getsource(self_model.synthesize_causal_self_understanding)
+    assert "NOT (id = ANY($1::bigint[]))" in src, (
+        "the sweep must cover assessments this pass does not revisit")
