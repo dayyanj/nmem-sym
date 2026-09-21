@@ -602,7 +602,18 @@ async def record_observations(
         # inlined into the label, which changed the upsert key and so minted a new
         # node per snapshot instead of deepening one — the ON CONFLICT clause
         # below was already correct and simply never matched.
-        obs_meta = json.dumps({"trigger": obs.trigger, "evidence": obs.data or {}})
+        # A prose summary alongside the raw values: the seed/prompt reader renders
+        # `because`, and a bare jsonb blob ("{\"total\": 15, \"domain\": ...}")
+        # in key order is not what belongs in an LLM prompt. detect_trends writes
+        # its magnitude the same way.
+        _ev = obs.data or {}
+        _pairs = ", ".join(f"{k} {v}" for k, v in _ev.items()
+                           if isinstance(v, (int, float, str)))
+        obs_meta = json.dumps({
+            "trigger": obs.trigger,
+            "evidence": _ev,
+            **({"because": _pairs} if _pairs else {}),
+        })
 
         await pool.execute("""
             INSERT INTO symbol_nodes (label, node_type, normalized_label, embedding,
@@ -1582,7 +1593,11 @@ async def synthesize_causal_self_understanding(
         WHERE node_type = 'self_limitation'
           AND NOT archived
           AND salience > 0.2
-        ORDER BY salience DESC
+        -- `, id` is load-bearing: salience saturates at 1.0, so with more than
+        -- LIMIT limitations tied the window would rotate between cycles and the
+        -- stale-clause sweep below would strip and re-add `because` on a
+        -- different subset each pass — churn the sweep itself introduced.
+        ORDER BY salience DESC, id
         LIMIT 10
     """)
 
@@ -1591,6 +1606,9 @@ async def synthesize_causal_self_understanding(
     # narrower clear would leave an obsolete mechanism attached to everything
     # outside that window — and format_self_context and self_node_evidence read
     # it regardless of how it got there.
+    # detect_trends also writes `because` (a trend's magnitude), and both readers
+    # accept it, so a trend that stops firing would otherwise keep asserting its
+    # old delta. Trends are never in `limitations`, so they are always swept.
     _visiting = [l['id'] for l in limitations]
     try:
         await pool.execute(
@@ -1598,7 +1616,7 @@ async def synthesize_causal_self_understanding(
             "SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'because') "
             "                 - 'causal_factors', "
             "    updated_at = NOW() "
-            "WHERE node_type = 'self_limitation' AND NOT archived "
+            "WHERE node_type IN ('self_limitation', 'self_trend') AND NOT archived "
             "  AND metadata ? 'because' AND NOT (id = ANY($1::bigint[]))",
             _visiting)
     except Exception as e:  # noqa: BLE001 — best-effort hygiene
@@ -1615,6 +1633,15 @@ async def synthesize_causal_self_understanding(
                 break
 
         if not domain:
+            # Sweep-exempt (it IS in `_visiting`) and returns before the in-loop
+            # clear, so an existing clause here would be unremovable. Clear it on
+            # the way past.
+            await pool.execute(
+                "UPDATE symbol_nodes "
+                "SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'because') "
+                "                 - 'causal_factors', updated_at = NOW() "
+                "WHERE id = $1 AND metadata ? 'because'",
+                lim['id'])
             continue
 
         causal_factors = []
@@ -1816,7 +1843,11 @@ async def format_self_context(
         # vague. Moving them out of the label without reading them back here would
         # have quietly cost the capability the identity fix exists to protect.
         _because = (n["because"] or "").strip()
-        _detail = f" BECAUSE: {_because}" if _because else ""
+        # Migration 034 deliberately leaves a legacy ' BECAUSE:'-bearing orphan
+        # alone when it has no canonical twin. Appending to one would re-create
+        # the chained text this whole change removed, at render time.
+        _detail = (f" BECAUSE: {_because}"
+                   if _because and " BECAUSE:" not in (n["label"] or "") else "")
         lines.append(f"- {n['label']}{_detail}{confidence_note}")
 
     return "\n".join(lines)

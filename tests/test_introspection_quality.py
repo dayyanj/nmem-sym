@@ -222,10 +222,10 @@ def test_observation_evidence_is_read_back_into_the_seed():
     metadata.evidence — which nothing read. That is the same write-only
     regression as the assessments', one node type over: the seed text lost the
     numbers with no read-back."""
-    from nmem_sym import hypothesis as H
-    src = inspect.getsource(H.self_node_evidence)
-    assert "metadata->>'evidence'" in src
-    assert "metadata ? 'evidence'" in src
+    src = inspect.getsource(self_model.record_observations)
+    # A PROSE summary, not just the raw values: the seed/prompt reader renders
+    # `because`, and a bare jsonb blob in key order is not prompt material.
+    assert '"because"' in src and "_pairs" in src
 
 
 def test_stale_clause_sweep_is_as_wide_as_the_write_path():
@@ -236,3 +236,20 @@ def test_stale_clause_sweep_is_as_wide_as_the_write_path():
     src = inspect.getsource(self_model.synthesize_causal_self_understanding)
     assert "NOT (id = ANY($1::bigint[]))" in src, (
         "the sweep must cover assessments this pass does not revisit")
+
+
+def test_render_does_not_rechain_a_legacy_clause():
+    """034 leaves a legacy ' BECAUSE:'-bearing orphan alone when it has no twin.
+
+    Appending metadata's clause to one would re-create the chained text this
+    change removed — at render time, where no migration can reach it.
+    """
+    src = inspect.getsource(self_model.format_self_context)
+    assert 'BECAUSE:" not in' in src
+
+
+def test_the_limitation_window_is_deterministic():
+    """salience saturates at 1.0, so an untied LIMIT rotates between cycles and
+    the stale-clause sweep strips/restores a different subset each pass."""
+    src = inspect.getsource(self_model.synthesize_causal_self_understanding)
+    assert "ORDER BY salience DESC, id" in src

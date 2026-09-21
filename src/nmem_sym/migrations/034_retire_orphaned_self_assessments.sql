@@ -28,12 +28,13 @@
 --     assessment forward. An orphan with no twin is LEFT ALONE rather than
 --     silently removing the only copy of a self-assessment.
 --
--- Idempotent: archived rows no longer match `NOT archived`.
-
 --   * Only when the surviving twin is at least as GROUNDED as the orphan. A
 --     twin match alone could archive the row with the longer observation history
 --     in favour of a fresher one, which would throw away exactly the signal this
 --     is meant to consolidate.
+--
+-- Idempotent: archived rows no longer match `NOT archived`.
+
 
 UPDATE symbol_nodes o
 SET archived = TRUE,

@@ -636,14 +636,16 @@ async def self_node_evidence(pool, node_ids: list[int]) -> dict:
                    -- until now. Without this, stabilising observation labels
                    -- removed those numbers from the seed text with no read-back:
                    -- the same write-only regression, one node type over.
-                   COALESCE(
-                       metadata->>'because',
-                       NULLIF(metadata->>'evidence', '{}')
-                   ) AS because
+                   -- `because` only: assessments and trends synthesize one, and
+                   -- record_observations now writes a prose summary beside its
+                   -- raw `evidence`. Falling back to the evidence blob itself
+                   -- rendered `{"total": 15, "domain": "concept"}` verbatim into
+                   -- the plausibility prompt, in jsonb key order.
+                   metadata->>'because' AS because
             FROM symbol_nodes
             WHERE id = ANY($1::bigint[])
               AND node_type LIKE 'self%'
-              AND (metadata ? 'because' OR metadata ? 'evidence')
+              AND metadata ? 'because'
             """,
             [int(i) for i in node_ids],
         )

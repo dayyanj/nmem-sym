@@ -535,6 +535,10 @@ async def test_enrichment_deepens_one_assessment_instead_of_orphaning_it():
         await conn.execute("DELETE FROM symbol_edges")
         await conn.execute("DELETE FROM symbol_hypothesis_verdicts")
         await conn.execute("DELETE FROM symbol_hypotheses")
+        # symbol_predictions.outcome_node_id references symbol_nodes with NO
+        # ACTION, so it must be cleared first or a test that happens to populate
+        # it earlier makes this DELETE throw.
+        await conn.execute("DELETE FROM symbol_predictions")
         await conn.execute("DELETE FROM symbol_nodes")
         await conn.execute(
             "SELECT setval(pg_get_serial_sequence('symbol_nodes', 'id'), "
