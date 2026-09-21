@@ -189,6 +189,12 @@ _LEGACY_TEMPLATES: tuple[tuple[str, str], ...] = (
      r"My attention is skewed toward \1"),
     (r"^Agent '(.+)' is strong in (.+) \([0-9]+ total symbols\)$",
      r"Agent '\1' is strong in \2"),
+    # KNOWN OVER-COLLAPSE, tolerated because this is metric-only. Agent ids are
+    # arbitrary strings, so an id containing "' (N symbols) vs '" makes the greedy
+    # captures ambiguous and two different labels can collapse to one stem. That
+    # would have been a data-loss bug while this drove archival; as a duplication
+    # count it over-reports, which is the safe direction for a number whose job is
+    # to prompt a look.
     (r"^Knowledge is heavily concentrated in agent '(.+)' \([0-9]+ symbols\) vs '(.+)' \([0-9]+ symbols\)$",
      r"Knowledge is heavily concentrated in agent '\1' vs '\2'"),
     # RENAMED rather than suffix-stripped: no strip can reach these replacements,
@@ -243,21 +249,26 @@ def _sql_str(s: str) -> str:
 
 
 def legacy_to_canonical_sql(col: str = 'label') -> str:
-    """SQL expression mapping a legacy self-node label to the label written today.
+    """Map a legacy self-node label to the label the current code would write.
 
-    EQUALITY against this — never a prefix test, never a chain of strips — is what
-    establishes that two rows are the same observation.
+    FOR MEASUREMENT ONLY. This began as the identity test for a retention sweep
+    that archived legacy rows, and three review rounds established that no
+    label-shaped test can carry that weight: the domain is an unconstrained
+    interpolation, so `I have very few nodes about thing (3 total)` is produced
+    BOTH by the old writer (domain `thing`, metric 3) and by the current one
+    (domain literally `thing (3 total)`). Structured identity would settle it, but
+    the pre-fix writer persisted no domain — only tier and trigger — so for the
+    rows this would target, the information needed was never written. The sweep is
+    gone; see `dreamstate.run_retention`.
 
-    Prefix matching was the first attempt and is unsound: `I have very few nodes
-    about event` is a prefix of `I have very few nodes about event_sequence (3
-    total)`, so a different domain's row would be archived in favour of an
-    unrelated one. A chain of end-anchored strips was the second and is also
-    unsound: the rules cascade and a later one eats domain text (see
-    `_LEGACY_TEMPLATES`). This matches whole templates, first match wins, and
-    rebuilds from the captured domain, so the domain survives verbatim.
+    What is left is the duplication metric, where the stakes invert: a wrong
+    collapse over-reports a number an operator reads, instead of archiving an
+    observation. That is a proportionate use of a heuristic, and it is the only
+    use this should be put to.
 
-    A row is legacy exactly when this expression changes it, so there is no
-    separate "does this label look metric-bearing" heuristic.
+    Whole templates, first match wins, each rebuilding from the captured domain —
+    not a chain of strips, which cascade: the count rule fires, then a later rule
+    eats the domain's own parenthetical.
     """
     cases = "".join(
         f"\n         WHEN {col} ~ {_sql_str(pat)}"

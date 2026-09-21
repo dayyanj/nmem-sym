@@ -400,62 +400,33 @@ async def run_retention(pool) -> dict:
     except Exception as e:
         log.debug("Retention: drive_history sweep skipped (%s)", e)
 
-    # ── Legacy metric-bearing self-model labels (repeatable, twin-guarded) ──
+    # ── NOT DONE: retiring the legacy metric-bearing self-model labels ──
     #
-    # Self-observation and self-trend labels used to inline a moving metric — an
-    # accuracy, a node count, "(+23% over last 4 cycles)" — which changed
-    # `normalized_label` and so minted a row per snapshot instead of deepening one.
-    # The code now keeps those values in `metadata` behind a stable label, but the
-    # rows already written persist.
+    # Labels used to inline a moving metric, which changed `normalized_label` —
+    # half the upsert key — so each snapshot minted a row instead of deepening
+    # one. The write path is fixed; ~28 rows written before that remain.
     #
-    # This belongs HERE rather than in a migration: a migration runs ONCE, and on
-    # an existing deployment the stable-label replacement does not exist until the
-    # new code has completed a cycle — so it would archive nothing on its only run.
-    # This pass is nightly and idempotent, so it retires each legacy row as soon as
-    # its replacement appears.
+    # An automated sweep for them was written and REMOVED after three review
+    # rounds established it cannot be made sound. The guard has to answer "are
+    # these two rows the same observation?", and there are only two ways to
+    # answer it:
     #
-    # ARCHIVES, never deletes: old self-assessments are meant to fade and stay
-    # queryable. `self_trend` matters most — it IS surfaced into the agent's prompt.
+    #   1. From the LABEL. Unsound, because the domain is an unconstrained
+    #      interpolation. Prefix matching archived a different domain
+    #      (`…about event` prefixes `…about event_sequence (3 total)`). A chain of
+    #      anchored strips cascaded and ate domain text. Full-template matching
+    #      fixed both, and still cannot separate the legacy row
+    #      `…about thing` + "(3 total)" from a CURRENT row whose domain is
+    #      literally `thing (3 total)` — node_type strings are arbitrary.
+    #   2. From STRUCTURED identity. Impossible for these rows: the pre-fix writer
+    #      persisted only `[{"tier": "self_model", "trigger": ...}]` — no domain,
+    #      no data. The information needed to identify them was never written.
     #
-    # THE GUARD IS EQUALITY AGAINST A DERIVED LABEL, NOT A PREFIX. The first
-    # version required `starts_with(o.label, canon.label)`, which is unsound: a
-    # review found `I have very few nodes about event` is a prefix of `I have very
-    # few nodes about event_sequence (3 total)`, so a DIFFERENT domain's row would
-    # be archived in favour of an unrelated one, immediately, on a groundedness
-    # tie. Nothing constrained the remainder to be only the recognised metric.
-    # `self_model.legacy_to_canonical_sql` derives the label the current code would
-    # write and we require an exact match, which also means a row is legacy exactly
-    # when the derivation changes it — no "does this look metric-bearing" guess, and
-    # no `label NOT LIKE '%(%'` rejecting canonical labels that contain a
-    # parenthesis. With exact identity, `groundedness >=` is safe on ties.
-    try:
-        from . import self_model as _sm
-        counts["self_legacy_labels"] = int((await pool.execute(
-            f"""
-            WITH cand AS (
-                SELECT id, node_type, label, groundedness,
-                       {_sm.legacy_to_canonical_sql()} AS canonical
-                FROM symbol_nodes
-                WHERE node_type IN ('self_observation', 'self_trend')
-                  AND NOT archived
-            )
-            UPDATE symbol_nodes o
-            SET archived = TRUE, updated_at = NOW()
-            FROM cand
-            WHERE cand.id = o.id
-              -- It IS a legacy label: the derivation changed it.
-              AND cand.canonical <> cand.label
-              AND EXISTS (
-                  SELECT 1 FROM symbol_nodes canon
-                  WHERE canon.node_type = cand.node_type
-                    AND NOT canon.archived
-                    AND canon.id <> cand.id
-                    AND canon.label = cand.canonical
-                    AND canon.groundedness >= cand.groundedness
-              )
-            """) or "UPDATE 0").split()[-1])
-    except Exception as e:  # noqa: BLE001 — hygiene must never break the cycle
-        log.debug("Retention: legacy self-label sweep skipped (%s)", e)
+    # So the cleanup is an OPERATIONAL step, not nightly hygiene: list the rows,
+    # have a person confirm them, archive by explicit id. ~28 rows, once, on one
+    # deployment. `stats['introspection']` keeps them visible in the meantime.
+    # `legacy_to_canonical_sql` survives for the METRIC, where a wrong collapse
+    # over-reports duplication instead of destroying an observation.
 
     # ── NOT DONE: retiring the goal-keyed assessments already written ──
     #

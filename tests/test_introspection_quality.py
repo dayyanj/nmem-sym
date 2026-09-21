@@ -389,32 +389,30 @@ def test_duplication_is_measured_on_a_stem_not_on_the_label():
 
 # ── Legacy label sweep (item 2) ─────────────────────────────────────────────
 
-def test_the_legacy_self_label_sweep_archives_and_is_guarded():
-    """Hygiene that DELETES is not hygiene, it is data loss.
+def test_retention_contains_no_label_shaped_archival_of_self_nodes():
+    """Two sweeps were removed from here. Neither may come back quietly.
 
-    These rows carry the agent's observation history. The sweep must archive,
-    must require a twin to exist, and must require that twin to be at least as
-    grounded — or the row holding the real history is the one retired.
+    Both tried to establish "these two rows are the same observation" from label
+    shape — one on the metric suffix, one on the recorded cluster domain — and
+    neither can, because both signals are unconstrained interpolations. The
+    behavioural regression lives in test_phase0_sql_is_valid.py; this is the
+    cheap source-level guard that catches a reintroduction under a new name.
     """
     src = _src("dreamstate.py")
-    blk = src[src.index('counts["self_legacy_labels"]'):]
-    blk = blk[:blk.index("log.debug")]
-    assert "archived = TRUE" in blk and "DELETE" not in blk.upper(), (
-        "the sweep must archive, never delete — these rows are the agent's history")
-    assert "EXISTS (" in blk, "unguarded: no twin requirement"
-    assert "canon.groundedness >= cand.groundedness" in blk, (
-        "without this the grounded row can be archived in favour of a fresh one")
-    assert "NOT canon.archived" in blk, (
-        "an already-archived row must not license archiving another")
-    # The identity test must be EQUALITY against a derived label. A prefix test
-    # archives a different domain's observation: `…about event` prefixes
-    # `…about event_sequence (3 total)`.
-    assert "canon.label = cand.canonical" in blk, (
-        "the twin test must be equality against the derived canonical label")
-    assert "starts_with(" not in blk and "LIKE canon.label" not in blk, (
-        "prefix matching does not establish that two rows are the same observation")
-    assert "legacy_to_canonical_sql" in blk, (
-        "the derivation must come from the shared definition beside the writers")
+    body = src[src.index("async def run_retention"):]
+    body = body[:body.index("\n# ") if "\n# " in body else len(body)]
+    for forbidden, why in [
+        ("legacy_to_canonical_sql", "the derivation is METRIC-ONLY; it must not drive archival"),
+        ("starts_with(", "prefix matching does not establish observation identity"),
+        ("jsonb_array_elements(source_ids)", "the recorded domain cannot prove bookkeeping provenance"),
+    ]:
+        assert forbidden not in body, f"{forbidden} is back in run_retention — {why}"
+    # And no UPDATE ... archived may key off a self-node label pattern.
+    for node_type in ("self_observation", "self_trend", "self_capability",
+                      "self_coverage", "self_limitation"):
+        assert node_type not in body, (
+            f"run_retention references {node_type}; self-model rows are retired by "
+            f"an operator after review, not by a label heuristic")
 
 
 def test_every_legacy_template_is_anchored_and_preserves_its_domain():

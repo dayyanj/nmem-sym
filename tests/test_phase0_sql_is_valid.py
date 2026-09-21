@@ -866,18 +866,20 @@ async def test_duplication_metric_sees_every_fragmentation_family():
         await conn.close()
 
 
-async def test_the_legacy_self_label_sweep_is_guarded_and_repeatable():
-    """Hygiene that runs every cycle, not a once-only migration.
+async def test_retention_never_archives_a_self_observation_by_label_shape():
+    """Two sweeps were written here and both were removed. This pins WHY.
 
-    A migration archives nothing, because on the day it runs no stable replacement
-    exists yet — those appear only once the fixed write path has run a few cycles.
-    So the sweep lives in retention and must be safe to repeat.
+    The guard has to answer "are these two rows the same observation?" and there
+    are only two ways to answer it. From the LABEL: unsound, because the domain is
+    an unconstrained interpolation — prefix matching archived a different domain,
+    a chain of anchored strips cascaded into domain text, and full-template
+    matching still cannot separate a legacy `…about thing` + "(3 total)" from a
+    CURRENT row whose domain is literally `thing (3 total)`. From STRUCTURED
+    identity: impossible for these rows, because the pre-fix writer persisted only
+    tier and trigger. The information was never written.
 
-    The P1 this test now pins: the guard is EQUALITY against a DERIVED canonical
-    label, never a prefix. A review found `I have very few nodes about event` is a
-    prefix of `I have very few nodes about event_sequence (3 total)`, so the
-    prefix version archived a DIFFERENT domain's observation in favour of an
-    unrelated one, on a groundedness tie, immediately.
+    The rows below are exactly the ambiguous cases. Retention must leave every one
+    of them alone.
     """
     from nmem_sym import dreamstate as DS
 
@@ -886,68 +888,45 @@ async def test_the_legacy_self_label_sweep_is_guarded_and_repeatable():
         await _fresh(conn)
         vec = str([0.0] * 384)
 
-        async def add(label, ntype, grounded, archived=False):
+        async def add(label, ntype, grounded):
             return await conn.fetchval(
                 """INSERT INTO symbol_nodes (label, node_type, normalized_label,
-                       embedding, groundedness, archived)
-                   VALUES ($1, $2, lower($1), $3::vector, $4, $5) RETURNING id""",
-                label, ntype, vec, grounded, archived)
+                       embedding, groundedness, source_ids)
+                   VALUES ($1, $2, lower($1), $3::vector, $4,
+                           '[{"tier": "self_model", "trigger": "cycle"}]'::jsonb)
+                   RETURNING id""",
+                label, ntype, vec, grounded)
 
-        async def sweep():
-            return (await DS.run_retention(_Pool(conn))).get("self_legacy_labels", 0)
+        rows = {
+            # A genuine CURRENT row whose domain merely looks like a metric.
+            "current_metric_domain": await add(
+                "I have very few nodes about thing (3 total)", "self_observation", 2),
+            # The plain-domain row that would have been treated as its replacement.
+            "plain": await add(
+                "I have very few nodes about thing", "self_observation", 9),
+            # The prefix counterexample from round 1.
+            "other_domain": await add(
+                "I have very few nodes about event_sequence (3 total)",
+                "self_observation", 3),
+            "prefix_of_it": await add(
+                "I have very few nodes about event", "self_observation", 9),
+            # A real legacy row WITH a grounded replacement present. Even this one
+            # must survive: it is indistinguishable from the first case.
+            "legacy_trend": await add(
+                "My accuracy on entity is improving (+23% over last 4 cycles)",
+                "self_trend", 2),
+            "trend_replacement": await add(
+                "My accuracy on entity is improving", "self_trend", 9),
+        }
 
-        async def is_archived(nid):
-            return await conn.fetchval(
-                "SELECT archived FROM symbol_nodes WHERE id = $1", nid)
-
-        # ── The prefix false positive. Different domains; must NEVER be archived.
-        other_domain = await add(
-            "I have very few nodes about event_sequence (3 total)",
-            "self_observation", 3)
-        await add("I have very few nodes about event", "self_observation", 3)
-        assert await sweep() == 0, (
-            "archived a DIFFERENT domain's observation: `…about event` is only a "
-            "PREFIX of `…about event_sequence (3 total)`, not the same observation")
-        assert await is_archived(other_domain) is False
-
-        # ── An exact replacement, but only ARCHIVED: must not license anything.
-        legacy = await add(
-            "My accuracy on entity is improving (+23% over last 4 cycles)",
-            "self_trend", 3)
-        dead_twin = await add(
-            "My accuracy on entity is improving", "self_trend", 7, archived=True)
-        assert await sweep() == 0, "an archived replacement licensed the archive"
-        assert await is_archived(legacy) is False
-
-        # ── An UNDER-grounded replacement must not license it either, or the row
-        #    holding the observation history would be the one retired.
-        weak = await add("My accuracy on entity is improving", "self_trend", 1)
-        assert await sweep() == 0, "a less-grounded replacement licensed the archive"
-
-        await conn.execute(
-            "UPDATE symbol_nodes SET groundedness = 7 WHERE id = $1", weak)
-        assert await sweep() == 1, "an exact, grounded replacement exists; retire it"
-        assert await is_archived(legacy) is True
-        assert await conn.fetchval(
-            "SELECT count(*) FROM symbol_nodes WHERE id = $1", legacy) == 1, (
-            "the sweep must ARCHIVE — the row is the agent's observation history")
-        assert await is_archived(dead_twin) is True, "unrelated rows must not move"
-
-        assert await sweep() == 0, "not idempotent — it runs every retention cycle"
-
-        # ── The RENAMED families. A suffix strip can never reach their
-        #    replacement, so without an explicit mapping these survive forever —
-        #    which is what the first version of this sweep did.
-        bridge = await add("My integration bridge has 4 errors", "self_observation", 2)
-        hit = await add("My hypothesis hit rate dropped from 100% to 50%",
-                        "self_observation", 2)
-        assert await sweep() == 0, "no replacement exists yet; both must wait"
-        await add("My integration bridge is reporting errors", "self_observation", 5)
-        await add("My hypothesis hit rate is dropping", "self_observation", 5)
-        assert await sweep() == 2, (
-            "the renamed replacements exist; both legacy rows must retire")
-        assert await is_archived(bridge) is True
-        assert await is_archived(hit) is True
+        counts = await DS.run_retention(_Pool(conn))
+        assert "self_legacy_labels" not in counts, (
+            "the label-shaped sweep is back; it cannot tell a legacy metric from a "
+            "domain that merely contains one")
+        for name, nid in rows.items():
+            assert await conn.fetchval(
+                "SELECT archived FROM symbol_nodes WHERE id = $1", nid) is False, (
+                f"retention archived {name!r} on a label-shape signal")
     finally:
         await conn.close()
 
@@ -1070,84 +1049,65 @@ async def test_the_built_derivation_sql_maps_every_template():
         await conn.close()
 
 
-async def test_no_two_labels_derive_to_the_same_canonical():
-    """The property that makes the equality guard sound.
+async def test_the_stem_collapses_metric_snapshots_and_separates_domains():
+    """The property the metric actually needs — not injectivity.
 
-    If two DIFFERENT labels derive to one canonical string, equality stops meaning
-    "the same observation" and the sweep archives an unrelated row — the defect
-    that blocked two review rounds, in its general form rather than one
-    counterexample. The domains below are adversarial on purpose: they are shaped
-    like metrics, carry quotes, em dashes and nested parentheses, because the
-    domain slot is an unconstrained interpolation fed by an LLM-extracted cluster
-    label and can contain any of that.
+    Review made the point that killed the previous version of this test: raw-label
+    injectivity is the WRONG property, because different metric snapshots of one
+    observation are SUPPOSED to collapse. Asserting "no two labels derive alike"
+    passed only because every generated label had a distinct domain, so it proved
+    nothing about the thing that matters.
 
-    Derived by POSTGRES using the built expression, not by a Python copy of it.
+    The semantic identity is (template, domain). Two labels must share a stem when
+    they differ only in the METRIC, and must not when they differ in the DOMAIN —
+    including domains that are themselves shaped like metrics, which is where a
+    label-shaped rule goes wrong. Evaluated by Postgres, on the built expression.
     """
-    import itertools
-    import re as _re
     from nmem_sym import self_model as SM
 
-    domains = [
-        "event", "event_sequence", "concept",
-        "Unicode block (128 symbols)", "thing (3 total)", "x (accuracy: 40%)",
-        "a' is strong in b", "drive — it fired 2 times consecutively",
-        "'quoted'", "a (30 symbols) vs 'b' (4 symbols)",
-    ]
-    labels = set()
-    for pat, _rep in SM._LEGACY_TEMPLATES:
-        n = _re.compile(pat).groups
-        body = pat[1:-1].replace(r'\(', '(').replace(r'\)', ')')
-        body = _re.sub(r'\[0-9\]\+', '7', body).replace('[+-]?', '+')
-        if n == 0:
-            labels.add(body)
-            continue
-        for combo in itertools.product(domains, repeat=n):
-            s = body
-            for d in combo:
-                s = s.replace('(.+)', d, 1)
-            labels.add(s)
-    # What the CURRENT writers emit must never be treated as legacy, or the sweep
-    # would hunt for a replacement for today's own label.
-    current = [
-        "I have very few nodes about event",
-        "My predictions about concept are often wrong",
-        "My predictions about entity are reliable",
-        "My accuracy on entity is improving", "My accuracy on entity is degrading",
-        "I'm fixated on the curiosity drive", "I'm neglecting the social drive",
-        "My attention is skewed toward curiosity",
-        "Agent 'michelle' is strong in a, b",
-        "Knowledge is heavily concentrated in agent 'a' vs 'b'",
-        "My integration bridge is reporting errors",
-        "My hypothesis hit rate is dropping",
-        "I'm good at predicting entity outcomes",
-        "I struggle with concept predictions",
-        "I have dense knowledge about thermodynamics",
-        "I have sparse coverage of chemistry",
+    # (label A, label B, must they share a stem?)
+    cases = [
+        # Same observation, different metric snapshot -> MUST collapse.
+        ("I have very few nodes about event (3 total)",
+         "I have very few nodes about event (7 total)", True),
+        ("My accuracy on entity is improving (+23% over last 4 cycles)",
+         "My accuracy on entity is improving (+31% over last 9 cycles)", True),
+        ("My predictions about concept are often wrong (accuracy: 40%)",
+         "My predictions about concept are often wrong (accuracy: 12%)", True),
+        ("I'm fixated on the curiosity drive — it fired 9 times consecutively",
+         "I'm fixated on the curiosity drive — it fired 2 times consecutively", True),
+        # Different DOMAIN -> must NOT collapse.
+        ("I have very few nodes about event (3 total)",
+         "I have very few nodes about event_sequence (3 total)", False),
+        ("My accuracy on entity is improving (+23% over last 4 cycles)",
+         "My accuracy on concept is improving (+23% over last 4 cycles)", False),
+        # Different domain, and one of them is SHAPED like a metric. This is the
+        # case every label-shaped rule got wrong.
+        ("I have very few nodes about thing (3 total)",
+         "I have very few nodes about thing (7 total)", True),
+        ("I have very few nodes about Unicode block (128 symbols) (3 total)",
+         "I have very few nodes about Unicode block (3 total)", False),
+        # Different TEMPLATE, same domain -> different observation.
+        ("My predictions about concept are often wrong (accuracy: 40%)",
+         "My predictions about concept are reliable (accuracy: 90%)", False),
     ]
 
     conn = await asyncpg.connect(_DSN)
     try:
         expr = SM.legacy_to_canonical_sql("v.label")
+        labels = sorted({s for a, b, _ in cases for s in (a, b)})
         rows = await conn.fetch(
-            f"SELECT v.label, {expr} AS canonical "
-            f"FROM unnest($1::text[]) AS v(label)",
-            sorted(labels) + current)
-        seen, collisions = {}, []
-        for r in rows:
-            label, canonical = r["label"], r["canonical"]
-            if label in current:
-                assert canonical == label, (
-                    f"a CURRENT label is treated as legacy: {label!r} -> {canonical!r}")
-                continue
-            if canonical == label:
-                continue
-            if canonical in seen and seen[canonical] != label:
-                collisions.append((seen[canonical], label, canonical))
-            seen[canonical] = label
-        assert not collisions, "\n".join(
-            f"{a!r}\nand {b!r}\nboth derive to {c!r}" for a, b, c in collisions[:5])
-        assert len(seen) > 200, (
-            f"only {len(seen)} labels exercised the derivation — the generator "
-            f"stopped matching the templates, so this proves nothing")
+            f"SELECT v.label, {expr} AS stem FROM unnest($1::text[]) AS v(label)",
+            labels)
+        stem = {r["label"]: r["stem"] for r in rows}
+        wrong = []
+        for a, b, should_match in cases:
+            got = stem[a] == stem[b]
+            if got != should_match:
+                wrong.append(
+                    f"{a!r} -> {stem[a]!r}\n{b!r} -> {stem[b]!r}\n"
+                    f"  {'collapsed' if got else 'separated'}, expected "
+                    f"{'collapse' if should_match else 'separation'}")
+        assert not wrong, "\n\n".join(wrong)
     finally:
         await conn.close()
