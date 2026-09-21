@@ -23,6 +23,7 @@ Usage:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from datetime import datetime, timezone
@@ -3140,6 +3141,51 @@ class SymbolBridge:
         except Exception:  # noqa: BLE001 — a host-facing seam must never raise into the host
             log.debug("record_approval_interaction failed (non-fatal)", exc_info=True)
             return False
+
+    async def note_self_undertaking(self, *, person_ref: str, description: str,
+                                    salience: float | None = None) -> str | None:
+        """PUBLIC seam (design §13): record something the agent VOLUNTEERED to do for a person, as
+        an open follow-up thread on their Relationship. Returns the thread id, or None.
+
+        This is NOT an obligation and deliberately does not become one. An obligation is imposed by
+        a requester, carries a deadline and can be BREACHED; forcing a volunteered "I'll get back to
+        you" down that path would require inventing a due date and would generate guilt over a miss
+        nobody agreed to. A promise the agent made of its own accord is a "remember + return" thread
+        — the thing the social drive already knows how to act on.
+
+        It is also the relational lane's MISSING BOOTSTRAP. Every other way into that lane is
+        update-only or keyed to an utterance the agent initiated (`record_comms_response` takes an
+        utterance_id; `record_prosody` is update-only by design; the thread projections iterate the
+        EXISTING roster), and the only creator was a commitment extracted from conversation — which
+        requires the agent to have been ASKED for something with a deadline. `note_thread` creates
+        the Relationship when absent, so ordinary conversation is now enough to start knowing
+        someone.
+
+        Idempotent per undertaking: the thread id is derived from the description, so repeating the
+        same promise refreshes it rather than stacking duplicates. Host-called, flag-gated,
+        best-effort — never raises into a chat turn.
+        """
+        if not (config.settings.companion_self_undertaking_enabled
+                and config.settings.companion_mode):
+            return None
+        if self._graph is None or not person_ref or not description:
+            return None
+        desc = description.strip()[:200]
+        if not desc:
+            return None
+        from nmem_sym import relationships
+        sal = (config.settings.companion_self_undertaking_salience
+               if salience is None else salience)
+        # `undertook:` namespace, mirroring P1's `commit:<id>` and P2's `matter:<hash>`, so the three
+        # producers can never collide on a thread id or reconcile each other's threads away.
+        tid = "undertook:" + hashlib.sha256(desc.lower().encode()).hexdigest()[:16]
+        try:
+            return await relationships.note_thread(
+                self._graph.pool, owner_agent=self.effective_owner(),
+                person_ref=person_ref, summary=desc, salience=sal, thread_id=tid)
+        except Exception:  # noqa: BLE001 — bookkeeping must never disturb a conversation
+            log.warning("note_self_undertaking failed for %r", person_ref[:40], exc_info=True)
+            return None
 
     async def record_person_alias(self, *, person_ref, alias_ref, source: str = "") -> bool:
         """PUBLIC seam (relational self, Phase 6-A — dossier convergence): record that two
