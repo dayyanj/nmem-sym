@@ -747,8 +747,6 @@ async def test_goal_keyed_nodes_never_become_a_cluster_label():
         for c in clusters:
             assert "goal #" not in c["label"].lower(), (
                 f"cluster label {c['label']!r} becomes a self-assessment domain")
-            assert not (set(c["node_ids"]) & set(goal_ids)), (
-                "a goal-bookkeeping node reached a cluster")
         clustered = {i for c in clusters for i in c["node_ids"]}
         # The exclusion must not be so wide that it drops content. `goal_priorities`
         # and the SDG label both MENTION goals and are both real knowledge.
@@ -760,7 +758,87 @@ async def test_goal_keyed_nodes_never_become_a_cluster_label():
         await conn.close()
 
 
-async def test_the_over_ceiling_branch_excludes_goal_nodes_too():
+async def test_a_mixed_cluster_keeps_goal_nodes_but_is_never_named_by_one():
+    """The review scenario that made membership-exclusion wrong.
+
+    A cluster holds ordinary outcomes AND goal-shaped ones. Excluding the
+    goal-shaped nodes removes them from the cluster's prediction statistics, so
+    accuracy moves from 5/20 = 0.25 (a limitation) to 5/5 = 1.0 (a capability):
+    the exclusion does not withhold an assessment, it INVERTS one. A pattern that
+    cannot prove a label is internal bookkeeping must never be able to do that.
+
+    So membership is complete, and only the representative LABEL is screened.
+    """
+    pytest.importorskip("scipy")
+    from nmem_sym import self_model as SM
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+        one = str([1.0] + [0.0] * 383)   # one embedding: everything co-clusters
+        ids, goal_ids = [], []
+        for label, grounded in [("release planning", 9), ("sprint scope", 8),
+                                ("roadmap", 7)]:
+            ids.append(await conn.fetchval(
+                """INSERT INTO symbol_nodes (label, node_type, normalized_label,
+                       embedding, groundedness)
+                   VALUES ($1, 'concept', $1, $2::vector, $3) RETURNING id""",
+                label, one, grounded))
+        # MORE grounded than the content, so an unscreened representative pick
+        # would choose one of these.
+        for gid in (7, 8, 9):
+            nid = await conn.fetchval(
+                """INSERT INTO symbol_nodes (label, node_type, normalized_label,
+                       embedding, groundedness)
+                   VALUES ($1, 'event', $2, $3::vector, 20) RETURNING id""",
+                f"failure of Goal #{gid}", f"failure of goal #{gid}", one)
+            goal_ids.append(nid)
+            ids.append(nid)
+
+        clusters = await SM.cluster_concept_nodes(_Pool(conn), ids)
+        assert len(clusters) == 1, f"expected one cluster, got {clusters}"
+        c = clusters[0]
+        assert "goal #" not in c["label"].lower(), (
+            f"cluster label {c['label']!r} becomes a self-assessment domain")
+        assert c["label"] == "release planning", (
+            "the representative must be the most-grounded NON-bookkeeping member")
+        for gid in goal_ids:
+            assert gid in c["node_ids"], (
+                "a goal-shaped node was dropped from membership; that changes the "
+                "cluster's accuracy and can invert the assessment")
+        assert c["size"] == len(ids)
+    finally:
+        await conn.close()
+
+
+async def test_a_cluster_that_is_entirely_bookkeeping_has_no_domain():
+    """No non-bookkeeping member means there is nothing to assess.
+
+    This is the original defect: a cluster of `failure of Goal #N` nodes, one per
+    goal id, whose label became a domain and minted a capability AND a coverage
+    row for every goal.
+    """
+    pytest.importorskip("scipy")
+    from nmem_sym import self_model as SM
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+        one = str([1.0] + [0.0] * 383)
+        ids = []
+        for gid in (102, 334, 515, 37):
+            ids.append(await conn.fetchval(
+                """INSERT INTO symbol_nodes (label, node_type, normalized_label,
+                       embedding, groundedness)
+                   VALUES ($1, 'event', $2, $3::vector, 9) RETURNING id""",
+                f"failure of Goal #{gid}", f"failure of goal #{gid}", one))
+        assert await SM.cluster_concept_nodes(_Pool(conn), ids) == [], (
+            "an all-bookkeeping cluster has no domain and must not be returned")
+    finally:
+        await conn.close()
+
+
+async def test_the_over_ceiling_branch_applies_the_same_rules():
     """The branch a small graph never reaches.
 
     Review finding: changing ONLY the over-ceiling query's parameter index still
@@ -774,17 +852,28 @@ async def test_the_over_ceiling_branch_excludes_goal_nodes_too():
     original = SM.CLUSTER_HARD_CEILING
     try:
         await _fresh(conn)
-        goal_ids, content_ids = await _seed_cluster_graph(conn)
-        # Below the number of nodes we pass, so the LIMIT branch is taken. The goal
-        # nodes are the MOST grounded (9 vs 5), so an unfiltered ORDER BY
-        # groundedness would hand them the whole budget.
-        SM.CLUSTER_HARD_CEILING = 6
-        clusters = await SM.cluster_concept_nodes(_Pool(conn), goal_ids + content_ids)
+        one = str([1.0] + [0.0] * 383)
+        ids = []
+        for label, ntype, grounded in [
+            ("release planning", "concept", 9), ("sprint scope", "concept", 8),
+            ("roadmap", "concept", 7), ("failure of Goal #7", "event", 20),
+            # A self node: these ARE excluded from membership, and that exclusion
+            # lives in the branch under test.
+            ("I have sparse coverage of x", "self_coverage", 30),
+        ]:
+            ids.append(await conn.fetchval(
+                """INSERT INTO symbol_nodes (label, node_type, normalized_label,
+                       embedding, groundedness)
+                   VALUES ($1, $2, lower($1), $3::vector, $4) RETURNING id""",
+                label, ntype, one, grounded))
+        SM.CLUSTER_HARD_CEILING = 4          # below len(ids), so the LIMIT branch runs
+        clusters = await SM.cluster_concept_nodes(_Pool(conn), ids)
         assert clusters, "the over-ceiling branch returned nothing to assert on"
-        for c in clusters:
-            assert "goal #" not in c["label"].lower(), (
-                f"over-ceiling branch leaked {c['label']!r} as a cluster label")
-            assert not (set(c["node_ids"]) & set(goal_ids))
+        c = clusters[0]
+        assert "goal #" not in c["label"].lower(), (
+            f"over-ceiling branch leaked {c['label']!r} as a cluster label")
+        assert ids[4] not in c["node_ids"], (
+            "the over-ceiling branch did not exclude self-model nodes")
     finally:
         SM.CLUSTER_HARD_CEILING = original
         await conn.close()

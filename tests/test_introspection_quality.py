@@ -181,8 +181,11 @@ def test_cluster_fallback_excludes_self_nodes():
         "result lets ineligible rows spend the budget, so eligible content below "
         "the cutoff never enters clustering at all")
     # And the fragment must actually be the thing that excludes them.
-    frag = _cluster_eligible_sql("$1", "$2")
-    assert "node_type <> ALL" in frag and "label !~*" in frag
+    frag = _cluster_eligible_sql("$1")
+    assert "node_type <> ALL" in frag
+    assert "label !~*" not in frag, (
+        "eligibility must not screen by label: excluding a node from clustering "
+        "removes it from the cluster's accuracy and can invert an assessment")
 
 
 def test_every_cluster_candidate_site_applies_eligibility():
@@ -322,9 +325,30 @@ def test_both_clustering_queries_exclude_goal_keyed_labels():
     assert len(selects) == 2, f"expected 2 clustering queries, found {len(selects)}"
     for i, s in enumerate(selects):
         assert "_cluster_eligible_sql" in s, (
-            f"clustering query #{i} does not apply the shared eligibility "
-            f"fragment; its cluster label becomes a self-assessment domain")
-        assert "_GOAL_BOOKKEEPING_SQL" in s
+            f"clustering query #{i} does not apply the shared eligibility fragment")
+        # Goal bookkeeping must NOT be filtered out of cluster MEMBERSHIP: that
+        # removes it from the cluster's prediction statistics and can flip a
+        # limitation into a capability. It is filtered where the DOMAIN is chosen.
+        assert "_GOAL_BOOKKEEPING_SQL" not in s, (
+            f"clustering query #{i} excludes goal nodes from membership; a review "
+            f"showed that changes an assessment's conclusion, not just its presence")
+
+
+def test_a_goal_label_cannot_represent_a_cluster_but_still_counts():
+    """The two halves of the fix, which must not be conflated.
+
+    The DOMAIN must never be goal bookkeeping — that minted one capability and one
+    coverage row per goal id. But the NODES must still count toward the cluster's
+    prediction statistics, or an exclusion that fires on genuine external-project
+    outcomes flips the verdict instead of withholding it.
+    """
+    src = _src("self_model.py")
+    body = src[src.index("async def cluster_concept_nodes"):]
+    body = body[:body.index("\n    return clusters")]
+    assert "_GOAL_BOOKKEEPING_RE" in body, (
+        "the representative label is not screened, so a goal id becomes a domain")
+    assert '"node_ids": [m[0] for m in members]' in body, (
+        "cluster membership must stay complete — accuracy is computed from it")
 
 
 def test_the_goal_pattern_catches_bookkeeping_and_spares_world_knowledge():

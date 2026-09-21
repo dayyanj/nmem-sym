@@ -18,6 +18,7 @@ but nothing observes the observer.
 
 Opt-in: NMEM_SYM_SELF_MODEL_ENABLED=1 (default off).
 """
+import re
 import json
 import logging
 import time
@@ -143,6 +144,9 @@ _GOAL_BOOKKEEPING_SQL = (
     r'(?:\s+(?:failure|fulfillment|success|completion|abandonment|progress'
     r'|outcome|outcomes))?$'
 )
+
+
+_GOAL_BOOKKEEPING_RE = re.compile(_GOAL_BOOKKEEPING_SQL, re.IGNORECASE)
 
 
 # ── Legacy metric-bearing self-node labels ──────────────────────────────
@@ -300,10 +304,18 @@ def goal_keyed_stem_sql(col: str) -> str:
 # clustering; and the resolved-outcome threshold was evaluated before exclusion,
 # so enough ineligible outcomes could select that branch and suppress the
 # fallback whose input was then emptied.
-def _cluster_eligible_sql(types_param: str, goal_param: str) -> str:
+#
+# Goal bookkeeping is NOT excluded here, deliberately. Excluding a node from
+# CLUSTERING removes it from the cluster's prediction statistics, and a review
+# showed that changes the assessment's CONCLUSION rather than merely suppressing
+# one: a cluster with 5 confirmed ordinary outcomes and 15 refuted goal-shaped
+# ones reads 5/20 = 0.25 (a limitation) with them and 5/5 = 1.0 (a capability)
+# without. A pattern that cannot prove a label is internal bookkeeping must not
+# be allowed to flip a verdict. The actual defect — a goal label becoming an
+# assessment's DOMAIN — is fixed where the domain is chosen instead.
+def _cluster_eligible_sql(types_param: str) -> str:
     return (f"NOT archived AND embedding IS NOT NULL\n"
-            f"              AND node_type <> ALL({types_param}::text[])\n"
-            f"              AND label !~* {goal_param}")
+            f"              AND node_type <> ALL({types_param}::text[])")
 
 
 # Bounded for safety. scipy's hierarchical clustering allocates an n×n distance
@@ -367,20 +379,19 @@ async def cluster_concept_nodes(
         rows = await pool.fetch(
             f"""
             SELECT id, label, embedding, groundedness FROM symbol_nodes
-            WHERE id = ANY($1) AND {_cluster_eligible_sql('$3', '$4')}
+            WHERE id = ANY($1) AND {_cluster_eligible_sql('$3')}
             ORDER BY groundedness DESC
             LIMIT $2
             """,
             node_ids, CLUSTER_HARD_CEILING, list(SELF_NODE_TYPES),
-            _GOAL_BOOKKEEPING_SQL,
         )
     else:
         rows = await pool.fetch(
             f"""
             SELECT id, label, embedding, groundedness FROM symbol_nodes
-            WHERE id = ANY($1) AND {_cluster_eligible_sql('$2', '$3')}
+            WHERE id = ANY($1) AND {_cluster_eligible_sql('$2')}
             """,
-            node_ids, list(SELF_NODE_TYPES), _GOAL_BOOKKEEPING_SQL,
+            node_ids, list(SELF_NODE_TYPES),
         )
 
     if len(rows) < min_size:
@@ -447,7 +458,22 @@ async def cluster_concept_nodes(
         # node, and which is in any case more fragile than an id).
         # Caught by codex peer review (0.5.2 P2).
         members_sorted = sorted(members, key=lambda m: m[2], reverse=True)
-        central_node_id, cluster_label, _ = members_sorted[0]
+        # The cluster's label becomes a self-assessment's DOMAIN, so it must not
+        # be goal bookkeeping — that is what minted one capability and one
+        # coverage row PER GOAL ID. Pick the most-grounded member whose label is
+        # not bookkeeping; if the whole cluster is bookkeeping there is no domain
+        # to assess and the cluster is dropped.
+        #
+        # Done HERE rather than by excluding those nodes from clustering, because
+        # exclusion also removes them from the cluster's prediction statistics and
+        # can flip a limitation into a capability. Membership is untouched.
+        representative = next(
+            (m for m in members_sorted if not _GOAL_BOOKKEEPING_RE.match(m[1])),
+            None,
+        )
+        if representative is None:
+            continue
+        central_node_id, cluster_label, _ = representative
         clusters.append({
             "node_ids": [m[0] for m in members],
             "label": cluster_label,
@@ -668,8 +694,10 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
             'duplication': round(rows / distinct, 2) if distinct else None,
             'evidenced_share': round((q['evidenced'] or 0) / rows, 3) if rows else None,
             'reobserved_share': round((q['reobserved'] or 0) / rows, 3) if rows else None,
-            # Should fall to 0 as migration 034 and the retention sweep retire the
-            # orphans left by the label-rewriting enrichment.
+            # Should fall to 0 as migration 034 retires the orphans left by the
+            # label-rewriting enrichment. The legacy metric labels are retired by
+            # an operator (docs/runbooks/retire-legacy-self-labels.md), not by a
+            # sweep — see dreamstate.run_retention for why.
             'legacy_chained': (q['legacy_chained'] or 0) if q else 0,
         }
     except Exception as e:  # noqa: BLE001 — a metric must never break the snapshot
@@ -750,9 +778,9 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
                 JOIN symbol_nodes n ON n.id = p.outcome_node_id
                 WHERE p.status IN ('confirmed', 'refuted', 'expired')
                   AND p.outcome_node_id IS NOT NULL
-                  AND {_cluster_eligible_sql('$1', '$2')}
+                  AND {_cluster_eligible_sql('$1')}
                 """,
-                list(SELF_NODE_TYPES), _GOAL_BOOKKEEPING_SQL,
+                list(SELF_NODE_TYPES),
             )
             outcome_ids = [r['id'] for r in outcome_rows]
             cluster_source_ids: list[int] = []
@@ -773,12 +801,12 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
                 fallback_rows = await pool.fetch(
                     f"""
                     SELECT id FROM symbol_nodes
-                    WHERE {_cluster_eligible_sql('$2', '$3')}
+                    WHERE {_cluster_eligible_sql('$2')}
                     ORDER BY groundedness DESC, id ASC
                     LIMIT $1
                     """,
                     config.settings.self_model_cluster_fallback_top_n,
-                    list(SELF_NODE_TYPES), _GOAL_BOOKKEEPING_SQL,
+                    list(SELF_NODE_TYPES),
                 )
                 cluster_source_ids = [r['id'] for r in fallback_rows]
                 cluster_source = 'top_grounded_fallback'
