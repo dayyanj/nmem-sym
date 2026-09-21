@@ -469,14 +469,24 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
                 cluster_source = 'resolved_predictions'
             else:
                 # Fallback path: top-N most-grounded nodes
+                # Excludes self_* nodes. This orders by groundedness, and the
+                # identity fix means a self-assessment's groundedness now climbs
+                # on EVERY cycle (that is the point: it counts re-observations).
+                # Without this filter the self-model would progressively crowd out
+                # the world nodes that cluster_concept_nodes then needs — and
+                # cluster_concept_nodes excludes SELF_NODE_TYPES itself, so the
+                # clusters would simply empty out. Mirrors the exclusions already
+                # in place there and in dreamstate hole-detection.
                 fallback_rows = await pool.fetch(
                     """
                     SELECT id FROM symbol_nodes
                     WHERE NOT archived AND embedding IS NOT NULL
+                      AND node_type <> ALL($2::text[])
                     ORDER BY groundedness DESC, id ASC
                     LIMIT $1
                     """,
                     config.settings.self_model_cluster_fallback_top_n,
+                    list(SELF_NODE_TYPES),
                 )
                 cluster_source_ids = [r['id'] for r in fallback_rows]
                 cluster_source = 'top_grounded_fallback'
@@ -554,7 +564,9 @@ async def record_observations(
     bridge = stats.get('bridge', {})
     if bridge.get('errors', 0) > 5:
         observations.append(SelfObservation(
-            label=f"My integration bridge has {bridge['errors']} errors",
+            # Counter in `data`, not the label — see record_observations. A
+            # moving count in the label mints a node per distinct value.
+            label="My integration bridge is reporting errors",
             trigger='bridge_errors',
             data=bridge,
         ))
@@ -658,6 +670,12 @@ async def promote_observations(pool: asyncpg.Pool) -> list[dict]:
 
     # Promote prediction failures → self_limitation
     failure_obs = trigger_groups.get('prediction_failure', [])
+    # NB `failure_obs` is one row per FAILING DOMAIN, not one per repeat of the
+    # same failure — and now that observation labels are stable, a chronically
+    # failing single domain deepens ONE row rather than accumulating several. So
+    # this threshold reads "at least N distinct domains are failing". That is a
+    # defensible signal but it is NOT "I have seen this failure N times", which
+    # the name suggests; use `groundedness` on the observation for that.
     if len(failure_obs) >= promotion_count:
         for obs in failure_obs[:5]:
             promoted.append({
@@ -965,13 +983,13 @@ async def detect_trends(pool: asyncpg.Pool, embedder: Any) -> list[dict]:
 
         if improving:
             delta = series[-1] - series[0]
-            label = f"My accuracy on {domain} is improving (+{delta:.0%} over last {len(series)} cycles)"
+            label = f"My accuracy on {domain} is improving"
             node_type = 'self_trend'
             edge_type = 'self_improves_at'
             trends.append({'label': label, 'domain': domain, 'direction': 'improving', 'delta': delta})
         elif degrading:
             delta = series[0] - series[-1]
-            label = f"My accuracy on {domain} is degrading (-{delta:.0%} over last {len(series)} cycles)"
+            label = f"My accuracy on {domain} is degrading"
             node_type = 'self_trend'
             edge_type = 'self_degrades_at'
             trends.append({'label': label, 'domain': domain, 'direction': 'degrading', 'delta': delta})
@@ -1135,7 +1153,10 @@ async def analyze_attention_patterns(pool: asyncpg.Pool) -> list[SelfObservation
             ratio = count / total_fires
             if ratio > 0.6 and total_fires >= 10:
                 observations.append(SelfObservation(
-                    label=f"My attention is skewed toward {drive} — it accounts for {ratio:.0%} of all drive firings",
+                    # Ratio is already in `data` below — keeping it out of the
+                    # label makes the observation one node that deepens rather
+                    # than one per distinct percentage.
+                    label=f"My attention is skewed toward {drive}",
                     trigger='attention_skew',
                     data={'drive': drive, 'ratio': round(ratio, 3), 'count': count, 'total': total_fires},
                 ))
@@ -1516,11 +1537,16 @@ async def synthesize_causal_self_understanding(
 ) -> list[dict]:
     """For each self_limitation, trace WHY it exists using structural causes.
 
-    Enriches "I struggle with X" to "I struggle with X BECAUSE:
-    - only 12 edges in domain (sparse)
-    - avg LTP 0.15 (weak connections)
-    - 3 negative somatic markers (past failures)
-    - 5 dead ends in recent traces (gaps)"
+    Attaches the factors to the assessment's `metadata` (keys `causal_factors`
+    and `because`) — e.g. "only 12 edges in concept (sparse connectivity); avg LTP
+    0.15 (weak connections); 3 edges with negative somatic markers (past
+    failures)" — and format_self_context renders them alongside the label.
+
+    The LABEL IS NOT TOUCHED. It used to be rewritten to "<label> BECAUSE:
+    <factors>", which changed `normalized_label` — half the upsert key
+    derive_assessments writes through — and so orphaned one assessment per cycle
+    while growing the text without bound. See
+    migrations/034_retire_orphaned_self_assessments.sql.
 
     This is the synthesis layer — it combines data from all other capabilities.
     """
@@ -1706,7 +1732,8 @@ async def format_self_context(
 
     # Find self-model nodes with edges to these domains
     self_nodes = await pool.fetch("""
-        SELECT n.label, n.node_type, n.salience, n.groundedness
+        SELECT n.label, n.node_type, n.salience, n.groundedness,
+               n.metadata->>'because' AS because
         FROM symbol_nodes n
         JOIN symbol_edges e ON e.source_id = n.id
         JOIN symbol_nodes t ON t.id = e.target_id
@@ -1726,7 +1753,15 @@ async def format_self_context(
     lines = ["=== Self-Assessment ===", "Based on my self-observation:"]
     for n in self_nodes:
         confidence_note = f" (confidence: {n['salience']:.0%})" if n['salience'] < 0.8 else ""
-        lines.append(f"- {n['label']}{confidence_note}")
+        # The synthesized causal factors live in metadata now the label is a
+        # stable identity. They MUST still be rendered: they are the mechanistic
+        # substance ("avg LTP 0.13 (weak connections); 2336 activation dead ends")
+        # that makes this agent's introspective hypotheses useful rather than
+        # vague. Moving them out of the label without reading them back here would
+        # have quietly cost the capability the identity fix exists to protect.
+        _because = (n["because"] or "").strip()
+        _detail = f" BECAUSE: {_because}" if _because else ""
+        lines.append(f"- {n['label']}{_detail}{confidence_note}")
 
     return "\n".join(lines)
 

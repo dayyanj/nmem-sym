@@ -35,18 +35,55 @@ _SOURCE = inspect.getsource(self_model)
 
 
 # ── identity: no moving metric may appear in a self-node label ──
+#
+# The first version of this test matched `label=f"..."` only, and checked for a
+# handful of specific templates. It therefore MISSED two live sites in the same
+# file — `label=f"My integration bridge has {bridge['errors']} errors"` and
+# `detect_trends`' `label = f"... (+{delta:.0%} over last {len(series)} cycles)"` —
+# because one used a different spacing (`label = f`) and neither matched the
+# enumerated patterns. A review caught both. This version scans EVERY label
+# assignment and rejects any interpolation that looks like a measurement, so a new
+# site cannot slip in the same way.
+
+_LABEL_ASSIGN = re.compile(r"label\s*=\s*f?[\"']([^\"']*)[\"']")
+
+# Interpolations that are STABLE identity (a domain, a type, a cluster name) vs
+# ones that MOVE (a count, a rate, a delta, a length). Only the latter break the
+# upsert key.
+_MOVING = re.compile(
+    r"\{[^}]*(count|accuracy|delta|len\(|errors|total|_hit|score|avg|rate)[^}]*\}"
+    r"|:\.\d+%|:\.\d+f",
+    re.I,
+)
+
+
+def test_no_label_assignment_interpolates_a_moving_metric():
+    """Scans every label assignment in the module, not a fixed list of templates."""
+    offenders = []
+    for line_no, line in enumerate(_SOURCE.splitlines(), 1):
+        m = _LABEL_ASSIGN.search(line)
+        if not m:
+            continue
+        if _MOVING.search(m.group(1)):
+            offenders.append(f"  self_model.py:{line_no}: {line.strip()}")
+    assert not offenders, (
+        "these labels interpolate a MOVING metric, which changes normalized_label "
+        "(half the upsert key) and mints a node per snapshot instead of deepening "
+        "one. Put the value in `data`/`metadata` and keep the label stable:\n"
+        + "\n".join(offenders))
+
 
 @pytest.mark.parametrize("pattern,what", [
     (r'label=f"[^"]*accuracy:', "a prediction accuracy"),
     (r'label=f"[^"]*\{count\} total', "a node count"),
     (r'label=f"[^"]*\{prev_hit[^"]*\{curr_hit', "a before/after hit rate"),
-    (r'label=f"\{lim\[.label.\]\} BECAUSE', "a synthesized causal clause"),
+    (r'BECAUSE: \{because_clause\}', "a synthesized causal clause"),
 ])
-def test_no_moving_metric_is_baked_into_a_label(pattern, what):
-    """Every one of these shipped, and each minted a node per snapshot."""
+def test_specific_regressions_stay_fixed(pattern, what):
+    """Each of these shipped and minted a node per snapshot. Kept as named
+    regressions alongside the general scan above."""
     assert not re.search(pattern, _SOURCE), (
-        f"{what} is being written into a self-node label; it belongs in metadata "
-        "because normalized_label is half the upsert key")
+        f"{what} is back in a self-node label")
 
 
 def test_enrichment_does_not_rewrite_the_identity():
@@ -89,3 +126,34 @@ def test_the_dedup_machinery_is_the_thing_that_now_works():
     src = inspect.getsource(self_model.record_observations)
     assert "ON CONFLICT (normalized_label, node_type)" in src
     assert "groundedness = symbol_nodes.groundedness + 1" in src
+
+
+def test_the_causal_detail_is_read_back_into_the_prompt():
+    """Moving the factors to metadata is only half the fix.
+
+    Nothing else reads `symbol_nodes.metadata`, so without this the mechanistic
+    substance — the whole reason the introspective channel produces useful
+    hypotheses — became write-only: present in the database, absent from the
+    agent's prompt and from the seed text. Seed VOLUME should drop; seed CONTENT
+    must not.
+    """
+    src = inspect.getsource(self_model.format_self_context)
+    assert "metadata->>'because'" in src, "the causal factors must be selected"
+    assert "BECAUSE:" in src, "and rendered alongside the label"
+
+
+def test_cluster_fallback_excludes_self_nodes():
+    """A consequence of the identity fix that needed handling.
+
+    The fallback orders by groundedness, and a self-assessment's groundedness now
+    climbs every cycle by design (it counts re-observations). Unfiltered, the
+    self-model would progressively crowd out the world nodes that
+    cluster_concept_nodes needs — and that function excludes SELF_NODE_TYPES
+    itself, so the clusters would simply empty out.
+    """
+    src = inspect.getsource(self_model.run_self_observation_cycle) \
+        if hasattr(self_model, "run_self_observation_cycle") else _SOURCE
+    window = _SOURCE[_SOURCE.index("top_grounded_fallback") - 1200:
+                     _SOURCE.index("top_grounded_fallback")]
+    assert "node_type <> ALL" in window, (
+        "the top-N-most-grounded fallback must exclude self_* nodes")

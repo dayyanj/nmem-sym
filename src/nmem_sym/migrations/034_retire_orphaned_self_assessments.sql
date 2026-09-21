@@ -30,6 +30,11 @@
 --
 -- Idempotent: archived rows no longer match `NOT archived`.
 
+--   * Only when the surviving twin is at least as GROUNDED as the orphan. A
+--     twin match alone could archive the row with the longer observation history
+--     in favour of a fresher one, which would throw away exactly the signal this
+--     is meant to consolidate.
+
 UPDATE symbol_nodes o
 SET archived = TRUE,
     updated_at = NOW()
@@ -45,4 +50,19 @@ WHERE o.node_type IN ('self_limitation', 'self_capability')
         -- same assessment: the canonical label is the orphan's label up to the
         -- first clause the enrichment appended.
         AND canon.label = split_part(o.label, ' BECAUSE:', 1)
+        -- never retire the better-evidenced row
+        AND canon.groundedness >= o.groundedness
   );
+
+-- NOT DONE HERE: the metric-bearing `self_observation` duplicates (labels ending
+-- "(accuracy: 20%)", "(3 total)", "... over last 4 cycles)") from the same cause.
+-- A cleanup for them was written and removed: migrations run ONCE, and on
+-- Michelle ALL 26 live self_observation rows are metric-bearing, so no
+-- stable-label twin exists yet for the twin-guard to find. The statement would
+-- archive nothing on the only run it gets. A migration that depends on the new
+-- code having already run a cycle is the wrong vehicle.
+--
+-- Those rows are `self_observation` at salience 0.7 and fade through the normal
+-- decay path, and unlike the orphaned ASSESSMENTS they were not polluting the
+-- hypothesis seed pool with unbounded BECAUSE-chains. If they need collapsing
+-- later it belongs in a maintenance pass that can run repeatedly, not here.
