@@ -615,25 +615,20 @@ async def test_enrichment_deepens_one_assessment_instead_of_orphaning_it():
 # nested regexp_replace calls, and an UPDATE guarded by a correlated EXISTS.
 # Each needs rows and a real planner.
 
-# Migrations that legitimately cannot apply to a throwaway nmem-sym database,
-# because they alter tables owned by the HOST schema. Anything else that fails is
-# a real defect and must surface: a review pointed out that the first version of
-# this helper discarded EVERY exception while its docstring claimed to collect
-# them, so a syntax error in a migration would have passed unnoticed.
-_HOST_SCHEMA_OBJECTS = (
-    "nmem_long_term_memory",
-    "nmem_journal",
-    "nmem_episodic",
-    "nmem_working_memory",
-)
-
-
 async def _migrations(conn):
-    """Apply every shipped migration, in order, and RAISE on an unexpected failure.
+    """Apply every shipped migration, in order, and RAISE on ANY failure.
 
     `schema.sql` is not the whole schema: columns added by migration — e.g.
     `symbol_predictions.expected_by` — are missing without this, and
     `run_retention` sweeps tables far beyond the one under test.
+
+    The first version discarded every exception while its docstring claimed to
+    collect them, so a syntax error in a migration would have passed unnoticed —
+    a review caught that. The second allowlisted "host-owned" tables, which was
+    dead tolerance: measured against a clean throwaway database, ZERO migrations
+    fail, so any allowlist can only ever hide a real defect. If a future migration
+    genuinely cannot apply here, make it idempotent or guard it in the migration
+    itself rather than teaching this helper to look away.
     """
     here = os.path.dirname(os.path.dirname(os.path.abspath(H.__file__)))
     mdir = os.path.join(here, "nmem_sym", "migrations")
@@ -646,13 +641,10 @@ async def _migrations(conn):
             sql = f.read()
         try:
             await conn.execute(sql)
-        except Exception as e:  # noqa: BLE001 — re-raised unless host-owned
-            msg = str(e)
-            if any(obj in msg or obj in sql for obj in _HOST_SCHEMA_OBJECTS):
-                continue
+        except Exception as e:  # noqa: BLE001 — re-raised with the migration named
             raise AssertionError(
-                f"migration {name} failed against a clean throwaway database, and "
-                f"it does not reference a host-owned table: {type(e).__name__}: {e}"
+                f"migration {name} failed against a clean throwaway database: "
+                f"{type(e).__name__}: {e}"
             ) from e
 
 
