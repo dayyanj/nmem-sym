@@ -443,6 +443,10 @@ class DreamstateScheduler:
         self._task: asyncio.Task | None = None
         self._last_session_date: date | None = None
         self._consecutive_empty: int = 0
+        # F25: the hypothesis-generation budget decision for the CURRENT session.
+        # None = no session open, so _run_cycle gates itself per cycle (the legacy
+        # path, and what run_once did before sessions were introduced here).
+        self._session_hypgen: bool | None = None
         self._budget_multiplier: float = 1.0
 
     def start(self) -> asyncio.Task:
@@ -463,9 +467,74 @@ class DreamstateScheduler:
             self._task = None
         log.info("Dreamstate scheduler stopped")
 
+    # ── F25: the hypothesis-generation budget is decided ONCE PER SESSION ──
+    #
+    # Hypothesis generation's yield is only observable a session later: a row
+    # stored now cannot be grounded until it is
+    # hypothesis_grounding_min_age_hours old, against LTM evidence that does not
+    # arrive mid-session. Sampling that signal per cycle — with run_session
+    # executing up to DREAMSTATE_MAX_SESSION_CYCLES back to back — measures
+    # windows of SECONDS and reads them as "learned nothing". Three attempts to
+    # patch that per-cycle each produced a new failure mode (see
+    # dreamstate_gain_yield_from_verdicts' config note). The signal's period is a
+    # session, so the sampling point is a session.
+    #
+    # Decided before the first cycle, consumed unchanged by every cycle.
+    HYPGEN_OP = "hypothesis_generation"
+
+    async def _begin_session_budget(self) -> None:
+        """Measure the PREVIOUS session's harvest, then decide this session.
+
+        Order matters: `should_run_op` must read the EWMA as it stood BEFORE this
+        session's update, and the yield we fold in belongs to the last session's
+        run — which is exactly what `last_ran_at` anchors.
+        """
+        self._session_hypgen = True          # fail open until proven otherwise
+        if not config.settings.dreamstate_gain_yield_from_verdicts:
+            # Legacy per-cycle behaviour: leave the decision unset so _run_cycle
+            # gates itself exactly as it did before this change.
+            self._session_hypgen = None
+            return
+        try:
+            from nmem_sym.gain_budget import (
+                _YIELD_BASIS_VERDICTS, last_run_at, record_op_outcome, should_run_op,
+            )
+            from nmem_sym.hypothesis import learning_yield_since
+
+            since = await last_run_at(self._pool, self.HYPGEN_OP)
+            harvest = await learning_yield_since(
+                self._pool, since,
+                hypothesis_types=["path_bridge"],
+                seed_query_prefix="[dreamstate:")
+            decision = await should_run_op(self._pool, self.HYPGEN_OP)
+            # One EWMA update per session. `harvest is None` (first ever session,
+            # or an unreadable ledger) records RAN-BUT-UNMEASURED: the average is
+            # left alone and should_run_op fails open.
+            await record_op_outcome(
+                self._pool, self.HYPGEN_OP, ran=decision,
+                yield_count=harvest if decision else None,
+                yield_basis=_YIELD_BASIS_VERDICTS)
+            self._session_hypgen = decision
+            log.info("Hypothesis budget for this session: %s "
+                     "(previous session harvested %s verdict(s))",
+                     "RUN" if decision else "SKIP",
+                     "unmeasurable" if harvest is None else harvest)
+        except Exception as e:  # noqa: BLE001 — budgeting must never break a session
+            log.debug("session hypothesis budget failed, running: %s", e)
+            self._session_hypgen = True
+
     async def run_once(self) -> DreamstateStats:
-        """Run a single exploration cycle. For testing and manual invocation."""
-        return await self._run_cycle(cycle_number=1)
+        """Run a single exploration cycle. For testing and manual invocation.
+
+        A session of one, so the budget is decided the same way — otherwise a
+        standalone cycle would sample the verdict signal over a window of
+        seconds, which is the defect this structure exists to avoid.
+        """
+        await self._begin_session_budget()
+        try:
+            return await self._run_cycle(cycle_number=1)
+        finally:
+            self._session_hypgen = None
 
     async def run_session(self, max_cycles: int | None = None) -> list[DreamstateStats]:
         """Run a full dreamstate session with convergence gating.
@@ -476,15 +545,21 @@ class DreamstateScheduler:
         all_stats: list[DreamstateStats] = []
         prev_stats: DreamstateStats | None = None
 
-        for i in range(max_cycles):
-            stats = await self._run_cycle(cycle_number=i + 1)
-            all_stats.append(stats)
+        # One budget decision for the whole session (F25). Cleared in the finally
+        # so a later run_once cannot inherit a stale decision.
+        await self._begin_session_budget()
+        try:
+            for i in range(max_cycles):
+                stats = await self._run_cycle(cycle_number=i + 1)
+                all_stats.append(stats)
 
-            if self._is_converged(stats, prev_stats):
-                log.info("Dreamstate converged after %d cycle(s) (material=%d)",
-                         i + 1, self._material_actions(stats))
-                break
-            prev_stats = stats
+                if self._is_converged(stats, prev_stats):
+                    log.info("Dreamstate converged after %d cycle(s) (material=%d)",
+                             i + 1, self._material_actions(stats))
+                    break
+                prev_stats = stats
+        finally:
+            self._session_hypgen = None
 
         return all_stats
 
@@ -701,21 +776,21 @@ class DreamstateScheduler:
         # (even on cancellation). Closing it after Step 5 — as an earlier finally
         # here did — made Stage D fail with "client has been closed".
         try:
-            # Expected-gain budgeting (Slice D+): hypothesis generation is the dominant
-            # dreamstate cost (an LLM call per exploration). Skip it this cycle when its
-            # recent yield is low; a forced re-measurement keeps it recoverable if the graph
-            # changes. Byte-identical when the flag is off (should_run_op → True).
-            from nmem_sym.gain_budget import (
-                last_run_at, record_op_outcome, should_run_op,
-            )
-            # Captured BEFORE the run: the window over which the PREVIOUS run's
-            # output had a chance to reach a verdict (see the yield note below).
-            # Only when verdict-yield is selected — the legacy path must stay
-            # byte-identical, and this call ensures the table + issues a SELECT.
-            _gain_since = None
-            if config.settings.dreamstate_gain_yield_from_verdicts:
-                _gain_since = await last_run_at(self._pool, "hypothesis_generation")
-            if await should_run_op(self._pool, "hypothesis_generation"):
+            # Expected-gain budgeting (Slice D+): hypothesis generation is the
+            # dominant dreamstate cost (an LLM call per exploration).
+            #
+            # The DECISION is made once per session by _begin_session_budget and
+            # consumed here unchanged — the verdict signal's period is a session,
+            # so sampling it per cycle measured windows of seconds (F25). When the
+            # verdict-yield flag is off, `_session_hypgen` is None and this falls
+            # back to the original per-cycle gate, byte-identical.
+            from nmem_sym.gain_budget import record_op_outcome, should_run_op
+            _session_decision = getattr(self, "_session_hypgen", None)
+            if _session_decision is None:
+                _run_hypgen = await should_run_op(self._pool, self.HYPGEN_OP)
+            else:
+                _run_hypgen = _session_decision
+            if _run_hypgen:
                 _hyp_before = stats.hypotheses_generated
                 for result in all_results:
                     try:
@@ -747,71 +822,21 @@ class DreamstateScheduler:
                             })
                     except Exception as e:
                         log.warning("  Hypothesis generation failed: %s", e)
-                # YIELD = value, not volume.
-                #
-                # This used to be `stats.hypotheses_generated - _hyp_before` — the
-                # number of rows stored. That makes the budget reward whichever op
-                # emits the most rows and then shields it from throttling: live on
-                # Michelle it reached gain_ewma 24.26 against a 0.5 floor (48x),
-                # ranked her most productive op, while 93% of those hypotheses were
-                # self-confirmed and 56% unfalsifiable. She reported burning cycles
-                # on hypothesis generation; the throttle meant to stop that was the
-                # thing causing it.
-                #
-                # Now: gradable terminal verdicts reached since this op last ran —
-                # a LAGGING signal that falls when the loop stops resolving
-                # anything. Unmeasurable (no prior run, or no ledger on this
-                # deployment) records RAN-BUT-UNMEASURED and leaves the average
-                # alone; it does NOT fall back to the stored count. See below.
-                _stored = stats.hypotheses_generated - _hyp_before
-                _yield = _stored
-                if config.settings.dreamstate_gain_yield_from_verdicts:
-                    from nmem_sym.hypothesis import learning_yield_since
-                    # ATTRIBUTED by shape AND producer. Shape alone is not
-                    # enough: api.hypothesize() (the MCP tool) and
-                    # bridge.hypothesize_for_query also write path_bridge rows,
-                    # so a shape-only filter would credit host- and query-driven
-                    # verdicts to this op and hold it above the floor while its
-                    # own output resolved nothing — F25 under a new name. The
-                    # `[dreamstate:` seed_query prefix is stamped by this
-                    # cascade's own activation (see spread_activation below).
-                    _yield = await learning_yield_since(
-                        self._pool, _gain_since,
-                        hypothesis_types=["path_bridge"],
-                        seed_query_prefix="[dreamstate:")
-                    if _yield is None:
-                        # Unmeasurable. Record RAN-BUT-UNMEASURED: the EWMA is
-                        # left alone rather than fed the stored-row count (the
-                        # volume signal this change removes) or a 0 (which would
-                        # throttle a healthy op). Persistent unmeasurability
-                        # fails OPEN in should_run_op.
-                        # Only a real fault is worth an operator's attention. With
-                        # the BUDGET disabled there is no window by construction,
-                        # and logging "ledger unavailable" every cycle would point
-                        # at a problem that does not exist.
-                        if config.settings.dreamstate_gain_budget_enabled:
-                            log.info("  hypothesis_generation yield unmeasurable "
-                                     "(no window or ledger unavailable) — "
-                                     "EWMA unchanged, budget fails open")
-                    else:
-                        log.info("  hypothesis_generation yield: %d path_bridge "
-                                 "verdict(s) since last run (stored %d this cycle)",
-                                 _yield, _stored)
-                from nmem_sym.gain_budget import (
-                    _YIELD_BASIS_ROWS, _YIELD_BASIS_VERDICTS,
-                )
-                await record_op_outcome(
-                    self._pool, "hypothesis_generation", ran=True,
-                    yield_count=_yield,
-                    # Declaring the units is what lets the budget discard a stored
-                    # average computed the old way instead of blending with it.
-                    yield_basis=(_YIELD_BASIS_VERDICTS
-                                 if config.settings.dreamstate_gain_yield_from_verdicts
-                                 else _YIELD_BASIS_ROWS))
+                # The session's EWMA update happens in _begin_session_budget, not
+                # here: a per-cycle record folded a structurally-empty window into
+                # the average once per cycle. Only the legacy path still records
+                # per cycle, and it records what it always did.
+                if _session_decision is None:
+                    await record_op_outcome(
+                        self._pool, self.HYPGEN_OP, ran=True,
+                        yield_count=stats.hypotheses_generated - _hyp_before)
             else:
-                await record_op_outcome(self._pool, "hypothesis_generation", ran=False)
+                if _session_decision is None:
+                    await record_op_outcome(self._pool, self.HYPGEN_OP, ran=False)
                 stats.hypothesis_generation_skipped = True
-                log.info("  Hypothesis generation skipped this cycle (low expected gain)")
+                log.info("  Hypothesis generation skipped (%s)",
+                         "session budget" if _session_decision is not None
+                         else "low expected gain this cycle")
 
             # Step 6: Hypotheses for structural holes (top 5)
             if holes:
@@ -1159,19 +1184,15 @@ class DreamstateScheduler:
     def _is_converged(self, current: DreamstateStats, previous: DreamstateStats | None) -> bool:
         """Convergence: 2 consecutive low-action cycles.
 
-        A cycle whose hypothesis generation was SKIPPED BY THE BUDGET is not a
-        data point. `_material_actions` is dominated by `hypotheses_stored`, so a
-        deliberate skip looks identical to an exhausted graph — and it would then
-        shrink the exploration budget and end the session early, throttling hole
-        detection and Hebbian consolidation because a DIFFERENT op was throttled.
-        That branch was unreachable before verdict-based yield made the budget
-        actually bite, so the conflation had never been exercised.
-
-        Bounded: `_MAX_SKIPS` forces a re-measurement within 5 cycles and
-        `max_cycles` caps the session, so this cannot defer convergence forever.
+        NOTE on budget-skipped cycles. An earlier version returned False for them,
+        reasoning that a deliberate skip should not be read as an exhausted graph.
+        That was right while the budget decided PER CYCLE — but the decision is now
+        made once per session, so a skipped cycle means "this whole session is a
+        light one", and ending it early is the intended saving rather than a
+        misreading. Suppressing convergence instead made every throttled session
+        run to its full max_cycles, buying extra exploration/hole/Hebbian passes to
+        save the hypothesis op's LLM calls — a net cost regression.
         """
-        if current.hypothesis_generation_skipped:
-            return False
         threshold = config.DREAMSTATE_CONVERGENCE_THRESHOLD
         cur = self._material_actions(current)
         if previous is None:
@@ -1182,12 +1203,9 @@ class DreamstateScheduler:
     def _update_diminishing_returns(self, stats: DreamstateStats):
         """Reduce budget after K consecutive empty cycles. Reset on success.
 
-        A budget-skipped cycle is neither empty nor productive — we did not look.
-        Counting it as empty would let one op's throttle halve the exploration
-        budget for every other op.
+        Budget-skipped cycles are counted normally — see `_is_converged` for why
+        the session-scoped decision makes that the right reading.
         """
-        if stats.hypothesis_generation_skipped:
-            return
         material = self._material_actions(stats)
         if material == 0:
             self._consecutive_empty += 1

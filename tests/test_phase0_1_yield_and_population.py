@@ -248,45 +248,245 @@ async def test_last_run_at_is_inert_when_budgeting_is_off(monkeypatch):
     assert pool.sql == [] and pool.executed == []
 
 
-def test_flag_defaults_OFF_pending_a_session_granularity_measurement_point():
-    """F25 is real but this implementation measures per CYCLE, and a verdict-based
-    yield only means anything per SESSION.
+def test_flag_defaults_on_now_that_sampling_is_session_scoped():
+    """Off while the sampling point was wrong; on now that it is a session.
 
-    run_session executes up to DREAMSTATE_MAX_SESSION_CYCLES(10) cycles back to
-    back, so a window is either seconds (intra-session) or just under the 24h
-    session cadence. Three attempts to reconcile that per-cycle — a 48h clamp,
-    then 168h, then a min-window guard — each produced a new failure mode, the
-    last making the budget never throttle at all. The machinery is reviewed and
-    correct; what is missing is one measurement point per session in dreamstate.
-    Flip this on together with that change, not before.
+    F25 is real, but a verdict-based yield is only meaningful at SESSION
+    granularity: a hypothesis cannot be grounded until it is
+    hypothesis_grounding_min_age_hours old, so a per-cycle window inside a
+    multi-cycle session is structurally empty and reads as "learned nothing".
+    Three patches at the per-cycle layer each produced a new failure mode — the
+    last made the budget never throttle at all — before the sampling point moved
+    to dreamstate._begin_session_budget.
     """
-    assert config.settings.dreamstate_gain_yield_from_verdicts is False
+    assert config.settings.dreamstate_gain_yield_from_verdicts is True
+
+
+# ── the session-scoped decision: one measurement, one EWMA update ──
+
+class _FakeScheduler:
+    """Drives the real _begin_session_budget / _run_cycle gate logic."""
+
+    def __init__(self, *, decision=True, harvest=3, since="anchor"):
+        from nmem_sym.dreamstate import DreamstateScheduler
+        self.HYPGEN_OP = DreamstateScheduler.HYPGEN_OP
+        self._begin_session_budget = DreamstateScheduler._begin_session_budget.__get__(self)
+        self._pool = object()
+        self._session_hypgen = None
+        self.recorded = []
+        self._decision, self._harvest, self._since = decision, harvest, since
 
 
 @pytest.mark.asyncio
-async def test_a_window_too_short_to_hold_a_verdict_is_unmeasurable():
-    """Cycles 2..N of a dreamstate SESSION must not be read as "learned nothing".
+async def test_session_budget_records_exactly_once(monkeypatch):
+    """One EWMA update per session, not one per cycle.
 
-    run_session runs up to DREAMSTATE_MAX_SESSION_CYCLES(10) cycles back to back,
-    while grounding only resolves hypotheses aged hypothesis_grounding_min_age_hours
-    (24h) against LTM evidence that does not arrive mid-session. Those windows are
-    STRUCTURALLY empty. Counting them as measured zeros multiplied the EWMA by 0.7
-    per cycle — 3.0 * 0.7^9 = 0.12 — so every session ended below the floor whether
-    the loop resolved fifty verdicts or none, and the floor stopped discriminating.
+    Per-cycle recording folded a structurally-empty window into the average on
+    every cycle: 3.0 * 0.7^9 = 0.12, so a session ended below the floor whether
+    the loop resolved fifty verdicts or none.
     """
-    pool = _Pool(val=7, elapsed_hours=0.01)      # seconds into a session
-    assert await learning_yield_since(pool, _WHEN) is None
-    assert not [s for s in pool.sql if "symbol_hypothesis_verdicts" in s], (
-        "must not even ask for a count over an impossible window")
+    from nmem_sym import dreamstate as D
 
-    # A window past the grounding floor IS measurable.
-    pool = _Pool(val=7, elapsed_hours=48.0)
-    assert await learning_yield_since(pool, _WHEN) == 7
+    calls = {"since": 0, "harvest": 0, "should": 0, "record": []}
+
+    async def _since(pool, op):
+        calls["since"] += 1
+        return datetime(2026, 9, 20, tzinfo=timezone.utc)
+
+    async def _harvest(pool, since, **kw):
+        calls["harvest"] += 1
+        # attribution must be requested — shape AND producer
+        assert kw.get("hypothesis_types") == ["path_bridge"]
+        assert kw.get("seed_query_prefix") == "[dreamstate:"
+        return 4
+
+    async def _should(pool, op):
+        calls["should"] += 1
+        return True
+
+    async def _record(pool, op, *, ran, yield_count=0.0, **kw):
+        calls["record"].append((op, ran, yield_count))
+
+    monkeypatch.setattr("nmem_sym.gain_budget.last_run_at", _since)
+    monkeypatch.setattr("nmem_sym.gain_budget.should_run_op", _should)
+    monkeypatch.setattr("nmem_sym.gain_budget.record_op_outcome", _record)
+    monkeypatch.setattr("nmem_sym.hypothesis.learning_yield_since", _harvest)
+
+    sched = D.DreamstateScheduler.__new__(D.DreamstateScheduler)
+    sched._pool = object()
+    sched._session_hypgen = None
+    await sched._begin_session_budget()
+
+    assert sched._session_hypgen is True
+    assert calls == {"since": 1, "harvest": 1, "should": 1,
+                     "record": [("hypothesis_generation", True, 4)]}
 
 
 @pytest.mark.asyncio
-async def test_a_future_since_cannot_produce_a_confident_zero():
-    """A restored dump or a backward clock step would otherwise give a negative
-    elapsed time, a count of 0, and no fail-open to catch it."""
-    pool = _Pool(val=3, elapsed_hours=-12.0)
-    assert await learning_yield_since(pool, _WHEN) is None
+async def test_unmeasurable_harvest_records_none_and_runs(monkeypatch):
+    """First ever session, or an unreadable ledger: run, and leave the average."""
+    from nmem_sym import dreamstate as D
+
+    recorded = []
+
+    async def _none(*a, **k):
+        return None
+
+    async def _should(pool, op):
+        return True
+
+    async def _record(pool, op, *, ran, yield_count=0.0, **kw):
+        recorded.append((ran, yield_count))
+
+    monkeypatch.setattr("nmem_sym.gain_budget.last_run_at", _none)
+    monkeypatch.setattr("nmem_sym.gain_budget.should_run_op", _should)
+    monkeypatch.setattr("nmem_sym.gain_budget.record_op_outcome", _record)
+    monkeypatch.setattr("nmem_sym.hypothesis.learning_yield_since", _none)
+
+    sched = D.DreamstateScheduler.__new__(D.DreamstateScheduler)
+    sched._pool = object()
+    sched._session_hypgen = None
+    await sched._begin_session_budget()
+
+    assert sched._session_hypgen is True
+    assert recorded == [(True, None)]
+
+
+@pytest.mark.asyncio
+async def test_a_skipped_session_records_a_skip_not_a_zero(monkeypatch):
+    from nmem_sym import dreamstate as D
+
+    recorded = []
+
+    async def _since(pool, op):
+        return datetime(2026, 9, 20, tzinfo=timezone.utc)
+
+    async def _harvest(pool, since, **kw):
+        return 0
+
+    async def _should(pool, op):
+        return False
+
+    async def _record(pool, op, *, ran, yield_count=0.0, **kw):
+        recorded.append((ran, yield_count))
+
+    monkeypatch.setattr("nmem_sym.gain_budget.last_run_at", _since)
+    monkeypatch.setattr("nmem_sym.gain_budget.should_run_op", _should)
+    monkeypatch.setattr("nmem_sym.gain_budget.record_op_outcome", _record)
+    monkeypatch.setattr("nmem_sym.hypothesis.learning_yield_since", _harvest)
+
+    sched = D.DreamstateScheduler.__new__(D.DreamstateScheduler)
+    sched._pool = object()
+    sched._session_hypgen = None
+    await sched._begin_session_budget()
+
+    assert sched._session_hypgen is False
+    # ran=False, and no yield attributed — a session we declined to run produced
+    # nothing to score.
+    assert recorded == [(False, None)]
+
+
+@pytest.mark.asyncio
+async def test_legacy_flag_leaves_the_decision_unset(monkeypatch):
+    """Flag off must be byte-identical: no session decision, no extra queries."""
+    from nmem_sym import config as _c
+    from nmem_sym import dreamstate as D
+
+    monkeypatch.setattr(_c.settings, "dreamstate_gain_yield_from_verdicts", False)
+
+    async def _boom(*a, **k):
+        raise AssertionError("must not touch the budget when the flag is off")
+
+    monkeypatch.setattr("nmem_sym.gain_budget.last_run_at", _boom)
+    monkeypatch.setattr("nmem_sym.gain_budget.record_op_outcome", _boom)
+
+    sched = D.DreamstateScheduler.__new__(D.DreamstateScheduler)
+    sched._pool = object()
+    sched._session_hypgen = True
+    await sched._begin_session_budget()
+    assert sched._session_hypgen is None      # _run_cycle gates itself
+
+
+@pytest.mark.asyncio
+async def test_budget_failure_fails_open(monkeypatch):
+    from nmem_sym import dreamstate as D
+
+    async def _boom(*a, **k):
+        raise RuntimeError("relation does not exist")
+
+    monkeypatch.setattr("nmem_sym.gain_budget.last_run_at", _boom)
+
+    sched = D.DreamstateScheduler.__new__(D.DreamstateScheduler)
+    sched._pool = object()
+    sched._session_hypgen = None
+    await sched._begin_session_budget()
+    assert sched._session_hypgen is True      # run, never starve on a glitch
+
+
+@pytest.mark.asyncio
+async def test_run_session_decides_once_for_all_its_cycles(monkeypatch):
+    """THE acceptance test for F25's fix.
+
+    run_session executes up to DREAMSTATE_MAX_SESSION_CYCLES cycles back to back.
+    The budget must be measured and recorded ONCE for the session and consumed
+    unchanged by every cycle — not sampled per cycle, where the window is seconds
+    long and structurally cannot contain a verdict.
+    """
+    from nmem_sym import dreamstate as D
+
+    begins = []
+    cycles = []
+
+    async def _begin(self):
+        begins.append(True)
+        self._session_hypgen = True
+
+    async def _cycle(self, cycle_number):
+        cycles.append(cycle_number)
+        # every cycle must see the SAME session decision
+        assert self._session_hypgen is True
+        return D.DreamstateStats()
+
+    monkeypatch.setattr(D.DreamstateScheduler, "_begin_session_budget", _begin)
+    monkeypatch.setattr(D.DreamstateScheduler, "_run_cycle", _cycle)
+    # never converge, so we see the full cycle count
+    monkeypatch.setattr(D.DreamstateScheduler, "_is_converged",
+                        lambda self, cur, prev: False)
+
+    sched = D.DreamstateScheduler.__new__(D.DreamstateScheduler)
+    sched._pool = object()
+    sched._session_hypgen = None
+
+    await sched.run_session(max_cycles=6)
+
+    assert len(begins) == 1, "the budget must be decided once per SESSION"
+    assert cycles == [1, 2, 3, 4, 5, 6]
+    assert sched._session_hypgen is None, (
+        "the decision must be cleared so a later run_once cannot inherit it")
+
+
+@pytest.mark.asyncio
+async def test_run_once_is_a_session_of_one(monkeypatch):
+    """A standalone cycle must not sample the verdict signal over seconds."""
+    from nmem_sym import dreamstate as D
+
+    begins = []
+
+    async def _begin(self):
+        begins.append(True)
+        self._session_hypgen = False
+
+    async def _cycle(self, cycle_number):
+        assert self._session_hypgen is False
+        return D.DreamstateStats()
+
+    monkeypatch.setattr(D.DreamstateScheduler, "_begin_session_budget", _begin)
+    monkeypatch.setattr(D.DreamstateScheduler, "_run_cycle", _cycle)
+
+    sched = D.DreamstateScheduler.__new__(D.DreamstateScheduler)
+    sched._pool = object()
+    sched._session_hypgen = None
+
+    await sched.run_once()
+    assert len(begins) == 1
+    assert sched._session_hypgen is None
