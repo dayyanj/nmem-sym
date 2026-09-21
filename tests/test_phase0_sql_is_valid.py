@@ -1068,3 +1068,86 @@ async def test_the_built_derivation_sql_maps_every_template():
         assert not unstable, f"current labels treated as legacy: {unstable}"
     finally:
         await conn.close()
+
+
+async def test_no_two_labels_derive_to_the_same_canonical():
+    """The property that makes the equality guard sound.
+
+    If two DIFFERENT labels derive to one canonical string, equality stops meaning
+    "the same observation" and the sweep archives an unrelated row — the defect
+    that blocked two review rounds, in its general form rather than one
+    counterexample. The domains below are adversarial on purpose: they are shaped
+    like metrics, carry quotes, em dashes and nested parentheses, because the
+    domain slot is an unconstrained interpolation fed by an LLM-extracted cluster
+    label and can contain any of that.
+
+    Derived by POSTGRES using the built expression, not by a Python copy of it.
+    """
+    import itertools
+    import re as _re
+    from nmem_sym import self_model as SM
+
+    domains = [
+        "event", "event_sequence", "concept",
+        "Unicode block (128 symbols)", "thing (3 total)", "x (accuracy: 40%)",
+        "a' is strong in b", "drive — it fired 2 times consecutively",
+        "'quoted'", "a (30 symbols) vs 'b' (4 symbols)",
+    ]
+    labels = set()
+    for pat, _rep in SM._LEGACY_TEMPLATES:
+        n = _re.compile(pat).groups
+        body = pat[1:-1].replace(r'\(', '(').replace(r'\)', ')')
+        body = _re.sub(r'\[0-9\]\+', '7', body).replace('[+-]?', '+')
+        if n == 0:
+            labels.add(body)
+            continue
+        for combo in itertools.product(domains, repeat=n):
+            s = body
+            for d in combo:
+                s = s.replace('(.+)', d, 1)
+            labels.add(s)
+    # What the CURRENT writers emit must never be treated as legacy, or the sweep
+    # would hunt for a replacement for today's own label.
+    current = [
+        "I have very few nodes about event",
+        "My predictions about concept are often wrong",
+        "My predictions about entity are reliable",
+        "My accuracy on entity is improving", "My accuracy on entity is degrading",
+        "I'm fixated on the curiosity drive", "I'm neglecting the social drive",
+        "My attention is skewed toward curiosity",
+        "Agent 'michelle' is strong in a, b",
+        "Knowledge is heavily concentrated in agent 'a' vs 'b'",
+        "My integration bridge is reporting errors",
+        "My hypothesis hit rate is dropping",
+        "I'm good at predicting entity outcomes",
+        "I struggle with concept predictions",
+        "I have dense knowledge about thermodynamics",
+        "I have sparse coverage of chemistry",
+    ]
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        expr = SM.legacy_to_canonical_sql("v.label")
+        rows = await conn.fetch(
+            f"SELECT v.label, {expr} AS canonical "
+            f"FROM unnest($1::text[]) AS v(label)",
+            sorted(labels) + current)
+        seen, collisions = {}, []
+        for r in rows:
+            label, canonical = r["label"], r["canonical"]
+            if label in current:
+                assert canonical == label, (
+                    f"a CURRENT label is treated as legacy: {label!r} -> {canonical!r}")
+                continue
+            if canonical == label:
+                continue
+            if canonical in seen and seen[canonical] != label:
+                collisions.append((seen[canonical], label, canonical))
+            seen[canonical] = label
+        assert not collisions, "\n".join(
+            f"{a!r}\nand {b!r}\nboth derive to {c!r}" for a, b, c in collisions[:5])
+        assert len(seen) > 200, (
+            f"only {len(seen)} labels exercised the derivation — the generator "
+            f"stopped matching the templates, so this proves nothing")
+    finally:
+        await conn.close()
