@@ -6080,8 +6080,14 @@ class SymbolBridge:
         """
         pool = self._graph.pool
         try:
+            # The terminal status IS `unfalsified`, not `archived`. Two reasons, and the first
+            # is a hard contract: record_verdicts_bulk ledgers a verdict only `AND h.status = $2`
+            # — it reads the committed status so the ledger can never invent a verdict that never
+            # happened. Archiving to a different word therefore writes the row and silently
+            # ledgers NOTHING (observed live: hypothesis #245 archived, zero verdict rows).
+            # Second, D4's own note says Phase 3 introduces "the terminal `unfalsified` STATUS".
             updated = await pool.execute(
-                "UPDATE symbol_hypotheses SET status = 'archived' "
+                "UPDATE symbol_hypotheses SET status = 'unfalsified' "
                 "WHERE id = $1 AND status = 'speculative'", int(fingerprint))
         except Exception:
             log.warning("give-up: archiving hypothesis %s failed", fingerprint, exc_info=True)

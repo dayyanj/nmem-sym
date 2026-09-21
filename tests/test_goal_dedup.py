@@ -146,3 +146,53 @@ async def test_dedup_is_scoped_per_owner(conn, on):
     a = await goals_mod.create_goal(conn, emb, "Grep for DJ-AI", owner_agent="a")
     b = await goals_mod.create_goal(conn, emb, "Grep for DJ-AI", owner_agent="b")
     assert a != b, "one agent's goal must not suppress another's"
+
+
+# ── D4: the terminal status must BE the verdict word (real SQL) ──────────────
+# The unit tests mocked record_verdict and so could not see this: record_verdicts_bulk ledgers
+# `AND h.status = $2`, deliberately reading the COMMITTED status so the ledger can never invent a
+# verdict that never happened. The first implementation archived to 'archived' while ledgering
+# 'unfalsified' — the archive succeeded, the ledger silently wrote nothing, and the failure was
+# swallowed because the ledger is write-only observability. Caught only on the live agent.
+#
+# Built in an ISOLATED SCHEMA: `symbol_hypotheses` is shared by much of the suite, and an earlier
+# draft of this test DROPped it on the common database and broke 25 unrelated tests.
+
+@pytest_asyncio.fixture
+async def vschema():
+    c = await asyncpg.connect(_DSN)
+    await c.execute("DROP SCHEMA IF EXISTS d4test CASCADE; CREATE SCHEMA d4test")
+    await c.execute("SET search_path TO d4test")
+    await c.execute("""CREATE TABLE symbol_hypotheses (id BIGSERIAL PRIMARY KEY,
+        description TEXT, path_nodes JSONB, hypothesis_type TEXT, surprise_level TEXT,
+        status TEXT, evidence_confirming INT DEFAULT 0, evidence_refuting INT DEFAULT 0)""")
+    await c.execute("""CREATE TABLE symbol_hypothesis_verdicts (id BIGSERIAL PRIMARY KEY,
+        hypothesis_id BIGINT, hypothesis_type TEXT, verdict TEXT, surprise_level TEXT,
+        evidence_confirming INT, evidence_refuting INT, endpoint_class TEXT,
+        decided_at TIMESTAMPTZ NOT NULL DEFAULT NOW())""")
+    await c.execute("CREATE UNIQUE INDEX ON symbol_hypothesis_verdicts (hypothesis_id, verdict)")
+    await c.execute("CREATE TABLE symbol_nodes (id BIGSERIAL PRIMARY KEY, node_type TEXT)")
+    await c.execute("INSERT INTO symbol_nodes (id,node_type) VALUES (1,'c'),(2,'c')")
+    try:
+        yield c
+    finally:
+        await c.execute("DROP SCHEMA IF EXISTS d4test CASCADE")
+        await c.close()
+
+
+async def test_unfalsified_verdict_is_ledgered_only_when_status_matches(vschema):
+    from nmem_sym import hypothesis as H
+    await vschema.execute("INSERT INTO symbol_hypotheses (id,description,path_nodes,"
+                          "hypothesis_type,surprise_level,status) VALUES "
+                          "(1,'x','[1,2]'::jsonb,'path_bridge','moderate','unfalsified'),"
+                          "(2,'y','[1,2]'::jsonb,'path_bridge','moderate','archived')")
+
+    assert await H.record_verdict(vschema, 1, "unfalsified") is True
+    assert await vschema.fetchval(
+        "SELECT count(*) FROM symbol_hypothesis_verdicts WHERE hypothesis_id=1") == 1
+
+    # The bug: status 'archived' + verdict 'unfalsified' writes NOTHING, and says so only by
+    # returning False. Nothing raises; the ledger is write-only observability.
+    assert await H.record_verdict(vschema, 2, "unfalsified") is False
+    assert await vschema.fetchval(
+        "SELECT count(*) FROM symbol_hypothesis_verdicts WHERE hypothesis_id=2") == 0

@@ -348,7 +348,9 @@ async def test_gives_up_after_the_configured_attempts(monkeypatch):
     await _verify_speculation(b, monkeypatch)
 
     sql = b._graph.pool.execute.await_args.args[0]
-    assert "status = 'archived'" in sql
+    assert "status = 'unfalsified'" in sql, (
+        "the terminal status must BE the verdict word: record_verdicts_bulk ledgers only "
+        "`AND h.status = $2`, so any other status silently writes no ledger row")
     assert "status = 'speculative'" in sql, (
         "the archive must be guarded on the current status, or a concurrent grounding is clobbered")
     verdict.assert_awaited_once()

@@ -2607,7 +2607,7 @@ async def hypothesis_stats(pool: asyncpg.Pool) -> dict:
         terminal_other = await pool.fetchval(
             "SELECT COUNT(*) FROM symbol_hypotheses "
             "WHERE surprise_level IS DISTINCT FROM 'low' "
-            "  AND status IN ('superseded', 'archived')"
+            "  AND status IN ('superseded', 'archived', 'unfalsified')"
         ) or 0
     except Exception as e:  # noqa: BLE001 — pre-0.6.0 schema
         log.debug("gradable terminal_other unavailable: %s", e)
@@ -3803,7 +3803,7 @@ async def detect_competitors(
             SELECT id, path_nodes
             FROM symbol_hypotheses
             WHERE hypothesis_type = $1
-              AND status NOT IN ('archived', 'superseded')
+              AND status NOT IN ('archived', 'superseded', 'unfalsified')
               AND path_nodes IS NOT NULL
               AND id != COALESCE($2, 0)
             ORDER BY created_at DESC
