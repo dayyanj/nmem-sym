@@ -447,6 +447,7 @@ class DreamstateScheduler:
         # None = no session open, so _run_cycle gates itself per cycle (the legacy
         # path, and what run_once did before sessions were introduced here).
         self._session_hypgen: bool | None = None
+        self._pending_yield: int | None = None
         self._budget_multiplier: float = 1.0
 
     def start(self) -> asyncio.Task:
@@ -467,61 +468,73 @@ class DreamstateScheduler:
             self._task = None
         log.info("Dreamstate scheduler stopped")
 
-    # ── F25: the hypothesis-generation budget is decided ONCE PER SESSION ──
+    # ── F25: budget hypothesis generation on what it RESOLVES, not what it emits ──
     #
-    # Hypothesis generation's yield is only observable a session later: a row
-    # stored now cannot be grounded until it is
-    # hypothesis_grounding_min_age_hours old, against LTM evidence that does not
-    # arrive mid-session. Sampling that signal per cycle — with run_session
-    # executing up to DREAMSTATE_MAX_SESSION_CYCLES back to back — measures
-    # windows of SECONDS and reads them as "learned nothing". Three attempts to
-    # patch that per-cycle each produced a new failure mode (see
-    # dreamstate_gain_yield_from_verdicts' config note). The signal's period is a
-    # session, so the sampling point is a session.
-    #
-    # Decided before the first cycle, consumed unchanged by every cycle.
+    # The gate is decided once per invocation and consumed by every cycle, and the
+    # yield is measured over a FIXED lookback rather than "since this op last ran".
+    # Run-anchored windows were the trap: dreams are event-driven in production
+    # (bridge._do_dreamstate -> graph.dreamstate_once(), one trigger evaluated on
+    # node growth), so consecutive runs can be minutes apart, while a hypothesis
+    # cannot be grounded until it is hypothesis_grounding_min_age_hours old. Every
+    # run-anchored variant therefore measured a structurally-empty window, and the
+    # guard against that made the op never throttle because each run re-anchored.
     HYPGEN_OP = "hypothesis_generation"
 
-    async def _begin_session_budget(self) -> None:
-        """Measure the PREVIOUS session's harvest, then decide this session.
-
-        Order matters: `should_run_op` must read the EWMA as it stood BEFORE this
-        session's update, and the yield we fold in belongs to the last session's
-        run — which is exactly what `last_ran_at` anchors.
-        """
+    async def _begin_budget(self) -> None:
+        """Measure the recent harvest and decide whether to generate this run."""
         self._session_hypgen = True          # fail open until proven otherwise
+        self._pending_yield = None
         if not config.settings.dreamstate_gain_yield_from_verdicts:
             # Legacy per-cycle behaviour: leave the decision unset so _run_cycle
-            # gates itself exactly as it did before this change.
+            # gates and records itself exactly as it did before this change.
             self._session_hypgen = None
             return
         try:
-            from nmem_sym.gain_budget import (
-                _YIELD_BASIS_VERDICTS, last_run_at, record_op_outcome, should_run_op,
-            )
-            from nmem_sym.hypothesis import learning_yield_since
+            from nmem_sym.gain_budget import should_run_op
+            from nmem_sym.hypothesis import learning_yield_rate
 
-            since = await last_run_at(self._pool, self.HYPGEN_OP)
-            harvest = await learning_yield_since(
-                self._pool, since,
+            harvest = await learning_yield_rate(
+                self._pool,
+                window_hours=config.settings.dreamstate_gain_window_hours,
                 hypothesis_types=["path_bridge"],
                 seed_query_prefix="[dreamstate:")
+            # Decided on the EWMA as it stands BEFORE this run's harvest is folded
+            # in. NOTE this delays recovery from a below-floor state by up to
+            # _MAX_SKIPS runs after the evidence exists; the forced re-measurement
+            # is exactly that bound, so the delay is capped rather than open-ended.
             decision = await should_run_op(self._pool, self.HYPGEN_OP)
-            # One EWMA update per session. `harvest is None` (first ever session,
-            # or an unreadable ledger) records RAN-BUT-UNMEASURED: the average is
-            # left alone and should_run_op fails open.
-            await record_op_outcome(
-                self._pool, self.HYPGEN_OP, ran=decision,
-                yield_count=harvest if decision else None,
-                yield_basis=_YIELD_BASIS_VERDICTS)
             self._session_hypgen = decision
-            log.info("Hypothesis budget for this session: %s "
-                     "(previous session harvested %s verdict(s))",
-                     "RUN" if decision else "SKIP",
-                     "unmeasurable" if harvest is None else harvest)
-        except Exception as e:  # noqa: BLE001 — budgeting must never break a session
-            log.debug("session hypothesis budget failed, running: %s", e)
+            self._pending_yield = harvest
+            if config.settings.dreamstate_gain_budget_enabled:
+                log.info("Hypothesis budget: %s (%s verdict(s) resolved in the "
+                         "last %dh)", "RUN" if decision else "SKIP",
+                         "unmeasurable" if harvest is None else harvest,
+                         config.settings.dreamstate_gain_window_hours)
+        except Exception as e:  # noqa: BLE001 — budgeting must never break a run
+            log.debug("hypothesis budget failed, running: %s", e)
             self._session_hypgen = True
+            self._pending_yield = None
+
+    async def _end_budget(self) -> None:
+        """Record the outcome ONCE, after the work actually happened.
+
+        Booking `ran=True` up front (the earlier cut) credited a run that an
+        empty-graph early return, a no-targets return or a mid-run stop() may never
+        have performed.
+        """
+        if self._session_hypgen is None:
+            return                            # legacy path records per cycle
+        try:
+            from nmem_sym.gain_budget import _YIELD_BASIS_VERDICTS, record_op_outcome
+            await record_op_outcome(
+                self._pool, self.HYPGEN_OP, ran=bool(self._session_hypgen),
+                yield_count=self._pending_yield if self._session_hypgen else None,
+                yield_basis=_YIELD_BASIS_VERDICTS)
+        except Exception as e:  # noqa: BLE001
+            log.debug("hypothesis budget record failed: %s", e)
+        finally:
+            self._session_hypgen = None
+            self._pending_yield = None
 
     async def run_once(self) -> DreamstateStats:
         """Run a single exploration cycle. For testing and manual invocation.
@@ -530,11 +543,11 @@ class DreamstateScheduler:
         standalone cycle would sample the verdict signal over a window of
         seconds, which is the defect this structure exists to avoid.
         """
-        await self._begin_session_budget()
+        await self._begin_budget()
         try:
             return await self._run_cycle(cycle_number=1)
         finally:
-            self._session_hypgen = None
+            await self._end_budget()
 
     async def run_session(self, max_cycles: int | None = None) -> list[DreamstateStats]:
         """Run a full dreamstate session with convergence gating.
@@ -547,7 +560,7 @@ class DreamstateScheduler:
 
         # One budget decision for the whole session (F25). Cleared in the finally
         # so a later run_once cannot inherit a stale decision.
-        await self._begin_session_budget()
+        await self._begin_budget()
         try:
             for i in range(max_cycles):
                 stats = await self._run_cycle(cycle_number=i + 1)
@@ -559,7 +572,7 @@ class DreamstateScheduler:
                     break
                 prev_stats = stats
         finally:
-            self._session_hypgen = None
+            await self._end_budget()
 
         return all_stats
 
@@ -779,13 +792,13 @@ class DreamstateScheduler:
             # Expected-gain budgeting (Slice D+): hypothesis generation is the
             # dominant dreamstate cost (an LLM call per exploration).
             #
-            # The DECISION is made once per session by _begin_session_budget and
+            # The DECISION is made once per invocation by _begin_budget and
             # consumed here unchanged — the verdict signal's period is a session,
             # so sampling it per cycle measured windows of seconds (F25). When the
             # verdict-yield flag is off, `_session_hypgen` is None and this falls
             # back to the original per-cycle gate, byte-identical.
             from nmem_sym.gain_budget import record_op_outcome, should_run_op
-            _session_decision = getattr(self, "_session_hypgen", None)
+            _session_decision = self._session_hypgen
             if _session_decision is None:
                 _run_hypgen = await should_run_op(self._pool, self.HYPGEN_OP)
             else:
@@ -822,7 +835,7 @@ class DreamstateScheduler:
                             })
                     except Exception as e:
                         log.warning("  Hypothesis generation failed: %s", e)
-                # The session's EWMA update happens in _begin_session_budget, not
+                # The EWMA update happens once in _end_budget, not
                 # here: a per-cycle record folded a structurally-empty window into
                 # the average once per cycle. Only the legacy path still records
                 # per cycle, and it records what it always did.
@@ -1203,9 +1216,15 @@ class DreamstateScheduler:
     def _update_diminishing_returns(self, stats: DreamstateStats):
         """Reduce budget after K consecutive empty cycles. Reset on success.
 
-        Budget-skipped cycles are counted normally — see `_is_converged` for why
-        the session-scoped decision makes that the right reading.
+        A budget-skipped cycle is excluded, unlike in `_is_converged`. The
+        difference is lifetime: `_consecutive_empty` and `_budget_multiplier` are
+        INSTANCE state that outlives a single run in the background loop, so a few
+        throttled nights would floor the multiplier at 0.25 and quarter the
+        exploration budget for ops that were never throttled. Converging one run
+        early is a saving; permanently shrinking everyone else's budget is not.
         """
+        if stats.hypothesis_generation_skipped:
+            return
         material = self._material_actions(stats)
         if material == 0:
             self._consecutive_empty += 1

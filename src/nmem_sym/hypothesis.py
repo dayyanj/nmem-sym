@@ -2149,136 +2149,84 @@ async def record_verdicts_bulk(
         return 0
 
 
-async def learning_yield_since(
+async def learning_yield_rate(
     pool: asyncpg.Pool,
-    since,
     *,
+    window_hours: int = 48,
     hypothesis_types: "list[str] | None" = None,
     seed_query_prefix: str | None = None,
-    max_lookback_hours: int = 336,          # 14d; see the window note below
-    min_window_hours: int | None = None,    # default: the grounding age floor
 ) -> int | None:
-    """Gradable terminal verdicts reached since `since` — a LAGGING value signal.
+    """Gradable terminal verdicts in the last `window_hours` — a LAGGING value signal.
 
-    This is what hypothesis generation should be budgeted on. The count of rows
-    an op emitted says only that it ran; the count of those rows that later
-    reached a terminal verdict says the pipeline produces work the system can
-    actually resolve. When resolution stops, this falls and the budget throttles
-    — the behaviour the floor was written for.
+    This is what hypothesis generation should be budgeted on. The count of rows an
+    op emitted says only that it ran; the count of verdicts its output has since
+    reached says the pipeline produces work the system can actually resolve.
 
-    `hypothesis_types` narrows by SHAPE, and `seed_query_prefix` narrows by
-    PRODUCER. Shape alone is not enough: `api.hypothesize()` (the MCP tool,
-    default shapes path_bridge+abductive, store=True) and
-    `bridge.hypothesize_for_query` both write `path_bridge` rows with non-`low`
-    surprise, so filtering on shape would credit host- and query-driven verdicts
-    to the dreamstate op and keep it above the floor even when its own output
-    never resolves — F25 surviving under a new name. Dreamstate stamps
-    `seed_query` as `[dreamstate:<node_id>:<label>]`, which is the producer
-    marker.
+    A FIXED lookback, deliberately NOT "since this op last ran". Anchoring on the
+    last run couples the measurement to the run FREQUENCY, and that coupling is
+    what defeated three earlier attempts:
 
-    KNOWN BIAS from that join back to `symbol_hypotheses`: `run_retention` keys on
-    the hypothesis's `created_at`, not on when it was decided, and prunes disputed
-    rows at 14d — in Step 9 of the same cycle whose Step 8.5 may have just written
-    the verdict. So a refutation of an older dreamstate hypothesis can have its
-    row deleted before this join sees it, and the loss falls on REFUTATIONS, the
-    scarcest and most informative outcome. An earlier version of this comment
-    called that "not reachable in practice", which was wrong — it assumed
-    retention keyed on verdict time. The impact is bounded (it only ever
-    UNDERSTATES yield, so it errs toward running the op) and the real fix is to
-    carry a producer marker INTO the ledger at write time: a schema change,
-    deferred deliberately rather than argued away.
+      * dreams are event-driven in production — `bridge._do_dreamstate` calls
+        `graph.dreamstate_once()`, and one of its four triggers is evaluated every
+        few seconds on node growth — so consecutive runs can be minutes apart.
+        `run_session`'s multi-cycle loop is not used in production at all.
+      * a hypothesis cannot be grounded until it is
+        `hypothesis_grounding_min_age_hours` (24h) old, so any run-anchored window
+        shorter than that is STRUCTURALLY empty and reads as "learned nothing".
+      * guarding against that by refusing to measure short windows then made the
+        op never throttle, because every run re-anchored the window.
 
-    `min_window_hours` REFUSES TO MEASURE a window too short to contain a verdict,
-    and this is the load-bearing guard, not a nicety.
+    A fixed window has none of those properties: it is always measurable, running
+    more often does not shrink it, and it answers the question the floor actually
+    asks — "is this producer resolving anything lately?". Consecutive runs inside
+    one window measure overlapping verdicts, which is correct: the EWMA then
+    settles on a RATE (verdicts per window) rather than accumulating.
 
-    Dreamstate runs up to DREAMSTATE_MAX_SESSION_CYCLES (10) cycles BACK TO BACK
-    in one session, while grounding only resolves hypotheses aged
-    `hypothesis_grounding_min_age_hours` (24h) or more, against LTM evidence that
-    does not arrive mid-session. So cycles 2..N of a session have windows of
-    seconds and are STRUCTURALLY empty — not "the loop stopped learning", but
-    "no verdict could possibly live here". Counting those as measured zeros
-    multiplies the EWMA by (1-alpha)=0.7 per cycle: 3.0 * 0.7^9 = 0.12, so every
-    session ended below the floor whether the loop resolved fifty verdicts or
-    none, and the floor stopped discriminating — the exact property this change
-    was made to obtain.
-
-    Returning None instead makes those cycles RAN-BUT-UNMEASURED: the average is
-    left alone and the fail-open keeps the op running. The throttle then operates
-    at SESSION granularity, which is the only granularity at which a lagging
-    verdict signal means anything. Every "cadence" figure in this module is in
-    sessions while the counters advance per cycle — that mismatch is what made
-    two earlier clamp values wrong.
-
-    `max_lookback_hours` CLAMPS the far end, because `since` comes from a
-    persisted timestamp: re-enabling after an outage would otherwise make the
-    first measurement weeks of accumulated verdicts, spike the EWMA and leave the
-    op unthrottleable for dozens of cycles. The worst case it must clear:
-
-        (_MAX_SKIPS(5) + 1) sessions between forced re-measurements
-        x ~24h session cadence                                   = 144h
-        + hypothesis_grounding_min_age_hours(24)                  = 168h
-
-    and GREATEST clips the OLDEST end, exactly where the previous batch's
-    verdicts sit. At 168h the margin is zero, so 336h doubles it. Recompute if
-    `_MAX_SKIPS`, the session cadence or the grounding age floor change.
-
-    `since` is also clamped to not exceed now: a restored dump or a backward
-    clock step would otherwise give a future `since`, a confident 0, and no
-    fail-open to catch it.
-
-    KNOWN LIMITATION (deliberate): this is an absolute count over a variable
-    window, compared against a shared fixed floor, so running more often shrinks
-    the window and lowers the measured yield. That oscillates around the floor
-    rather than starving, and normalising to a rate would change floor semantics
-    for the other ops that share `_GAIN_FLOOR` (postmortem_distillation feeds it
-    a raw count). Left as a count for comparability; revisit if a second op
-    adopts verdict-based yield.
+    `hypothesis_types` narrows by SHAPE and `seed_query_prefix` by PRODUCER. Shape
+    alone is not enough: `api.hypothesize()` (the MCP tool, default shapes
+    path_bridge+abductive, store=True) and `bridge.hypothesize_for_query` also
+    write `path_bridge` rows with non-`low` surprise, so a shape-only filter would
+    credit host- and query-driven verdicts to the dreamstate op and hold it above
+    the floor while its own output resolved nothing.
 
     Counts `grounded` and `disputed` only:
       * `superseded` — losing to a better-evidenced rival is belief arbitration,
-        not proof the row earned its cycles, and counting it would let a burst
-        of near-duplicates inflate the score (volume rewarding volume again).
-      * `unfalsified` (Phase 3, decision D4) — a hypothesis that ran out of time
-        without ever being checkable is the ABSENCE of learning. Counting it
-        would pay the generator for producing unresolvable work, which is the
-        exact incentive this function removes. Inert until Phase 3 lands; stated
-        now so it is a decision rather than an oversight.
+        not proof the row earned its cycles, and counting it would let a burst of
+        near-duplicates inflate the score (volume rewarding volume again).
+      * `unfalsified` (Phase 3, D4) — a hypothesis that ran out of time without
+        ever being checkable is the ABSENCE of learning; paying the generator for
+        unresolvable work is the incentive this removes. Inert until Phase 3.
 
-    Returns None when unmeasurable (no window, or no ledger on this deployment)
-    so the caller can record "ran but unmeasured" instead of reading a failure
-    as "produced nothing" and throttling a healthy op into silence.
+    KNOWN BIAS: the producer filter joins back to `symbol_hypotheses`, and
+    `run_retention` keys on the hypothesis's `created_at` (not verdict time),
+    pruning disputed rows at 14d. A refutation of an older hypothesis can lose its
+    row before this join sees it, and the loss falls on REFUTATIONS — the scarcest
+    outcome. It only ever UNDERSTATES yield, so it errs toward running the op. The
+    real fix is a producer marker carried INTO the ledger at write time: a schema
+    change, deferred deliberately.
+
+    Returns None only when the ledger cannot be read, so the caller records
+    ran-but-unmeasured rather than reading a failure as "produced nothing".
     """
-    if since is None:
-        return None
-    # Refuse a window too short to contain a verdict — see the docstring. Uses the
-    # deployment's own grounding age floor so the two cannot drift apart.
-    floor_hours = (min_window_hours if min_window_hours is not None
-                   else config.settings.hypothesis_grounding_min_age_hours)
     try:
-        elapsed = await pool.fetchval(
-            "SELECT EXTRACT(EPOCH FROM (NOW() - LEAST($1::timestamptz, NOW()))) / 3600.0",
-            since)
-        if elapsed is None or float(elapsed) < float(floor_hours):
-            return None
         return await pool.fetchval(
             """
             SELECT COUNT(*)
             FROM symbol_hypothesis_verdicts v
-            WHERE v.decided_at > GREATEST(LEAST($1::timestamptz, NOW()),
-                                          NOW() - make_interval(hours => $2))
+            WHERE v.decided_at > NOW() - make_interval(hours => $1)
               AND v.verdict IN ('grounded', 'disputed')
               AND v.surprise_level IS DISTINCT FROM 'low'
-              AND ($3::text[] IS NULL OR v.hypothesis_type = ANY($3::text[]))
+              AND ($2::text[] IS NULL OR v.hypothesis_type = ANY($2::text[]))
               -- Producer, not just shape. NULL prefix = any producer.
-              AND ($4::text IS NULL OR EXISTS (
+              AND ($3::text IS NULL OR EXISTS (
                       SELECT 1 FROM symbol_hypotheses h
                       WHERE h.id = v.hypothesis_id
-                        AND h.seed_query LIKE $4::text || '%'))
+                        AND h.seed_query LIKE $3::text || '%'))
             """,
-            since, int(max_lookback_hours), hypothesis_types, seed_query_prefix,
+            int(window_hours), hypothesis_types, seed_query_prefix,
         )
     except Exception as e:  # noqa: BLE001 — budgeting must never break a cycle
-        log.debug("learning_yield_since failed: %s", e)
+        log.debug("learning_yield_rate failed: %s", e)
         return None
 
 

@@ -72,8 +72,6 @@ class _CapturingPool:
 
     async def fetchval(self, sql, *args):
         self.sql.append((sql, args))
-        if "EXTRACT(EPOCH" in sql:
-            return 999.0        # a measurable window, so the count query is issued
         return 0
 
     async def execute(self, sql, *args):
@@ -89,11 +87,7 @@ async def _capture_all() -> list[tuple[str, tuple]]:
     await H.record_verdicts_bulk(pool, [1, 2], "grounded")
     await H.update_hypothesis_status(pool, 1, "grounded")
     await H.supersede_competitors(pool, 1)  # its UPDATE ... RETURNING id
-    # min_window_hours=0 so the min-window probe does not short-circuit before the
-    # count statement is issued — otherwise the query silently leaves coverage,
-    # which is precisely what test_capture_is_exhaustive exists to catch (and did).
-    await H.learning_yield_since(pool, "2026-01-01T00:00:00+00:00",
-                                 min_window_hours=0)
+    await H.learning_yield_rate(pool, window_hours=48)
     return pool.sql
 
 
@@ -111,7 +105,6 @@ _MUST_CAPTURE = [
     "UPDATE symbol_hypotheses",                # update_hypothesis_status
     "RETURNING id",                            # supersede_competitors
     "verdict IN ('grounded', 'disputed')",     # learning_yield_since (Phase 0.1)
-    "EXTRACT(EPOCH FROM (NOW() - LEAST(",      # its min-window probe
     "nongradable",                             # ledger_rates gradable accounting
 ]
 
@@ -464,7 +457,7 @@ async def test_learning_yield_executes_and_filters_as_documented():
     `$3::text[]` (shape) and `$4::text` (producer prefix) had no real-execution
     coverage, against this file's own stated thesis.
     """
-    from nmem_sym.hypothesis import learning_yield_since
+    from nmem_sym.hypothesis import learning_yield_rate
 
     conn = await asyncpg.connect(_DSN)
     try:
@@ -501,24 +494,22 @@ async def test_learning_yield_executes_and_filters_as_documented():
         since = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
         # Producer-scoped: only the two [dreamstate: rows, and superseded excluded.
-        assert await learning_yield_since(
-            pool, since, hypothesis_types=["path_bridge"],
-            seed_query_prefix="[dreamstate:", min_window_hours=0) == 2
+        assert await learning_yield_rate(
+            pool, hypothesis_types=["path_bridge"],
+            seed_query_prefix="[dreamstate:") == 2
 
         # Unscoped sees the host-query and NULL-seed rows too.
-        assert await learning_yield_since(
-            pool, since, hypothesis_types=["path_bridge"],
-            min_window_hours=0) == 4
+        assert await learning_yield_rate(
+            pool, hypothesis_types=["path_bridge"]) == 4
 
         # A shape nothing carries yields nothing.
-        assert await learning_yield_since(
-            pool, since, hypothesis_types=["abductive"], min_window_hours=0) == 0
+        assert await learning_yield_rate(
+            pool, hypothesis_types=["abductive"]) == 0
 
         # Hole-bridge rows (surprise_level='low') never count.
         await conn.execute(
             "UPDATE symbol_hypothesis_verdicts SET surprise_level = 'low'")
-        assert await learning_yield_since(
-            pool, since, hypothesis_types=["path_bridge"],
-            min_window_hours=0) == 0
+        assert await learning_yield_rate(
+            pool, hypothesis_types=["path_bridge"]) == 0
     finally:
         await conn.close()
