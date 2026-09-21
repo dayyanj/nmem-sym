@@ -40,12 +40,31 @@ def test_canonical_env_name_roundtrips(monkeypatch, name):
     """Setting NMEM_SYM_<FIELD_UPPER> must land on <field> for every field."""
     field = SymSettings.model_fields[name]
     anno = field.annotation
+    def _floor(default):
+        """Smallest value satisfying the field's own ge/gt, else `default`.
+
+        This test checks the env-name alignment law, not value semantics, so it
+        must not fail merely because a field declares a legitimate floor (e.g.
+        dreamstate_gain_window_hours is ge=25: nothing can resolve in a window
+        shorter than the grounding age). Reads the constraint rather than
+        maintaining an exclusion list.
+        """
+        for meta in getattr(field, "metadata", ()):  # pydantic Ge / Gt
+            bound = getattr(meta, "ge", getattr(meta, "gt", None))
+            if bound is not None:
+                need = bound + 1 if hasattr(meta, "gt") and meta.gt is not None else bound
+                if need > default:
+                    return need
+        return default
+
     if anno is bool:
         raw, expected = "1", True
     elif anno is int:
-        raw, expected = "7", 7
+        expected = int(_floor(7))
+        raw = str(expected)
     elif anno is float:
-        raw, expected = "0.123", 0.123
+        expected = float(_floor(0.123))
+        raw = repr(expected)
     else:
         raw = expected = None  # str / list / optional — covered elsewhere
     if raw is None:

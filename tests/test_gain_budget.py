@@ -111,7 +111,10 @@ async def test_record_skip_increments_counter(monkeypatch):
     pool = _Pool()
     await record_op_outcome(pool, "hypgen", ran=False)
     ins = [c for c in pool.execs if "INSERT INTO dreamstate_op_gain" in c[0]]
-    assert ins[0][1] == ("hypgen",)
+    # A skip now also carries (yield_or_None, ALPHA): an already-measured harvest
+    # is valid evidence about earlier runs and is folded rather than discarded.
+    assert ins[0][1][0] == "hypgen"
+    assert ins[0][1][1] is None          # no measurement supplied here
     assert "consecutive_skips + 1" in ins[0][0]
 
 

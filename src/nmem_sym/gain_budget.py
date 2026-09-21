@@ -83,6 +83,17 @@ ALTER TABLE dreamstate_op_gain
 # buys nothing: running an extra cycle is exactly what the op did before.
 _MAX_UNMEASURED = 1
 
+# Distinguishes "the caller supplied no yield" from "the caller measured zero".
+# Needed because the skip path folds an already-measured harvest: with a plain
+# 0.0 default, a legacy `record_op_outcome(..., ran=False)` would fold a zero it
+# was never given and depress the average of an op that simply was not measured.
+class _Unset:
+    def __repr__(self):  # pragma: no cover - debugging aid
+        return "<unset>"
+
+
+_UNSET = _Unset()
+
 # What the persisted gain_ewma is denominated in. When a caller changes how yield
 # is computed the old average is meaningless, and ON CONFLICT deliberately blends
 # rather than replaces — so Michelle's 24.26 (stored ROWS per cycle) would have
@@ -105,6 +116,17 @@ ALTER TABLE dreamstate_op_gain
 OP_GAIN_MEASURED_SQL = """
 ALTER TABLE dreamstate_op_gain
     ADD COLUMN IF NOT EXISTS measured_runs INT NOT NULL DEFAULT 0;
+"""
+
+# Timestamps of recent runs, pruned to the caller's window. Needed because a
+# verdict-based yield has to be expressed PER RUN: the verdict count is a
+# wall-clock stock (verdicts resolved in the last N hours) while the COST is per
+# run, so feeding the raw count made any non-zero harvest pin the EWMA above the
+# floor forever no matter how often the op ran — F25 with a new numerator.
+# value-per-cost = verdicts_in_window / runs_in_window.
+OP_GAIN_RUNTIMES_SQL = """
+ALTER TABLE dreamstate_op_gain
+    ADD COLUMN IF NOT EXISTS run_times JSONB NOT NULL DEFAULT '[]'::jsonb;
 """
 
 _RAN_SQL = """
@@ -142,7 +164,20 @@ ON CONFLICT (op_name) DO UPDATE SET
     consecutive_unmeasured = 0,
     updated_at = NOW(),
     last_ran_at = NOW(),
-    yield_basis = $4
+    yield_basis = $4,
+    -- Append this run and prune anything older than the retention horizon. Kept
+    -- generous (30d) so a caller may ask about any window it likes.
+    run_times = (
+        SELECT COALESCE(jsonb_agg(ts), '[]'::jsonb)
+        FROM (
+            SELECT ts FROM jsonb_array_elements_text(
+                     COALESCE(dreamstate_op_gain.run_times, '[]'::jsonb)
+                   ) AS old(ts)
+            WHERE ts::timestamptz > NOW() - interval '30 days'
+            UNION ALL
+            SELECT to_jsonb(NOW())::text
+        ) kept
+    )
 """
 
 # Ran, but the yield could not be MEASURED (no window yet, or the ledger read
@@ -158,26 +193,41 @@ ON CONFLICT (op_name) DO UPDATE SET
 _RAN_UNMEASURED_SQL = """
 INSERT INTO dreamstate_op_gain
     (op_name, gain_ewma, runs, consecutive_skips, consecutive_unmeasured,
-     last_ran_at, yield_basis)
-VALUES ($1, $2, 1, 0, 1, NOW(), $3)
+     last_ran_at)
+VALUES ($1, $2, 1, 0, 1, NOW())
 ON CONFLICT (op_name) DO UPDATE SET
     runs = dreamstate_op_gain.runs + 1,
     consecutive_skips = 0,
     consecutive_unmeasured = dreamstate_op_gain.consecutive_unmeasured + 1,
     updated_at = NOW(),
-    last_ran_at = NOW(),
-    -- Record the basis even without a measurement. Dropping it (the earlier cut)
-    -- left a permanently-unmeasurable deployment holding a stale stored-rows
-    -- average forever, masked only by the fail-open. gain_ewma is deliberately
-    -- NOT touched here; only the declared units are.
-    yield_basis = $3
+    last_ran_at = NOW()
+    -- DELIBERATELY does not touch yield_basis. Stamping the new units here while
+    -- leaving gain_ewma alone defeated the basis-change replace outright: one
+    -- unmeasured run relabelled Michelle's stale 24.26 as the new basis, so the
+    -- next MEASURED run took the blend branch (24.26 -> 16.982) and needed ~12
+    -- measured zeros to cross the floor — the fortnight-inert failure the
+    -- mechanism exists to prevent. The basis is recorded only alongside a real
+    -- measurement, by _RAN_SQL.
 """
 
+# A skip still folds an ALREADY-MEASURED harvest when the caller has one. The
+# measurement describes work the op did on a previous run and is valid evidence
+# regardless of today's decision; discarding it delayed recovery from a below-floor
+# state by up to _MAX_SKIPS runs after the evidence existed. $2 NULL = no
+# measurement, in which case the average is untouched as before.
 _SKIP_SQL = """
-INSERT INTO dreamstate_op_gain (op_name, consecutive_skips)
-VALUES ($1, 1)
+INSERT INTO dreamstate_op_gain (op_name, consecutive_skips, gain_ewma)
+VALUES ($1, 1, COALESCE($2, 0.0))
 ON CONFLICT (op_name) DO UPDATE SET
     consecutive_skips = dreamstate_op_gain.consecutive_skips + 1,
+    gain_ewma = CASE
+        WHEN $2 IS NULL THEN dreamstate_op_gain.gain_ewma
+        ELSE $3 * $2 + (1 - $3) * dreamstate_op_gain.gain_ewma
+    END,
+    measured_runs = CASE
+        WHEN $2 IS NULL THEN COALESCE(dreamstate_op_gain.measured_runs, 0)
+        ELSE COALESCE(dreamstate_op_gain.measured_runs, 0) + 1
+    END,
     updated_at = NOW()
 """
 
@@ -192,6 +242,7 @@ async def _ensure_table(pool) -> bool:
         await pool.execute(OP_GAIN_UNMEASURED_SQL)  # additive; pre-existing tables
         await pool.execute(OP_GAIN_BASIS_SQL)       # additive; pre-existing tables
         await pool.execute(OP_GAIN_MEASURED_SQL)    # additive; pre-existing tables
+        await pool.execute(OP_GAIN_RUNTIMES_SQL)    # additive; pre-existing tables
         _table_ready = True
     except Exception as e:  # noqa: BLE001
         log.warning("dreamstate_op_gain table ensure failed: %s", e)
@@ -223,6 +274,30 @@ async def last_run_at(pool, op_name: str):
     except Exception as e:  # noqa: BLE001 — budgeting must never break a cycle
         log.debug("last_run_at(%s) failed: %s", op_name, e)
         return None
+
+
+async def runs_in_window(pool, op_name: str, window_hours: int) -> int:
+    """How many times this op has RUN inside the window. Minimum 1.
+
+    The denominator of value-per-cost. Returns 1 rather than 0 on any failure or
+    before the first recorded run, so a caller dividing by it degrades to the raw
+    count instead of raising or inflating.
+    """
+    try:
+        if not await _ensure_table(pool):
+            return 1
+        n = await pool.fetchval(
+            """
+            SELECT COUNT(*) FROM dreamstate_op_gain g,
+                 LATERAL jsonb_array_elements_text(g.run_times) AS rt(ts)
+            WHERE g.op_name = $1
+              AND rt.ts::timestamptz > NOW() - make_interval(hours => $2)
+            """,
+            op_name, int(window_hours))
+        return max(int(n or 0), 1)
+    except Exception as e:  # noqa: BLE001 — budgeting must never break a cycle
+        log.debug("runs_in_window(%s) failed: %s", op_name, e)
+        return 1
 
 
 async def should_run_op(pool, op_name: str, *, floor: float = _GAIN_FLOOR,
@@ -268,15 +343,18 @@ async def should_run_op(pool, op_name: str, *, floor: float = _GAIN_FLOOR,
 
 
 async def record_op_outcome(pool, op_name: str, *, ran: bool,
-                            yield_count: float | None = 0.0,
+                            yield_count=_UNSET,
                             yield_basis: str = _YIELD_BASIS_ROWS,
                             floor: float = _GAIN_FLOOR) -> None:
     """Fold an op's result into its rolling gain.
 
-    ``ran`` False       → count a skip.
-    ``ran`` True, yield → EWMA update with ``yield_count``.
-    ``ran`` True, None  → RAN BUT UNMEASURED: advance runs and the window,
-                          leave gain_ewma untouched.
+    ``ran`` False        → count a skip; an EXPLICIT ``yield_count`` is still
+                           folded, because a measurement describes work earlier
+                           runs did and is valid evidence whichever way today's
+                           decision went. Omit it and the average is untouched.
+    ``ran`` True, yield  → EWMA update with ``yield_count``.
+    ``ran`` True, None   → RAN BUT UNMEASURED: advance runs and the window,
+                           leave gain_ewma untouched.
 
     ``yield_basis`` names the UNITS of ``yield_count``. Changing how a caller
     computes yield invalidates the stored average, so a basis change replaces it
@@ -297,13 +375,19 @@ async def record_op_outcome(pool, op_name: str, *, ran: bool,
         if not await _ensure_table(pool):
             return
         if not ran:
-            await pool.execute(_SKIP_SQL, op_name)
+            # Fold only a measurement the caller actually supplied.
+            _y = (None if yield_count is _UNSET or yield_count is None
+                  else float(yield_count))
+            await pool.execute(_SKIP_SQL, op_name, _y, _ALPHA)
+        elif yield_count is _UNSET:
+            # Legacy signature: `ran=True` with no yield meant zero.
+            await pool.execute(_RAN_SQL, op_name, 0.0, _ALPHA,
+                               yield_basis, _YIELD_BASIS_ROWS)
         elif yield_count is None:
             # Seeded at the CALLER's floor, not the module default: should_run_op
             # compares against its own `floor=` argument, so a non-default floor
             # would otherwise get a below-floor seed and the bug returns.
-            await pool.execute(_RAN_UNMEASURED_SQL, op_name, float(floor),
-                               yield_basis)
+            await pool.execute(_RAN_UNMEASURED_SQL, op_name, float(floor))
         else:
             await pool.execute(_RAN_SQL, op_name, float(yield_count), _ALPHA,
                                yield_basis, _YIELD_BASIS_ROWS)

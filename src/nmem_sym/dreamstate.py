@@ -447,7 +447,9 @@ class DreamstateScheduler:
         # None = no session open, so _run_cycle gates itself per cycle (the legacy
         # path, and what run_once did before sessions were introduced here).
         self._session_hypgen: bool | None = None
-        self._pending_yield: int | None = None
+        self._pending_yield: float | None = None
+        # Did generation actually execute this run? (Step 5 reached.)
+        self._hypgen_executed: bool = False
         self._budget_multiplier: float = 1.0
 
     def start(self) -> asyncio.Task:
@@ -484,6 +486,7 @@ class DreamstateScheduler:
         """Measure the recent harvest and decide whether to generate this run."""
         self._session_hypgen = True          # fail open until proven otherwise
         self._pending_yield = None
+        self._hypgen_executed = False
         if not config.settings.dreamstate_gain_yield_from_verdicts:
             # Legacy per-cycle behaviour: leave the decision unset so _run_cycle
             # gates and records itself exactly as it did before this change.
@@ -493,15 +496,35 @@ class DreamstateScheduler:
             from nmem_sym.gain_budget import should_run_op
             from nmem_sym.hypothesis import learning_yield_rate
 
-            harvest = await learning_yield_rate(
-                self._pool,
-                window_hours=config.settings.dreamstate_gain_window_hours,
+            from nmem_sym.gain_budget import runs_in_window
+
+            window = config.settings.dreamstate_gain_window_hours
+            verdicts = await learning_yield_rate(
+                self._pool, window_hours=window,
                 hypothesis_types=["path_bridge"],
                 seed_query_prefix="[dreamstate:")
+            harvest = None
+            if verdicts is not None:
+                # VALUE PER COST, not value. The verdict count is a wall-clock
+                # STOCK (verdicts resolved in the window) while the cost is per
+                # RUN, so feeding the raw count let any non-zero harvest pin the
+                # EWMA above the floor however often the op ran — F25 with a new
+                # numerator. Normalising by runs-in-window makes the signal
+                # "verdicts earned per generation pass", which is what a floor
+                # shared with other ops can meaningfully compare.
+                harvest = verdicts / await runs_in_window(
+                    self._pool, self.HYPGEN_OP, window)
             # Decided on the EWMA as it stands BEFORE this run's harvest is folded
             # in. NOTE this delays recovery from a below-floor state by up to
             # _MAX_SKIPS runs after the evidence exists; the forced re-measurement
             # is exactly that bound, so the delay is capped rather than open-ended.
+            if harvest is not None and not await self._verdicts_were_possible():
+                # COLD START. The warm-up counts RUNS while this signal has a
+                # ~24h latency, so a fresh deployment could satisfy a 3-run
+                # warm-up in minutes and throttle before a verdict was physically
+                # possible. Treat "nothing old enough to have resolved" as
+                # unmeasurable rather than as a measured zero.
+                harvest = None
             decision = await should_run_op(self._pool, self.HYPGEN_OP)
             self._session_hypgen = decision
             self._pending_yield = harvest
@@ -515,6 +538,29 @@ class DreamstateScheduler:
             self._session_hypgen = True
             self._pending_yield = None
 
+    async def _verdicts_were_possible(self) -> bool:
+        """Could ANY of this producer's hypotheses have reached a verdict yet?
+
+        A hypothesis is not eligible for grounding until it is
+        `hypothesis_grounding_min_age_hours` old, so on a young deployment a zero
+        harvest says nothing about productivity.
+        """
+        try:
+            return bool(await self._pool.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM symbol_hypotheses
+                    WHERE seed_query LIKE '[dreamstate:%'
+                      AND surprise_level IS DISTINCT FROM 'low'
+                      AND created_at < NOW() - make_interval(
+                              hours => $1)
+                )
+                """,
+                int(config.settings.hypothesis_grounding_min_age_hours)))
+        except Exception as e:  # noqa: BLE001
+            log.debug("verdict-possibility probe failed: %s", e)
+            return True          # assume measurable rather than stall the budget
+
     async def _end_budget(self) -> None:
         """Record the outcome ONCE, after the work actually happened.
 
@@ -526,15 +572,23 @@ class DreamstateScheduler:
             return                            # legacy path records per cycle
         try:
             from nmem_sym.gain_budget import _YIELD_BASIS_VERDICTS, record_op_outcome
+            # `ran` reflects whether generation ACTUALLY happened, not merely
+            # whether it was permitted: an empty-graph or no-targets early return
+            # never reaches Step 5, and booking those as runs let the warm-up be
+            # satisfied by cycles that made no LLM call.
+            really_ran = bool(self._session_hypgen) and self._hypgen_executed
             await record_op_outcome(
-                self._pool, self.HYPGEN_OP, ran=bool(self._session_hypgen),
-                yield_count=self._pending_yield if self._session_hypgen else None,
+                self._pool, self.HYPGEN_OP, ran=really_ran,
+                # The harvest is valid evidence about PREVIOUS runs whichever way
+                # today's decision went, so it is folded on a skip too.
+                yield_count=self._pending_yield,
                 yield_basis=_YIELD_BASIS_VERDICTS)
         except Exception as e:  # noqa: BLE001
             log.debug("hypothesis budget record failed: %s", e)
         finally:
             self._session_hypgen = None
             self._pending_yield = None
+            self._hypgen_executed = False
 
     async def run_once(self) -> DreamstateStats:
         """Run a single exploration cycle. For testing and manual invocation.
@@ -804,6 +858,7 @@ class DreamstateScheduler:
             else:
                 _run_hypgen = _session_decision
             if _run_hypgen:
+                self._hypgen_executed = True
                 _hyp_before = stats.hypotheses_generated
                 for result in all_results:
                     try:
@@ -1223,9 +1278,13 @@ class DreamstateScheduler:
         exploration budget for ops that were never throttled. Converging one run
         early is a saving; permanently shrinking everyone else's budget is not.
         """
-        if stats.hypothesis_generation_skipped:
-            return
         material = self._material_actions(stats)
+        # A budget-skipped cycle must not COUNT toward emptiness (one op's
+        # throttle would shrink every other op's budget), but it must still be
+        # able to RESET it — an earlier version returned early and so could pin
+        # _budget_multiplier at 0.25 forever, the very outcome it claimed to avoid.
+        if stats.hypothesis_generation_skipped and material == 0:
+            return
         if material == 0:
             self._consecutive_empty += 1
             if self._consecutive_empty >= config.DREAMSTATE_EMPTY_CYCLE_PATIENCE:

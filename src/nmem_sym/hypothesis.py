@@ -2197,6 +2197,21 @@ async def learning_yield_rate(
         ever being checkable is the ABSENCE of learning; paying the generator for
         unresolvable work is the incentive this removes. Inert until Phase 3.
 
+    THE LIMIT THAT MATTERS MOST: a SELF-CONFIRMED grounding counts. On Michelle
+    93% of grounding evidence is the agent's own prior hypotheses (Phase 0's
+    `self_confirmed_rate` 0.963 -> 0.930), so this signal currently pays the
+    generator for the very pathology F25 was raised against — it is a better
+    proxy than a stored-row count, but it is not yet a clean one. The ledger's
+    `self_confirmed` column is RESERVED and unwritten (a write-time
+    implementation was reverted for making the ledger write depend on a
+    co-located nmem), so it cannot be filtered here yet.
+
+    This resolves ITSELF when Phase 1 stops self-confirmed evidence grounding
+    anything: the same query then counts only externally-supported verdicts. Read
+    that as a sequencing fact rather than a caveat — the budget signal becomes
+    trustworthy as a by-product of the learning fix, and there is no point tuning
+    the floor against it before then.
+
     KNOWN BIAS: the producer filter joins back to `symbol_hypotheses`, and
     `run_retention` keys on the hypothesis's `created_at` (not verdict time),
     pruning disputed rows at 14d. A refutation of an older hypothesis can lose its

@@ -276,11 +276,7 @@ async def test_session_budget_records_exactly_once(monkeypatch):
     """
     from nmem_sym import dreamstate as D
 
-    calls = {"since": 0, "harvest": 0, "should": 0, "record": []}
-
-    async def _since(pool, op):
-        calls["since"] += 1
-        return datetime(2026, 9, 20, tzinfo=timezone.utc)
+    calls = {"harvest": 0, "should": 0, "record": []}
 
     async def _harvest(pool, **kw):
         calls["harvest"] += 1
@@ -296,7 +292,6 @@ async def test_session_budget_records_exactly_once(monkeypatch):
     async def _record(pool, op, *, ran, yield_count=0.0, **kw):
         calls["record"].append((op, ran, yield_count))
 
-    monkeypatch.setattr("nmem_sym.gain_budget.last_run_at", _since)
     monkeypatch.setattr("nmem_sym.gain_budget.should_run_op", _should)
     monkeypatch.setattr("nmem_sym.gain_budget.record_op_outcome", _record)
     monkeypatch.setattr("nmem_sym.hypothesis.learning_yield_rate", _harvest)
@@ -305,6 +300,7 @@ async def test_session_budget_records_exactly_once(monkeypatch):
     sched._pool = object()
     sched._session_hypgen = None
     sched._pending_yield = None
+    sched._hypgen_executed = False
     await sched._begin_budget()
 
     assert sched._session_hypgen is True
@@ -313,6 +309,7 @@ async def test_session_budget_records_exactly_once(monkeypatch):
     assert calls["harvest"] == 1 and calls["should"] == 1
     assert calls["record"] == [], "must not book a run before it has happened"
 
+    sched._hypgen_executed = True          # Step 5 reached
     await sched._end_budget()
     assert calls["record"] == [("hypothesis_generation", True, 4)]
     assert sched._session_hypgen is None
@@ -334,7 +331,6 @@ async def test_unmeasurable_harvest_records_none_and_runs(monkeypatch):
     async def _record(pool, op, *, ran, yield_count=0.0, **kw):
         recorded.append((ran, yield_count))
 
-    monkeypatch.setattr("nmem_sym.gain_budget.last_run_at", _none)
     monkeypatch.setattr("nmem_sym.gain_budget.should_run_op", _should)
     monkeypatch.setattr("nmem_sym.gain_budget.record_op_outcome", _record)
     monkeypatch.setattr("nmem_sym.hypothesis.learning_yield_rate", _none)
@@ -343,21 +339,20 @@ async def test_unmeasurable_harvest_records_none_and_runs(monkeypatch):
     sched._pool = object()
     sched._session_hypgen = None
     sched._pending_yield = None
+    sched._hypgen_executed = False
     await sched._begin_budget()
 
     assert sched._session_hypgen is True
+    sched._hypgen_executed = True
     await sched._end_budget()
     assert recorded == [(True, None)]
 
 
 @pytest.mark.asyncio
-async def test_a_skipped_session_records_a_skip_not_a_zero(monkeypatch):
+async def test_a_skip_records_a_skip_and_still_folds_the_harvest(monkeypatch):
     from nmem_sym import dreamstate as D
 
     recorded = []
-
-    async def _since(pool, op):
-        return datetime(2026, 9, 20, tzinfo=timezone.utc)
 
     async def _harvest(pool, **kw):
         return 0
@@ -368,7 +363,6 @@ async def test_a_skipped_session_records_a_skip_not_a_zero(monkeypatch):
     async def _record(pool, op, *, ran, yield_count=0.0, **kw):
         recorded.append((ran, yield_count))
 
-    monkeypatch.setattr("nmem_sym.gain_budget.last_run_at", _since)
     monkeypatch.setattr("nmem_sym.gain_budget.should_run_op", _should)
     monkeypatch.setattr("nmem_sym.gain_budget.record_op_outcome", _record)
     monkeypatch.setattr("nmem_sym.hypothesis.learning_yield_rate", _harvest)
@@ -377,12 +371,16 @@ async def test_a_skipped_session_records_a_skip_not_a_zero(monkeypatch):
     sched._pool = object()
     sched._session_hypgen = None
     sched._pending_yield = None
+    sched._hypgen_executed = False
     await sched._begin_budget()
 
     assert sched._session_hypgen is False
     await sched._end_budget()
-    # ran=False, and no yield attributed — a run we declined produced nothing to score.
-    assert recorded == [(False, None)]
+    # ran=False, but the harvest IS folded: it describes work earlier runs did and
+    # is valid evidence whichever way today's decision went. Discarding it (the
+    # earlier behaviour) delayed recovery from a below-floor state by up to
+    # _MAX_SKIPS runs after the evidence already existed.
+    assert recorded == [(False, 0.0)]
 
 
 @pytest.mark.asyncio
@@ -403,6 +401,7 @@ async def test_legacy_flag_leaves_the_decision_unset(monkeypatch):
     sched._pool = object()
     sched._session_hypgen = True
     sched._pending_yield = None
+    sched._hypgen_executed = False
     await sched._begin_budget()
     assert sched._session_hypgen is None      # _run_cycle gates itself
 
@@ -414,12 +413,16 @@ async def test_budget_failure_fails_open(monkeypatch):
     async def _boom(*a, **k):
         raise RuntimeError("relation does not exist")
 
-    monkeypatch.setattr("nmem_sym.gain_budget.last_run_at", _boom)
+    # Must patch something _begin_budget ACTUALLY calls. The earlier version
+    # patched last_run_at, which the fixed-window design no longer uses, so the
+    # test passed for an unrelated reason and left the except branch uncovered.
+    monkeypatch.setattr("nmem_sym.hypothesis.learning_yield_rate", _boom)
 
     sched = D.DreamstateScheduler.__new__(D.DreamstateScheduler)
     sched._pool = object()
     sched._session_hypgen = None
     sched._pending_yield = None
+    sched._hypgen_executed = False
     await sched._begin_budget()
     assert sched._session_hypgen is True      # run, never starve on a glitch
 
@@ -466,6 +469,7 @@ async def test_run_session_decides_once_for_all_its_cycles(monkeypatch):
     sched._pool = object()
     sched._session_hypgen = None
     sched._pending_yield = None
+    sched._hypgen_executed = False
 
     await sched.run_session(max_cycles=6)
     assert len(ends) == 1, "recorded once, after the work"
@@ -503,7 +507,134 @@ async def test_run_once_is_a_session_of_one(monkeypatch):
     sched._pool = object()
     sched._session_hypgen = None
     sched._pending_yield = None
+    sched._hypgen_executed = False
 
     await sched.run_once()
     assert len(begins) == 1
     assert sched._session_hypgen is None
+
+
+# ── value per COST: the fix for "a fixed window is a stock, not a rate" ──
+
+@pytest.mark.asyncio
+async def test_harvest_is_normalised_per_run(monkeypatch):
+    """A verdict count is a wall-clock STOCK while the cost is per RUN.
+
+    Feeding the raw count let ANY non-zero harvest pin the EWMA above the floor
+    however often the op ran — 2 verdicts in 48h gave gain_ewma 2.000 against a
+    0.5 floor, forever. That is F25 with a new numerator. The signal must be
+    verdicts earned PER generation pass.
+    """
+    from nmem_sym import dreamstate as D
+
+    async def _verdicts(pool, **kw):
+        return 6
+
+    async def _runs(pool, op, window):
+        return 12
+
+    async def _should(pool, op):
+        return True
+
+    async def _possible(self):
+        return True
+
+    monkeypatch.setattr("nmem_sym.hypothesis.learning_yield_rate", _verdicts)
+    monkeypatch.setattr("nmem_sym.gain_budget.runs_in_window", _runs)
+    monkeypatch.setattr("nmem_sym.gain_budget.should_run_op", _should)
+    monkeypatch.setattr(D.DreamstateScheduler, "_verdicts_were_possible", _possible)
+
+    sched = D.DreamstateScheduler.__new__(D.DreamstateScheduler)
+    sched._pool = object()
+    sched._session_hypgen = None
+    sched._pending_yield = None
+    sched._hypgen_executed = False
+    await sched._begin_budget()
+
+    assert sched._pending_yield == pytest.approx(0.5)   # 6 verdicts / 12 runs
+
+
+@pytest.mark.asyncio
+async def test_cold_start_is_unmeasurable_not_zero(monkeypatch):
+    """The warm-up counts RUNS; this signal has a ~24h latency.
+
+    A fresh deployment could satisfy a 3-run warm-up in minutes and throttle
+    before any verdict was physically possible.
+    """
+    from nmem_sym import dreamstate as D
+
+    async def _verdicts(pool, **kw):
+        return 0
+
+    async def _runs(pool, op, window):
+        return 3
+
+    async def _should(pool, op):
+        return True
+
+    async def _not_possible(self):
+        return False
+
+    monkeypatch.setattr("nmem_sym.hypothesis.learning_yield_rate", _verdicts)
+    monkeypatch.setattr("nmem_sym.gain_budget.runs_in_window", _runs)
+    monkeypatch.setattr("nmem_sym.gain_budget.should_run_op", _should)
+    monkeypatch.setattr(D.DreamstateScheduler, "_verdicts_were_possible", _not_possible)
+
+    sched = D.DreamstateScheduler.__new__(D.DreamstateScheduler)
+    sched._pool = object()
+    sched._session_hypgen = None
+    sched._pending_yield = None
+    sched._hypgen_executed = False
+    await sched._begin_budget()
+
+    assert sched._pending_yield is None, (
+        "a zero harvest before any verdict could exist is not a measurement")
+
+
+@pytest.mark.asyncio
+async def test_early_return_is_not_booked_as_a_run(monkeypatch):
+    """`ran` must mean generation HAPPENED, not that it was permitted.
+
+    An empty-graph or no-targets early return never reaches Step 5, and booking
+    those let the warm-up be satisfied by cycles that made no LLM call.
+    """
+    from nmem_sym import dreamstate as D
+
+    recorded = []
+
+    async def _record(pool, op, *, ran, yield_count=0.0, **kw):
+        recorded.append((ran, yield_count))
+
+    monkeypatch.setattr("nmem_sym.gain_budget.record_op_outcome", _record)
+
+    sched = D.DreamstateScheduler.__new__(D.DreamstateScheduler)
+    sched._pool = object()
+    sched._session_hypgen = True
+    sched._pending_yield = 0.4
+    sched._hypgen_executed = False          # Step 5 never reached
+    await sched._end_budget()
+
+    assert recorded == [(False, 0.4)], (
+        "permitted-but-not-executed must not book a run, and the harvest is still "
+        "valid evidence about earlier runs")
+
+
+@pytest.mark.asyncio
+async def test_a_skip_still_folds_an_already_measured_harvest(monkeypatch):
+    """Discarding it delayed recovery by up to _MAX_SKIPS runs after the evidence
+    existed."""
+    from nmem_sym.gain_budget import record_op_outcome
+
+    class _P:
+        def __init__(self):
+            self.args = []
+
+        async def execute(self, sql, *a):
+            self.args.append((sql, a))
+            return "INSERT 0 1"
+
+    pool = _P()
+    await record_op_outcome(pool, "op", ran=False, yield_count=0.8)
+    sql, args = [x for x in pool.args if "consecutive_skips" in x[0]][-1]
+    assert "gain_ewma = CASE" in sql
+    assert 0.8 in args
