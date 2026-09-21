@@ -404,50 +404,92 @@ async def run_retention(pool) -> dict:
     #
     # Self-observation and self-trend labels used to inline a moving metric — an
     # accuracy, a node count, "(+23% over last 4 cycles)" — which changed
-    # `normalized_label` and so minted a row per snapshot instead of deepening
-    # one. The code now keeps those values in `metadata` behind a stable label
-    # (see self_model and migrations/034), but the rows already written persist.
+    # `normalized_label` and so minted a row per snapshot instead of deepening one.
+    # The code now keeps those values in `metadata` behind a stable label, but the
+    # rows already written persist.
     #
     # This belongs HERE rather than in a migration: a migration runs ONCE, and on
-    # an existing deployment the stable-label twin does not exist until the new
-    # code has completed a cycle — so it would archive nothing on its only run.
-    # This pass is nightly and idempotent, so it retires each legacy row as soon
-    # as its replacement appears.
+    # an existing deployment the stable-label replacement does not exist until the
+    # new code has completed a cycle — so it would archive nothing on its only run.
+    # This pass is nightly and idempotent, so it retires each legacy row as soon as
+    # its replacement appears.
     #
     # ARCHIVES, never deletes: old self-assessments are meant to fade and stay
-    # queryable. Twin-guarded, and only when the twin is at least as grounded, so
-    # the row carrying the real observation history is never the one retired.
-    # `self_trend` matters most — it IS surfaced into the agent's own prompt.
+    # queryable. `self_trend` matters most — it IS surfaced into the agent's prompt.
+    #
+    # THE GUARD IS EQUALITY AGAINST A DERIVED LABEL, NOT A PREFIX. The first
+    # version required `starts_with(o.label, canon.label)`, which is unsound: a
+    # review found `I have very few nodes about event` is a prefix of `I have very
+    # few nodes about event_sequence (3 total)`, so a DIFFERENT domain's row would
+    # be archived in favour of an unrelated one, immediately, on a groundedness
+    # tie. Nothing constrained the remainder to be only the recognised metric.
+    # `self_model.legacy_to_canonical_sql` derives the label the current code would
+    # write and we require an exact match, which also means a row is legacy exactly
+    # when the derivation changes it — no "does this look metric-bearing" guess, and
+    # no `label NOT LIKE '%(%'` rejecting canonical labels that contain a
+    # parenthesis. With exact identity, `groundedness >=` is safe on ties.
     try:
+        from . import self_model as _sm
         counts["self_legacy_labels"] = int((await pool.execute(
-            """
+            f"""
+            WITH cand AS (
+                SELECT id, node_type, label, groundedness,
+                       {_sm.legacy_to_canonical_sql()} AS canonical
+                FROM symbol_nodes
+                WHERE node_type IN ('self_observation', 'self_trend')
+                  AND NOT archived
+            )
             UPDATE symbol_nodes o
             SET archived = TRUE, updated_at = NOW()
-            WHERE o.node_type IN ('self_observation', 'self_trend')
-              AND NOT o.archived
-              AND (o.label ~ '\\(accuracy: [0-9]+%\\)$'
-                   OR o.label ~ '\\([0-9]+ total\\)$'
-                   OR o.label ~ ' over last [0-9]+ cycles\\)$'
-                   OR o.label ~ '^My hypothesis hit rate dropped from '
-                   OR o.label ~ '^My integration bridge has [0-9]+ errors$'
-                   OR o.label ~ ' times consecutively$'
-                   OR o.label ~ ' times but it never fired$'
-                   OR o.label ~ ' of all drive firings$')
+            FROM cand
+            WHERE cand.id = o.id
+              -- It IS a legacy label: the derivation changed it.
+              AND cand.canonical <> cand.label
               AND EXISTS (
                   SELECT 1 FROM symbol_nodes canon
-                  WHERE canon.node_type = o.node_type
+                  WHERE canon.node_type = cand.node_type
                     AND NOT canon.archived
-                    AND canon.id <> o.id
-                    AND canon.groundedness >= o.groundedness
-                    AND canon.label NOT LIKE '%(%'
-                    -- starts_with, not LIKE: canon.label is prose that may
-                    -- contain `_`, which LIKE reads as a wildcard, and a false
-                    -- positive here archives a row.
-                    AND starts_with(o.label, canon.label)
+                    AND canon.id <> cand.id
+                    AND canon.label = cand.canonical
+                    AND canon.groundedness >= cand.groundedness
               )
             """) or "UPDATE 0").split()[-1])
     except Exception as e:  # noqa: BLE001 — hygiene must never break the cycle
         log.debug("Retention: legacy self-label sweep skipped (%s)", e)
+
+    # ── Assessments whose DOMAIN was goal bookkeeping (repeatable) ──
+    #
+    # `self_model` now refuses to cluster labels like "failure of Goal #515", so no
+    # new ones are minted. But the rows already written stay live, and they are not
+    # legacy METRIC labels, so the sweep above cannot see them: on Michelle, 8
+    # `self_capability` rows plus a matching `self_coverage` each. They are in her
+    # prompt and seed her hypotheses, and `duplication` would report them forever.
+    #
+    # Targeted by PROVENANCE, not by label: `derive_assessments` records the
+    # cluster label it used as `domain` inside `source_ids`, so a row whose domain
+    # is goal bookkeeping is provably output of the path just fixed. No twin is
+    # required — unlike a legacy metric label, this row should never have existed,
+    # and the node_type path produces the genuine domain assessment independently.
+    # ARCHIVES, so the audit trail survives.
+    #
+    # `jsonb_typeof` guard: jsonb_array_elements ERRORS on a non-array, which would
+    # abort the whole statement rather than skip the row.
+    try:
+        from . import self_model as _sm2
+        counts["self_goal_keyed_assessments"] = int((await pool.execute(
+            """
+            UPDATE symbol_nodes
+            SET archived = TRUE, updated_at = NOW()
+            WHERE node_type IN ('self_capability', 'self_limitation', 'self_coverage')
+              AND NOT archived
+              AND jsonb_typeof(source_ids) = 'array'
+              AND EXISTS (
+                  SELECT 1 FROM jsonb_array_elements(source_ids) e
+                  WHERE e->>'domain' ~* $1
+              )
+            """, _sm2._GOAL_BOOKKEEPING_SQL) or "UPDATE 0").split()[-1])
+    except Exception as e:  # noqa: BLE001 — hygiene must never break the cycle
+        log.debug("Retention: goal-keyed assessment sweep skipped (%s)", e)
 
     total = sum(counts.values())
     if total:

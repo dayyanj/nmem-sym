@@ -169,12 +169,40 @@ def test_cluster_fallback_excludes_self_nodes():
     cluster_concept_nodes needs — and that function excludes SELF_NODE_TYPES
     itself, so the clusters would simply empty out.
     """
+    from nmem_sym.self_model import _cluster_eligible_sql
+
     # Anchored on the query itself rather than a character window, which was
     # brittle, and no dead branch.
     idx = _SOURCE.index("top_grounded_fallback")
     window = _SOURCE[_SOURCE.rindex("SELECT id FROM symbol_nodes", 0, idx):idx]
-    assert "node_type <> ALL" in window, (
-        "the top-N-most-grounded fallback must exclude self_* nodes")
+    assert "_cluster_eligible_sql" in window, (
+        "the top-N-most-grounded fallback must apply the shared eligibility "
+        "fragment INSIDE the LIMIT — a review found that filtering the LIMIT's "
+        "result lets ineligible rows spend the budget, so eligible content below "
+        "the cutoff never enters clustering at all")
+    # And the fragment must actually be the thing that excludes them.
+    frag = _cluster_eligible_sql("$1", "$2")
+    assert "node_type <> ALL" in frag and "label !~*" in frag
+
+
+def test_every_cluster_candidate_site_applies_eligibility():
+    """Four sites, and a filter is only as good as its least-filtered caller.
+
+    Review finding: excluding inside `cluster_concept_nodes` alone was not enough.
+    The resolved-outcome THRESHOLD was counted before exclusion, so enough
+    ineligible outcomes selected that branch and suppressed the fallback whose
+    input was then emptied; and the fallback's own LIMIT was applied before the
+    filter. Every place that COUNTS or LIMITS candidates must use the fragment.
+    """
+    src = _src("self_model.py")
+    # The two clustering queries, the outcome-threshold query, the fallback query.
+    assert src.count("_cluster_eligible_sql(") == 5, (
+        "expected 4 call sites plus the definition; a new candidate query must "
+        f"apply eligibility too (found {src.count('_cluster_eligible_sql(')})")
+    threshold = src[src.index("SELECT DISTINCT p.outcome_node_id"):
+                    src.index("outcome_ids = [r['id'] for r in outcome_rows]")]
+    assert "_cluster_eligible_sql" in threshold, (
+        "the outcome threshold must count only clusterable nodes")
 
 
 def test_an_obsolete_causal_clause_is_cleared_not_left_asserted():
@@ -256,10 +284,26 @@ def test_the_limitation_window_is_deterministic():
 
 
 def _src(module_filename: str) -> str:
-    """Source of a shipped module, by file name."""
+    """Source of a shipped module, by file name, WITH COMMENTS BLANKED.
+
+    A review found the first version of these scans could be satisfied by matching
+    text in a comment — and this file's comments quote the very SQL they assert on,
+    so that was not hypothetical. Comments are blanked IN PLACE rather than removed,
+    so line and column positions (and therefore every other assertion here) are
+    unaffected.
+    """
     import importlib
+    import io
+    import tokenize
     mod = importlib.import_module("nmem_sym." + module_filename.removesuffix(".py"))
-    return inspect.getsource(mod)
+    lines = inspect.getsource(mod).splitlines(keepends=True)
+    for tok in tokenize.generate_tokens(io.StringIO("".join(lines)).readline):
+        if tok.type != tokenize.COMMENT:
+            continue
+        row = tok.start[0] - 1
+        s, e = tok.start[1], tok.end[1]
+        lines[row] = lines[row][:s] + " " * (e - s) + lines[row][e:]
+    return "".join(lines)
 
 
 # ── Goal-keyed fragmentation (item 1) ───────────────────────────────────────
@@ -277,32 +321,39 @@ def test_both_clustering_queries_exclude_goal_keyed_labels():
     selects = [s for s in body.split("pool.fetch(")[1:]]
     assert len(selects) == 2, f"expected 2 clustering queries, found {len(selects)}"
     for i, s in enumerate(selects):
-        assert "label !~* $" in s, (
-            f"clustering query #{i} does not exclude goal-keyed labels; its "
-            f"cluster label becomes a self-assessment domain")
-        assert "_GOAL_REF_SQL" in s
+        assert "_cluster_eligible_sql" in s, (
+            f"clustering query #{i} does not apply the shared eligibility "
+            f"fragment; its cluster label becomes a self-assessment domain")
+        assert "_GOAL_BOOKKEEPING_SQL" in s
 
 
-def test_the_goal_ref_pattern_catches_the_live_labels_and_spares_content():
-    """Case-by-case, against the labels actually in Michelle's graph.
+def test_the_goal_pattern_catches_bookkeeping_and_spares_world_knowledge():
+    """The sparing half matters MORE than the catching half.
 
-    The pattern is deliberately unanchored: `extract._SELF_REF_RE` is anchored
-    and that is precisely why it missed `failure of Goal #515`. Unanchored means
-    the false-positive risk is real, so the sparing half of this test matters as
-    much as the catching half — these are content nodes the agent must keep
-    being able to reason about.
+    A false positive here does not just over-clean: the node stays in the graph but
+    disappears from concept-level competence and coverage assessment, silently. A
+    false NEGATIVE only means a goal-keyed assessment keeps being minted, which
+    `duplication` now makes visible. So this is anchored and errs toward
+    under-exclusion, and the must-spare list includes the two cases a review found
+    in the unanchored first version.
     """
     import re
-    from nmem_sym.self_model import _GOAL_REF_SQL
-    rx = re.compile(_GOAL_REF_SQL, re.IGNORECASE)
+    from nmem_sym.self_model import _GOAL_BOOKKEEPING_SQL
+    rx = re.compile(_GOAL_BOOKKEEPING_SQL, re.IGNORECASE)
 
     for label in [
         "failure of Goal #515", "fulfillment of Goal #102",
-        "predicting Goal #37 failure", "Goal #7", "goal # 88",
+        "predicting Goal #37 failure", "pursuit of goal #297",
+        "pursued goal #208", "Goal #7", "goal # 88", "the failure of goal #4",
     ]:
         assert rx.search(label), f"must exclude bookkeeping label {label!r}"
 
     for label in [
+        # Found by review in the unanchored version — both real world knowledge.
+        "UN Sustainable Development Goal #3",
+        "subgoal #7",
+        # Numbered project goals belong to the domain, not to the agent.
+        "Project Goal #2: reduce latency",
         "goal_priorities", "goals", "the goal of the project",
         "goal setting", "Goalkeeper", "my goal is clarity",
     ]:
@@ -321,18 +372,19 @@ def test_duplication_is_measured_on_a_stem_not_on_the_label():
     healthy on the graph that motivated the workstream is worse than none.
     """
     src = _src("self_model.py")
-    blk = src[src.index("stats['introspection'] = {") - 3000:
+    blk = src[src.index("stats['introspection'] = {") - 4000:
               src.index("stats['introspection'] = {")]
     q = blk[blk.rindex("WITH s AS ("):]
-    assert "COUNT(DISTINCT stem)" in q, "duplication must count stems"
+    assert "COUNT(DISTINCT (stem, node_type))" in q, (
+        "node_type is half the upsert key, so it is part of the identity")
     assert "COUNT(DISTINCT normalized_label)" not in q, (
         "distinct-label counting reported 4.40-worth of duplication as 1.00")
-    for rule, family in [
-        ("BECAUSE", "enrichment chains"),
-        (r"\\([^)]*\\)$", "trailing metric parentheses"),
-        ("Goal", "goal ids"),
-    ]:
-        assert rule in q, f"the stem does not collapse {family}"
+    assert "BECAUSE" in q, "the stem does not collapse enrichment chains"
+    assert "goal" in q.lower(), "the stem does not collapse goal ids"
+    # The legacy families must come from the ONE shared definition, so the metric
+    # and the retention sweep cannot disagree about what a legacy label is.
+    assert "legacy_to_canonical_sql" in q, (
+        "the stem must reuse the shared legacy definition, not its own copy")
 
 
 # ── Legacy label sweep (item 2) ─────────────────────────────────────────────
@@ -350,7 +402,16 @@ def test_the_legacy_self_label_sweep_archives_and_is_guarded():
     assert "archived = TRUE" in blk and "DELETE" not in blk.upper(), (
         "the sweep must archive, never delete — these rows are the agent's history")
     assert "EXISTS (" in blk, "unguarded: no twin requirement"
-    assert "canon.groundedness >= o.groundedness" in blk, (
+    assert "canon.groundedness >= cand.groundedness" in blk, (
         "without this the grounded row can be archived in favour of a fresh one")
-    assert "starts_with(" in blk and "LIKE canon.label" not in blk, (
-        "canon.label is prose and may contain `_`, a LIKE wildcard")
+    assert "NOT canon.archived" in blk, (
+        "an already-archived row must not license archiving another")
+    # The identity test must be EQUALITY against a derived label. A prefix test
+    # archives a different domain's observation: `…about event` prefixes
+    # `…about event_sequence (3 total)`.
+    assert "canon.label = cand.canonical" in blk, (
+        "the twin test must be equality against the derived canonical label")
+    assert "starts_with(" not in blk and "LIKE canon.label" not in blk, (
+        "prefix matching does not establish that two rows are the same observation")
+    assert "legacy_to_canonical_sql" in blk, (
+        "the derivation must come from the shared definition beside the writers")

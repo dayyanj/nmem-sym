@@ -101,20 +101,144 @@ class SelfObservationStats:
 # ── 0.5.2: Concept-cluster aggregation ─────────────────────────
 
 
-# A node label referencing a SPECIFIC goal id — "failure of Goal #515",
+# ── Goal bookkeeping vs. genuine content ────────────────────────────────
+#
+# A node label that is ABOUT one specific goal id — "failure of Goal #515",
 # "pursued goal #297" — is a transient reference to the agent's own process, not a
 # durable domain concept. Clustering them mints a self-assessment PER GOAL ID:
 # live on Michelle, 8 `self_capability` rows ("I'm good at predicting Goal #334
-# failure outcomes", and in two phrasings) plus a matching `self_coverage` for
-# each, growing without bound as goals accumulate — while the genuinely useful
+# failure outcomes", in two phrasings) plus a matching `self_coverage` for each,
+# growing without bound as goals accumulate — while the genuinely useful
 # assessment from the node_type path ("I'm good at predicting entity outcomes",
 # groundedness 9) sat among them undifferentiated.
 #
 # SELF_NODE_TYPES cannot catch these: the source nodes are typed `event` and
-# `concept`. extract._SELF_REF_RE does filter bare "goal #N" / "pursuit of goal
-# #N" at extraction, but it is anchored and so misses "failure of Goal #515".
-# Excluded from CLUSTERING only — the nodes stay in the graph for everything else.
-_GOAL_REF_SQL = r'goal\s*#\s*[0-9]+'
+# `concept`. `extract._SELF_REF_RE` filters bare "goal #N" / "pursuit of goal #N"
+# at extraction but is anchored, so it misses "failure of Goal #515".
+#
+# WHY THIS IS ANCHORED, AND WHAT IT THEREFORE MISSES. The first version was the
+# bare substring `goal\s*#\s*[0-9]+`, which also matches real world knowledge:
+# "UN Sustainable Development Goal #3" is content, and "subgoal #7" matches
+# because there is no left word boundary. Excluding those would silently drop
+# genuine domain nodes out of competence and coverage assessment — a worse
+# failure than the one being fixed, and an invisible one.
+#
+# These labels are NOT template-generated: they are LLM extraction output from the
+# agent's own pursuit journal, which is why two phrasings of the same assessment
+# appeared. So no pattern read off this codebase can be complete, and an
+# unanchored one cannot be safe. This anchors to a frame whitelist, which
+# deliberately errs toward UNDER-exclusion: an unseen phrasing keeps generating a
+# goal-keyed assessment, and `stats['introspection']['duplication']` is the net
+# that makes it visible rather than silent. The real discriminator is PROVENANCE
+# — these nodes come from the agent's own journal via LTM — and that is the
+# subject of the plan's root cause #2, not of this pattern.
+#
+# Excluded from CLUSTERING only. The nodes stay in the graph for everything else.
+_GOAL_BOOKKEEPING_SQL = (
+    r'^(?:the\s+)?'
+    r'(?:(?:predicting|expecting|forecasting)\s+)?'
+    r'(?:(?:failure|fulfillment|success|completion|abandonment|pursuit|pursued'
+    r'|progress|outcome)\s+(?:of\s+)?)?'
+    r'goal\s*#\s*[0-9]+'
+    r'(?:\s+(?:failure|fulfillment|success|completion|abandonment|progress'
+    r'|outcome|outcomes))?$'
+)
+
+
+# ── Legacy metric-bearing self-node labels ──────────────────────────────
+#
+# Labels used to inline a moving metric, which changed `normalized_label` — half
+# the upsert key — so each snapshot minted a row instead of deepening one. Both
+# the retention sweep (`dreamstate.run_retention`) and the duplication metric
+# below need to know what the CURRENT label for such a row would be, so the
+# mapping lives here once, beside the writers it mirrors.
+#
+# Every entry below is read off this module's git history (the pre-`fcc4417`
+# templates), not guessed.
+_LEGACY_METRIC_SUFFIXES: tuple[tuple[str, str], ...] = (
+    (r' \([0-9]+ total\)$', ''),                                     # …very few nodes about X (7 total)
+    (r' \(accuracy: [0-9]+%\)$', ''),                                # …predictions about X are often wrong (accuracy: 40%)
+    (r' \([+-]?[0-9]+% over last [0-9]+ cycles\)$', ''),             # …accuracy on X is improving (+23% over last 4 cycles)
+    (r' — it fired [0-9]+ times consecutively$', ''),                # I'm fixated on the X drive — …
+    (r' — pressure was high [0-9]+ times but it never fired$', ''),  # I'm neglecting the X drive — …
+    (r' — it accounts for [0-9]+% of all drive firings$', ''),       # My attention is skewed toward X — …
+    (r' \([0-9]+ total symbols\)$', ''),                             # Agent 'a' is strong in x, y (30 total symbols)
+    (r' \([0-9]+ symbols\)', 'g'),                                   # …agent 'a' (30 symbols) vs 'b' (4 symbols) — INTERIOR, so global
+)
+
+# Two families were RENAMED rather than suffix-stripped, so no amount of
+# stripping reaches their replacement. Without these the rows survive forever,
+# which is what the first version of the sweep did.
+_LEGACY_RENAMES: tuple[tuple[str, str], ...] = (
+    (r'^My integration bridge has [0-9]+ errors$',
+     'My integration bridge is reporting errors'),
+    (r'^My hypothesis hit rate dropped from [0-9]+% to [0-9]+%$',
+     'My hypothesis hit rate is dropping'),
+)
+
+
+# The self-node types the introspection metric measures. `self_coverage` is in
+# scope because the goal-keyed fragmentation minted one coverage row per goal id
+# as well as one capability; measuring capability alone hid half of it.
+# `self_state` is excluded: it is an aggregate counter, not an assessment.
+ASSESSMENT_NODE_TYPES = (
+    'self_capability', 'self_limitation', 'self_trend',
+    'self_coverage', 'self_observation',
+)
+
+
+def _sql_str(s: str) -> str:
+    """Quote a MODULE CONSTANT as a SQL literal. Never called on input."""
+    return "'" + s.replace("'", "''") + "'"
+
+
+def legacy_to_canonical_sql(col: str = 'label') -> str:
+    """SQL expression mapping a legacy self-node label to the label written today.
+
+    EQUALITY against this — never a prefix test — is what establishes that two
+    rows are the same observation. Prefix matching was the first attempt and it is
+    unsound: `I have very few nodes about event` is a prefix of `I have very few
+    nodes about event_sequence (3 total)`, so a DIFFERENT domain's row would be
+    archived in favour of an unrelated one. Nothing constrained the remainder to
+    be only the recognised metric.
+
+    A row is legacy exactly when this expression changes it, so no separate
+    "does this label look metric-bearing" heuristic is needed — and the old
+    `label NOT LIKE '%(%'` guess, which rejected any canonical label containing a
+    parenthesis, is gone.
+    """
+    expr = col
+    for pattern, flags in _LEGACY_METRIC_SUFFIXES:
+        args = f"{expr}, {_sql_str(pattern)}, ''"
+        if flags:
+            args += f", {_sql_str(flags)}"
+        expr = f"regexp_replace({args})"
+    cases = "".join(
+        f"\n         WHEN {col} ~ {_sql_str(pat)} THEN {_sql_str(rep)}"
+        for pat, rep in _LEGACY_RENAMES
+    )
+    return f"CASE{cases}\n         ELSE {expr}\n    END"
+
+
+# One definition of "eligible to be clustered", applied at EVERY point that
+# counts or limits candidates. Applying it only inside cluster_concept_nodes was
+# not enough: the fallback selects the top-N most grounded FIRST, so ineligible
+# rows consumed the budget and eligible content below the cutoff never entered
+# clustering; and the resolved-outcome threshold was evaluated before exclusion,
+# so enough ineligible outcomes could select that branch and suppress the
+# fallback whose input was then emptied.
+def _cluster_eligible_sql(types_param: str, goal_param: str) -> str:
+    return (f"NOT archived AND embedding IS NOT NULL\n"
+            f"              AND node_type <> ALL({types_param}::text[])\n"
+            f"              AND label !~* {goal_param}")
+
+
+# Bounded for safety. scipy's hierarchical clustering allocates an n×n distance
+# matrix; this is plenty of headroom for self-model workloads but stops a runaway
+# prediction set from OOM-ing the host. Module-level so a test can lower it: the
+# over-ceiling branch is a SEPARATE query, and a review found that a test suite
+# which never enters it accepts a broken parameter index there.
+CLUSTER_HARD_CEILING = 2000
 
 
 async def cluster_concept_nodes(
@@ -141,13 +265,9 @@ async def cluster_concept_nodes(
     degenerate similarity matrix) return [].
 
     Cost: O(n²) memory and time from the linkage matrix. We bound input
-    by HARD_CEILING below; typical resolved-prediction sets are <1000
+    by CLUSTER_HARD_CEILING below; typical resolved-prediction sets are <1000
     nodes which is well under any practical limit.
     """
-    # Bounded for safety. scipy's hierarchical clustering allocates an
-    # n×n distance matrix; this is plenty of headroom for self-model
-    # workloads but stops a runaway prediction set from OOM-ing the host.
-    HARD_CEILING = 2000
 
     cutoff = cutoff if cutoff is not None else config.settings.self_model_cluster_cutoff
     min_size = (
@@ -166,29 +286,28 @@ async def cluster_concept_nodes(
     # reuses that label as a concept and mints "coverage of [coverage of X]" — an unbounded
     # self-referential regress. Only WORLD nodes (entity/concept/…) are clustered; genuine inward
     # curiosity (coverage of real domain topics) is still produced from those.
-    if len(node_ids) > HARD_CEILING:
-        # Take the most-grounded nodes; they tend to be the
-        # corpus-anchoring concepts we most want to cluster.
+    if len(node_ids) > CLUSTER_HARD_CEILING:
+        # Take the most-grounded ELIGIBLE nodes; they tend to be the
+        # corpus-anchoring concepts we most want to cluster. Eligibility is
+        # inside the LIMIT, not applied to its result, or ineligible rows spend
+        # the budget.
         rows = await pool.fetch(
-            """
+            f"""
             SELECT id, label, embedding, groundedness FROM symbol_nodes
-            WHERE id = ANY($1) AND embedding IS NOT NULL AND NOT archived
-              AND node_type <> ALL($3::text[])
-              AND label !~* $4
+            WHERE id = ANY($1) AND {_cluster_eligible_sql('$3', '$4')}
             ORDER BY groundedness DESC
             LIMIT $2
             """,
-            node_ids, HARD_CEILING, list(SELF_NODE_TYPES), _GOAL_REF_SQL,
+            node_ids, CLUSTER_HARD_CEILING, list(SELF_NODE_TYPES),
+            _GOAL_BOOKKEEPING_SQL,
         )
     else:
         rows = await pool.fetch(
-            """
+            f"""
             SELECT id, label, embedding, groundedness FROM symbol_nodes
-            WHERE id = ANY($1) AND embedding IS NOT NULL AND NOT archived
-              AND node_type <> ALL($2::text[])
-              AND label !~* $3
+            WHERE id = ANY($1) AND {_cluster_eligible_sql('$2', '$3')}
             """,
-            node_ids, list(SELF_NODE_TYPES), _GOAL_REF_SQL,
+            node_ids, list(SELF_NODE_TYPES), _GOAL_BOOKKEEPING_SQL,
         )
 
     if len(rows) < min_size:
@@ -426,35 +545,46 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
     # share with groundedness > 1: proof the dedup is actually firing, since a
     # stable identity is the only way an assessment can deepen.
     try:
-        # Duplication is measured on a STEM, not on normalized_label. Counting
-        # distinct labels reports a healthy 1.00 for Michelle's actual graph,
-        # because every fragmentation family varies the label: the enrichment
-        # orphans each carry a DIFFERENT BECAUSE clause, and the goal-keyed
-        # capabilities each carry a different goal id. The stem collapses exactly
-        # the three families observed — enrichment chains, trailing metric
-        # parentheses, and goal ids — and on that graph reports 22 assessments
-        # over 5 stems, 4.40. It is a heuristic, deliberately: a new fragmentation
-        # family needs a new rule here, and the metric will read 1.00 until then.
-        q = await pool.fetchrow("""
+        # Duplication is measured on a STEM, not on `normalized_label`. Counting
+        # distinct labels reported a healthy 1.00 for Michelle's actual graph,
+        # because every fragmentation family VARIES the label: the enrichment
+        # orphans each carry a different BECAUSE clause and the goal-keyed
+        # capabilities each carry a different goal id.
+        #
+        # The stem reuses `legacy_to_canonical_sql` — the same definition the
+        # retention sweep archives on — so the metric and the cleanup cannot
+        # disagree about what a legacy label is. An earlier version stripped ANY
+        # trailing parenthetical, which collapsed genuinely distinct labels ending
+        # " (physics)" and " (chemistry)" into one stem and reported duplication
+        # that did not exist.
+        #
+        # `node_type` is part of the identity (it is half the upsert key), so the
+        # denominator counts distinct (stem, node_type) pairs — the same stem under
+        # two types is two assessments, not a duplicate.
+        #
+        # Still a heuristic: it recognises the fragmentation families OBSERVED
+        # (enrichment chains, the legacy metric labels, goal ids). A new family
+        # reads as 1.00 until a rule is added here, so a clean number is evidence
+        # about known families only.
+        q = await pool.fetchrow(f"""
             WITH s AS (
-                SELECT label, metadata, groundedness,
+                SELECT node_type, label, metadata, groundedness,
                        regexp_replace(
-                         regexp_replace(
-                           regexp_replace(label, ' BECAUSE:.*$', ''),
-                           ' \\([^)]*\\)$', ''),
-                         'Goal\\s*#\\s*[0-9]+', 'Goal #N', 'gi') AS stem
+                           {legacy_to_canonical_sql(
+                               "regexp_replace(label, ' BECAUSE:.*$', '')")},
+                           'goal\\s*#\\s*[0-9]+', 'goal #N', 'gi') AS stem
                 FROM symbol_nodes
-                WHERE node_type IN ('self_capability', 'self_limitation', 'self_trend')
+                WHERE node_type = ANY($1::text[])
                   AND NOT archived
             )
             SELECT
                 COUNT(*)                                         AS rows,
-                COUNT(DISTINCT stem)                             AS distinct_labels,
+                COUNT(DISTINCT (stem, node_type))                AS distinct_labels,
                 COUNT(*) FILTER (WHERE metadata ? 'because')     AS evidenced,
                 COUNT(*) FILTER (WHERE groundedness > 1)          AS reobserved,
                 COUNT(*) FILTER (WHERE label LIKE '% BECAUSE:%')  AS legacy_chained
             FROM s
-        """)
+        """, list(ASSESSMENT_NODE_TYPES))
         rows = (q['rows'] or 0) if q else 0
         distinct = (q['distinct_labels'] or 0) if q else 0
         stats['introspection'] = {
@@ -537,13 +667,20 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
     stats['concept_cluster_source'] = None
     if config.settings.self_model_concept_clusters:
         try:
+            # Joined to symbol_nodes so the threshold below counts only nodes
+            # that can ACTUALLY be clustered. Counting raw outcome ids let enough
+            # ineligible ones select this branch and suppress the fallback, whose
+            # input cluster_concept_nodes then emptied.
             outcome_rows = await pool.fetch(
-                """
-                SELECT DISTINCT outcome_node_id AS id
-                FROM symbol_predictions
-                WHERE status IN ('confirmed', 'refuted', 'expired')
-                  AND outcome_node_id IS NOT NULL
+                f"""
+                SELECT DISTINCT p.outcome_node_id AS id
+                FROM symbol_predictions p
+                JOIN symbol_nodes n ON n.id = p.outcome_node_id
+                WHERE p.status IN ('confirmed', 'refuted', 'expired')
+                  AND p.outcome_node_id IS NOT NULL
+                  AND {_cluster_eligible_sql('$1', '$2')}
                 """,
+                list(SELF_NODE_TYPES), _GOAL_BOOKKEEPING_SQL,
             )
             outcome_ids = [r['id'] for r in outcome_rows]
             cluster_source_ids: list[int] = []
@@ -562,15 +699,14 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
                 # clusters would simply empty out. Mirrors the exclusions already
                 # in place there and in dreamstate hole-detection.
                 fallback_rows = await pool.fetch(
-                    """
+                    f"""
                     SELECT id FROM symbol_nodes
-                    WHERE NOT archived AND embedding IS NOT NULL
-                      AND node_type <> ALL($2::text[])
+                    WHERE {_cluster_eligible_sql('$2', '$3')}
                     ORDER BY groundedness DESC, id ASC
                     LIMIT $1
                     """,
                     config.settings.self_model_cluster_fallback_top_n,
-                    list(SELF_NODE_TYPES),
+                    list(SELF_NODE_TYPES), _GOAL_BOOKKEEPING_SQL,
                 )
                 cluster_source_ids = [r['id'] for r in fallback_rows]
                 cluster_source = 'top_grounded_fallback'
