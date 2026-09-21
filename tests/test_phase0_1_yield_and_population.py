@@ -248,8 +248,19 @@ async def test_last_run_at_is_inert_when_budgeting_is_off(monkeypatch):
     assert pool.sql == [] and pool.executed == []
 
 
-def test_flag_defaults_on_and_is_reversible():
-    assert config.settings.dreamstate_gain_yield_from_verdicts is True
+def test_flag_defaults_OFF_pending_a_session_granularity_measurement_point():
+    """F25 is real but this implementation measures per CYCLE, and a verdict-based
+    yield only means anything per SESSION.
+
+    run_session executes up to DREAMSTATE_MAX_SESSION_CYCLES(10) cycles back to
+    back, so a window is either seconds (intra-session) or just under the 24h
+    session cadence. Three attempts to reconcile that per-cycle — a 48h clamp,
+    then 168h, then a min-window guard — each produced a new failure mode, the
+    last making the budget never throttle at all. The machinery is reviewed and
+    correct; what is missing is one measurement point per session in dreamstate.
+    Flip this on together with that change, not before.
+    """
+    assert config.settings.dreamstate_gain_yield_from_verdicts is False
 
 
 @pytest.mark.asyncio
