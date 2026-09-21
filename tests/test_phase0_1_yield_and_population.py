@@ -156,6 +156,14 @@ async def test_unreadable_ledger_is_none_not_zero():
     assert await learning_yield_rate(_Pool(fail=True)) is None
 
 
+def _enable_verdict_yield(monkeypatch):
+    """The flag is OFF by default (see the config note), so a test exercising the
+    verdict path must opt in explicitly — otherwise _begin_budget short-circuits
+    and the test silently measures the legacy path instead."""
+    from nmem_sym import config as _c
+    monkeypatch.setattr(_c.settings, "dreamstate_gain_yield_from_verdicts", True)
+
+
 # ── the wiring — this is what was missing, and why the starvation bug shipped ──
 
 class _RecordingPool(_Pool):
@@ -237,7 +245,7 @@ async def test_last_run_at_is_inert_when_budgeting_is_off(monkeypatch):
     assert pool.sql == [] and pool.executed == []
 
 
-def test_flag_defaults_on_now_that_sampling_is_session_scoped():
+def test_flag_defaults_off_pending_correct_per_run_accounting():
     """Off while the sampling point was wrong; on now that it is a session.
 
     F25 is real, but a verdict-based yield is only meaningful at SESSION
@@ -248,7 +256,9 @@ def test_flag_defaults_on_now_that_sampling_is_session_scoped():
     last made the budget never throttle at all — before the sampling point moved
     to dreamstate._begin_budget.
     """
-    assert config.settings.dreamstate_gain_yield_from_verdicts is True
+    assert config.settings.dreamstate_gain_yield_from_verdicts is False, (
+        'OFF pending correct per-run accounting — see the config note. F25 is real '
+        'and open; the machinery is reviewed but the denominator undercounts.')
 
 
 # ── the session-scoped decision: one measurement, one EWMA update ──
@@ -274,6 +284,7 @@ async def test_session_budget_records_exactly_once(monkeypatch):
     every cycle: 3.0 * 0.7^9 = 0.12, so a session ended below the floor whether
     the loop resolved fifty verdicts or none.
     """
+    _enable_verdict_yield(monkeypatch)
     from nmem_sym import dreamstate as D
 
     calls = {"harvest": 0, "should": 0, "record": []}
@@ -318,6 +329,7 @@ async def test_session_budget_records_exactly_once(monkeypatch):
 @pytest.mark.asyncio
 async def test_unmeasurable_harvest_records_none_and_runs(monkeypatch):
     """First ever session, or an unreadable ledger: run, and leave the average."""
+    _enable_verdict_yield(monkeypatch)
     from nmem_sym import dreamstate as D
 
     recorded = []
@@ -350,6 +362,7 @@ async def test_unmeasurable_harvest_records_none_and_runs(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_a_skip_records_a_skip_and_still_folds_the_harvest(monkeypatch):
+    _enable_verdict_yield(monkeypatch)
     from nmem_sym import dreamstate as D
 
     recorded = []
@@ -408,6 +421,7 @@ async def test_legacy_flag_leaves_the_decision_unset(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_budget_failure_fails_open(monkeypatch):
+    _enable_verdict_yield(monkeypatch)
     from nmem_sym import dreamstate as D
 
     async def _boom(*a, **k):
@@ -525,6 +539,7 @@ async def test_harvest_is_normalised_per_run(monkeypatch):
     0.5 floor, forever. That is F25 with a new numerator. The signal must be
     verdicts earned PER generation pass.
     """
+    _enable_verdict_yield(monkeypatch)
     from nmem_sym import dreamstate as D
 
     async def _verdicts(pool, **kw):
@@ -561,6 +576,7 @@ async def test_cold_start_is_unmeasurable_not_zero(monkeypatch):
     A fresh deployment could satisfy a 3-run warm-up in minutes and throttle
     before any verdict was physically possible.
     """
+    _enable_verdict_yield(monkeypatch)
     from nmem_sym import dreamstate as D
 
     async def _verdicts(pool, **kw):
