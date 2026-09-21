@@ -999,18 +999,33 @@ async def detect_trends(pool: asyncpg.Pool, embedder: Any) -> list[dict]:
         # Create/update trend node
         embedding = embedder.embed(label)
         source_ref = json.dumps([{"tier": "self_model", "trend": trends[-1]['direction'], "domain": domain}])
+        # Magnitude and window in metadata, refreshed each firing. The label used
+        # to carry "(+23% over last 4 cycles)", which changed on every firing BY
+        # CONSTRUCTION (the delta is what moved) and so minted a node per firing.
+        # `self_trend` IS prompt-surfaced, so dropping it from the label without
+        # persisting it here would have lost the magnitude entirely: _observe
+        # discards the returned dict and snapshots do not record trends.
+        trend_meta = json.dumps({
+            "direction": trends[-1]['direction'],
+            "delta": round(float(delta), 4),
+            "window_cycles": len(series),
+            "because": (f"{'+' if trends[-1]['direction'] == 'improving' else '-'}"
+                        f"{abs(delta):.0%} over the last {len(series)} cycles"),
+        })
 
         row = await pool.fetchrow("""
             INSERT INTO symbol_nodes (label, node_type, normalized_label, embedding,
-                                      groundedness, source_ids, salience)
-            VALUES ($1, $2, $3, $4::vector, 1, $5::jsonb, 0.8)
+                                      groundedness, source_ids, salience, metadata)
+            VALUES ($1, $2, $3, $4::vector, 1, $5::jsonb, 0.8, $6::jsonb)
             ON CONFLICT (normalized_label, node_type) WHERE NOT archived DO UPDATE SET
                 groundedness = symbol_nodes.groundedness + 1,
                 salience = LEAST(1.0, symbol_nodes.salience + 0.1),
                 source_ids = $5::jsonb,
+                metadata = COALESCE(symbol_nodes.metadata, '{}'::jsonb) || $6::jsonb,
                 updated_at = NOW()
             RETURNING id
-        """, label, node_type, normalize_label(label), json.dumps(embedding), source_ref)
+        """, label, node_type, normalize_label(label), json.dumps(embedding),
+             source_ref, trend_meta)
 
         if row:
             central = await pool.fetchrow("""
@@ -1140,7 +1155,7 @@ async def analyze_attention_patterns(pool: asyncpg.Pool) -> list[SelfObservation
 
         if high_pressure_count >= 10 and fire_count == 0:
             observations.append(SelfObservation(
-                label=f"I'm neglecting the {drive_name} drive — pressure was high {high_pressure_count} times but it never fired",
+                label=f"I'm neglecting the {drive_name} drive",
                 trigger='attention_neglect',
                 data={'drive': drive_name, 'high_pressure_count': high_pressure_count},
             ))
@@ -1153,9 +1168,10 @@ async def analyze_attention_patterns(pool: asyncpg.Pool) -> list[SelfObservation
             ratio = count / total_fires
             if ratio > 0.6 and total_fires >= 10:
                 observations.append(SelfObservation(
-                    # Ratio is already in `data` below — keeping it out of the
-                    # label makes the observation one node that deepens rather
-                    # than one per distinct percentage.
+                    # Ratio is already in `data` below. These observations are
+                    # returned, not persisted by this function, so the immediate
+                    # benefit is a stable label for whoever does persist them —
+                    # not a dedup here.
                     label=f"My attention is skewed toward {drive}",
                     trigger='attention_skew',
                     data={'drive': drive, 'ratio': round(ratio, 3), 'count': count, 'total': total_fires},
@@ -1293,7 +1309,7 @@ async def analyze_agent_profiles(
 
         if strong:
             observations.append(SelfObservation(
-                label=f"Agent '{agent_id}' is strong in {', '.join(strong[:5])} ({profile['symbol_count']} total symbols)",
+                label=f"Agent '{agent_id}' is strong in {', '.join(strong[:5])}",
                 trigger='agent_strength',
                 data={'agent_id': agent_id, 'strong_domains': strong, 'symbol_count': profile['symbol_count']},
             ))
@@ -1312,7 +1328,7 @@ async def analyze_agent_profiles(
         bottom = sorted_agents[-1]
         if top[1]['symbol_count'] > bottom[1]['symbol_count'] * 5:
             observations.append(SelfObservation(
-                label=f"Knowledge is heavily concentrated in agent '{top[0]}' ({top[1]['symbol_count']} symbols) vs '{bottom[0]}' ({bottom[1]['symbol_count']} symbols)",
+                label=f"Knowledge is heavily concentrated in agent '{top[0]}' vs '{bottom[0]}'",
                 trigger='agent_imbalance',
                 data={'top_agent': top[0], 'top_count': top[1]['symbol_count'],
                       'bottom_agent': bottom[0], 'bottom_count': bottom[1]['symbol_count']},
@@ -1628,6 +1644,19 @@ async def synthesize_causal_self_understanding(
             causal_factors.append(f"only {node_count} nodes of type {domain} (thin coverage)")
 
         if not causal_factors:
+            # The factors that justified an earlier `because` no longer hold, so
+            # CLEAR it rather than leaving the previous cycle's clause attached.
+            # It is rendered into the agent's prompt and into hypothesis seed
+            # text, and an obsolete mechanism asserted indefinitely is worse than
+            # none — it is the "self-reference without falsification" failure this
+            # whole remediation is about.
+            await pool.execute(
+                "UPDATE symbol_nodes "
+                "SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'because') "
+                "                 - 'causal_factors', "
+                "    updated_at = NOW() "
+                "WHERE id = $1 AND metadata ? 'because'",
+                lim['id'])
             continue
 
         # The causal factors are EVIDENCE, and evidence does not belong in the

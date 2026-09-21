@@ -608,6 +608,40 @@ def filter_trivial(
 
 # ── Stage 3: Score plausibility (LLM) ──────────────────────
 
+async def self_node_evidence(pool, node_ids: list[int]) -> dict:
+    """`{node_id: because}` for self-model nodes carrying synthesized causal factors.
+
+    The self-model used to inline those factors into the node LABEL
+    ("I struggle with concept predictions BECAUSE: avg LTP 0.13 ..."), which is
+    what made this agent's introspective hypotheses MECHANISTIC rather than vague
+    — 31.7% of its output, and the channel that produced the most useful insight
+    in this remediation. That inlining also broke the assessment's upsert key and
+    orphaned a node per cycle, so the factors now live in `metadata`.
+
+    Moving them there without reading them back HERE would have quietly cost the
+    capability: hypothesis prompts are built from path labels alone, so the seed
+    text would have thinned to "I struggle with concept predictions" with no
+    mechanism attached. Returns {} on any failure — enrichment is additive.
+    """
+    if not node_ids:
+        return {}
+    try:
+        rows = await pool.fetch(
+            """
+            SELECT id, metadata->>'because' AS because
+            FROM symbol_nodes
+            WHERE id = ANY($1::bigint[])
+              AND node_type LIKE 'self%'
+              AND metadata ? 'because'
+            """,
+            [int(i) for i in node_ids],
+        )
+        return {r["id"]: r["because"] for r in rows if r["because"]}
+    except Exception as e:  # noqa: BLE001 — additive; never break generation
+        log.debug("self_node_evidence failed: %s", e)
+        return {}
+
+
 async def score_plausibility(
     client: httpx.AsyncClient,
     candidates: list[HypothesisCandidate],
@@ -617,6 +651,7 @@ async def score_plausibility(
     *,
     domain: str | None = None,
     seed_query: str = "",
+    pool_for_evidence=None,
 ) -> list[HypothesisCandidate]:
     """LLM scores plausibility of surviving candidates.
 
@@ -646,11 +681,23 @@ async def score_plausibility(
     ranked = sorted(candidates, key=lambda c: c.novelty_score, reverse=True)
     domain_str = domain or "general"
     seed_str = seed_query or "(no seed query)"
+    # Causal factors for any self-model nodes on these paths, so an introspective
+    # seed still carries its mechanism (see self_node_evidence). One query for the
+    # whole batch; {} when there are none, which is the common case.
+    _self_evidence = await self_node_evidence(
+        pool_for_evidence,
+        [nid for c in ranked[:config.HYPOTHESIS_MAX_PER_ACTIVATION]
+         for nid in (c.path_node_ids or [])],
+    ) if pool_for_evidence is not None else {}
+
     for c in ranked[:config.HYPOTHESIS_MAX_PER_ACTIVATION]:
         # Build path description
         parts = []
         for i, label in enumerate(c.path_labels):
-            parts.append(f"[{label}]")
+            nid = (c.path_node_ids[i]
+                   if c.path_node_ids and i < len(c.path_node_ids) else None)
+            because = _self_evidence.get(nid)
+            parts.append(f"[{label} — {because}]" if because else f"[{label}]")
             if i < len(c.path_edge_types):
                 parts.append(f" --{c.path_edge_types[i]}--> ")
         path_desc = "".join(parts)
@@ -2680,6 +2727,7 @@ async def generate_hypotheses(
             min_plausibility=min_plausibility,
             domain=domain,
             seed_query=seed_query,
+            pool_for_evidence=pool,
         )
     else:
         # No LLM: store based on novelty alone (for testing). Keep the

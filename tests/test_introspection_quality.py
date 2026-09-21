@@ -45,7 +45,11 @@ _SOURCE = inspect.getsource(self_model)
 # assignment and rejects any interpolation that looks like a measurement, so a new
 # site cannot slip in the same way.
 
-_LABEL_ASSIGN = re.compile(r"label\s*=\s*f?[\"']([^\"']*)[\"']")
+# Capture to the LAST quote on the line, not the first. The earlier `[^"']*`
+# stopped at the first apostrophe, so a label containing one — including
+# `{bridge['errors']}`, the very site this test was written after — was truncated
+# before the metric and slipped through. Four labels in this module evaded it.
+_LABEL_ASSIGN = re.compile(r"""label\s*=\s*f?["'](.*)["']""")
 
 # Interpolations that are STABLE identity (a domain, a type, a cluster name) vs
 # ones that MOVE (a count, a rate, a delta, a length). Only the latter break the
@@ -128,7 +132,7 @@ def test_the_dedup_machinery_is_the_thing_that_now_works():
     assert "groundedness = symbol_nodes.groundedness + 1" in src
 
 
-def test_the_causal_detail_is_read_back_into_the_prompt():
+def test_the_causal_detail_is_read_back_into_the_prompt_AND_the_seed():
     """Moving the factors to metadata is only half the fix.
 
     Nothing else reads `symbol_nodes.metadata`, so without this the mechanistic
@@ -141,6 +145,19 @@ def test_the_causal_detail_is_read_back_into_the_prompt():
     assert "metadata->>'because'" in src, "the causal factors must be selected"
     assert "BECAUSE:" in src, "and rendered alongside the label"
 
+    # The PROMPT is only half of it. Hypothesis prompts are built from path
+    # labels alone (hypothesis.score_plausibility), and self nodes really do land
+    # on those paths — self_model_endpoint_rate exists to count them. Without
+    # enriching the seed text too, an introspective seed reads "I struggle with
+    # concept predictions" with no mechanism attached, which is the capability
+    # this work exists to protect. An earlier version of this test asserted only
+    # the prompt and its name claimed both.
+    from nmem_sym import hypothesis as H
+    seed_src = inspect.getsource(H.score_plausibility)
+    assert "self_node_evidence" in seed_src, "seed text must carry the mechanism"
+    ev_src = inspect.getsource(H.self_node_evidence)
+    assert "metadata ? 'because'" in ev_src and "node_type LIKE 'self%'" in ev_src
+
 
 def test_cluster_fallback_excludes_self_nodes():
     """A consequence of the identity fix that needed handling.
@@ -151,9 +168,33 @@ def test_cluster_fallback_excludes_self_nodes():
     cluster_concept_nodes needs — and that function excludes SELF_NODE_TYPES
     itself, so the clusters would simply empty out.
     """
-    src = inspect.getsource(self_model.run_self_observation_cycle) \
-        if hasattr(self_model, "run_self_observation_cycle") else _SOURCE
-    window = _SOURCE[_SOURCE.index("top_grounded_fallback") - 1200:
-                     _SOURCE.index("top_grounded_fallback")]
+    # Anchored on the query itself rather than a character window, which was
+    # brittle, and no dead branch.
+    idx = _SOURCE.index("top_grounded_fallback")
+    window = _SOURCE[_SOURCE.rindex("SELECT id FROM symbol_nodes", 0, idx):idx]
     assert "node_type <> ALL" in window, (
         "the top-N-most-grounded fallback must exclude self_* nodes")
+
+
+def test_an_obsolete_causal_clause_is_cleared_not_left_asserted():
+    """`because` is rendered into the prompt AND the hypothesis seed text.
+
+    If the factors that justified it stop holding, leaving the previous cycle's
+    clause attached asserts a mechanism that is no longer supported — precisely
+    the "self-reference without falsification" failure this remediation is about.
+    """
+    src = inspect.getsource(self_model.synthesize_causal_self_understanding)
+    assert "- 'because'" in src, "an obsolete causal clause must be cleared"
+
+
+def test_trend_magnitude_survives_the_label_change():
+    """`self_trend` is prompt-surfaced and its delta moves by construction.
+
+    Dropping it from the label was right; dropping it entirely was not —
+    `_observe` discards the returned dict and snapshots do not record trends, so
+    metadata is the only place it can live.
+    """
+    src = inspect.getsource(self_model.detect_trends)
+    assert "trend_meta" in src
+    assert '"delta"' in src and '"window_cycles"' in src
+    assert "metadata = COALESCE" in src, "and refreshed on each firing"
