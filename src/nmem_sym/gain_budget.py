@@ -50,14 +50,42 @@ CREATE TABLE IF NOT EXISTS dreamstate_op_gain (
 );
 """
 
+# `updated_at` moves on EVERY touch, including a skip. A lagging yield windowed on
+# it would therefore measure "since last CONSIDERED", which collapses to roughly
+# one cycle after a skip — and because the forced re-measurement fires only after
+# _MAX_SKIPS consecutive skips, it would then measure a ~1-cycle window, see ~0
+# yield, fold that into the EWMA and re-skip. The one escape hatch from starvation
+# would defeat itself. `last_ran_at` is written ONLY by _RAN_SQL.
+OP_GAIN_LAST_RAN_SQL = """
+ALTER TABLE dreamstate_op_gain
+    ADD COLUMN IF NOT EXISTS last_ran_at TIMESTAMPTZ;
+"""
+
 _RAN_SQL = """
-INSERT INTO dreamstate_op_gain (op_name, gain_ewma, runs, consecutive_skips)
-VALUES ($1, $2, 1, 0)
+INSERT INTO dreamstate_op_gain (op_name, gain_ewma, runs, consecutive_skips, last_ran_at)
+VALUES ($1, $2, 1, 0, NOW())
 ON CONFLICT (op_name) DO UPDATE SET
     gain_ewma = $3 * $2 + (1 - $3) * dreamstate_op_gain.gain_ewma,
     runs = dreamstate_op_gain.runs + 1,
     consecutive_skips = 0,
-    updated_at = NOW()
+    updated_at = NOW(),
+    last_ran_at = NOW()
+"""
+
+# Ran, but the yield could not be MEASURED (no window yet, or the ledger read
+# failed). Advance the run bookkeeping and the window, but leave gain_ewma alone:
+# folding in a fabricated number is how a single transient error becomes a
+# permanent distortion. A missing measurement is not a measurement of zero — and
+# it is not a measurement of the stored-row count either, which is the signal this
+# change exists to stop trusting.
+_RAN_UNMEASURED_SQL = """
+INSERT INTO dreamstate_op_gain (op_name, gain_ewma, runs, consecutive_skips, last_ran_at)
+VALUES ($1, 0.0, 1, 0, NOW())
+ON CONFLICT (op_name) DO UPDATE SET
+    runs = dreamstate_op_gain.runs + 1,
+    consecutive_skips = 0,
+    updated_at = NOW(),
+    last_ran_at = NOW()
 """
 
 _SKIP_SQL = """
@@ -75,6 +103,7 @@ async def _ensure_table(pool) -> bool:
         return True
     try:
         await pool.execute(OP_GAIN_TABLE_SQL)
+        await pool.execute(OP_GAIN_LAST_RAN_SQL)   # additive; pre-existing tables
         _table_ready = True
     except Exception as e:  # noqa: BLE001
         log.warning("dreamstate_op_gain table ensure failed: %s", e)
@@ -83,18 +112,25 @@ async def _ensure_table(pool) -> bool:
 
 
 async def last_run_at(pool, op_name: str):
-    """When this op last RAN (not merely when it was considered), or None.
+    """When this op last RAN — NOT when it was last considered.
 
-    Used to window a LAGGING yield measurement: "what did the work I did last
-    time actually produce since then?". Returns None on any failure or before
-    the first run, and callers must treat None as "no window" rather than
-    inventing one.
+    `updated_at` moves on every touch including a skip, so windowing a lagging
+    yield on it collapses the window to ~1 cycle after any skip, and the forced
+    re-measurement then measures that 1-cycle window, sees ~0, and re-skips. The
+    escape hatch from starvation would defeat itself. `last_ran_at` is written
+    only by a real run.
+
+    Returns None before the first run, when budgeting is off, or on any failure.
+    Callers must treat None as "no window" rather than inventing one.
     """
+    if not getattr(config.settings, "dreamstate_gain_budget_enabled", False):
+        return None                                  # byte-identical when off
     try:
         if not await _ensure_table(pool):
             return None
         return await pool.fetchval(
-            "SELECT updated_at FROM dreamstate_op_gain WHERE op_name = $1 AND runs > 0",
+            "SELECT last_ran_at FROM dreamstate_op_gain "
+            "WHERE op_name = $1 AND runs > 0",
             op_name)
     except Exception as e:  # noqa: BLE001 — budgeting must never break a cycle
         log.debug("last_run_at(%s) failed: %s", op_name, e)
@@ -125,18 +161,33 @@ async def should_run_op(pool, op_name: str, *, floor: float = _GAIN_FLOOR,
         return True
 
 
-async def record_op_outcome(pool, op_name: str, *, ran: bool, yield_count: float = 0.0) -> None:
-    """Fold an op's result into its rolling gain (``ran`` True → EWMA update with
-    ``yield_count``; ``ran`` False → count a skip). No-op unless the feature is on;
-    best-effort, never raises."""
+async def record_op_outcome(pool, op_name: str, *, ran: bool,
+                            yield_count: float | None = 0.0) -> None:
+    """Fold an op's result into its rolling gain.
+
+    ``ran`` False       → count a skip.
+    ``ran`` True, yield → EWMA update with ``yield_count``.
+    ``ran`` True, None  → RAN BUT UNMEASURED: advance runs and the window,
+                          leave gain_ewma untouched.
+
+    The None case matters. A caller whose yield measurement failed must not
+    substitute a different number — a zero would throttle a healthy op toward
+    silence, and the stored-row count is precisely the volume signal this
+    budgeting was changed to stop trusting. One transient error should cost a
+    measurement, not distort the average.
+
+    No-op unless the feature is on; best-effort, never raises.
+    """
     if not getattr(config.settings, "dreamstate_gain_budget_enabled", False):
         return
     try:
         if not await _ensure_table(pool):
             return
-        if ran:
-            await pool.execute(_RAN_SQL, op_name, float(yield_count), _ALPHA)
-        else:
+        if not ran:
             await pool.execute(_SKIP_SQL, op_name)
+        elif yield_count is None:
+            await pool.execute(_RAN_UNMEASURED_SQL, op_name)
+        else:
+            await pool.execute(_RAN_SQL, op_name, float(yield_count), _ALPHA)
     except Exception as e:  # noqa: BLE001
         log.debug("record_op_outcome(%s) failed: %s", op_name, e)

@@ -12,10 +12,14 @@ Two defects, both of the same shape as things this work already fixed once:
      gain_ewma 24.26 against a 0.5 floor. Michelle independently reported
      "burning cycles on hypothesis"; the throttle built to prevent that caused it.
 """
+from datetime import datetime, timezone
+
 import pytest
 
 from nmem_sym import config
 from nmem_sym.hypothesis import ledger_rates, learning_yield_since
+
+_WHEN = datetime(2026, 9, 20, tzinfo=timezone.utc)
 
 
 class _Pool:
@@ -94,45 +98,130 @@ async def test_genuine_reversals_still_counted():
 @pytest.mark.asyncio
 async def test_yield_counts_gradable_terminal_verdicts():
     pool = _Pool(val=4)
-    assert await learning_yield_since(pool, "2026-09-20T00:00:00Z") == 4
+    assert await learning_yield_since(pool, _WHEN) == 4
     sql = pool.sql[0]
     assert "verdict IN ('grounded', 'disputed')" in sql
     assert "surprise_level IS DISTINCT FROM 'low'" in sql
 
 
 @pytest.mark.asyncio
-async def test_superseded_is_excluded_from_yield():
-    """A hypothesis losing to a better-evidenced rival is arbitration, not proof
-    that generating it earned its cycles. Counting it would let a burst of
-    near-duplicates inflate the score — volume-rewards-volume in a new costume."""
+async def test_superseded_and_unfalsified_are_excluded_from_yield():
+    """Neither is evidence the generator earned its cycles.
+
+    `superseded` is belief arbitration — counting it would let a burst of
+    near-duplicates inflate the score. `unfalsified` (Phase 3) is the ABSENCE of
+    learning; paying the generator for unresolvable work is the exact incentive
+    this function removes.
+    """
     pool = _Pool(val=0)
-    await learning_yield_since(pool, "2026-09-20T00:00:00Z")
+    await learning_yield_since(pool, _WHEN)
     assert "superseded" not in pool.sql[0]
+    assert "unfalsified" not in pool.sql[0]
+
+
+@pytest.mark.asyncio
+async def test_yield_is_attributed_to_one_producer():
+    """Without attribution, another generator's verdicts (abductive,
+    mechanistic, counterfactual, analogical, host-driven) keep this op
+    unthrottled — F25 surviving under a new name."""
+    pool = _Pool(val=2)
+    await learning_yield_since(pool, _WHEN, hypothesis_types=["path_bridge"])
+    assert "hypothesis_type = ANY" in pool.sql[0]
+
+
+@pytest.mark.asyncio
+async def test_window_is_clamped_so_an_outage_cannot_spike_the_ewma():
+    """`since` is persisted, so re-enabling after a month would otherwise make
+    the first measurement a month of verdicts, spiking gain_ewma into the
+    hundreds and restoring the unthrottleable state the fix exists to end."""
+    pool = _Pool(val=1)
+    await learning_yield_since(pool, _WHEN, max_lookback_hours=48)
+    assert "GREATEST(" in pool.sql[0] and "make_interval(hours =>" in pool.sql[0]
 
 
 @pytest.mark.asyncio
 async def test_unmeasurable_yield_is_none_not_zero():
     """A measurement failure must not read as "this op produced nothing" and
-    throttle a healthy op into silence. The caller falls back on None."""
+    throttle a healthy op into silence. The caller records ran-but-unmeasured."""
     assert await learning_yield_since(_Pool(val=1), None) is None      # no window
-    assert await learning_yield_since(_Pool(fail=True), "2026-09-20") is None
+    assert await learning_yield_since(_Pool(fail=True), _WHEN) is None
+
+
+# ── the wiring — this is what was missing, and why the starvation bug shipped ──
+
+class _RecordingPool(_Pool):
+    """Captures what dreamstate hands record_op_outcome."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.executed = []
+
+    async def execute(self, sql, *args):
+        self.executed.append((sql, args))
+        return "INSERT 0 1"
 
 
 @pytest.mark.asyncio
-async def test_a_productive_loop_stays_above_the_floor_and_a_dead_one_does_not():
-    """The point of the change, expressed as the numbers that matter.
+async def test_record_op_outcome_none_leaves_the_ewma_untouched():
+    """RAN-BUT-UNMEASURED must advance bookkeeping without folding a number in.
 
-    Under the old stored-count yield Michelle sat at 24.26 vs a 0.5 floor and
-    could never be throttled however useless the output. Under verdict-yield,
-    her observed resolution rate (48 verdicts over 45 runs) sits just above the
-    floor, and a loop that resolves nothing falls below it.
+    The first cut fell back to the stored-row count here, so one transient error
+    on a 24-row cycle lifted gain_ewma by ~7 — reintroducing the volume signal
+    through the error path.
     """
-    from nmem_sym.gain_budget import _GAIN_FLOOR
-    productive = 48 / 45          # measured live
-    assert productive > _GAIN_FLOOR
-    assert 0.0 < _GAIN_FLOOR      # a loop resolving nothing is throttled
-    # And the legacy signal was insensitive to quality by construction:
-    assert 24.26 / _GAIN_FLOOR > 45
+    from nmem_sym.gain_budget import record_op_outcome
+    pool = _RecordingPool()
+    await record_op_outcome(pool, "hypothesis_generation", ran=True, yield_count=None)
+    sql = [s for s, _ in pool.executed if "dreamstate_op_gain" in s][-1]
+    assert "gain_ewma =" not in sql, "an unmeasured run must not update the average"
+    assert "runs = dreamstate_op_gain.runs + 1" in sql
+    assert "last_ran_at = NOW()" in sql
+
+
+@pytest.mark.asyncio
+async def test_a_measured_run_does_update_the_ewma():
+    from nmem_sym.gain_budget import record_op_outcome
+    pool = _RecordingPool()
+    await record_op_outcome(pool, "hypothesis_generation", ran=True, yield_count=3)
+    sql = [s for s, _ in pool.executed if "dreamstate_op_gain" in s][-1]
+    assert "gain_ewma = $3 * $2" in sql
+    assert "last_ran_at = NOW()" in sql
+
+
+@pytest.mark.asyncio
+async def test_a_skip_does_not_move_the_run_window():
+    """THE STARVATION BUG. `updated_at` moves on every touch including a skip, so
+    windowing the yield on it collapses to ~1 cycle after any skip. The forced
+    re-measurement (_MAX_SKIPS) would then measure that 1-cycle window, see ~0,
+    fold it in and re-skip — the only escape hatch defeating itself.
+    """
+    from nmem_sym.gain_budget import record_op_outcome
+    pool = _RecordingPool()
+    await record_op_outcome(pool, "hypothesis_generation", ran=False)
+    sql = [s for s, _ in pool.executed if "dreamstate_op_gain" in s][-1]
+    assert "consecutive_skips = dreamstate_op_gain.consecutive_skips + 1" in sql
+    assert "last_ran_at" not in sql, "a skip must not advance the run window"
+
+
+@pytest.mark.asyncio
+async def test_last_run_at_reads_the_run_column_not_updated_at():
+    from nmem_sym.gain_budget import last_run_at
+    pool = _RecordingPool(val="2026-09-21T00:00:00+00:00")
+    await last_run_at(pool, "hypothesis_generation")
+    sel = [s for s in pool.sql if "SELECT" in s][-1]
+    assert "last_ran_at" in sel and "updated_at" not in sel
+
+
+@pytest.mark.asyncio
+async def test_last_run_at_is_inert_when_budgeting_is_off(monkeypatch):
+    """The module's contract is byte-identical when disabled — no table DDL, no
+    query."""
+    from nmem_sym import config as _c
+    from nmem_sym.gain_budget import last_run_at
+    monkeypatch.setattr(_c.settings, "dreamstate_gain_budget_enabled", False)
+    pool = _RecordingPool(val=1)
+    assert await last_run_at(pool, "hypothesis_generation") is None
+    assert pool.sql == [] and pool.executed == []
 
 
 def test_flag_defaults_on_and_is_reversible():

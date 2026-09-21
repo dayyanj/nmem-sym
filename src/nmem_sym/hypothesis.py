@@ -2149,24 +2149,46 @@ async def record_verdicts_bulk(
         return 0
 
 
-async def learning_yield_since(pool: asyncpg.Pool, since) -> int | None:
+async def learning_yield_since(
+    pool: asyncpg.Pool,
+    since,
+    *,
+    hypothesis_types: "list[str] | None" = None,
+    max_lookback_hours: int = 48,
+) -> int | None:
     """Gradable terminal verdicts reached since `since` — a LAGGING value signal.
 
     This is what hypothesis generation should be budgeted on. The count of rows
-    it emitted says only that it ran; the count of those rows that later reached
-    a terminal verdict says the pipeline is producing work the system can
+    an op emitted says only that it ran; the count of those rows that later
+    reached a terminal verdict says the pipeline produces work the system can
     actually resolve. When resolution stops, this falls and the budget throttles
-    — which is the behaviour the floor was written for.
+    — the behaviour the floor was written for.
 
-    Counts `grounded` and `disputed` only. `superseded` is excluded on purpose:
-    a hypothesis losing to a better-evidenced rival is a belief-arbitration
-    outcome, not evidence that generating it earned its cycles, and including it
-    would let a burst of near-duplicate hypotheses inflate the score — the same
-    volume-rewards-volume trap in a new costume.
+    `hypothesis_types` ATTRIBUTES the yield to one producer. Without it every
+    other generator's verdicts (abductive, mechanistic, counterfactual,
+    analogical, and host-driven ones) would be credited to whichever op asked,
+    so on any deployment where another producer resolves steadily the original
+    defect survives intact under a new name.
 
-    Returns None when it cannot be measured (no window, or the ledger is absent
-    on this deployment), so the caller can fall back rather than read a failure
-    as "this op produced nothing" and throttle a healthy op into silence.
+    `max_lookback_hours` CLAMPS the window. `since` comes from a persisted
+    timestamp, so disabling the budget for a month (or any multi-day outage)
+    would otherwise make the first measurement a month of accumulated verdicts,
+    spike the EWMA into the hundreds and leave the op unthrottleable for dozens
+    of cycles — the "never throttles" state, restored by the fix for it.
+
+    Counts `grounded` and `disputed` only:
+      * `superseded` — losing to a better-evidenced rival is belief arbitration,
+        not proof the row earned its cycles, and counting it would let a burst
+        of near-duplicates inflate the score (volume rewarding volume again).
+      * `unfalsified` (Phase 3, decision D4) — a hypothesis that ran out of time
+        without ever being checkable is the ABSENCE of learning. Counting it
+        would pay the generator for producing unresolvable work, which is the
+        exact incentive this function removes. Inert until Phase 3 lands; stated
+        now so it is a decision rather than an oversight.
+
+    Returns None when unmeasurable (no window, or no ledger on this deployment)
+    so the caller can record "ran but unmeasured" instead of reading a failure
+    as "produced nothing" and throttling a healthy op into silence.
     """
     if since is None:
         return None
@@ -2174,22 +2196,17 @@ async def learning_yield_since(pool: asyncpg.Pool, since) -> int | None:
         return await pool.fetchval(
             """
             SELECT COUNT(*) FROM symbol_hypothesis_verdicts
-            WHERE decided_at > $1
+            WHERE decided_at > GREATEST($1::timestamptz,
+                                        NOW() - make_interval(hours => $2))
               AND verdict IN ('grounded', 'disputed')
               AND surprise_level IS DISTINCT FROM 'low'
+              AND ($3::text[] IS NULL OR hypothesis_type = ANY($3::text[]))
             """,
-            _naive_or_aware(since),
+            since, int(max_lookback_hours), hypothesis_types,
         )
     except Exception as e:  # noqa: BLE001 — budgeting must never break a cycle
         log.debug("learning_yield_since failed: %s", e)
         return None
-
-
-def _naive_or_aware(dt):
-    """symbol_hypothesis_verdicts.decided_at is TIMESTAMPTZ, and dreamstate_op_gain
-    .updated_at is too, so they compare directly. Kept as a seam because nmem's own
-    timestamps are naive (see _naive) and a future caller may hand us one."""
-    return dt
 
 
 async def ledger_rates(pool: asyncpg.Pool, window_days: int | None = None) -> dict:

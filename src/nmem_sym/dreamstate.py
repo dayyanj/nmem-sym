@@ -755,15 +755,28 @@ class DreamstateScheduler:
                 # deployment) falls back to the legacy count rather than recording
                 # a 0, because a measurement failure must not throttle a healthy op
                 # into silence.
-                _yield = stats.hypotheses_generated - _hyp_before
+                _stored = stats.hypotheses_generated - _hyp_before
+                _yield = _stored
                 if config.settings.dreamstate_gain_yield_from_verdicts:
                     from nmem_sym.hypothesis import learning_yield_since
-                    _verdicts = await learning_yield_since(self._pool, _gain_since)
-                    if _verdicts is not None:
-                        _yield = _verdicts
-                        log.info("  hypothesis_generation yield: %d verdict(s) since "
-                                 "last run (stored %d this cycle)",
-                                 _verdicts, stats.hypotheses_generated - _hyp_before)
+                    # ATTRIBUTED to this op's own shape. This gate wraps only the
+                    # path_bridge cascade; the Stage D shapes below and the
+                    # bridge's abductive path are separately gated, so crediting
+                    # their verdicts here would let another producer's resolutions
+                    # keep this op unthrottled — F25 surviving under a new name.
+                    _yield = await learning_yield_since(
+                        self._pool, _gain_since, hypothesis_types=["path_bridge"])
+                    if _yield is None:
+                        # Unmeasurable. Record RAN-BUT-UNMEASURED rather than
+                        # falling back to _stored: substituting the stored-row
+                        # count is exactly the volume signal this change removes,
+                        # and one transient error would lift the EWMA for cycles.
+                        log.info("  hypothesis_generation yield unmeasurable "
+                                 "(no window or ledger unavailable) — EWMA unchanged")
+                    else:
+                        log.info("  hypothesis_generation yield: %d path_bridge "
+                                 "verdict(s) since last run (stored %d this cycle)",
+                                 _yield, _stored)
                 await record_op_outcome(self._pool, "hypothesis_generation", ran=True,
                                         yield_count=_yield)
             else:

@@ -18,6 +18,7 @@ executing it. It asserts nothing about results — only that the SQL is real.
 Skips unless NMEM_SYM_TEST_DSN points at a throwaway Postgres, mirroring
 nmem-sym's existing real-DB test convention (see test_drive_backoff.py).
 """
+import asyncio
 import os
 
 import pytest
@@ -309,5 +310,70 @@ async def test_read_side_metrics_survive_a_malformed_row():
         stats = await H.hypothesis_stats(pool)
         assert stats["self_model_endpoint_rate"] == 1.0
         assert stats["self_confirmation_unavailable"] is False
+    finally:
+        await conn.close()
+
+
+async def test_a_skip_cannot_shrink_the_yield_window():
+    """The starvation bug, against a real database.
+
+    `updated_at` moves on every touch including a skip. Windowing the lagging
+    yield on it meant: run at T, skip at T+1s, and the window for the forced
+    re-measurement became 1 second — so it measured ~0 verdicts, folded that
+    into the EWMA and re-skipped. `_MAX_SKIPS` is the only escape from
+    starvation and it defeated itself.
+
+    Unit tests with a fake pool assert the SQL SHAPE; only a real database
+    proves the two timestamps actually diverge.
+    """
+    from nmem_sym import gain_budget as G
+    from nmem_sym.gain_budget import last_run_at, record_op_outcome
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await conn.execute("DROP TABLE IF EXISTS dreamstate_op_gain")
+        # _table_ready is a module-level cache: without resetting it, _ensure_table
+        # short-circuits and every write lands on the table we just dropped (errors
+        # swallowed as best-effort). Worth knowing in production too — the cache
+        # does not self-heal if the table disappears under a running process.
+        G._table_ready = False
+
+        class _P:
+            async def execute(self, sql, *args):
+                return await conn.execute(sql, *args)
+
+            async def fetchval(self, sql, *args):
+                return await conn.fetchval(sql, *args)
+
+            async def fetchrow(self, sql, *args):
+                return await conn.fetchrow(sql, *args)
+
+        pool = _P()
+        await record_op_outcome(pool, "op", ran=True, yield_count=5)
+        ran_at = await last_run_at(pool, "op")
+        assert ran_at is not None
+
+        await asyncio.sleep(1.1)
+        for _ in range(3):
+            await record_op_outcome(pool, "op", ran=False)
+
+        after_skips = await last_run_at(pool, "op")
+        assert after_skips == ran_at, (
+            "skips moved the run window — the forced re-measurement would "
+            "measure a near-empty window and starve the op")
+
+        # updated_at DID move, which is what made the old implementation wrong.
+        updated = await conn.fetchval(
+            "SELECT updated_at FROM dreamstate_op_gain WHERE op_name = 'op'")
+        assert updated > ran_at
+
+        # And an unmeasured run advances the window without touching the average.
+        before = await conn.fetchval(
+            "SELECT gain_ewma FROM dreamstate_op_gain WHERE op_name = 'op'")
+        await record_op_outcome(pool, "op", ran=True, yield_count=None)
+        after = await conn.fetchval(
+            "SELECT gain_ewma FROM dreamstate_op_gain WHERE op_name = 'op'")
+        assert after == before
+        assert await last_run_at(pool, "op") > ran_at
     finally:
         await conn.close()
