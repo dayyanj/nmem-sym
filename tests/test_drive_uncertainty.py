@@ -18,7 +18,7 @@ module is the drive's own test surface (the shared registry/guard tests live els
   • SETPOINT — uncertainty carries an absolute arbitration setpoint (§7.3a).
 """
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -307,3 +307,99 @@ def test_uncertainty_predicates_registered_for_both_verify_kinds():
     spec = reg.DRIVE_REGISTRY["uncertainty"]
     assert set(spec.outcome_predicates) == {"prediction", "speculation"}
     assert spec.has_outcome_predicate and spec.llm_feed_action   # LLM feeds, predicate discharges
+
+
+# ── D4: GIVE UP — the terminal `unfalsified` verdict (design §17) ────────────
+# Backoff answers "how soon may I retry?"; nothing answered "should I stop?". An UNFALSIFIABLE
+# hypothesis can never produce a grounding verdict, so its concern can never discharge and its
+# pressure never releases — infinite by construction. Measured on michelle: six such speculations
+# pinned uncertainty at max pressure and minted one dead goal 225 times.
+
+def _giveup_bridge(monkeypatch, attempts_recorded, limit=3):
+    monkeypatch.setattr(sym_config.settings, "drives_contract_uncertainty", True)
+    monkeypatch.setattr(sym_config.settings, "uncertainty_giveup_attempts", limit)
+    monkeypatch.setattr(drive_backoff, "record_no_match",
+                        AsyncMock(return_value={"next_retry_at": None,
+                                                "no_result_count": attempts_recorded}))
+    b = _uncertainty_bridge(monkeypatch)
+    b._prediction_plugin = None
+    return b
+
+
+async def _verify_speculation(bridge, monkeypatch, hyp_id=7):
+    """Grounding RAN and committed nothing — the no-verdict case that accrues futility."""
+    monkeypatch.setattr("nmem_sym.hypothesis.auto_ground_hypotheses",
+                        AsyncMock(return_value=HypothesisGroundingStats(
+                            checked=1, skipped_no_evidence=1)))
+    return await bridge._do_verification(
+        {"kind": "speculation", "ref": {"hypothesis_id": hyp_id}})
+
+
+@pytest.mark.asyncio
+async def test_gives_up_after_the_configured_attempts(monkeypatch):
+    b = _giveup_bridge(monkeypatch, attempts_recorded=3, limit=3)
+    b._graph.pool.execute = AsyncMock(return_value="UPDATE 1")
+    verdict = AsyncMock(return_value=True)
+    monkeypatch.setattr("nmem_sym.hypothesis.record_verdict", verdict)
+    clear = AsyncMock()
+    monkeypatch.setattr(drive_backoff, "clear", clear)
+    c = _mint(b, "speculation", {"hypothesis_id": 7})
+
+    await _verify_speculation(b, monkeypatch)
+
+    sql = b._graph.pool.execute.await_args.args[0]
+    assert "status = 'archived'" in sql
+    assert "status = 'speculative'" in sql, (
+        "the archive must be guarded on the current status, or a concurrent grounding is clobbered")
+    verdict.assert_awaited_once()
+    assert verdict.await_args.args[2] == "unfalsified"
+    assert b._drives.concerns.get(c.key) is None, "the concern must be released — that is the point"
+    clear.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_below_the_limit_is_ordinary_backoff(monkeypatch):
+    b = _giveup_bridge(monkeypatch, attempts_recorded=2, limit=3)
+    b._graph.pool.execute = AsyncMock(return_value="UPDATE 1")
+    c = _mint(b, "speculation", {"hypothesis_id": 7})
+    await _verify_speculation(b, monkeypatch)
+    assert b._drives.concerns.get(c.key) is not None, "gave up early"
+
+
+@pytest.mark.asyncio
+async def test_zero_never_gives_up(monkeypatch):
+    """0 is the default and must reproduce today's behaviour exactly."""
+    b = _giveup_bridge(monkeypatch, attempts_recorded=999, limit=0)
+    b._graph.pool.execute = AsyncMock(return_value="UPDATE 1")
+    c = _mint(b, "speculation", {"hypothesis_id": 7})
+    await _verify_speculation(b, monkeypatch)
+    assert b._drives.concerns.get(c.key) is not None
+
+
+@pytest.mark.asyncio
+async def test_a_hypothesis_that_already_resolved_is_left_alone(monkeypatch):
+    """The guarded UPDATE matches nothing when a concurrent pass grounded or disputed the row.
+    We must then NOT ledger `unfalsified` for something that reached a real verdict."""
+    b = _giveup_bridge(monkeypatch, attempts_recorded=5, limit=3)
+    b._graph.pool.execute = AsyncMock(return_value="UPDATE 0")   # already left 'speculative'
+    verdict = AsyncMock(return_value=True)
+    monkeypatch.setattr("nmem_sym.hypothesis.record_verdict", verdict)
+    c = _mint(b, "speculation", {"hypothesis_id": 7})
+    await _verify_speculation(b, monkeypatch)
+    verdict.assert_not_awaited()
+    assert b._drives.concerns.get(c.key) is not None, (
+        "a real verdict's own path owns this concern, not the give-up")
+
+
+@pytest.mark.asyncio
+async def test_predictions_are_not_given_up_on(monkeypatch):
+    """Scoped to `speculation`. A prediction has a deadline and its own resolution path; an overdue
+    prediction is not an unfalsifiable claim."""
+    b = _giveup_bridge(monkeypatch, attempts_recorded=99, limit=3)
+    b._prediction_plugin = MagicMock()
+    b._prediction_plugin.ground_predictions = AsyncMock(return_value=GroundingStats(checked=1))
+    b._graph.pool.fetchval = AsyncMock(return_value=True)        # still pending
+    b._graph.pool.execute = AsyncMock(return_value="UPDATE 1")
+    c = _mint(b, "prediction", {"prediction_id": 5})
+    await b._do_verification({"kind": "prediction", "ref": {"prediction_id": 5}})
+    assert b._drives.concerns.get(c.key) is not None

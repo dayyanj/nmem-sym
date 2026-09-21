@@ -6061,6 +6061,48 @@ class SymbolBridge:
         await self._settle_uncertainty_backoff(target_kind, str(int(hyp_id)), verdict=False, ref=ref)
         return 0.0
 
+    async def _retire_unfalsifiable(self, fingerprint: str, key: dict, ref: dict | None,
+                                    attempts: int) -> None:
+        """D4: retire a speculation that has failed to ground `attempts` times.
+
+        Four steps, in an order chosen so a partial failure degrades safely:
+
+          1. archive the hypothesis — guarded on `status='speculative'` so a claim that grounded or
+             was disputed in a concurrent pass is never clobbered by a stale give-up;
+          2. ledger the `unfalsified` verdict (write-only observability; §D4's own note says this
+             counter has always read 0 for want of a producer);
+          3. resolve the bound concern, releasing its pressure — the point of the exercise;
+          4. clear the backoff row, so a hypothesis later re-created from the same evidence starts
+             a fresh exponent rather than inheriting an exhausted one.
+
+        If (1) is a no-op the row already reached a real verdict, so we stop: no ledger entry, no
+        resolve. The concern is then cleared by the normal verdict path, not by this one.
+        """
+        pool = self._graph.pool
+        try:
+            updated = await pool.execute(
+                "UPDATE symbol_hypotheses SET status = 'archived' "
+                "WHERE id = $1 AND status = 'speculative'", int(fingerprint))
+        except Exception:
+            log.warning("give-up: archiving hypothesis %s failed", fingerprint, exc_info=True)
+            return
+        if isinstance(updated, str) and updated.endswith(" 0"):
+            log.debug("give-up: hypothesis %s already left 'speculative' — leaving it alone",
+                      fingerprint)
+            return
+        from nmem_sym import hypothesis as _hyp
+        await self._safe("giveup_verdict", _hyp.record_verdict(pool, int(fingerprint),
+                                                               "unfalsified"))
+        if ref is not None and self._drives is not None:
+            concerns = getattr(self._drives, "concerns", None)
+            if concerns is not None:
+                concerns.resolve_target("uncertainty", "speculation", ref)
+        await self._safe("giveup_backoff_clear", drive_backoff.clear(pool, **key))
+        log.info("give-up: hypothesis #%s unfalsified after %d verifies with no verdict — "
+                 "archived, concern released", fingerprint, attempts)
+        await viz_emit("hypothesis.unfalsified",
+                       {"hypothesis_id": int(fingerprint), "attempts": attempts})
+
     async def _settle_uncertainty_backoff(self, target_kind: str, fingerprint: str, *,
                                           verdict: bool, ref: dict | None = None) -> None:
         """Law-5 backoff for a uncertainty verify (mirrors recall/competence). A grounding VERDICT
@@ -6080,8 +6122,24 @@ class SymbolBridge:
             row = await drive_backoff.record_no_match(
                 self._graph.pool, **key, corpus_revision=0, base_seconds=base, cap_seconds=cap)
             retry = row.get("next_retry_at") if isinstance(row, dict) else None
+            attempts = int(row.get("no_result_count") or 0) if isinstance(row, dict) else 0
         except Exception:                        # fail-open — a ledger write must not break verify
             log.debug("uncertainty backoff record failed for %r", fingerprint, exc_info=True)
+            return
+        # D4 (design §17): GIVE UP. Backoff answers "how soon may I retry?"; nothing answered
+        # "should I stop?", so a claim that cannot be checked at all was retried forever. An
+        # UNFALSIFIABLE hypothesis can never produce a grounding verdict, so its concern can never
+        # discharge and its pressure never releases — the loop is infinite by construction, not by
+        # bad luck. Measured on michelle: six such speculations pinned uncertainty at max pressure
+        # and minted one dead goal 225 times.
+        #
+        # The terminal state was already SPECIFIED and never built: `unfalsified` is in the ledger's
+        # allowed verdicts and its metrics count it, with a note that the figure reads 0 because
+        # nothing produces it. This is that producer.
+        limit = int(config.settings.uncertainty_giveup_attempts)
+        if limit > 0 and attempts >= limit and target_kind == 'speculation':
+            await self._safe("uncertainty_giveup",
+                             self._retire_unfalsifiable(fingerprint, key, ref, attempts))
             return
         # Suspend the bound concern's firing eligibility in memory (aggregate/top exclude suspended
         # concerns; decay preserves them) so it stops re-firing until next_retry_at.
