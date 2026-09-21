@@ -823,6 +823,13 @@ async def test_duplication_metric_sees_every_fragmentation_family():
             ("I'm good at predicting entity outcomes", "self_capability"),
             ("I have dense knowledge about thermodynamics (physics)", "self_coverage"),
             ("I have dense knowledge about thermodynamics (chemistry)", "self_coverage"),
+            # Two DIFFERENT real subjects that both contain a numbered goal.
+            # Normalising "goal #N" anywhere in the label collapses them and
+            # reports duplication 2.0 for two legitimate assessments.
+            ("I have dense knowledge about UN Sustainable Development Goal #3",
+             "self_coverage"),
+            ("I have dense knowledge about UN Sustainable Development Goal #4",
+             "self_coverage"),
         ]
         for label, ntype in labels:
             await conn.execute(
@@ -842,15 +849,18 @@ async def test_duplication_metric_sees_every_fragmentation_family():
         stats = await SM.collect_stats(_Pool(conn))
         intro = stats["introspection"]
         assert "unavailable" not in intro, f"the metric query failed: {intro}"
-        assert intro["assessments"] == 13
-        # 3 fragmentation families collapse to 1 stem each (enrichment, trend,
-        # node-count, goal) = 4, plus 3 genuinely distinct = 7. The two
-        # "(physics)"/"(chemistry)" labels MUST stay apart: the metric strips only
-        # recognised METRIC suffixes, not any trailing parenthetical.
-        assert intro["distinct_stems"] == 7, (
+        assert intro["assessments"] == 15
+        # 4 fragmentation families collapse to 1 stem each (enrichment chain,
+        # trend metric, node-count metric, goal-keyed) = 4, plus 5 genuinely
+        # distinct = 9. Two pairs MUST stay apart: "(physics)"/"(chemistry)"
+        # (the metric strips only recognised METRIC suffixes, not any trailing
+        # parenthetical) and SDG "#3"/"#4" (the goal collapse fires only when the
+        # EXTRACTED DOMAIN is bookkeeping in full, not when it merely contains a
+        # numbered goal).
+        assert intro["distinct_stems"] == 9, (
             f"stems: {intro['distinct_stems']} — either a family is not collapsed, "
-            f"or a non-metric parenthetical was wrongly stripped")
-        assert intro["duplication"] == round(13 / 7, 2)
+            f"or two legitimate assessments were wrongly merged")
+        assert intro["duplication"] == round(15 / 9, 2)
         assert intro["legacy_chained"] == 3, "the BECAUSE orphans must stay countable"
     finally:
         await conn.close()
@@ -942,16 +952,15 @@ async def test_the_legacy_self_label_sweep_is_guarded_and_repeatable():
         await conn.close()
 
 
-async def test_goal_keyed_assessments_already_written_are_retired():
-    """Stopping generation is not enough — the rows already written stay live.
+async def test_a_genuine_external_goal_assessment_is_never_archived():
+    """The sweep that used to live here was removed; this pins WHY.
 
-    Review finding: the clustering exclusion prevents NEW goal-keyed assessments
-    but leaves the existing ones in the agent's prompt and hypothesis seeds, where
-    `duplication` would report them forever. They are not legacy METRIC labels, so
-    the other sweep cannot see them.
-
-    Targeted by PROVENANCE — the `domain` recorded in `source_ids` — not by label,
-    so a genuine assessment that merely mentions a goal is untouched.
+    It archived assessments whose `source_ids` domain matched the goal pattern.
+    Review found that `domain` is only the representative CLUSTER LABEL: a genuine
+    external project goal extracted as "Goal #7" gets exactly that domain through
+    the legitimate cluster path, so a real assessment would be archived with no
+    replacement. Under-excluding from CLUSTERING is safe; ARCHIVING on the same
+    ambiguous signal is not.
     """
     from nmem_sym import dreamstate as DS
 
@@ -967,43 +976,95 @@ async def test_goal_keyed_assessments_already_written_are_retired():
                    VALUES ($1, $2, lower($1), $3::vector, 4, $4::jsonb) RETURNING id""",
                 label, ntype, vec, source_ids)
 
-        goal_cap = await add(
+        external = await add(
+            "I'm good at predicting Goal #7 outcomes", "self_capability",
+            '[{"domain": "Goal #7", "confidence": 0.9}]')
+        internal = await add(
             "I'm good at predicting Goal #334 failure outcomes", "self_capability",
             '[{"domain": "Goal #334 failure", "confidence": 0.9}]')
-        goal_cov = await add(
-            "I have sparse coverage of failure of Goal #102", "self_coverage",
-            '[{"domain": "failure of Goal #102", "confidence": 0.5}]')
-        # Genuine assessments. The second MENTIONS a goal in its domain but the
-        # domain is world knowledge, so provenance must spare it.
-        real = await add(
-            "I'm good at predicting entity outcomes", "self_capability",
-            '[{"domain": "entity", "confidence": 0.8}]')
-        sdg = await add(
-            "I have dense knowledge about UN Sustainable Development Goal #3",
-            "self_coverage",
-            '[{"domain": "UN Sustainable Development Goal #3", "confidence": 0.7}]')
-        # A non-array source_ids must not abort the statement: jsonb_array_elements
-        # ERRORS on a non-array, which would take the whole UPDATE down.
-        odd = await add("I struggle with concept predictions", "self_limitation",
-                        '{"domain": "concept"}')
 
         counts = await DS.run_retention(_Pool(conn))
-        assert counts.get("self_goal_keyed_assessments", 0) == 2, (
-            f"expected the 2 goal-keyed rows to retire, got {counts}")
+        assert "self_goal_keyed_assessments" not in counts, (
+            "the domain-matching sweep is back; it cannot distinguish an external "
+            "project goal from the agent's own bookkeeping")
+        for nid, what in ((external, "external project goal"),
+                          (internal, "goal-keyed row")):
+            assert await conn.fetchval(
+                "SELECT archived FROM symbol_nodes WHERE id = $1", nid) is False, (
+                f"retention archived a {what} on an ambiguous label signal")
+    finally:
+        await conn.close()
 
-        async def archived(nid):
-            return await conn.fetchval(
-                "SELECT archived FROM symbol_nodes WHERE id = $1", nid)
 
-        assert await archived(goal_cap) is True
-        assert await archived(goal_cov) is True
-        assert await archived(real) is False, "retired a genuine assessment"
-        assert await archived(sdg) is False, (
-            "retired real world knowledge — the domain only MENTIONS a goal")
-        assert await archived(odd) is False, "a non-array source_ids must be skipped"
+async def test_the_built_derivation_sql_maps_every_template():
+    """The coverage test that runs the SHIPPED SQL, not a Python copy of it.
 
-        # Repeatable: it runs every cycle.
-        counts2 = await DS.run_retention(_Pool(conn))
-        assert counts2.get("self_goal_keyed_assessments", 0) == 0, "not idempotent"
+    Review replaced `legacy_to_canonical_sql` with a function returning its input
+    unchanged and the previous version of this test STILL PASSED, because it
+    re-implemented the derivation in Python from the constants. That is the same
+    defect class as "a fake pool cannot validate SQL", which this file exists to
+    close. So the expression is built and evaluated by Postgres.
+    """
+    from nmem_sym import self_model as SM
+
+    # (label as written before fcc4417, label written today)
+    pairs = [
+        ("I have very few nodes about event (3 total)",
+         "I have very few nodes about event"),
+        ("My predictions about concept are often wrong (accuracy: 40%)",
+         "My predictions about concept are often wrong"),
+        ("My predictions about entity are reliable (accuracy: 90%)",
+         "My predictions about entity are reliable"),
+        ("My accuracy on entity is improving (+23% over last 4 cycles)",
+         "My accuracy on entity is improving"),
+        ("My accuracy on entity is degrading (-8% over last 11 cycles)",
+         "My accuracy on entity is degrading"),
+        ("I'm fixated on the curiosity drive — it fired 9 times consecutively",
+         "I'm fixated on the curiosity drive"),
+        ("I'm neglecting the social drive — pressure was high 4 times but it never fired",
+         "I'm neglecting the social drive"),
+        ("My attention is skewed toward curiosity — it accounts for 61% of all drive firings",
+         "My attention is skewed toward curiosity"),
+        ("Agent 'michelle' is strong in a, b (30 total symbols)",
+         "Agent 'michelle' is strong in a, b"),
+        ("Knowledge is heavily concentrated in agent 'a' (30 symbols) vs 'b' (4 symbols)",
+         "Knowledge is heavily concentrated in agent 'a' vs 'b'"),
+        # The RENAMES: no strip can reach these.
+        ("My integration bridge has 4 errors",
+         "My integration bridge is reporting errors"),
+        ("My hypothesis hit rate dropped from 100% to 50%",
+         "My hypothesis hit rate is dropping"),
+        # The cascade review found: the count is stripped, and a chained rule then
+        # ate the domain's own parenthetical. The domain must survive verbatim.
+        ("I have very few nodes about Unicode block (128 symbols) (3 total)",
+         "I have very few nodes about Unicode block (128 symbols)"),
+        # Matches no template, so it is NOT legacy and must be returned unchanged.
+        ("My predictions about Unicode (128 symbols) vs ASCII are reliable",
+         "My predictions about Unicode (128 symbols) vs ASCII are reliable"),
+        ("I have very few nodes about event_sequence",
+         "I have very few nodes about event_sequence"),
+    ]
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        expr = SM.legacy_to_canonical_sql("v.label")
+        rows = await conn.fetch(
+            f"SELECT v.label, {expr} AS canonical "
+            f"FROM unnest($1::text[]) AS v(label)",
+            [legacy for legacy, _ in pairs])
+        got = {r["label"]: r["canonical"] for r in rows}
+        wrong = [(lg, got[lg], want) for lg, want in pairs if got[lg] != want]
+        assert not wrong, "\n".join(
+            f"{lg!r}\n  got  {g!r}\n  want {w!r}" for lg, g, w in wrong)
+
+        # And every canonical form must be STABLE: deriving it again changes
+        # nothing, or the sweep would treat today's label as legacy.
+        canon = sorted({w for _, w in pairs})
+        rows2 = await conn.fetch(
+            f"SELECT v.label, {expr} AS canonical "
+            f"FROM unnest($1::text[]) AS v(label)", canon)
+        unstable = [(r["label"], r["canonical"]) for r in rows2
+                    if r["label"] != r["canonical"]]
+        assert not unstable, f"current labels treated as legacy: {unstable}"
     finally:
         await conn.close()

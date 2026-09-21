@@ -457,39 +457,24 @@ async def run_retention(pool) -> dict:
     except Exception as e:  # noqa: BLE001 — hygiene must never break the cycle
         log.debug("Retention: legacy self-label sweep skipped (%s)", e)
 
-    # ── Assessments whose DOMAIN was goal bookkeeping (repeatable) ──
+    # ── NOT DONE: retiring the goal-keyed assessments already written ──
     #
-    # `self_model` now refuses to cluster labels like "failure of Goal #515", so no
-    # new ones are minted. But the rows already written stay live, and they are not
-    # legacy METRIC labels, so the sweep above cannot see them: on Michelle, 8
-    # `self_capability` rows plus a matching `self_coverage` each. They are in her
-    # prompt and seed her hypotheses, and `duplication` would report them forever.
+    # The clustering exclusion stops new ones being minted, but ~16 rows already
+    # exist on Michelle and stay live in her prompt and hypothesis seeds. A sweep
+    # for them was written and REMOVED after review, because it could not be made
+    # sound: it matched the `domain` recorded in `source_ids` against the goal
+    # pattern, and `domain` is only the representative CLUSTER LABEL — it says
+    # nothing about where the underlying memory came from. A genuine external
+    # project goal extracted as "Goal #7" receives exactly that domain through the
+    # legitimate cluster path, so the sweep would archive a real assessment with
+    # no replacement to fall back on.
     #
-    # Targeted by PROVENANCE, not by label: `derive_assessments` records the
-    # cluster label it used as `domain` inside `source_ids`, so a row whose domain
-    # is goal bookkeeping is provably output of the path just fixed. No twin is
-    # required — unlike a legacy metric label, this row should never have existed,
-    # and the node_type path produces the genuine domain assessment independently.
-    # ARCHIVES, so the audit trail survives.
-    #
-    # `jsonb_typeof` guard: jsonb_array_elements ERRORS on a non-array, which would
-    # abort the whole statement rather than skip the row.
-    try:
-        from . import self_model as _sm2
-        counts["self_goal_keyed_assessments"] = int((await pool.execute(
-            """
-            UPDATE symbol_nodes
-            SET archived = TRUE, updated_at = NOW()
-            WHERE node_type IN ('self_capability', 'self_limitation', 'self_coverage')
-              AND NOT archived
-              AND jsonb_typeof(source_ids) = 'array'
-              AND EXISTS (
-                  SELECT 1 FROM jsonb_array_elements(source_ids) e
-                  WHERE e->>'domain' ~* $1
-              )
-            """, _sm2._GOAL_BOOKKEEPING_SQL) or "UPDATE 0").split()[-1])
-    except Exception as e:  # noqa: BLE001 — hygiene must never break the cycle
-        log.debug("Retention: goal-keyed assessment sweep skipped (%s)", e)
+    # Under-excluding from CLUSTERING is a safe trade: a leaked phrasing merely
+    # keeps minting an assessment, and `duplication` shows it. ARCHIVING on the
+    # same ambiguous signal is not — it destroys a real assessment silently. The
+    # discriminator this needs is PROVENANCE (did the node reach the graph from
+    # the agent's own journal via LTM), which is this plan's root cause #2. Retire
+    # these rows there, not here.
 
     total = sum(counts.values())
     if total:

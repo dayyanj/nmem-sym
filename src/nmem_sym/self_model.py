@@ -155,34 +155,75 @@ _GOAL_BOOKKEEPING_SQL = (
 #
 # Every entry below is read off this module's git history (the pre-`fcc4417`
 # templates), not guessed.
-_LEGACY_METRIC_SUFFIXES: tuple[tuple[str, str], ...] = (  # (pattern, replacement)
-    (r' \([0-9]+ total\)$', ''),                                     # …very few nodes about X (7 total)
-    (r' \(accuracy: [0-9]+%\)$', ''),                                # …predictions about X are often wrong (accuracy: 40%)
-    (r' \([+-]?[0-9]+% over last [0-9]+ cycles\)$', ''),             # …accuracy on X is improving (+23% over last 4 cycles)
-    (r' — it fired [0-9]+ times consecutively$', ''),                # I'm fixated on the X drive — …
-    (r' — pressure was high [0-9]+ times but it never fired$', ''),  # I'm neglecting the X drive — …
-    (r' — it accounts for [0-9]+% of all drive firings$', ''),       # My attention is skewed toward X — …
-    (r' \([0-9]+ total symbols\)$', ''),                             # Agent 'a' is strong in x, y (30 total symbols)
-    # `Knowledge is heavily concentrated in agent 'a' (30 symbols) vs 'b' (4
-    # symbols)` — the metric appears TWICE and once in the interior. Anchored to
-    # the template's own " vs " rather than stripped globally: a global
-    # ' \([0-9]+ symbols\)' would also fire on a domain that legitimately ends
-    # that way (a cluster label is LLM-extracted, so "Unicode block (128
-    # symbols)" is possible), and two different domains deriving to one canonical
-    # label would make the equality test unsound again — the very defect this
-    # derivation exists to fix.
-    (r' \([0-9]+ symbols\) vs ', ' vs '),
-    (r' \([0-9]+ symbols\)$', ''),
+# Each entry is (FULL-LABEL regex with the domain captured, rebuild using
+# backreferences). Full templates, FIRST MATCH WINS — not a chain of strips.
+#
+# A chain was the second attempt and it cascades. Given
+#     "I have very few nodes about Unicode block (128 symbols) (3 total)"
+# the count rule fires first, and then the "(N symbols)" rule eats DOMAIN TEXT,
+# yielding "...about Unicode block". A sufficiently grounded observation about
+# plain "Unicode block" would then license archiving an observation about a
+# different subject. The domain slot is an unconstrained interpolation fed by a
+# cluster label, and cluster labels are LLM-extracted, so it can contain anything
+# — including parentheses that look exactly like a metric.
+#
+# Matching the WHOLE template and rebuilding from the capture preserves the domain
+# verbatim whatever is in it, and a label matching no template is simply not
+# legacy. Read off this module's git history (pre-`fcc4417`), not guessed.
+_LEGACY_TEMPLATES: tuple[tuple[str, str], ...] = (
+    (r"^I have very few nodes about (.+) \([0-9]+ total\)$",
+     r"I have very few nodes about \1"),
+    (r"^My predictions about (.+) are often wrong \(accuracy: [0-9]+%\)$",
+     r"My predictions about \1 are often wrong"),
+    (r"^My predictions about (.+) are reliable \(accuracy: [0-9]+%\)$",
+     r"My predictions about \1 are reliable"),
+    (r"^My accuracy on (.+) is improving \([+-]?[0-9]+% over last [0-9]+ cycles\)$",
+     r"My accuracy on \1 is improving"),
+    (r"^My accuracy on (.+) is degrading \([+-]?[0-9]+% over last [0-9]+ cycles\)$",
+     r"My accuracy on \1 is degrading"),
+    (r"^I'm fixated on the (.+) drive — it fired [0-9]+ times consecutively$",
+     r"I'm fixated on the \1 drive"),
+    (r"^I'm neglecting the (.+) drive — pressure was high [0-9]+ times but it never fired$",
+     r"I'm neglecting the \1 drive"),
+    (r"^My attention is skewed toward (.+) — it accounts for [0-9]+% of all drive firings$",
+     r"My attention is skewed toward \1"),
+    (r"^Agent '(.+)' is strong in (.+) \([0-9]+ total symbols\)$",
+     r"Agent '\1' is strong in \2"),
+    (r"^Knowledge is heavily concentrated in agent '(.+)' \([0-9]+ symbols\) vs '(.+)' \([0-9]+ symbols\)$",
+     r"Knowledge is heavily concentrated in agent '\1' vs '\2'"),
+    # RENAMED rather than suffix-stripped: no strip can reach these replacements,
+    # so without an explicit template these rows survive forever.
+    (r"^My integration bridge has [0-9]+ errors$",
+     "My integration bridge is reporting errors"),
+    (r"^My hypothesis hit rate dropped from [0-9]+% to [0-9]+%$",
+     "My hypothesis hit rate is dropping"),
 )
 
-# Two families were RENAMED rather than suffix-stripped, so no amount of
-# stripping reaches their replacement. Without these the rows survive forever,
-# which is what the first version of the sweep did.
-_LEGACY_RENAMES: tuple[tuple[str, str], ...] = (
-    (r'^My integration bridge has [0-9]+ errors$',
-     'My integration bridge is reporting errors'),
-    (r'^My hypothesis hit rate dropped from [0-9]+% to [0-9]+%$',
-     'My hypothesis hit rate is dropping'),
+
+# Assessment templates whose domain slot is filled from a CLUSTER LABEL, paired
+# with the stem to report when that domain is goal bookkeeping.
+#
+# Used only by the duplication metric, and only when the EXTRACTED DOMAIN matches
+# the anchored bookkeeping pattern IN FULL. An earlier version normalised any
+# "goal #N" anywhere in the label, which collapsed "I have dense knowledge about
+# UN Sustainable Development Goal #3" and "...#4" into one stem and reported two
+# legitimate assessments as a duplicate — the precise failure this metric exists
+# to avoid.
+_GOAL_KEYED_ASSESSMENT_STEMS: tuple[tuple[str, str], ...] = (
+    (r"^I'm good at predicting (.+) outcomes$",
+     "I'm good at predicting «goal» outcomes"),
+    (r"^I struggle with (.+) predictions$",
+     "I struggle with «goal» predictions"),
+    (r"^I have dense knowledge about (.+)$",
+     "I have dense knowledge about «goal»"),
+    (r"^I have sparse coverage of (.+)$",
+     "I have sparse coverage of «goal»"),
+    (r"^I have very few nodes about (.+)$",
+     "I have very few nodes about «goal»"),
+    (r"^My predictions about (.+) are often wrong$",
+     "My predictions about «goal» are often wrong"),
+    (r"^My predictions about (.+) are reliable$",
+     "My predictions about «goal» are reliable"),
 )
 
 
@@ -204,27 +245,41 @@ def _sql_str(s: str) -> str:
 def legacy_to_canonical_sql(col: str = 'label') -> str:
     """SQL expression mapping a legacy self-node label to the label written today.
 
-    EQUALITY against this — never a prefix test — is what establishes that two
-    rows are the same observation. Prefix matching was the first attempt and it is
-    unsound: `I have very few nodes about event` is a prefix of `I have very few
-    nodes about event_sequence (3 total)`, so a DIFFERENT domain's row would be
-    archived in favour of an unrelated one. Nothing constrained the remainder to
-    be only the recognised metric.
+    EQUALITY against this — never a prefix test, never a chain of strips — is what
+    establishes that two rows are the same observation.
 
-    A row is legacy exactly when this expression changes it, so no separate
-    "does this label look metric-bearing" heuristic is needed — and the old
-    `label NOT LIKE '%(%'` guess, which rejected any canonical label containing a
-    parenthesis, is gone.
+    Prefix matching was the first attempt and is unsound: `I have very few nodes
+    about event` is a prefix of `I have very few nodes about event_sequence (3
+    total)`, so a different domain's row would be archived in favour of an
+    unrelated one. A chain of end-anchored strips was the second and is also
+    unsound: the rules cascade and a later one eats domain text (see
+    `_LEGACY_TEMPLATES`). This matches whole templates, first match wins, and
+    rebuilds from the captured domain, so the domain survives verbatim.
+
+    A row is legacy exactly when this expression changes it, so there is no
+    separate "does this label look metric-bearing" heuristic.
     """
-    expr = col
-    for pattern, replacement in _LEGACY_METRIC_SUFFIXES:
-        expr = (f"regexp_replace({expr}, {_sql_str(pattern)}, "
-                f"{_sql_str(replacement)})")
     cases = "".join(
-        f"\n         WHEN {col} ~ {_sql_str(pat)} THEN {_sql_str(rep)}"
-        for pat, rep in _LEGACY_RENAMES
+        f"\n         WHEN {col} ~ {_sql_str(pat)}"
+        f"\n              THEN regexp_replace({col}, {_sql_str(pat)}, {_sql_str(rep)})"
+        for pat, rep in _LEGACY_TEMPLATES
     )
-    return f"CASE{cases}\n         ELSE {expr}\n    END"
+    return f"CASE{cases}\n         ELSE {col}\n    END"
+
+
+def goal_keyed_stem_sql(col: str) -> str:
+    """Collapse goal-keyed assessments onto one stem per template, for the metric.
+
+    Guarded on the EXTRACTED DOMAIN matching the anchored bookkeeping pattern in
+    full, so a domain that merely contains a numbered goal is left alone.
+    """
+    cases = "".join(
+        f"\n         WHEN substring({col} from {_sql_str(pat)}) ~* "
+        f"{_sql_str(_GOAL_BOOKKEEPING_SQL)}"
+        f"\n              THEN {_sql_str(stem)}"
+        for pat, stem in _GOAL_KEYED_ASSESSMENT_STEMS
+    )
+    return f"CASE{cases}\n         ELSE {col}\n    END"
 
 
 # One definition of "eligible to be clustered", applied at EVERY point that
@@ -576,10 +631,9 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
         q = await pool.fetchrow(f"""
             WITH s AS (
                 SELECT node_type, label, metadata, groundedness,
-                       regexp_replace(
-                           {legacy_to_canonical_sql(
-                               "regexp_replace(label, ' BECAUSE:.*$', '')")},
-                           'goal\\s*#\\s*[0-9]+', 'goal #N', 'gi') AS stem
+                       {goal_keyed_stem_sql(
+                           legacy_to_canonical_sql(
+                               "regexp_replace(label, ' BECAUSE:.*$', '')"))} AS stem
                 FROM symbol_nodes
                 WHERE node_type = ANY($1::text[])
                   AND NOT archived

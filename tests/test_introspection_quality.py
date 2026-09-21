@@ -417,73 +417,53 @@ def test_the_legacy_self_label_sweep_archives_and_is_guarded():
         "the derivation must come from the shared definition beside the writers")
 
 
-def test_no_legacy_rule_is_unanchored():
-    """An unanchored strip can make the equality guard unsound again.
+def test_every_legacy_template_is_anchored_and_preserves_its_domain():
+    """Structural guards on the mapping. Behaviour is tested against real SQL.
 
-    Every rule must be anchored — to end-of-string, or to literal template text
-    around it. A rule that fires anywhere can map two DIFFERENT domains onto one
-    canonical label (a cluster label is LLM-extracted, so a domain ending
-    "(128 symbols)" is possible), and then the equality test archives an
-    unrelated observation — exactly the class of defect the derivation replaced.
-    """
-    from nmem_sym.self_model import _LEGACY_METRIC_SUFFIXES
-    for pattern, _replacement in _LEGACY_METRIC_SUFFIXES:
-        anchored = pattern.endswith('$') or pattern.rstrip().endswith('vs')
-        assert anchored, (
-            f"{pattern!r} is neither end-anchored nor bounded by template text")
-
-
-def test_the_derivation_covers_every_pre_fix_template():
-    """Read off git history, not guessed — and asserted, so a gap is visible.
-
-    A legacy family with no rule survives forever; two of them did, because they
-    were renamed rather than suffix-stripped and no strip could reach them.
+    Review proved the previous version of this test was worthless for its stated
+    purpose: it re-implemented the derivation in Python, so it passed with
+    `legacy_to_canonical_sql` stubbed to return its input unchanged. The
+    behavioural coverage now runs the BUILT SQL against Postgres
+    (test_phase0_sql_is_valid.py). What is left here is what source can prove.
     """
     import re
-    from nmem_sym.self_model import _LEGACY_METRIC_SUFFIXES, _LEGACY_RENAMES
+    from nmem_sym.self_model import _LEGACY_TEMPLATES
 
-    # (pre-fix label as written before fcc4417, the label written today)
-    pairs = [
-        ("I have very few nodes about event (3 total)",
-         "I have very few nodes about event"),
-        ("My predictions about concept are often wrong (accuracy: 40%)",
-         "My predictions about concept are often wrong"),
-        ("My predictions about entity are reliable (accuracy: 90%)",
-         "My predictions about entity are reliable"),
-        ("My accuracy on entity is improving (+23% over last 4 cycles)",
-         "My accuracy on entity is improving"),
-        ("My accuracy on entity is degrading (-8% over last 11 cycles)",
-         "My accuracy on entity is degrading"),
-        ("I'm fixated on the curiosity drive — it fired 9 times consecutively",
-         "I'm fixated on the curiosity drive"),
-        ("I'm neglecting the social drive — pressure was high 4 times but it never fired",
-         "I'm neglecting the social drive"),
-        ("My attention is skewed toward curiosity — it accounts for 61% of all drive firings",
-         "My attention is skewed toward curiosity"),
-        ("Agent 'michelle' is strong in a, b (30 total symbols)",
-         "Agent 'michelle' is strong in a, b"),
-        ("Knowledge is heavily concentrated in agent 'a' (30 symbols) vs 'b' (4 symbols)",
-         "Knowledge is heavily concentrated in agent 'a' vs 'b'"),
-        # The two RENAMES — no strip can reach these.
-        ("My integration bridge has 4 errors",
-         "My integration bridge is reporting errors"),
-        ("My hypothesis hit rate dropped from 100% to 50%",
-         "My hypothesis hit rate is dropping"),
-    ]
+    for pat, rep in _LEGACY_TEMPLATES:
+        assert pat.startswith('^') and pat.endswith('$'), (
+            f"{pat!r} is not a full-label template; partial rules CASCADE — a "
+            f"later one ate domain text in exactly this way")
+        # A destructive rule like '^.*$' would match everything and erase the
+        # label, which the previous 'anchored' check happily accepted.
+        assert '.*' not in pat, f"{pat!r} is too permissive to identify a family"
+        n_groups = re.compile(pat).groups
+        if n_groups:
+            for i in range(1, n_groups + 1):
+                assert f'\\{i}' in rep, (
+                    f"{pat!r} captures the domain but its rebuild {rep!r} drops "
+                    f"group {i} — the domain must survive verbatim")
+        else:
+            # No capture means a RENAME: the whole label is replaced by a constant.
+            assert '\\' not in rep
 
-    def derive(label: str) -> str:
-        for pat, rep in _LEGACY_RENAMES:
-            if re.search(pat, label):
-                return rep
-        out = label
-        for pat, rep in _LEGACY_METRIC_SUFFIXES:
-            out = re.sub(pat, rep, out, count=1)
-        return out
 
-    for legacy, canonical in pairs:
-        assert derive(legacy) == canonical, (
-            f"{legacy!r} derives to {derive(legacy)!r}, expected {canonical!r}")
-        # And the canonical form must be STABLE: deriving it again changes nothing,
-        # or the sweep would treat today's label as legacy and hunt for a twin.
-        assert derive(canonical) == canonical, (
-            f"the current label {canonical!r} is itself treated as legacy")
+def test_the_goal_stem_only_fires_on_a_fully_bookkeeping_domain():
+    """Otherwise two legitimate numbered subjects report as a duplicate.
+
+    Review finding: normalising any "goal #N" anywhere in the label collapsed
+    "...about UN Sustainable Development Goal #3" and "...#4" into one stem, so
+    the metric reported duplication 2.0 for two real assessments.
+    """
+    import re
+    from nmem_sym.self_model import (
+        _GOAL_BOOKKEEPING_SQL, _GOAL_KEYED_ASSESSMENT_STEMS)
+    rx = re.compile(_GOAL_BOOKKEEPING_SQL, re.IGNORECASE)
+
+    for pat, _stem in _GOAL_KEYED_ASSESSMENT_STEMS:
+        assert pat.startswith('^') and pat.endswith('$')
+        compiled = re.compile(pat)
+        collapsed = compiled.match("I have dense knowledge about UN Sustainable "
+                                   "Development Goal #3")
+        if collapsed:
+            assert not rx.search(collapsed.group(1)), (
+                "a domain that merely CONTAINS a numbered goal must not collapse")
