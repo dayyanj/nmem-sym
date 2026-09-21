@@ -21,6 +21,7 @@ Opt-in: NMEM_SYM_SELF_MODEL_ENABLED=1 (default off).
 import json
 import logging
 import time
+from datetime import datetime, timezone
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -523,7 +524,10 @@ async def record_observations(
             continue  # don't self-observe self-observations
         if 0 < count < 10:  # exclude 0-node domains (no signal) and self_ types
             observations.append(SelfObservation(
-                label=f"I have very few nodes about {domain} ({count} total)",
+                # Count in `data`, not the label: baking it in changed the
+                # normalized_label every time the count moved, so the upsert
+                # below never matched and each snapshot minted a new node.
+                label=f"I have very few nodes about {domain}",
                 trigger='coverage_gap',
                 data={'domain': domain, 'count': count},
             ))
@@ -535,13 +539,13 @@ async def record_observations(
         accuracy = acc_data['accuracy']
         if accuracy < config.settings.self_model_limitation_threshold:
             observations.append(SelfObservation(
-                label=f"My predictions about {domain} are often wrong (accuracy: {accuracy:.0%})",
+                label=f"My predictions about {domain} are often wrong",
                 trigger='prediction_failure',
                 data={'domain': domain, 'accuracy': accuracy, **acc_data},
             ))
         elif accuracy >= config.settings.self_model_capability_threshold:
             observations.append(SelfObservation(
-                label=f"My predictions about {domain} are reliable (accuracy: {accuracy:.0%})",
+                label=f"My predictions about {domain} are reliable",
                 trigger='prediction_success',
                 data={'domain': domain, 'accuracy': accuracy, **acc_data},
             ))
@@ -572,7 +576,7 @@ async def record_observations(
         curr_hit = _curr_h.get('hit_rate', 0)
         if prev_hit > 0 and curr_hit < prev_hit * 0.7:
             observations.append(SelfObservation(
-                label=f"My hypothesis hit rate dropped from {prev_hit:.0%} to {curr_hit:.0%}",
+                label="My hypothesis hit rate is dropping",
                 trigger='hypothesis_degradation',
                 data={'previous': prev_hit, 'current': curr_hit},
             ))
@@ -581,20 +585,28 @@ async def record_observations(
     for obs in observations:
         embedding = embedder.embed(obs.label)
         source_ref = json.dumps([{"tier": "self_model", "trigger": obs.trigger}])
+        # The observation's varying evidence (counts, accuracies, before/after
+        # rates) rides in metadata and is REFRESHED on conflict. It used to be
+        # inlined into the label, which changed the upsert key and so minted a new
+        # node per snapshot instead of deepening one — the ON CONFLICT clause
+        # below was already correct and simply never matched.
+        obs_meta = json.dumps({"trigger": obs.trigger, "evidence": obs.data or {}})
 
         await pool.execute("""
             INSERT INTO symbol_nodes (label, node_type, normalized_label, embedding,
-                                      groundedness, source_ids, salience)
-            VALUES ($1, 'self_observation', $2, $3::vector, 1, $4::jsonb, 0.7)
+                                      groundedness, source_ids, salience, metadata)
+            VALUES ($1, 'self_observation', $2, $3::vector, 1, $4::jsonb, 0.7, $5::jsonb)
             ON CONFLICT (normalized_label, node_type) WHERE NOT archived DO UPDATE SET
                 groundedness = symbol_nodes.groundedness + 1,
                 salience = LEAST(1.0, symbol_nodes.salience + 0.1),
+                metadata = COALESCE(symbol_nodes.metadata, '{}'::jsonb) || $5::jsonb,
                 updated_at = NOW()
         """,
             obs.label,
             normalize_label(obs.label),
             json.dumps(embedding),
             source_ref,
+            obs_meta,
         )
 
         # Create self_observes edges to related world-knowledge nodes if any
@@ -1592,54 +1604,66 @@ async def synthesize_causal_self_understanding(
         if not causal_factors:
             continue
 
-        # Enrich the limitation label with causal explanation
+        # The causal factors are EVIDENCE, and evidence does not belong in the
+        # identity.
+        #
+        # This used to rewrite the node's label to "<label> BECAUSE: <factors>",
+        # which broke the assessment's identity in two compounding ways:
+        #
+        #   1. `normalized_label` is half the upsert key derive_assessments uses,
+        #      so rewriting it ORPHANED the node. The next cycle found no match,
+        #      inserted a fresh "I struggle with X predictions", and enrichment
+        #      orphaned that one too. Observed live: 1 canonical row at
+        #      groundedness 11 alongside 11 abandoned rows each stuck at 1 — one
+        #      orphan per enrichment cycle, and `groundedness` (how often the
+        #      agent has re-observed this about itself) rendered meaningless.
+        #   2. It appended to a label that MIGHT ALREADY carry a BECAUSE clause,
+        #      so the text grew every cycle. The worst live label contained 24 of
+        #      them, and those labels are what seed hypothesis generation and get
+        #      surfaced into the agent's own prompt.
+        #
+        # The factors are kept — they are exactly what makes the introspective
+        # hypotheses mechanistic and useful (31.7% of output; see the remediation
+        # plan §6.6). They now live in `metadata`, updated in place, so the
+        # assessment has a stable identity WITH current evidence attached.
         because_clause = "; ".join(causal_factors)
-        enriched_label = f"{lim['label']} BECAUSE: {because_clause}"
-
-        # Update the existing limitation node
         enriched_source = json.dumps([{
             "tier": "self_model",
             "causal_factors": causal_factors,
             "domain": domain,
         }])
+        causal_meta = json.dumps({
+            "causal_factors": causal_factors,
+            "because": because_clause,
+            "domain": domain,
+            "synthesized_at": datetime.now(timezone.utc).isoformat(),
+        })
 
-        embedding = embedder.embed(enriched_label)
-
-        # The enriched label rewrites this node's normalized_label. If it
-        # collides with another active node's (normalized_label, node_type) —
-        # more likely once normalize_label v2 collapses variants — the unique
-        # index rejects the UPDATE. Enrichment is best-effort cosmetic detail,
-        # so skip this node rather than let the collision abort the batch.
-        try:
-            await pool.execute("""
-                UPDATE symbol_nodes
-                SET label = $2,
-                    normalized_label = $3,
-                    source_ids = source_ids || $4::jsonb,
-                    salience = LEAST(1.0, salience + 0.05),
-                    embedding = $5::vector,
-                    updated_at = NOW()
-                WHERE id = $1
-            """,
-                lim['id'],
-                enriched_label,
-                normalize_label(enriched_label),
-                enriched_source,
-                json.dumps(embedding),
-            )
-        except asyncpg.UniqueViolationError:
-            log.warning(
-                "Skipping limitation enrichment for node %s: enriched label "
-                "normalizes to an existing (normalized_label, node_type)",
-                lim['id'],
-            )
-            continue
+        # label / normalized_label / embedding are LEFT ALONE: the identity is
+        # stable, so the upsert key keeps matching and there is no collision to
+        # guard against any more (the previous UniqueViolationError handler
+        # existed only because this rewrote the key).
+        await pool.execute("""
+            UPDATE symbol_nodes
+            SET source_ids = source_ids || $2::jsonb,
+                metadata = COALESCE(metadata, '{}'::jsonb) || $3::jsonb,
+                salience = LEAST(1.0, salience + 0.05),
+                updated_at = NOW()
+            WHERE id = $1
+        """,
+            lim['id'],
+            enriched_source,
+            causal_meta,
+        )
 
         results.append({
             'limitation_id': lim['id'],
             'domain': domain,
             'causal_factors': causal_factors,
-            'enriched_label': enriched_label,
+            # The label is unchanged now; callers that want the prose read
+            # `because` (also persisted to the node's metadata).
+            'label': lim['label'],
+            'because': because_clause,
         })
 
         log.info("Causal self-understanding: '%s' → %d factors",

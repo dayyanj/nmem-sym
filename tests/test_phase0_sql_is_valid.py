@@ -513,3 +513,92 @@ async def test_learning_yield_executes_and_filters_as_documented():
             pool, hypothesis_types=["path_bridge"]) == 0
     finally:
         await conn.close()
+
+
+async def test_enrichment_deepens_one_assessment_instead_of_orphaning_it():
+    """The orphaning bug, against a real database.
+
+    Live on Michelle: one canonical `self_limitation` at groundedness 11 beside
+    ELEVEN abandoned rows each stuck at 1, because enrichment rewrote
+    `normalized_label` — half the upsert key — so the next cycle inserted a
+    replacement rather than matching. Source-level tests cannot show this; only
+    running the upsert and the enrichment in sequence can.
+    """
+    from nmem_sym import self_model as SM
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _schema(conn)
+        # Other tests in this file insert EXPLICIT ids without advancing the
+        # sequence, so a plain INSERT here collides on the pkey. Clear the table
+        # and realign the sequence rather than depend on execution order.
+        await conn.execute("DELETE FROM symbol_edges")
+        await conn.execute("DELETE FROM symbol_hypothesis_verdicts")
+        await conn.execute("DELETE FROM symbol_hypotheses")
+        await conn.execute("DELETE FROM symbol_nodes")
+        await conn.execute(
+            "SELECT setval(pg_get_serial_sequence('symbol_nodes', 'id'), "
+            "GREATEST(COALESCE((SELECT MAX(id) FROM symbol_nodes), 0), 1))")
+
+        class _Embedder:
+            def embed(self, text):
+                return [0.0] * 384
+
+        class _P:
+            async def execute(self, sql, *a):
+                return await conn.execute(sql, *a)
+
+            async def fetch(self, sql, *a):
+                return await conn.fetch(sql, *a)
+
+            async def fetchval(self, sql, *a):
+                return await conn.fetchval(sql, *a)
+
+            async def fetchrow(self, sql, *a):
+                return await conn.fetchrow(sql, *a)
+
+        pool, emb = _P(), _Embedder()
+
+        # A limitation with the domain in source_ids, as derive_assessments writes it.
+        await conn.execute(
+            """
+            INSERT INTO symbol_nodes
+                (label, node_type, normalized_label, embedding, groundedness,
+                 source_ids, salience)
+            VALUES ('I struggle with concept predictions', 'self_limitation',
+                    'i struggle with concept predictions', $1::vector, 1,
+                    '[{"tier":"self_model","domain":"concept"}]'::jsonb, 0.9)
+            """,
+            str([0.0] * 384))
+        # Thin 'concept' coverage so the synthesis finds real causal factors.
+        for i in range(3):
+            await conn.execute(
+                """
+                INSERT INTO symbol_nodes (label, node_type, normalized_label, embedding)
+                VALUES ($1, 'concept', $1, $2::vector)
+                """,
+                f"thing {i}", str([0.0] * 384))
+
+        before = await conn.fetchval(
+            "SELECT label FROM symbol_nodes WHERE node_type = 'self_limitation'")
+
+        # Three enrichment cycles, as three nightly runs would do.
+        for _ in range(3):
+            await SM.synthesize_causal_self_understanding(pool, emb)
+
+        rows = await conn.fetch(
+            "SELECT label, metadata FROM symbol_nodes WHERE node_type = 'self_limitation'")
+        assert len(rows) == 1, (
+            f"enrichment minted {len(rows)} rows; it must deepen ONE assessment")
+        assert rows[0]["label"] == before, "the identity must not move"
+        assert "BECAUSE" not in rows[0]["label"], (
+            "the causal clause must not re-enter the label — 24 of them accumulated live")
+
+        meta = rows[0]["metadata"]
+        if isinstance(meta, str):
+            import json as _j
+            meta = _j.loads(meta)
+        assert meta.get("causal_factors"), "the factors must still be captured"
+        assert "because" in meta
+    finally:
+        await conn.close()

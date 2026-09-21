@@ -194,6 +194,11 @@ CREATE INDEX IF NOT EXISTS idx_hypotheses_type_status
 CREATE INDEX IF NOT EXISTS idx_symbol_edges_edge_type
     ON symbol_edges (edge_type);
 
+-- NB self-assessment orphans: see migrations/034_retire_orphaned_self_assessments.sql.
+-- Enrichment used to rewrite an assessment's label, which is half the upsert key,
+-- orphaning one node per cycle. The code no longer does this (evidence lives in
+-- metadata); 034 archives the rows already written.
+
 -- Append-only terminal-verdict ledger. Exists because run_retention prunes
 -- disputed rows 6.4x faster than grounded ones, which biases every
 -- grounded/(grounded+disputed) rate toward 1.0. Write-only observability:
