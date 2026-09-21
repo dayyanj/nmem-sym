@@ -98,18 +98,34 @@ SELF_NODE_TYPES = frozenset({
 SELF_IDENTITY_PREFIX = 'self:'
 
 
-def self_identity(kind: str, subject: str = '') -> str:
+# The two ways `derive_assessments` picks a subject. They are DIFFERENT SUBJECTS
+# even when the text matches, and a review demonstrated the collision: 100 nodes
+# of type `concept` yield "dense knowledge about concept" from the type path, a
+# five-node cluster labelled "concept" yields "sparse coverage of concept" from
+# the cluster path, and without a discriminator the second silently overwrites the
+# first. Before the refactor their differing prose kept them apart by accident.
+SCOPE_TYPE = 'type'        # subject is a world node_type: entity, concept, event…
+SCOPE_CLUSTER = 'cluster'  # subject is a concept-cluster label
+SCOPE_AGENT = 'agent'      # no subject — about the agent as a whole
+
+
+def self_identity(kind: str, subject: str = '', scope: str = '') -> str:
     """The `normalized_label` a self node is keyed by.
 
-    `kind` is a stable slug for the question being answered. `subject` is what it
-    is about (a domain, a cluster label), normalized with the same function world
-    nodes use so "Entity" and "entity" agree. Omit `subject` for a singleton
-    observation that is about the agent as a whole.
+    `kind` is the question being answered. `scope` says what KIND OF THING the
+    subject is, because the same text can name a world node_type or a concept
+    cluster and those are not the same subject. `subject` is normalized with the
+    same function world nodes use, so "Entity" and "entity" agree.
     """
     if not kind:
         raise ValueError("a self node must declare a kind")
-    subject = normalize_label(subject) if subject else ''
-    return f"{SELF_IDENTITY_PREFIX}{kind}:{subject}" if subject else f"{SELF_IDENTITY_PREFIX}{kind}"
+    if not subject:
+        return f"{SELF_IDENTITY_PREFIX}{kind}:{SCOPE_AGENT}"
+    if scope not in (SCOPE_TYPE, SCOPE_CLUSTER):
+        raise ValueError(
+            f"a subject needs a scope ({SCOPE_TYPE!r} or {SCOPE_CLUSTER!r}); "
+            f"got {scope!r} for kind={kind!r} subject={subject!r}")
+    return f"{SELF_IDENTITY_PREFIX}{kind}:{scope}:{normalize_label(subject)}"
 
 
 def is_self_identity(normalized_label: str | None) -> bool:
@@ -131,11 +147,12 @@ class SelfAssessment:
     domain: str          # the node_type from world-knowledge this relates to
     confidence: float    # evidence strength (0-1)
     kind: str = ''       # IDENTITY — the question this answers; see self_identity()
+    scope: str = ''      # IDENTITY — what kind of thing `domain` names
     evidence: dict = field(default_factory=dict)  # supporting data
     is_new: bool = False
 
     def identity(self) -> str:
-        return self_identity(self.kind, self.domain)
+        return self_identity(self.kind, self.domain, self.scope)
 
 
 @dataclass
@@ -152,9 +169,10 @@ class SelfObservation:
     # `kind` empty and record_observations is what enforces it.
     kind: str = ''
     subject: str = ''
+    scope: str = ''
 
     def identity(self) -> str:
-        return self_identity(self.kind, self.subject)
+        return self_identity(self.kind, self.subject, self.scope)
 
 
 @dataclass
@@ -588,48 +606,57 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
     # share with groundedness > 1: proof the dedup is actually firing, since a
     # stable identity is the only way an assessment can deepen.
     try:
-        # Duplication is now an EXACT measure, not a heuristic.
+        # THERE IS NO LONGER A DUPLICATION RATIO, and the reason matters.
         #
-        # `normalized_label` is the structural identity — it no longer varies with
-        # the evidence — so counting distinct keys counts distinct assessments,
-        # full stop. This is the same `COUNT(DISTINCT normalized_label)` that was
-        # useless before the refactor: it reported a healthy 1.00 on a graph of 22
-        # rows and 5 real assessments, because every fragmentation family varied
-        # the label. Making the key structural made the naive measure correct, and
-        # deleted ~120 lines of stem regex along with every caveat about the
-        # families it could not see.
+        # I replaced the stem heuristic with `COUNT(DISTINCT normalized_label)`
+        # and called it exact. A review showed it is not exact, it is VACUOUS:
+        # `idx_symbol_nodes_unique_active` already makes (normalized_label,
+        # node_type) unique among LIVE rows, so the ratio is 1.0 for any nonempty
+        # set no matter what is wrong. It would read 1.0 beside legacy rows,
+        # beside contradictory verdicts, beside any number of goal-derived keys.
+        # A metric that cannot report a problem is worse than none — the same
+        # mistake as the 1.00 that started this workstream, reached from the
+        # opposite direction.
         #
-        # `legacy_chained` now counts rows still carrying a PROSE key —
-        # pre-refactor observations whose subject was never persisted, so the
-        # back-fill could not identify them. It falls to 0 as the runbook retires
-        # them, and it is an exact count rather than a pattern match.
+        # Storage-level fragmentation is now impossible BY CONSTRUCTION, so there
+        # is nothing left to measure there. What remains measurable is what the
+        # key cannot prevent:
+        #
+        #   legacy         — rows still carrying a prose key, i.e. the back-fill
+        #                    could not recover their subject. Migration backlog.
+        #   contradictions — one question with two live answers. capability and
+        #                    limitation share a key and differ only by node_type,
+        #                    so the unique index cannot stop them coexisting, and
+        #                    the agent was found asserting both halves at once.
         q = await pool.fetchrow("""
             SELECT
                 COUNT(*)                                                    AS rows,
-                COUNT(DISTINCT (normalized_label, node_type))               AS distinct_labels,
                 COUNT(*) FILTER (WHERE metadata ? 'because')                AS evidenced,
                 COUNT(*) FILTER (WHERE groundedness > 1)                     AS reobserved,
-                COUNT(*) FILTER (WHERE normalized_label NOT LIKE 'self:%')   AS legacy_chained
+                COUNT(*) FILTER (WHERE normalized_label NOT LIKE 'self:%')   AS legacy,
+                (SELECT COUNT(*) FROM (
+                    SELECT normalized_label
+                    FROM symbol_nodes
+                    WHERE NOT archived
+                      AND node_type IN ('self_capability', 'self_limitation')
+                    GROUP BY normalized_label
+                    HAVING COUNT(DISTINCT node_type) > 1
+                 ) c)                                                       AS contradictions
             FROM symbol_nodes
             WHERE node_type = ANY($1::text[])
               AND NOT archived
         """, list(ASSESSMENT_NODE_TYPES))
         rows = (q['rows'] or 0) if q else 0
-        distinct = (q['distinct_labels'] or 0) if q else 0
         stats['introspection'] = {
             'assessments': rows,
-            'distinct_stems': distinct,
-            # Rows per distinct assessment. 1.0 is healthy; Michelle measured
-            # 4.40 before this workstream. None rather than a fabricated 1.0 on
-            # an empty set.
-            'duplication': round(rows / distinct, 2) if distinct else None,
             'evidenced_share': round((q['evidenced'] or 0) / rows, 3) if rows else None,
             'reobserved_share': round((q['reobserved'] or 0) / rows, 3) if rows else None,
-            # Should fall to 0 as migration 034 retires the orphans left by the
-            # label-rewriting enrichment. The legacy metric labels are retired by
-            # an operator (docs/runbooks/retire-legacy-self-labels.md), not by a
-            # sweep — see dreamstate.run_retention for why.
-            'legacy_chained': (q['legacy_chained'] or 0) if q else 0,
+            # Migration backlog. Retired by an operator, not a sweep — see
+            # docs/runbooks/retire-legacy-self-labels.md.
+            'legacy': (q['legacy'] or 0) if q else 0,
+            # Should be 0. Anything else means the agent holds two live answers to
+            # one question about itself, both reaching its prompt and its seeds.
+            'contradictions': (q['contradictions'] or 0) if q else 0,
         }
     except Exception as e:  # noqa: BLE001 — a metric must never break the snapshot
         log.warning("collect_stats: introspection quality unavailable: %s", e)
@@ -789,7 +816,7 @@ async def record_observations(
                 # normalized_label every time the count moved, so the upsert
                 # below never matched and each snapshot minted a new node.
                 label=f"I have very few nodes about {domain}",
-                kind='node_count', subject=domain,
+                kind='node_count', subject=domain, scope=SCOPE_TYPE,
                 trigger='coverage_gap',
                 data={'domain': domain, 'count': count},
             ))
@@ -804,14 +831,14 @@ async def record_observations(
                 label=f"My predictions about {domain} are often wrong",
                 # Same kind as "are reliable": one question, two answers. A
                 # domain flipping between them must UPDATE, not mint a rival row.
-                kind='prediction_accuracy', subject=domain,
+                kind='prediction_accuracy', subject=domain, scope=SCOPE_TYPE,
                 trigger='prediction_failure',
                 data={'domain': domain, 'accuracy': accuracy, **acc_data},
             ))
         elif accuracy >= config.settings.self_model_capability_threshold:
             observations.append(SelfObservation(
                 label=f"My predictions about {domain} are reliable",
-                kind='prediction_accuracy', subject=domain,
+                kind='prediction_accuracy', subject=domain, scope=SCOPE_TYPE,
                 trigger='prediction_success',
                 data={'domain': domain, 'accuracy': accuracy, **acc_data},
             ))
@@ -909,10 +936,21 @@ async def persist_observations(pool, observations, embedder) -> int:
                 -- identity, so it is refreshed here. Before the identity was
                 -- structural this line could not exist: changing the label WAS
                 -- changing the key, which is what minted a row per snapshot.
+                --
+                -- The EMBEDDING goes with it. Each writer already computes a
+                -- fresh vector and used to discard it on conflict, so
+                -- "often wrong" -> "reliable" updated the prose while keeping the
+                -- opposite answer's vector forever — and that vector drives
+                -- recall and activation-based hypothesis seeding.
                 label = $1,
+                embedding = $3::vector,
                 groundedness = symbol_nodes.groundedness + 1,
                 salience = LEAST(1.0, symbol_nodes.salience + 0.1),
                 metadata = COALESCE(symbol_nodes.metadata, '{}'::jsonb) || $5::jsonb,
+                -- Refreshed too: a failure->success flip left the OLD trigger
+                -- here, and promote_observations reads source_ids, so it kept
+                -- classifying a now-reliable domain as a failure.
+                source_ids = $4::jsonb,
                 updated_at = NOW()
         """,
             obs.label,
@@ -940,6 +978,19 @@ async def persist_observations(pool, observations, embedder) -> int:
 
 # ── Structural-identity back-fill ───────────────────────────────────────
 
+# Arbitrary but fixed: the advisory-lock key for the back-fill pass.
+_BACKFILL_LOCK_ID = 0x5E1F1D01
+
+# The canonical world node types (schema.sql line 18). Used to infer a legacy
+# row's scope. Anchored to this CONSTANT rather than to whatever types happen to
+# be live, because a graph with no live `concept` nodes would otherwise mis-scope
+# every type-scoped assessment about `concept` as cluster-scoped — which a test
+# caught. The live set is unioned in, so a deployment that adds a type still
+# works.
+_CANONICAL_WORLD_TYPES = frozenset({
+    'entity', 'concept', 'event', 'property', 'agent', 'temporal',
+})
+
 # `trigger` is the observation writer's OWN discriminator, so mapping it to a
 # kind is a rename, not an inference from prose. Anything not listed is left
 # alone — see the docstring on why that is the safe direction.
@@ -962,7 +1013,7 @@ _NODE_TYPE_TO_KIND = {
 _SINGLETON_KINDS = frozenset({'bridge_errors', 'hypothesis_hit_rate'})
 
 
-def _backfill_identity_for(row) -> str | None:
+def _backfill_identity_for(row, world_types: frozenset[str]) -> str | None:
     """The structural key for an existing row, or None if it cannot be known.
 
     Subject comes from STRUCTURED provenance only — `source_ids[].domain` for
@@ -1026,7 +1077,26 @@ def _backfill_identity_for(row) -> str | None:
             subject = ev.get('domain')
     if not subject:
         return None                              # unidentifiable — leave it
-    return self_identity(kind, str(subject))
+
+    # Scope: recorded by the current writer, inferred for older rows.
+    #
+    # The node_type path's subject is always a world node_type (it iterates
+    # `stats['node_types']`); the cluster path's is a free-text cluster label. So
+    # membership in the live node-type vocabulary decides it.
+    #
+    # THE ONE RESIDUAL AMBIGUITY, stated rather than hidden: a cluster whose label
+    # is exactly a node_type name ("concept") is inferred as type-scoped and would
+    # merge with the type-scoped assessment for the same kind. The data cannot
+    # settle it — the distinguishing evidence was never persisted — and it is
+    # self-healing, because every row written from now on records its scope.
+    scope = None
+    for entry in source_ids:
+        if isinstance(entry, dict) and entry.get('scope'):
+            scope = entry['scope']
+            break
+    if not scope:
+        scope = SCOPE_TYPE if str(subject) in world_types else SCOPE_CLUSTER
+    return self_identity(kind, str(subject), scope)
 
 
 async def backfill_structural_identity(pool, *, dry_run: bool = False) -> dict:
@@ -1060,10 +1130,33 @@ async def backfill_structural_identity(pool, *, dry_run: bool = False) -> dict:
     """
     stats = {'examined': 0, 'rekeyed': 0, 'merged': 0, 'unidentifiable': 0,
              'dry_run': dry_run}
+
+    # A session-level advisory lock around the WHOLE pass, taken before the read.
+    # Two processes starting together would otherwise each read the same groups
+    # and each fold in the same losers. The lock is released on disconnect, so a
+    # crashed holder does not wedge the next start.
+    lock_conn = None
+    if not dry_run:
+        try:
+            lock_conn = await pool.acquire()
+            if not await lock_conn.fetchval(
+                    "SELECT pg_try_advisory_lock($1)", _BACKFILL_LOCK_ID):
+                log.info("self-model: identity back-fill already running elsewhere")
+                await pool.release(lock_conn)
+                stats['skipped_locked'] = True
+                return stats
+        except Exception as e:  # noqa: BLE001 — a pool without acquire() in tests
+            log.debug("self-model: back-fill lock unavailable (%s)", e)
+            if lock_conn is not None:
+                try:
+                    await pool.release(lock_conn)
+                except Exception:  # noqa: BLE001,S110
+                    pass
+            lock_conn = None
     try:
         rows = await pool.fetch("""
             SELECT id, node_type, label, normalized_label, groundedness,
-                   source_ids, metadata
+                   source_ids, metadata, created_at, updated_at
             FROM symbol_nodes
             WHERE node_type = ANY($1::text[]) AND NOT archived
             ORDER BY id
@@ -1073,18 +1166,36 @@ async def backfill_structural_identity(pool, *, dry_run: bool = False) -> dict:
         stats['unavailable'] = True
         return stats
 
+    # The live world node-type vocabulary, for scope inference.
+    try:
+        world_types = _CANONICAL_WORLD_TYPES | frozenset(
+            r['node_type'] for r in await pool.fetch(
+                "SELECT DISTINCT node_type FROM symbol_nodes WHERE NOT archived "
+                "AND node_type <> ALL($1::text[])", list(SELF_NODE_TYPES)))
+    except Exception:  # noqa: BLE001 — the canonical set alone still works
+        world_types = _CANONICAL_WORLD_TYPES
+
     groups: dict[tuple[str, str], list] = {}
     for row in rows:
         stats['examined'] += 1
-        key = _backfill_identity_for(row)
+        key = _backfill_identity_for(row, world_types)
         if key is None:
             stats['unidentifiable'] += 1
             continue
         groups.setdefault((row['node_type'], key), []).append(row)
 
     for (node_type, key), members in groups.items():
+        # The row that SURVIVES is the most grounded (stable id, most history),
+        # but the ANSWER it carries must be the most RECENT. A review found the
+        # reverse: an old "improving" row at groundedness 20 beat a new
+        # "degrading" row at 2, and the survivor kept the stale label, metadata and
+        # embedding while gaining a fresh `updated_at` — resurrecting an obsolete
+        # belief and making it look current. Groundedness counts how often a
+        # question was asked; it is not evidence that an answer is still true.
         members.sort(key=lambda r: (-int(r['groundedness'] or 0), int(r['id'])))
         winner, losers = members[0], members[1:]
+        newest = max(members, key=lambda r: (r['updated_at'] or r['created_at'],
+                                             int(r['id'])))
         already = is_self_identity(winner['normalized_label'])
         if already and not losers:
             continue                              # nothing to do
@@ -1096,19 +1207,33 @@ async def backfill_structural_identity(pool, *, dry_run: bool = False) -> dict:
                 stats['rekeyed'] += 1
             continue
 
-        # Archive losers FIRST: the partial unique index is on non-archived rows,
-        # so their key must be released before the winner can take it.
-        if losers:
-            await pool.execute(
-                "UPDATE symbol_nodes SET archived = TRUE, updated_at = NOW() "
-                "WHERE id = ANY($1::bigint[])", [int(r['id']) for r in losers])
-            stats['merged'] += len(losers)
-        await pool.execute(
-            "UPDATE symbol_nodes SET normalized_label = $2, "
-            "groundedness = groundedness + $3, updated_at = NOW() WHERE id = $1",
-            int(winner['id']), key, extra)
+        # ONE TRANSACTION. Archiving losers and re-keying the winner were two
+        # unprotected statements, and a review reproduced both failure modes: a
+        # crash between them permanently excluded the losers from later runs so
+        # their groundedness never reached the survivor (5+3 -> 5), and two
+        # startups each folded in the same losers (5+3 -> 11).
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                if losers:
+                    await conn.execute(
+                        "UPDATE symbol_nodes SET archived = TRUE, "
+                        "updated_at = NOW() WHERE id = ANY($1::bigint[])",
+                        [int(r['id']) for r in losers])
+                await conn.execute(
+                    "UPDATE symbol_nodes SET normalized_label = $2, "
+                    "groundedness = groundedness + $3, label = $4, "
+                    "metadata = $5, updated_at = NOW() WHERE id = $1",
+                    int(winner['id']), key, extra,
+                    newest['label'], newest['metadata'])
+        stats['merged'] += len(losers)
         if not already:
             stats['rekeyed'] += 1
+
+    if lock_conn is not None:
+        try:
+            await lock_conn.fetchval("SELECT pg_advisory_unlock($1)", _BACKFILL_LOCK_ID)
+        finally:
+            await pool.release(lock_conn)
 
     if stats['rekeyed'] or stats['merged']:
         log.info(
@@ -1220,7 +1345,7 @@ async def derive_assessments(
             cap = SelfAssessment(
                 label=f"I'm good at predicting {domain} outcomes",
                 node_type='self_capability',
-                kind='prediction_skill',
+                kind='prediction_skill', scope=SCOPE_TYPE,
                 domain=domain,
                 confidence=accuracy,
                 evidence=acc_data,
@@ -1231,7 +1356,7 @@ async def derive_assessments(
             lim = SelfAssessment(
                 label=f"I struggle with {domain} predictions",
                 node_type='self_limitation',
-                kind='prediction_skill',
+                kind='prediction_skill', scope=SCOPE_TYPE,
                 domain=domain,
                 confidence=1.0 - accuracy,  # high confidence in limitation
                 evidence=acc_data,
@@ -1270,7 +1395,7 @@ async def derive_assessments(
             capabilities.append(SelfAssessment(
                 label=f"I'm good at predicting {label_text} outcomes",
                 node_type='self_capability',
-                kind='prediction_skill',
+                kind='prediction_skill', scope=SCOPE_CLUSTER,
                 domain=label_text,
                 confidence=accuracy,
                 evidence=evidence,
@@ -1279,7 +1404,7 @@ async def derive_assessments(
             limitations.append(SelfAssessment(
                 label=f"I struggle with {label_text} predictions",
                 node_type='self_limitation',
-                kind='prediction_skill',
+                kind='prediction_skill', scope=SCOPE_CLUSTER,
                 domain=label_text,
                 confidence=1.0 - accuracy,
                 evidence=evidence,
@@ -1314,7 +1439,7 @@ async def derive_assessments(
                 label=f"I have dense knowledge about {label_text}",
                 node_type='self_coverage',
                 # Same kind as "sparse coverage": one question, two answers.
-                kind='coverage',
+                kind='coverage', scope=SCOPE_CLUSTER,
                 domain=label_text,
                 confidence=min(1.0, size / 200),
                 evidence=coverage_evidence,
@@ -1323,7 +1448,7 @@ async def derive_assessments(
             limitations.append(SelfAssessment(
                 label=f"I have sparse coverage of {label_text}",
                 node_type='self_coverage',
-                kind='coverage',
+                kind='coverage', scope=SCOPE_CLUSTER,
                 domain=label_text,
                 confidence=0.5,
                 evidence=coverage_evidence,
@@ -1338,7 +1463,7 @@ async def derive_assessments(
             capabilities.append(SelfAssessment(
                 label=f"I have dense knowledge about {domain}",
                 node_type='self_coverage',
-                kind='coverage',
+                kind='coverage', scope=SCOPE_TYPE,
                 domain=domain,
                 confidence=min(1.0, count / 200),
                 evidence={'node_count': count},
@@ -1347,7 +1472,7 @@ async def derive_assessments(
             limitations.append(SelfAssessment(
                 label=f"I have sparse coverage of {domain}",
                 node_type='self_coverage',
-                kind='coverage',
+                kind='coverage', scope=SCOPE_TYPE,
                 domain=domain,
                 confidence=0.5,
                 evidence={'node_count': count},
@@ -1360,6 +1485,11 @@ async def derive_assessments(
         source_ref = json.dumps([{
             "tier": "self_model",
             "domain": assessment.domain,
+            # Persisted so a future back-fill never has to INFER the scope. The
+            # first one did, because `assessment.evidence` — which carried
+            # `aggregation: concept_cluster` — was only ever read in memory and
+            # thrown away, leaving no record of which path produced a row.
+            "scope": assessment.scope,
             "confidence": assessment.confidence,
         }])
 
@@ -1372,7 +1502,14 @@ async def derive_assessments(
                 -- identity, so it is refreshed here. Before the identity was
                 -- structural this line could not exist: changing the label WAS
                 -- changing the key, which is what minted a row per snapshot.
+                --
+                -- The EMBEDDING goes with it. Each writer already computes a
+                -- fresh vector and used to discard it on conflict, so
+                -- "often wrong" -> "reliable" updated the prose while keeping the
+                -- opposite answer's vector forever — and that vector drives
+                -- recall and activation-based hypothesis seeding.
                 label = $1,
+                embedding = $4::vector,
                 groundedness = symbol_nodes.groundedness + 1,
                 -- REPLACE, not append. While the enrichment bug orphaned this
                 -- node every cycle, `||` was bounded by the row's short life;
@@ -1564,14 +1701,21 @@ async def detect_trends(pool: asyncpg.Pool, embedder: Any) -> list[dict]:
                 -- identity, so it is refreshed here. Before the identity was
                 -- structural this line could not exist: changing the label WAS
                 -- changing the key, which is what minted a row per snapshot.
+                --
+                -- The EMBEDDING goes with it. Each writer already computes a
+                -- fresh vector and used to discard it on conflict, so
+                -- "often wrong" -> "reliable" updated the prose while keeping the
+                -- opposite answer's vector forever — and that vector drives
+                -- recall and activation-based hypothesis seeding.
                 label = $1,
+                embedding = $4::vector,
                 groundedness = symbol_nodes.groundedness + 1,
                 salience = LEAST(1.0, symbol_nodes.salience + 0.1),
                 source_ids = $5::jsonb,
                 metadata = COALESCE(symbol_nodes.metadata, '{}'::jsonb) || $6::jsonb,
                 updated_at = NOW()
             RETURNING id
-        """, label, node_type, self_identity('accuracy_trend', domain),
+        """, label, node_type, self_identity('accuracy_trend', domain, SCOPE_TYPE),
              json.dumps(embedding),
              source_ref, trend_meta)
 

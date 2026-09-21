@@ -679,8 +679,30 @@ async def _clear(conn):
 
 
 class _Pool:
+    """A single connection dressed as a pool.
+
+    `acquire`/`release` exist because the back-fill now takes an advisory lock and
+    merges inside a transaction — a review reproduced both a crash losing
+    groundedness and two startups double-counting it.
+    """
+
     def __init__(self, conn):
         self._c = conn
+
+    def acquire(self):
+        conn = self._c
+
+        class _Ctx:
+            async def __aenter__(self):
+                return conn
+
+            async def __aexit__(self, *exc):
+                return False
+
+        return _Ctx()
+
+    async def release(self, conn):
+        return None
 
     async def execute(self, sql, *a):
         return await self._c.execute(sql, *a)
@@ -879,14 +901,13 @@ async def test_the_over_ceiling_branch_applies_the_same_rules():
         await conn.close()
 
 
-async def test_duplication_is_exact_after_the_identity_refactor():
-    """The heuristic became a measurement.
+async def test_the_metric_reports_what_can_still_go_wrong():
+    """The duplication ratio is gone, and this pins why.
 
-    Every one of these rows is a DIFFERENT prose label: three enrichment-chain
-    orphans, two metric snapshots, three goal ids. Before the refactor
-    `COUNT(DISTINCT normalized_label)` reported 1.00 on exactly this shape, which
-    is why ~120 lines of stem regex existed. Keyed structurally, the same naive
-    count is correct — and no rule had to be taught about any of these families.
+    I replaced the stem heuristic with COUNT(DISTINCT normalized_label) and called
+    it exact. It is vacuous: the partial unique index already guarantees live keys
+    are distinct, so the ratio is 1.0 whatever is wrong. What the key CANNOT
+    prevent is a legacy row and a contradiction, so those are what is reported.
     """
     from nmem_sym import self_model as SM
 
@@ -894,57 +915,41 @@ async def test_duplication_is_exact_after_the_identity_refactor():
     try:
         await _fresh(conn)
         vec = str([0.0] * 384)
-        # (prose label, node_type, structural key) — prose all distinct, keys not.
-        rows = [
-            ("I struggle with concept predictions BECAUSE: avg LTP 0.13",
-             "self_limitation", SM.self_identity("prediction_skill", "concept")),
-            ("I struggle with concept predictions BECAUSE: avg LTP 0.21",
-             "self_limitation", SM.self_identity("prediction_skill", "concept")),
-            ("I struggle with concept predictions BECAUSE: n=4",
-             "self_limitation", SM.self_identity("prediction_skill", "concept")),
-            ("My accuracy on entity is improving (+23% over last 4 cycles)",
-             "self_trend", SM.self_identity("accuracy_trend", "entity")),
-            ("My accuracy on entity is improving (+31% over last 9 cycles)",
-             "self_trend", SM.self_identity("accuracy_trend", "entity")),
-            ("I'm good at predicting entity outcomes",
-             "self_capability", SM.self_identity("prediction_skill", "entity")),
-            ("I have dense knowledge about thermodynamics",
-             "self_coverage", SM.self_identity("coverage", "thermodynamics")),
-        ]
-        # The partial unique index forbids duplicate live keys, which is the
-        # point — so the same-key rows go in archived=FALSE one at a time and the
-        # rest as the merge would have left them. Insert distinct keys live.
-        live = {}
-        for label, ntype, key in rows:
-            archived = (ntype, key) in live
-            live[(ntype, key)] = True
+
+        async def add(label, ntype, key):
             await conn.execute(
                 """INSERT INTO symbol_nodes (label, node_type, normalized_label,
-                       embedding, groundedness, archived)
-                   VALUES ($1, $2, $3, $4::vector, 1, $5)""",
-                label, ntype, key, vec, archived)
+                       embedding, groundedness)
+                   VALUES ($1, $2, $3, $4::vector, 1)""", label, ntype, key, vec)
 
-        stats = await SM.collect_stats(_Pool(conn))
-        intro = stats["introspection"]
-        assert "unavailable" not in intro, f"the metric query failed: {intro}"
-        # 4 live rows, 4 distinct keys: the duplicates could not even be stored
-        # live, which is the refactor working at the schema level.
-        assert intro["assessments"] == 4
-        assert intro["distinct_stems"] == 4
-        assert intro["duplication"] == 1.0
-        assert intro["legacy_chained"] == 0, "all rows carry structural keys"
+        # A contradiction: one question, two live answers, differing only by
+        # node_type — which the unique index cannot stop.
+        key = SM.self_identity("prediction_skill", "entity", SM.SCOPE_TYPE)
+        await add("I'm good at predicting entity outcomes", "self_capability", key)
+        await add("I struggle with entity predictions", "self_limitation", key)
+        # A legacy row the back-fill could not identify.
+        await add("I have very few nodes about event", "self_observation",
+                  "i have very few nodes about event")
 
-        # A pre-refactor row the back-fill could not identify still shows up.
+        intro = (await SM.collect_stats(_Pool(conn)))["introspection"]
+        assert "unavailable" not in intro, intro
+        assert "duplication" not in intro, (
+            "the duplication ratio is vacuous under a unique index and must not "
+            "come back — it would read 1.0 on exactly this graph")
+        assert intro["contradictions"] == 1, (
+            f"the agent holds both halves of a contradiction: {intro}")
+        assert intro["legacy"] == 1, intro
+
+        # Retiring one half clears the contradiction.
         await conn.execute(
-            """INSERT INTO symbol_nodes (label, node_type, normalized_label,
-                   embedding, groundedness)
-               VALUES ('I have very few nodes about event', 'self_observation',
-                       'i have very few nodes about event', $1::vector, 1)""", vec)
+            "UPDATE symbol_nodes SET archived = TRUE "
+            "WHERE node_type = 'self_capability'")
         intro2 = (await SM.collect_stats(_Pool(conn)))["introspection"]
-        assert intro2["legacy_chained"] == 1, (
-            "a prose-keyed row must stay visible until the runbook retires it")
+        assert intro2["contradictions"] == 0
     finally:
         await conn.close()
+
+
 async def test_retention_never_archives_a_self_observation_by_label_shape():
     """Two sweeps were written here and both were removed. This pins WHY.
 
@@ -1105,12 +1110,14 @@ async def test_backfill_merges_the_rows_that_were_always_one_assessment():
         row = await conn.fetchrow(
             "SELECT normalized_label, groundedness, archived, label "
             "FROM symbol_nodes WHERE id = $1", canonical)
-        assert row["normalized_label"] == SM.self_identity("prediction_skill", "concept")
+        assert row["normalized_label"] == SM.self_identity("prediction_skill", "concept", SM.SCOPE_TYPE)
         assert row["archived"] is False
         assert row["groundedness"] == 11 + 11, (
             "each orphan was a re-observation and must be folded back in")
-        assert row["label"] == "I struggle with concept predictions", (
-            "the back-fill must not touch the prose")
+        # The survivor carries the NEWEST answer, not the most-grounded row's.
+        # Here every member says the same thing, so any of their labels is
+        # correct, and the next cycle re-renders it anyway.
+        assert "I struggle with concept predictions" in row["label"]
         for oid in orphans:
             assert await conn.fetchval(
                 "SELECT archived FROM symbol_nodes WHERE id = $1", oid) is True
@@ -1163,7 +1170,7 @@ async def test_backfill_leaves_what_it_cannot_identify():
 
         assert await conn.fetchval(
             "SELECT normalized_label FROM symbol_nodes WHERE id = $1", knowable
-        ) == SM.self_identity("node_count", "entity")
+        ) == SM.self_identity("node_count", "entity", SM.SCOPE_TYPE)
         assert await conn.fetchval(
             "SELECT normalized_label FROM symbol_nodes WHERE id = $1", unknowable
         ) == "i have very few nodes about event", "an unknowable row must be left alone"
@@ -1207,7 +1214,7 @@ async def test_the_writer_matches_what_the_backfill_wrote():
         writer = SM.SelfAssessment(
             label="I have dense knowledge about DriveEngine",
             node_type='self_coverage', domain='DriveEngine',
-            confidence=0.5, kind='coverage').identity()
+            confidence=0.5, kind='coverage', scope=SM.SCOPE_CLUSTER).identity()
         assert backfilled == writer, (
             f"back-fill wrote {backfilled!r} but the writer computes {writer!r}; "
             f"the first cycle would duplicate every assessment")
@@ -1248,7 +1255,7 @@ async def test_evidence_changes_no_longer_mint_a_row():
             f"two evidence values minted {len(rows)} rows: {[r['label'] for r in rows]}")
         assert rows[0]["groundedness"] == 2, "the second cycle must DEEPEN the row"
         assert rows[0]["normalized_label"] == SM.self_identity(
-            'prediction_accuracy', 'concept')
+            'prediction_accuracy', 'concept', SM.SCOPE_TYPE)
 
         # And the ANSWER flipping must update the same row, not mint a rival.
         await cycle(0.95)          # now "reliable"
@@ -1289,6 +1296,7 @@ async def test_an_observation_without_a_kind_is_refused_not_mis_keyed():
             SM.SelfObservation(label="Something I noticed", trigger='novel'),
             SM.SelfObservation(label="I have very few nodes about entity",
                                kind='node_count', subject='entity',
+                               scope=SM.SCOPE_TYPE,
                                trigger='coverage_gap',
                                data={'domain': 'entity', 'count': 3}),
         ]
@@ -1299,7 +1307,7 @@ async def test_an_observation_without_a_kind_is_refused_not_mis_keyed():
             "WHERE node_type = 'self_observation'")
         assert len(rows) == 1
         assert rows[0]["label"] == "I have very few nodes about entity"
-        assert rows[0]["normalized_label"] == SM.self_identity('node_count', 'entity')
+        assert rows[0]["normalized_label"] == SM.self_identity('node_count', 'entity', SM.SCOPE_TYPE)
     finally:
         await conn.close()
 
@@ -1381,5 +1389,172 @@ async def test_a_flipped_verdict_retires_its_opposite():
         assert live, (
             "one cycle emitted both verdicts for 'entity' and they archived each "
             "other — the agent now asserts nothing about the domain at all")
+    finally:
+        await conn.close()
+
+
+async def test_backfill_does_not_resurrect_an_obsolete_answer():
+    """The survivor is the most GROUNDED row; the answer is the most RECENT one.
+
+    Review finding: an old "improving" row at groundedness 20 beat a new
+    "degrading" row at 2, and the survivor kept the stale label, metadata and
+    embedding while gaining a fresh `updated_at` — so an obsolete belief came back
+    looking current, and a later cycle need not repair it because trend detection
+    can emit nothing. Groundedness counts how often a question was asked. It is
+    not evidence that an answer is still true.
+    """
+    from nmem_sym import self_model as SM
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+        vec = str([0.0] * 384)
+        src = '[{"tier": "self_model", "domain": "entity"}]'
+
+        old_id = await conn.fetchval(
+            """INSERT INTO symbol_nodes (label, node_type, normalized_label,
+                   embedding, groundedness, source_ids, metadata, updated_at)
+               VALUES ('My accuracy on entity is improving', 'self_trend',
+                       'my accuracy on entity is improving', $1::vector, 20,
+                       $2::jsonb, '{"direction": "improving"}'::jsonb,
+                       NOW() - INTERVAL '30 days') RETURNING id""", vec, src)
+        await conn.execute(
+            """INSERT INTO symbol_nodes (label, node_type, normalized_label,
+                   embedding, groundedness, source_ids, metadata, updated_at)
+               VALUES ('My accuracy on entity is degrading', 'self_trend',
+                       'my accuracy on entity is degrading', $1::vector, 2,
+                       $2::jsonb, '{"direction": "degrading"}'::jsonb,
+                       NOW()) """, vec, src)
+
+        await SM.backfill_structural_identity(_Pool(conn))
+
+        live = await conn.fetch(
+            "SELECT id, label, metadata, groundedness FROM symbol_nodes "
+            "WHERE node_type = 'self_trend' AND NOT archived")
+        assert len(live) == 1, f"expected one surviving trend, got {len(live)}"
+        row = live[0]
+        assert row["id"] == old_id, (
+            "the most-grounded row should survive, to keep its id and history")
+        assert row["groundedness"] == 22, "observation counts are folded in"
+        assert "degrading" in row["label"], (
+            "the survivor resurrected the obsolete answer: groundedness counts "
+            "how often the question was asked, not whether the answer holds")
+        meta = row["metadata"]
+        if isinstance(meta, str):
+            import json as _j
+            meta = _j.loads(meta)
+        assert meta.get("direction") == "degrading", (
+            "the metadata must move with the answer, not stay with the id")
+    finally:
+        await conn.close()
+
+
+async def test_backfill_merge_is_atomic():
+    """A crash between archiving and re-keying must not lose the history.
+
+    Review reproduced it: the two statements were unprotected, so a crash between
+    them permanently excluded the losers from later runs and their groundedness
+    never reached the survivor (5 + 3 stayed 5). Here the re-key is forced to fail
+    and the archive must roll back with it.
+    """
+    from nmem_sym import self_model as SM
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+        vec = str([0.0] * 384)
+        src = '[{"tier": "self_model", "domain": "entity"}]'
+        ids = []
+        for label, g in [("I struggle with entity predictions", 5),
+                         ("I struggle with entity predictions BECAUSE: x", 3)]:
+            ids.append(await conn.fetchval(
+                """INSERT INTO symbol_nodes (label, node_type, normalized_label,
+                       embedding, groundedness, source_ids)
+                   VALUES ($1, 'self_limitation', lower($1), $2::vector, $3,
+                           $4::jsonb) RETURNING id""", label, vec, g, src))
+
+        class _Exploding(_Pool):
+            """Fails the re-key, exactly where a crash would land."""
+
+            def acquire(self):
+                real = self._c
+
+                class _C:
+                    async def __aenter__(self):
+                        return self
+
+                    async def __aexit__(self, *exc):
+                        return False
+
+                    def transaction(self):
+                        return real.transaction()
+
+                    async def execute(self, sql, *a):
+                        if "normalized_label = $2" in sql:
+                            raise RuntimeError("simulated crash")
+                        return await real.execute(sql, *a)
+
+                return _C()
+
+        with pytest.raises(RuntimeError):
+            await SM.backfill_structural_identity(_Exploding(conn))
+
+        rows = await conn.fetch(
+            "SELECT id, archived, groundedness FROM symbol_nodes ORDER BY id")
+        assert all(not r["archived"] for r in rows), (
+            "the archive was committed without the re-key; those rows are now "
+            "invisible to every later run and their history is lost")
+        assert [r["groundedness"] for r in rows] == [5, 3], "no partial folding"
+
+        # And a clean retry still completes.
+        await SM.backfill_structural_identity(_Pool(conn))
+        live = await conn.fetch(
+            "SELECT groundedness FROM symbol_nodes WHERE NOT archived")
+        assert [r["groundedness"] for r in live] == [8]
+    finally:
+        await conn.close()
+
+
+async def test_a_changed_answer_changes_the_embedding():
+    """The vector must not keep pointing at the opposite answer.
+
+    Each writer computes a fresh embedding and used to discard it on conflict, so
+    "often wrong" -> "reliable" updated the prose while the vector still encoded
+    "often wrong" — and that vector drives recall and activation-based hypothesis
+    seeding, not just display.
+    """
+    from nmem_sym import self_model as SM
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+
+        class _Embedder:
+            """Distinct vectors per text, so drift is observable."""
+
+            def embed(self, text):
+                v = [0.0] * 384
+                v[hash(text) % 384] = 1.0
+                return v
+
+        pool, emb = _Pool(conn), _Embedder()
+
+        async def cycle(accuracy):
+            await SM.record_observations(
+                pool, {'domain_accuracy': {'concept': {'accuracy': accuracy,
+                                                       'total': 20}}}, emb, None)
+
+        await cycle(0.05)                       # "often wrong"
+        first = await conn.fetchval(
+            "SELECT embedding::text FROM symbol_nodes "
+            "WHERE node_type = 'self_observation'")
+        await cycle(0.95)                       # "reliable"
+        row = await conn.fetchrow(
+            "SELECT label, embedding::text AS emb FROM symbol_nodes "
+            "WHERE node_type = 'self_observation'")
+        assert "reliable" in row["label"], "the prose must follow the evidence"
+        assert row["emb"] != first, (
+            "the embedding still encodes the opposite answer; it drives recall "
+            "and activation-based seeding, so this is not cosmetic")
     finally:
         await conn.close()

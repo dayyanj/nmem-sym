@@ -389,25 +389,23 @@ def test_the_goal_pattern_catches_bookkeeping_and_spares_world_knowledge():
 
 # ── Duplication metric (item 3) ─────────────────────────────────────────────
 
-def test_duplication_counts_the_structural_key():
-    """The measure that was a heuristic is now exact.
+def test_the_metric_has_no_vacuous_ratio():
+    """A metric that cannot report a problem is worse than none.
 
-    Before the refactor this was `COUNT(*) / COUNT(DISTINCT normalized_label)` and
-    it reported a healthy 1.00 on the graph that motivated the whole workstream —
-    22 rows, 5 real assessments — because every fragmentation family varied the
-    label. Making the key structural made the naive measure CORRECT, so the ~120
-    lines of stem regex that worked around it are gone and must not come back.
+    `COUNT(DISTINCT normalized_label)` is guaranteed 1.0 by the partial unique
+    index, so a duplication ratio built on it reads healthy on every possible
+    graph — the same failure as the 1.00 that started this workstream, reached
+    from the opposite direction. What the key cannot prevent is reported instead.
     """
     src = _src("self_model.py")
-    blk = src[src.index("stats['introspection'] = {") - 2500:
-              src.index("stats['introspection'] = {")]
-    q = blk[blk.rindex("SELECT"):]
-    assert "COUNT(DISTINCT (normalized_label, node_type))" in q, (
-        "duplication must count the structural identity")
-    for gone in ("regexp_replace", "BECAUSE", "substring("):
-        assert gone not in q, (
-            f"{gone!r} is back in the metric — the key is structural now, so "
-            f"nothing should be parsing prose to count assessments")
+    blk = src[src.index("stats['introspection'] = {") - 3000:
+              src.index("stats['introspection'] = {") + 900]
+    assert "'duplication'" not in blk, (
+        "the duplication ratio is back; the unique index makes it always 1.0")
+    for needed in ("contradictions", "legacy"):
+        assert needed in blk, f"the metric no longer reports {needed}"
+    assert "regexp_replace" not in blk, (
+        "prose parsing is back in the metric")
 
 
 # ── Legacy label sweep (item 2) ─────────────────────────────────────────────
@@ -570,3 +568,61 @@ def test_no_self_upsert_keys_on_normalized_prose():
     for expected in ("obs.identity()", "assessment.identity()",
                      "self_identity('accuracy_trend'"):
         assert expected in src, f"{expected} missing — an upsert lost its identity"
+
+
+def test_no_display_path_reads_a_structural_key():
+    """Self keys must never reach a person.
+
+    I fixed `bridge.py` and claimed it was the only display reader of
+    `normalized_label`. A review showed it was not: relational surface and
+    consolidator read it too, and `conflict_event_kwargs` has no node-type filter,
+    so a grounded conflict with a self-node counterpart reaches them. They would
+    have rendered "self:coverage:entity".
+    """
+    import inspect as _inspect
+    import importlib
+
+    offenders = []
+    for mod_name in ("relational_surface", "relational_consolidator", "bridge",
+                     "relational_producers"):
+        mod = importlib.import_module(f"nmem_sym.{mod_name}")
+        src = _inspect.getsource(mod)
+        for i, line in enumerate(src.splitlines(), 1):
+            stripped = line.strip()
+            if stripped.startswith(("--", "#")):
+                continue
+            if "normalized_label AS label" in line and "COALESCE" not in line:
+                offenders.append(f"{mod_name}:{i}")
+            if 'nrow["normalized_label"]' in line:
+                offenders.append(f"{mod_name}:{i}")
+    assert not offenders, (
+        f"these render a normalized key as display text: {offenders}. Self nodes "
+        f"key structurally, so this surfaces 'self:<kind>:<scope>:<subject>'.")
+
+
+def test_the_identity_refuses_a_subject_without_a_scope():
+    """A subject with no scope is the collision the review demonstrated.
+
+    `domain` is either a world node_type or a concept-cluster label, and the same
+    text can be both: 100 nodes of type `concept` give "dense knowledge about
+    concept" from the type path while a five-node cluster named "concept" gives
+    "sparse coverage of concept" from the cluster path. Without a discriminator
+    they share a key and the second silently overwrites the first.
+    """
+    import pytest as _pytest
+    from nmem_sym.self_model import (
+        self_identity, SCOPE_TYPE, SCOPE_CLUSTER)
+
+    assert self_identity('coverage', 'concept', SCOPE_TYPE) \
+        != self_identity('coverage', 'concept', SCOPE_CLUSTER), (
+        "the two scopes must not collide — that is the whole point")
+
+    with _pytest.raises(ValueError):
+        self_identity('coverage', 'concept')          # no scope
+    with _pytest.raises(ValueError):
+        self_identity('coverage', 'concept', 'nonsense')
+    with _pytest.raises(ValueError):
+        self_identity('')                              # no kind
+
+    # A singleton needs no subject and is explicitly agent-scoped.
+    assert self_identity('bridge_errors').endswith(':agent')

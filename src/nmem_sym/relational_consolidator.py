@@ -466,7 +466,7 @@ async def _emit_belief_updates(pool, keys: list[tuple]) -> None:
         SELECT re.owner_agent, re.counterpart_ref, re.counterpart_node_id,
                re.counterpart_type, re.relation, re.domain, re.episode_count,
                re.evidence_mass, re.sum_weighted_valence, re.status, re.last_reinforced,
-               n.normalized_label AS label
+               COALESCE(n.label, n.normalized_label) AS label
         FROM symbol_relational_edges re
         JOIN unnest($1::text[], $2::text[], $3::text[], $4::text[])
              AS k(owner, ref, rel, dom)

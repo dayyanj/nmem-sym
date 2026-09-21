@@ -188,9 +188,14 @@ async def _read_stance_or_raise(pool, owner_agent: str, lim: int) -> list[Stance
         raise RuntimeError("relational edges table not ready")
     rows = await pool.fetch(
         """
+        -- `label` for DISPLAY, normalized only as a fallback. Self-model nodes
+        -- key on a structural identity now, and a grounded conflict can carry a
+        -- self node as its counterpart, so reading the normalized column here
+        -- would surface "self:coverage:entity" to a person. A review found this
+        -- after I claimed bridge.py was the only such reader; it was not.
         SELECT re.counterpart_ref, re.counterpart_node_id, re.counterpart_type,
                re.relation, re.evidence_mass, re.sum_weighted_valence,
-               n.normalized_label AS label, re.metadata->>'name' AS meta_name
+               COALESCE(n.label, n.normalized_label) AS label, re.metadata->>'name' AS meta_name
         FROM symbol_relational_edges re
         LEFT JOIN symbol_nodes n ON n.id = re.counterpart_node_id
         WHERE re.owner_agent = $1 AND re.status = 'grounded' AND re.valid_until IS NULL
@@ -369,7 +374,7 @@ async def _read_situated_stance_or_raise(
         """
         SELECT re.counterpart_ref, re.counterpart_node_id, re.counterpart_type,
                re.relation, re.evidence_mass, re.sum_weighted_valence,
-               n.normalized_label AS label, re.metadata->>'name' AS meta_name
+               COALESCE(n.label, n.normalized_label) AS label, re.metadata->>'name' AS meta_name
         FROM symbol_relational_edges re
         LEFT JOIN symbol_nodes n ON n.id = re.counterpart_node_id
         WHERE re.owner_agent = $1 AND re.status = 'grounded' AND re.valid_until IS NULL
@@ -531,7 +536,7 @@ async def relational_self_narrative(
         rows = await pool.fetch(
             """
             SELECT re.relation, re.counterpart_ref, re.evidence_mass,
-                   n.normalized_label AS label, re.metadata->>'name' AS meta_name
+                   COALESCE(n.label, n.normalized_label) AS label, re.metadata->>'name' AS meta_name
             FROM symbol_relational_edges re
             LEFT JOIN symbol_nodes n ON n.id = re.counterpart_node_id
             WHERE re.owner_agent = $1 AND re.status = 'grounded' AND re.valid_until IS NULL
