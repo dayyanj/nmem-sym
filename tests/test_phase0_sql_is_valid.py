@@ -377,3 +377,74 @@ async def test_a_skip_cannot_shrink_the_yield_window():
         assert await last_run_at(pool, "op") > ran_at
     finally:
         await conn.close()
+
+
+async def test_changing_the_yield_basis_discards_the_stale_average():
+    """Otherwise the fix is inert for days on the deployment that motivated it.
+
+    gain_ewma is an EWMA, and ON CONFLICT deliberately blends rather than
+    replaces. Michelle's stored 24.26 was denominated in STORED ROWS per cycle;
+    under verdict-yield a healthy value is ~1. Blending meant ~11 measured
+    zero-yield runs — about 12 nights at one dreamstate session per day — before
+    the average fell below the 0.5 floor. The throttle fix would not have bitten
+    for a fortnight.
+
+    A basis change must therefore REPLACE the average and restart the warm-up,
+    and only a real database proves the CASE does that.
+    """
+    from nmem_sym import gain_budget as G
+    from nmem_sym.gain_budget import record_op_outcome, should_run_op
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await conn.execute("DROP TABLE IF EXISTS dreamstate_op_gain")
+        G._table_ready = False
+
+        class _P:
+            async def execute(self, sql, *args):
+                return await conn.execute(sql, *args)
+
+            async def fetchval(self, sql, *args):
+                return await conn.fetchval(sql, *args)
+
+            async def fetchrow(self, sql, *args):
+                return await conn.fetchrow(sql, *args)
+
+        pool = _P()
+
+        # Michelle's actual state: a big average in the OLD units.
+        for _ in range(6):
+            await record_op_outcome(pool, "hypothesis_generation", ran=True,
+                                    yield_count=24.26,
+                                    yield_basis=G._YIELD_BASIS_ROWS)
+        old = await conn.fetchval(
+            "SELECT gain_ewma FROM dreamstate_op_gain "
+            "WHERE op_name = 'hypothesis_generation'")
+        assert old > 20, old
+
+        # First measurement in the NEW units: a realistic verdict count.
+        await record_op_outcome(pool, "hypothesis_generation", ran=True,
+                               yield_count=1.0,
+                               yield_basis=G._YIELD_BASIS_VERDICTS)
+        row = await conn.fetchrow(
+            "SELECT gain_ewma, runs, yield_basis FROM dreamstate_op_gain "
+            "WHERE op_name = 'hypothesis_generation'")
+        assert row["gain_ewma"] == 1.0, (
+            f"stale average blended in: {row['gain_ewma']} — the fix would be "
+            "inert for days")
+        assert row["runs"] == 1, "a basis change must restart the warm-up"
+        assert row["yield_basis"] == G._YIELD_BASIS_VERDICTS
+
+        # Warm-up then protects the op from a throttle decided on one sample.
+        assert await should_run_op(pool, "hypothesis_generation") is True
+
+        # Same basis from here on blends normally.
+        await record_op_outcome(pool, "hypothesis_generation", ran=True,
+                               yield_count=0.0,
+                               yield_basis=G._YIELD_BASIS_VERDICTS)
+        blended = await conn.fetchval(
+            "SELECT gain_ewma FROM dreamstate_op_gain "
+            "WHERE op_name = 'hypothesis_generation'")
+        assert 0.0 < blended < 1.0, blended
+    finally:
+        await conn.close()

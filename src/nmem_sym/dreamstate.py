@@ -780,14 +780,29 @@ class DreamstateScheduler:
                         # volume signal this change removes) or a 0 (which would
                         # throttle a healthy op). Persistent unmeasurability
                         # fails OPEN in should_run_op.
-                        log.info("  hypothesis_generation yield unmeasurable "
-                                 "(no window or ledger unavailable) — EWMA unchanged")
+                        # Only a real fault is worth an operator's attention. With
+                        # the BUDGET disabled there is no window by construction,
+                        # and logging "ledger unavailable" every cycle would point
+                        # at a problem that does not exist.
+                        if config.settings.dreamstate_gain_budget_enabled:
+                            log.info("  hypothesis_generation yield unmeasurable "
+                                     "(no window or ledger unavailable) — "
+                                     "EWMA unchanged, budget fails open")
                     else:
                         log.info("  hypothesis_generation yield: %d path_bridge "
                                  "verdict(s) since last run (stored %d this cycle)",
                                  _yield, _stored)
-                await record_op_outcome(self._pool, "hypothesis_generation", ran=True,
-                                        yield_count=_yield)
+                from nmem_sym.gain_budget import (
+                    _YIELD_BASIS_ROWS, _YIELD_BASIS_VERDICTS,
+                )
+                await record_op_outcome(
+                    self._pool, "hypothesis_generation", ran=True,
+                    yield_count=_yield,
+                    # Declaring the units is what lets the budget discard a stored
+                    # average computed the old way instead of blending with it.
+                    yield_basis=(_YIELD_BASIS_VERDICTS
+                                 if config.settings.dreamstate_gain_yield_from_verdicts
+                                 else _YIELD_BASIS_ROWS))
             else:
                 await record_op_outcome(self._pool, "hypothesis_generation", ran=False)
                 log.info("  Hypothesis generation skipped this cycle (low expected gain)")

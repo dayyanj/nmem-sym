@@ -184,7 +184,11 @@ async def test_a_measured_run_does_update_the_ewma():
     pool = _RecordingPool()
     await record_op_outcome(pool, "hypothesis_generation", ran=True, yield_count=3)
     sql = [s for s, _ in pool.executed if "dreamstate_op_gain" in s][-1]
-    assert "gain_ewma = $3 * $2" in sql
+    # The blend now sits inside a CASE that replaces instead of blending when the
+    # yield BASIS changed — otherwise a stored average in stale units (rows per
+    # cycle) dominates for ~1/alpha runs and the fix is inert for days.
+    assert "$3 * $2 + (1 - $3) * dreamstate_op_gain.gain_ewma" in sql
+    assert "yield_basis IS DISTINCT FROM $4" in sql
     assert "last_ran_at = NOW()" in sql
 
 

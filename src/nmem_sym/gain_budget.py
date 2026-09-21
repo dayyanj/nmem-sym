@@ -11,9 +11,14 @@ warm-up and after ``max_skips`` consecutive skips (a forced re-measurement). Det
 (no RNG) so it's replayable and testable. ``record_op_outcome`` folds the observed yield back
 in (ran) or counts a skip.
 
-Opt-in via ``NMEM_SYM_DREAMSTATE_GAIN_BUDGET`` (default off → ``should_run_op`` always True,
-nothing recorded → byte-identical). Best-effort: any error fails OPEN (op runs), never
-starving cognition on a storage glitch.
+Gated by ``NMEM_SYM_DREAMSTATE_GAIN_BUDGET``, which now DEFAULTS ON (config.py) — this is
+live on every deployment at upgrade, not opt-in. Setting it to 0 restores ``should_run_op``
+always True with nothing recorded.
+
+FAILS OPEN, and that is load-bearing rather than merely defensive: any error runs the op, an
+unmeasurable yield runs the op, and a yield expressed in stale units is replaced rather than
+blended. Throttling on a signal we cannot read turns a storage glitch into a permanent
+cognitive deficit — a defect twice as bad as the low-return work the budget exists to trim.
 """
 from __future__ import annotations
 
@@ -71,18 +76,51 @@ OP_GAIN_UNMEASURED_SQL = """
 ALTER TABLE dreamstate_op_gain
     ADD COLUMN IF NOT EXISTS consecutive_unmeasured INT NOT NULL DEFAULT 0;
 """
-_MAX_UNMEASURED = 2
+# Fail open on the FIRST unmeasured run. `consecutive_unmeasured` only advances on
+# a RUN, and a below-floor op runs once per _MAX_SKIPS+1 cycles — so a threshold of
+# 2 took ~12 cycles to engage, holding the op at 1-in-6 for ~12 nights on a daily
+# cadence. Waiting to stop throttling on a signal we already know we cannot read
+# buys nothing: running an extra cycle is exactly what the op did before.
+_MAX_UNMEASURED = 1
+
+# What the persisted gain_ewma is denominated in. When a caller changes how yield
+# is computed the old average is meaningless, and ON CONFLICT deliberately blends
+# rather than replaces — so Michelle's 24.26 (stored ROWS per cycle) would have
+# needed ~11 measured zero-yield runs, about 12 nights, to decay below the floor.
+# The fix would have been inert for a fortnight on the exact deployment that
+# motivated it. A basis change now REPLACES the average instead of blending.
+_YIELD_BASIS_ROWS = "stored_rows"
+_YIELD_BASIS_VERDICTS = "terminal_verdicts"
+
+OP_GAIN_BASIS_SQL = """
+ALTER TABLE dreamstate_op_gain
+    ADD COLUMN IF NOT EXISTS yield_basis TEXT;
+"""
 
 _RAN_SQL = """
-INSERT INTO dreamstate_op_gain (op_name, gain_ewma, runs, consecutive_skips, last_ran_at)
-VALUES ($1, $2, 1, 0, NOW())
+INSERT INTO dreamstate_op_gain
+    (op_name, gain_ewma, runs, consecutive_skips, last_ran_at, yield_basis)
+VALUES ($1, $2, 1, 0, NOW(), $4)
 ON CONFLICT (op_name) DO UPDATE SET
-    gain_ewma = $3 * $2 + (1 - $3) * dreamstate_op_gain.gain_ewma,
-    runs = dreamstate_op_gain.runs + 1,
+    -- Blend only when the stored average is in the SAME units. A basis change
+    -- makes the old value meaningless, and blending would let it dominate for
+    -- ~1/alpha runs.
+    gain_ewma = CASE
+        WHEN dreamstate_op_gain.yield_basis IS DISTINCT FROM $4 THEN $2
+        ELSE $3 * $2 + (1 - $3) * dreamstate_op_gain.gain_ewma
+    END,
+    runs = CASE
+        -- A basis change restarts the warm-up too: `runs` is what gates
+        -- should_run_op's "still measuring" branch, and carrying it forward would
+        -- let a single fresh sample in new units decide a throttle.
+        WHEN dreamstate_op_gain.yield_basis IS DISTINCT FROM $4 THEN 1
+        ELSE dreamstate_op_gain.runs + 1
+    END,
     consecutive_skips = 0,
     consecutive_unmeasured = 0,
     updated_at = NOW(),
-    last_ran_at = NOW()
+    last_ran_at = NOW(),
+    yield_basis = $4
 """
 
 # Ran, but the yield could not be MEASURED (no window yet, or the ledger read
@@ -124,6 +162,7 @@ async def _ensure_table(pool) -> bool:
         await pool.execute(OP_GAIN_TABLE_SQL)
         await pool.execute(OP_GAIN_LAST_RAN_SQL)    # additive; pre-existing tables
         await pool.execute(OP_GAIN_UNMEASURED_SQL)  # additive; pre-existing tables
+        await pool.execute(OP_GAIN_BASIS_SQL)       # additive; pre-existing tables
         _table_ready = True
     except Exception as e:  # noqa: BLE001
         log.warning("dreamstate_op_gain table ensure failed: %s", e)
@@ -144,7 +183,7 @@ async def last_run_at(pool, op_name: str):
     Callers must treat None as "no window" rather than inventing one.
     """
     if not getattr(config.settings, "dreamstate_gain_budget_enabled", False):
-        return None                                  # byte-identical when off
+        return None                                  # no work when disabled
     try:
         if not await _ensure_table(pool):
             return None
@@ -191,13 +230,20 @@ async def should_run_op(pool, op_name: str, *, floor: float = _GAIN_FLOOR,
 
 
 async def record_op_outcome(pool, op_name: str, *, ran: bool,
-                            yield_count: float | None = 0.0) -> None:
+                            yield_count: float | None = 0.0,
+                            yield_basis: str = _YIELD_BASIS_ROWS,
+                            floor: float = _GAIN_FLOOR) -> None:
     """Fold an op's result into its rolling gain.
 
     ``ran`` False       → count a skip.
     ``ran`` True, yield → EWMA update with ``yield_count``.
     ``ran`` True, None  → RAN BUT UNMEASURED: advance runs and the window,
                           leave gain_ewma untouched.
+
+    ``yield_basis`` names the UNITS of ``yield_count``. Changing how a caller
+    computes yield invalidates the stored average, so a basis change replaces it
+    and restarts the warm-up rather than blending — otherwise the old value
+    dominates for ~1/alpha runs, and the change is inert for days.
 
     The None case matters. A caller whose yield measurement failed must not
     substitute a different number — a zero would throttle a healthy op toward
@@ -215,8 +261,12 @@ async def record_op_outcome(pool, op_name: str, *, ran: bool,
         if not ran:
             await pool.execute(_SKIP_SQL, op_name)
         elif yield_count is None:
-            await pool.execute(_RAN_UNMEASURED_SQL, op_name, float(_GAIN_FLOOR))
+            # Seeded at the CALLER's floor, not the module default: should_run_op
+            # compares against its own `floor=` argument, so a non-default floor
+            # would otherwise get a below-floor seed and the bug returns.
+            await pool.execute(_RAN_UNMEASURED_SQL, op_name, float(floor))
         else:
-            await pool.execute(_RAN_SQL, op_name, float(yield_count), _ALPHA)
+            await pool.execute(_RAN_SQL, op_name, float(yield_count), _ALPHA,
+                               yield_basis)
     except Exception as e:  # noqa: BLE001
         log.debug("record_op_outcome(%s) failed: %s", op_name, e)

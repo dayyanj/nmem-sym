@@ -2173,10 +2173,19 @@ async def learning_yield_since(
     to the dreamstate op and keep it above the floor even when its own output
     never resolves — F25 surviving under a new name. Dreamstate stamps
     `seed_query` as `[dreamstate:<node_id>:<label>]`, which is the producer
-    marker. NOTE this needs a join back to `symbol_hypotheses`, so a verdict
-    whose hypothesis retention has already deleted is not counted; the windows
-    here are hours and the shortest hypothesis TTL is 14 days, so that is not
-    reachable in practice.
+    marker.
+
+    KNOWN BIAS from that join back to `symbol_hypotheses`: `run_retention` keys on
+    the hypothesis's `created_at`, not on when it was decided, and prunes disputed
+    rows at 14d — in Step 9 of the same cycle whose Step 8.5 may have just written
+    the verdict. So a refutation of an older dreamstate hypothesis can have its
+    row deleted before this join sees it, and the loss falls on REFUTATIONS, the
+    scarcest and most informative outcome. An earlier version of this comment
+    called that "not reachable in practice", which was wrong — it assumed
+    retention keyed on verdict time. The impact is bounded (it only ever
+    UNDERSTATES yield, so it errs toward running the op) and the real fix is to
+    carry a producer marker INTO the ledger at write time: a schema change,
+    deferred deliberately rather than argued away.
 
     `max_lookback_hours` CLAMPS the window, because `since` comes from a
     persisted timestamp: re-enabling after an outage would otherwise make the

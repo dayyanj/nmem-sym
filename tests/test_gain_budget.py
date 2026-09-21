@@ -94,7 +94,10 @@ async def test_record_ran_updates_ewma_with_yield_and_alpha(monkeypatch):
     pool = _Pool()
     await record_op_outcome(pool, "hypgen", ran=True, yield_count=4)
     ins = [c for c in pool.execs if "INSERT INTO dreamstate_op_gain" in c[0]]
-    assert ins[0][1] == ("hypgen", 4.0, gain_budget._ALPHA)   # op, yield, ALPHA
+    # op, yield, ALPHA, yield_basis. The basis is what lets a caller that changes
+    # how yield is computed discard the stored average instead of blending with it.
+    assert ins[0][1] == ("hypgen", 4.0, gain_budget._ALPHA,
+                         gain_budget._YIELD_BASIS_ROWS)
     assert "consecutive_skips = 0" in ins[0][0]               # a run resets the skip counter
 
 
@@ -129,7 +132,13 @@ async def test_persistent_unmeasurability_fails_open(monkeypatch):
     assert await should_run_op(
         _Pool(row=_row(gain=0.0, unmeasured=gain_budget._MAX_UNMEASURED)),
         "op", floor=0.5) is True
-    # A single unmeasured cycle is not enough to abandon the floor.
+    # Fail-open engages on the FIRST unmeasured run. It deliberately does NOT
+    # wait: consecutive_unmeasured only advances on a RUN, and a below-floor op
+    # runs once per _MAX_SKIPS+1 cycles, so a threshold of 2 held the op at
+    # 1-in-6 for ~12 nights on a daily cadence before relief arrived. Waiting to
+    # stop throttling on a signal already known to be unreadable buys nothing.
+    assert gain_budget._MAX_UNMEASURED == 1
+    # A measured below-floor yield still throttles — the floor is not abandoned.
     assert await should_run_op(
         _Pool(row=_row(gain=0.0, unmeasured=0)), "op", floor=0.5) is False
 
