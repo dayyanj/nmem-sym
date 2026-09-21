@@ -1354,6 +1354,7 @@ async def derive_assessments(
             ))
 
     # Upsert assessment nodes
+    written_ids: list[int] = []
     for assessment in capabilities + limitations:
         embedding = embedder.embed(assessment.label)
         source_ref = json.dumps([{
@@ -1394,6 +1395,7 @@ async def derive_assessments(
         )
 
         if row:
+            written_ids.append(int(row['id']))
             # Create self_capable_of or self_limited_by edge to domain's
             # central node. 0.5.2 / codex P2: the concept-cluster path
             # sets `domain` to a node label like "black hole thermodynamics"
@@ -1441,6 +1443,42 @@ async def derive_assessments(
                     assessment.confidence,
                     assessment.confidence,
                 )
+
+    # ── Retire the opposite verdict ──
+    #
+    # `self_capability` and `self_limitation` are two ANSWERS to one question, and
+    # they share a key (`self:prediction_skill:<subject>`) — they differ only by
+    # node_type, which is the structural statement of exactly that. So the upsert
+    # cannot reconcile them, and a domain that went good→bad left BOTH rows live:
+    # verified on a throwaway database, the agent ended up asserting "I'm good at
+    # predicting entity outcomes" AND "I struggle with entity predictions" at the
+    # same time, with both surfaced into its own prompt and both seeding
+    # hypotheses.
+    #
+    # This predates the identity refactor; the refactor is what made it visible
+    # and made the fix sound, because "same question" is now something the data
+    # says rather than something a string comparison guesses.
+    #
+    # Rows written by THIS cycle are excluded. The node_type path and the cluster
+    # path can both emit for the same subject, and if they disagree they would
+    # otherwise archive each other and leave nothing.
+    if written_ids:
+        try:
+            await pool.execute("""
+                UPDATE symbol_nodes o
+                SET archived = TRUE, updated_at = NOW()
+                WHERE o.node_type IN ('self_capability', 'self_limitation')
+                  AND NOT o.archived
+                  AND NOT (o.id = ANY($1::bigint[]))
+                  AND EXISTS (
+                      SELECT 1 FROM symbol_nodes cur
+                      WHERE cur.id = ANY($1::bigint[])
+                        AND cur.normalized_label = o.normalized_label
+                        AND cur.node_type <> o.node_type
+                  )
+            """, written_ids)
+        except Exception as e:  # noqa: BLE001 — never fail a cycle on reconciliation
+            log.debug("self-model: opposite-verdict retirement skipped (%s)", e)
 
     return capabilities, limitations
 

@@ -1302,3 +1302,84 @@ async def test_an_observation_without_a_kind_is_refused_not_mis_keyed():
         assert rows[0]["normalized_label"] == SM.self_identity('node_count', 'entity')
     finally:
         await conn.close()
+
+
+async def test_a_flipped_verdict_retires_its_opposite():
+    """The agent must not assert both halves of a contradiction about itself.
+
+    `self_capability` and `self_limitation` are two ANSWERS to one question and
+    share a key (`self:prediction_skill:<subject>`), differing only by node_type —
+    so the upsert cannot reconcile them. Before this, a domain going good→bad left
+    BOTH rows live, and both reach the agent's own prompt and seed its hypotheses.
+
+    Pre-dates the identity refactor; the refactor is what made it visible, because
+    "these answer the same question" is now something the data states rather than
+    something a string comparison guesses.
+    """
+    from nmem_sym import self_model as SM
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+
+        class _Embedder:
+            def embed(self, text):
+                return [0.0] * 384
+
+        pool, emb = _Pool(conn), _Embedder()
+
+        async def cycle(accuracy):
+            await SM.derive_assessments(
+                pool, {'domain_accuracy': {'entity': {'accuracy': accuracy,
+                                                      'total': 30}}}, emb)
+
+        await cycle(0.95)                       # good -> capability
+        live = await conn.fetch(
+            "SELECT node_type FROM symbol_nodes WHERE NOT archived "
+            "AND node_type IN ('self_capability','self_limitation')")
+        assert [r["node_type"] for r in live] == ["self_capability"]
+
+        await cycle(0.05)                       # bad -> limitation
+        live = await conn.fetch(
+            "SELECT node_type, label FROM symbol_nodes WHERE NOT archived "
+            "AND node_type IN ('self_capability','self_limitation')")
+        assert len(live) == 1, (
+            "the agent is asserting both halves of a contradiction about itself: "
+            f"{[r['label'] for r in live]}")
+        assert live[0]["node_type"] == "self_limitation"
+
+        # ARCHIVED, not deleted — the superseded belief is still queryable.
+        gone = await conn.fetchrow(
+            "SELECT archived FROM symbol_nodes WHERE node_type = 'self_capability'")
+        assert gone is not None and gone["archived"] is True
+
+        # And flipping back retires the limitation in turn.
+        await cycle(0.95)
+        live = await conn.fetch(
+            "SELECT node_type FROM symbol_nodes WHERE NOT archived "
+            "AND node_type IN ('self_capability','self_limitation')")
+        assert [r["node_type"] for r in live] == ["self_capability"], (
+            "reconciliation must work in both directions")
+
+        # ── Both paths disagreeing in ONE cycle ──
+        #
+        # The node_type path and the cluster path can both emit for the same
+        # subject. Without excluding rows written by this cycle they archive each
+        # other and the agent is left asserting NOTHING about the domain — worse
+        # than the contradiction, and silent.
+        await _fresh(conn)
+        await SM.derive_assessments(pool, {
+            'domain_accuracy': {'entity': {'accuracy': 0.95, 'total': 30}},
+            'concept_clusters': [{
+                'label': 'entity', 'accuracy': 0.05, 'total': 30, 'size': 8,
+                'node_ids': [], 'avg_groundedness': 3.0, 'central_node_id': None,
+            }],
+        }, emb)
+        live = await conn.fetch(
+            "SELECT node_type, label FROM symbol_nodes WHERE NOT archived "
+            "AND node_type IN ('self_capability','self_limitation')")
+        assert live, (
+            "one cycle emitted both verdicts for 'entity' and they archived each "
+            "other — the agent now asserts nothing about the domain at all")
+    finally:
+        await conn.close()
