@@ -26,8 +26,14 @@ class _Pool:
         return self.row
 
 
-def _row(gain=0.0, runs=10, skips=0):
-    return {"gain_ewma": gain, "runs": runs, "consecutive_skips": skips}
+def _row(gain=0.0, runs=10, skips=0, unmeasured=0):
+    # `consecutive_unmeasured` gates the fail-open path: should_run_op runs the op
+    # unconditionally once measurement has broken down _MAX_UNMEASURED times in a
+    # row, because throttling on an absent signal turns a storage glitch into a
+    # permanent cognitive deficit. A fake row omitting it makes the KeyError hit
+    # the broad except and fail open, which silently defeats every floor test here.
+    return {"gain_ewma": gain, "runs": runs, "consecutive_skips": skips,
+            "consecutive_unmeasured": unmeasured}
 
 
 @pytest.fixture(autouse=True)
@@ -106,3 +112,42 @@ async def test_record_skip_increments_counter(monkeypatch):
 async def test_record_fails_open(monkeypatch):
     monkeypatch.setattr(gcfg.settings, "dreamstate_gain_budget_enabled", True)
     await record_op_outcome(_Pool(raise_on="execute"), "op", ran=True, yield_count=1)  # no raise
+
+
+@pytest.mark.asyncio
+async def test_persistent_unmeasurability_fails_open(monkeypatch):
+    """Throttling on an ABSENT signal is worse than not throttling at all.
+
+    A verdict-based yield can become unmeasurable (ledger gone, transient error).
+    Seeding a below-floor average in that state pinned the op at 1 run in
+    _MAX_SKIPS+1 forever with no recovery — reproduced over 30 cycles as runs=7,
+    gain_ewma=0.0 — which contradicts this module's fail-open contract and is
+    strictly worse than the volume signal it replaced.
+    """
+    monkeypatch.setattr(gcfg.settings, "dreamstate_gain_budget_enabled", True)
+    # Below the floor, but measurement itself has broken down -> run anyway.
+    assert await should_run_op(
+        _Pool(row=_row(gain=0.0, unmeasured=gain_budget._MAX_UNMEASURED)),
+        "op", floor=0.5) is True
+    # A single unmeasured cycle is not enough to abandon the floor.
+    assert await should_run_op(
+        _Pool(row=_row(gain=0.0, unmeasured=0)), "op", floor=0.5) is False
+
+
+@pytest.mark.asyncio
+async def test_unmeasured_run_seeds_at_the_floor_not_zero(monkeypatch):
+    """A never-measured op is presumed adequate, not presumed worthless."""
+    monkeypatch.setattr(gcfg.settings, "dreamstate_gain_budget_enabled", True)
+
+    class _P:
+        def __init__(self):
+            self.args = []
+
+        async def execute(self, sql, *a):
+            self.args.append((sql, a))
+            return "INSERT 0 1"
+
+    pool = _P()
+    await record_op_outcome(pool, "op", ran=True, yield_count=None)
+    ins = [(s, a) for s, a in pool.args if "INSERT INTO dreamstate_op_gain" in s][-1]
+    assert gain_budget._GAIN_FLOOR in ins[1]

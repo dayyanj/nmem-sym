@@ -55,11 +55,23 @@ CREATE TABLE IF NOT EXISTS dreamstate_op_gain (
 # one cycle after a skip — and because the forced re-measurement fires only after
 # _MAX_SKIPS consecutive skips, it would then measure a ~1-cycle window, see ~0
 # yield, fold that into the EWMA and re-skip. The one escape hatch from starvation
-# would defeat itself. `last_ran_at` is written ONLY by _RAN_SQL.
+# would defeat itself. `last_ran_at` is advanced only by a RUN (_RAN_SQL or
+# _RAN_UNMEASURED_SQL) — never by _SKIP_SQL.
 OP_GAIN_LAST_RAN_SQL = """
 ALTER TABLE dreamstate_op_gain
     ADD COLUMN IF NOT EXISTS last_ran_at TIMESTAMPTZ;
 """
+
+# How many consecutive UNMEASURED runs before the budget gives up on measuring and
+# lets the op run unconditionally. Without this, persistent unmeasurability pins
+# gain_ewma at its seed and the op is throttled forever with no recovery path —
+# strictly worse than the volume signal this change replaced, and a direct
+# contradiction of this module's fail-open contract.
+OP_GAIN_UNMEASURED_SQL = """
+ALTER TABLE dreamstate_op_gain
+    ADD COLUMN IF NOT EXISTS consecutive_unmeasured INT NOT NULL DEFAULT 0;
+"""
+_MAX_UNMEASURED = 2
 
 _RAN_SQL = """
 INSERT INTO dreamstate_op_gain (op_name, gain_ewma, runs, consecutive_skips, last_ran_at)
@@ -68,6 +80,7 @@ ON CONFLICT (op_name) DO UPDATE SET
     gain_ewma = $3 * $2 + (1 - $3) * dreamstate_op_gain.gain_ewma,
     runs = dreamstate_op_gain.runs + 1,
     consecutive_skips = 0,
+    consecutive_unmeasured = 0,
     updated_at = NOW(),
     last_ran_at = NOW()
 """
@@ -78,12 +91,18 @@ ON CONFLICT (op_name) DO UPDATE SET
 # permanent distortion. A missing measurement is not a measurement of zero — and
 # it is not a measurement of the stored-row count either, which is the signal this
 # change exists to stop trusting.
+# Seeded at the FLOOR, not 0.0. A never-measured op must be presumed adequate:
+# seeding 0.0 meant the very first unmeasured run wrote a below-floor average that
+# nothing would ever raise, throttling the op to 1 cycle in _MAX_SKIPS+1 forever.
+# Reproduced over 30 cycles: runs=7, gain_ewma=0.0, no recovery.
 _RAN_UNMEASURED_SQL = """
-INSERT INTO dreamstate_op_gain (op_name, gain_ewma, runs, consecutive_skips, last_ran_at)
-VALUES ($1, 0.0, 1, 0, NOW())
+INSERT INTO dreamstate_op_gain
+    (op_name, gain_ewma, runs, consecutive_skips, consecutive_unmeasured, last_ran_at)
+VALUES ($1, $2, 1, 0, 1, NOW())
 ON CONFLICT (op_name) DO UPDATE SET
     runs = dreamstate_op_gain.runs + 1,
     consecutive_skips = 0,
+    consecutive_unmeasured = dreamstate_op_gain.consecutive_unmeasured + 1,
     updated_at = NOW(),
     last_ran_at = NOW()
 """
@@ -103,7 +122,8 @@ async def _ensure_table(pool) -> bool:
         return True
     try:
         await pool.execute(OP_GAIN_TABLE_SQL)
-        await pool.execute(OP_GAIN_LAST_RAN_SQL)   # additive; pre-existing tables
+        await pool.execute(OP_GAIN_LAST_RAN_SQL)    # additive; pre-existing tables
+        await pool.execute(OP_GAIN_UNMEASURED_SQL)  # additive; pre-existing tables
         _table_ready = True
     except Exception as e:  # noqa: BLE001
         log.warning("dreamstate_op_gain table ensure failed: %s", e)
@@ -149,12 +169,21 @@ async def should_run_op(pool, op_name: str, *, floor: float = _GAIN_FLOOR,
         if not await _ensure_table(pool):
             return True
         row = await pool.fetchrow(
-            "SELECT gain_ewma, runs, consecutive_skips FROM dreamstate_op_gain "
-            "WHERE op_name = $1", op_name)
+            "SELECT gain_ewma, runs, consecutive_skips, "
+            "COALESCE(consecutive_unmeasured, 0) AS consecutive_unmeasured "
+            "FROM dreamstate_op_gain WHERE op_name = $1", op_name)
         if row is None or row["runs"] < warmup:
             return True                                  # never seen / still measuring
         if row["consecutive_skips"] >= max_skips:
             return True                                  # forced re-measurement
+        if row["consecutive_unmeasured"] >= _MAX_UNMEASURED:
+            # FAIL OPEN. We have lost the ability to measure this op, so we have
+            # no basis to throttle it. Throttling on an absent signal is how a
+            # storage glitch becomes a permanent cognitive deficit — the thing
+            # this module's header promises not to do.
+            log.info("gain budget: %s unmeasured %dx — running unconditionally",
+                     op_name, row["consecutive_unmeasured"])
+            return True
         return row["gain_ewma"] >= floor
     except Exception as e:  # noqa: BLE001 — fail open (run) rather than starve
         log.debug("should_run_op(%s) failed, running: %s", op_name, e)
@@ -186,7 +215,7 @@ async def record_op_outcome(pool, op_name: str, *, ran: bool,
         if not ran:
             await pool.execute(_SKIP_SQL, op_name)
         elif yield_count is None:
-            await pool.execute(_RAN_UNMEASURED_SQL, op_name)
+            await pool.execute(_RAN_UNMEASURED_SQL, op_name, float(_GAIN_FLOOR))
         else:
             await pool.execute(_RAN_SQL, op_name, float(yield_count), _ALPHA)
     except Exception as e:  # noqa: BLE001

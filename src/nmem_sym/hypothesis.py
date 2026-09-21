@@ -2154,7 +2154,8 @@ async def learning_yield_since(
     since,
     *,
     hypothesis_types: "list[str] | None" = None,
-    max_lookback_hours: int = 48,
+    seed_query_prefix: str | None = None,
+    max_lookback_hours: int = 168,          # 7d > _MAX_SKIPS(5) x daily cadence
 ) -> int | None:
     """Gradable terminal verdicts reached since `since` — a LAGGING value signal.
 
@@ -2164,17 +2165,35 @@ async def learning_yield_since(
     actually resolve. When resolution stops, this falls and the budget throttles
     — the behaviour the floor was written for.
 
-    `hypothesis_types` ATTRIBUTES the yield to one producer. Without it every
-    other generator's verdicts (abductive, mechanistic, counterfactual,
-    analogical, and host-driven ones) would be credited to whichever op asked,
-    so on any deployment where another producer resolves steadily the original
-    defect survives intact under a new name.
+    `hypothesis_types` narrows by SHAPE, and `seed_query_prefix` narrows by
+    PRODUCER. Shape alone is not enough: `api.hypothesize()` (the MCP tool,
+    default shapes path_bridge+abductive, store=True) and
+    `bridge.hypothesize_for_query` both write `path_bridge` rows with non-`low`
+    surprise, so filtering on shape would credit host- and query-driven verdicts
+    to the dreamstate op and keep it above the floor even when its own output
+    never resolves — F25 surviving under a new name. Dreamstate stamps
+    `seed_query` as `[dreamstate:<node_id>:<label>]`, which is the producer
+    marker. NOTE this needs a join back to `symbol_hypotheses`, so a verdict
+    whose hypothesis retention has already deleted is not counted; the windows
+    here are hours and the shortest hypothesis TTL is 14 days, so that is not
+    reachable in practice.
 
-    `max_lookback_hours` CLAMPS the window. `since` comes from a persisted
-    timestamp, so disabling the budget for a month (or any multi-day outage)
-    would otherwise make the first measurement a month of accumulated verdicts,
-    spike the EWMA into the hundreds and leave the op unthrottleable for dozens
-    of cycles — the "never throttles" state, restored by the fix for it.
+    `max_lookback_hours` CLAMPS the window, because `since` comes from a
+    persisted timestamp: re-enabling after an outage would otherwise make the
+    first measurement weeks of accumulated verdicts, spike the EWMA and leave
+    the op unthrottleable for dozens of cycles. The default must exceed
+    `_MAX_SKIPS` x the session cadence or the forced re-measurement can measure
+    a window that EXCLUDES the op's own last resolved batch — reinstating the
+    self-defeating escape hatch by a different route. At one dreamstate session
+    per day and `_MAX_SKIPS=5` that is 5 days, so 7 days with margin.
+
+    KNOWN LIMITATION (deliberate): this is an absolute count over a variable
+    window, compared against a shared fixed floor, so running more often shrinks
+    the window and lowers the measured yield. That oscillates around the floor
+    rather than starving, and normalising to a rate would change floor semantics
+    for the other ops that share `_GAIN_FLOOR` (postmortem_distillation feeds it
+    a raw count). Left as a count for comparability; revisit if a second op
+    adopts verdict-based yield.
 
     Counts `grounded` and `disputed` only:
       * `superseded` — losing to a better-evidenced rival is belief arbitration,
@@ -2195,14 +2214,20 @@ async def learning_yield_since(
     try:
         return await pool.fetchval(
             """
-            SELECT COUNT(*) FROM symbol_hypothesis_verdicts
-            WHERE decided_at > GREATEST($1::timestamptz,
-                                        NOW() - make_interval(hours => $2))
-              AND verdict IN ('grounded', 'disputed')
-              AND surprise_level IS DISTINCT FROM 'low'
-              AND ($3::text[] IS NULL OR hypothesis_type = ANY($3::text[]))
+            SELECT COUNT(*)
+            FROM symbol_hypothesis_verdicts v
+            WHERE v.decided_at > GREATEST($1::timestamptz,
+                                          NOW() - make_interval(hours => $2))
+              AND v.verdict IN ('grounded', 'disputed')
+              AND v.surprise_level IS DISTINCT FROM 'low'
+              AND ($3::text[] IS NULL OR v.hypothesis_type = ANY($3::text[]))
+              -- Producer, not just shape. NULL prefix = any producer.
+              AND ($4::text IS NULL OR EXISTS (
+                      SELECT 1 FROM symbol_hypotheses h
+                      WHERE h.id = v.hypothesis_id
+                        AND h.seed_query LIKE $4::text || '%'))
             """,
-            since, int(max_lookback_hours), hypothesis_types,
+            since, int(max_lookback_hours), hypothesis_types, seed_query_prefix,
         )
     except Exception as e:  # noqa: BLE001 — budgeting must never break a cycle
         log.debug("learning_yield_since failed: %s", e)

@@ -705,7 +705,11 @@ class DreamstateScheduler:
             )
             # Captured BEFORE the run: the window over which the PREVIOUS run's
             # output had a chance to reach a verdict (see the yield note below).
-            _gain_since = await last_run_at(self._pool, "hypothesis_generation")
+            # Only when verdict-yield is selected — the legacy path must stay
+            # byte-identical, and this call ensures the table + issues a SELECT.
+            _gain_since = None
+            if config.settings.dreamstate_gain_yield_from_verdicts:
+                _gain_since = await last_run_at(self._pool, "hypothesis_generation")
             if await should_run_op(self._pool, "hypothesis_generation"):
                 _hyp_before = stats.hypotheses_generated
                 for result in all_results:
@@ -751,26 +755,31 @@ class DreamstateScheduler:
                 #
                 # Now: gradable terminal verdicts reached since this op last ran —
                 # a LAGGING signal that falls when the loop stops resolving
-                # anything. None (unmeasurable: no prior run, or no ledger on this
-                # deployment) falls back to the legacy count rather than recording
-                # a 0, because a measurement failure must not throttle a healthy op
-                # into silence.
+                # anything. Unmeasurable (no prior run, or no ledger on this
+                # deployment) records RAN-BUT-UNMEASURED and leaves the average
+                # alone; it does NOT fall back to the stored count. See below.
                 _stored = stats.hypotheses_generated - _hyp_before
                 _yield = _stored
                 if config.settings.dreamstate_gain_yield_from_verdicts:
                     from nmem_sym.hypothesis import learning_yield_since
-                    # ATTRIBUTED to this op's own shape. This gate wraps only the
-                    # path_bridge cascade; the Stage D shapes below and the
-                    # bridge's abductive path are separately gated, so crediting
-                    # their verdicts here would let another producer's resolutions
-                    # keep this op unthrottled — F25 surviving under a new name.
+                    # ATTRIBUTED by shape AND producer. Shape alone is not
+                    # enough: api.hypothesize() (the MCP tool) and
+                    # bridge.hypothesize_for_query also write path_bridge rows,
+                    # so a shape-only filter would credit host- and query-driven
+                    # verdicts to this op and hold it above the floor while its
+                    # own output resolved nothing — F25 under a new name. The
+                    # `[dreamstate:` seed_query prefix is stamped by this
+                    # cascade's own activation (see spread_activation below).
                     _yield = await learning_yield_since(
-                        self._pool, _gain_since, hypothesis_types=["path_bridge"])
+                        self._pool, _gain_since,
+                        hypothesis_types=["path_bridge"],
+                        seed_query_prefix="[dreamstate:")
                     if _yield is None:
-                        # Unmeasurable. Record RAN-BUT-UNMEASURED rather than
-                        # falling back to _stored: substituting the stored-row
-                        # count is exactly the volume signal this change removes,
-                        # and one transient error would lift the EWMA for cycles.
+                        # Unmeasurable. Record RAN-BUT-UNMEASURED: the EWMA is
+                        # left alone rather than fed the stored-row count (the
+                        # volume signal this change removes) or a 0 (which would
+                        # throttle a healthy op). Persistent unmeasurability
+                        # fails OPEN in should_run_op.
                         log.info("  hypothesis_generation yield unmeasurable "
                                  "(no window or ledger unavailable) — EWMA unchanged")
                     else:
