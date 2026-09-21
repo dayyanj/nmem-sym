@@ -879,14 +879,14 @@ async def test_the_over_ceiling_branch_applies_the_same_rules():
         await conn.close()
 
 
-async def test_duplication_metric_sees_every_fragmentation_family():
-    """Distinct-label counting rated Michelle's 22-row / 5-assessment graph 1.00.
+async def test_duplication_is_exact_after_the_identity_refactor():
+    """The heuristic became a measurement.
 
-    Every family varies the label, which is why counting labels cannot see any of
-    them. This reproduces all of them at once and asserts the metric reports the
-    duplication, with the naive measure asserted as the control. It also pins the
-    false positive a review found: a trailing parenthetical that is NOT a metric
-    must not collapse two genuinely different labels.
+    Every one of these rows is a DIFFERENT prose label: three enrichment-chain
+    orphans, two metric snapshots, three goal ids. Before the refactor
+    `COUNT(DISTINCT normalized_label)` reported 1.00 on exactly this shape, which
+    is why ~120 lines of stem regex existed. Keyed structurally, the same naive
+    count is correct — and no rule had to be taught about any of these families.
     """
     from nmem_sym import self_model as SM
 
@@ -894,67 +894,57 @@ async def test_duplication_metric_sees_every_fragmentation_family():
     try:
         await _fresh(conn)
         vec = str([0.0] * 384)
-        labels = [
-            # 1. Enrichment chains — same assessment, different clause.
-            ("I struggle with concept predictions BECAUSE: avg LTP 0.13", "self_limitation"),
-            ("I struggle with concept predictions BECAUSE: avg LTP 0.21", "self_limitation"),
-            ("I struggle with concept predictions BECAUSE: avg LTP 0.09; n=4", "self_limitation"),
-            # 2. Legacy metric suffixes, from the real pre-fix templates.
-            ("My accuracy on entity is improving (+23% over last 4 cycles)", "self_trend"),
-            ("My accuracy on entity is improving (+31% over last 9 cycles)", "self_trend"),
-            ("I have very few nodes about event (3 total)", "self_observation"),
-            ("I have very few nodes about event (7 total)", "self_observation"),
-            # 3. Goal ids.
-            ("I'm good at predicting Goal #102 failure outcomes", "self_capability"),
-            ("I'm good at predicting Goal #334 failure outcomes", "self_capability"),
-            ("I'm good at predicting Goal #515 failure outcomes", "self_capability"),
-            # The genuine, distinct assessments that must NOT be collapsed.
-            ("I'm good at predicting entity outcomes", "self_capability"),
-            ("I have dense knowledge about thermodynamics (physics)", "self_coverage"),
-            ("I have dense knowledge about thermodynamics (chemistry)", "self_coverage"),
-            # Two DIFFERENT real subjects that both contain a numbered goal.
-            # Normalising "goal #N" anywhere in the label collapses them and
-            # reports duplication 2.0 for two legitimate assessments.
-            ("I have dense knowledge about UN Sustainable Development Goal #3",
-             "self_coverage"),
-            ("I have dense knowledge about UN Sustainable Development Goal #4",
-             "self_coverage"),
+        # (prose label, node_type, structural key) — prose all distinct, keys not.
+        rows = [
+            ("I struggle with concept predictions BECAUSE: avg LTP 0.13",
+             "self_limitation", SM.self_identity("prediction_skill", "concept")),
+            ("I struggle with concept predictions BECAUSE: avg LTP 0.21",
+             "self_limitation", SM.self_identity("prediction_skill", "concept")),
+            ("I struggle with concept predictions BECAUSE: n=4",
+             "self_limitation", SM.self_identity("prediction_skill", "concept")),
+            ("My accuracy on entity is improving (+23% over last 4 cycles)",
+             "self_trend", SM.self_identity("accuracy_trend", "entity")),
+            ("My accuracy on entity is improving (+31% over last 9 cycles)",
+             "self_trend", SM.self_identity("accuracy_trend", "entity")),
+            ("I'm good at predicting entity outcomes",
+             "self_capability", SM.self_identity("prediction_skill", "entity")),
+            ("I have dense knowledge about thermodynamics",
+             "self_coverage", SM.self_identity("coverage", "thermodynamics")),
         ]
-        for label, ntype in labels:
+        # The partial unique index forbids duplicate live keys, which is the
+        # point — so the same-key rows go in archived=FALSE one at a time and the
+        # rest as the merge would have left them. Insert distinct keys live.
+        live = {}
+        for label, ntype, key in rows:
+            archived = (ntype, key) in live
+            live[(ntype, key)] = True
             await conn.execute(
                 """INSERT INTO symbol_nodes (label, node_type, normalized_label,
-                       embedding, groundedness)
-                   VALUES ($1, $2, lower($1), $3::vector, 1)""",
-                label, ntype, vec)
-
-        naive = await conn.fetchval(
-            """SELECT COUNT(*)::float / COUNT(DISTINCT normalized_label)
-               FROM symbol_nodes WHERE node_type = ANY($1::text[]) AND NOT archived""",
-            list(SM.ASSESSMENT_NODE_TYPES))
-        assert naive == 1.0, (
-            "control failed: these labels are meant to be all-distinct, which is "
-            "exactly why the naive metric reported a healthy 1.00 on live data")
+                       embedding, groundedness, archived)
+                   VALUES ($1, $2, $3, $4::vector, 1, $5)""",
+                label, ntype, key, vec, archived)
 
         stats = await SM.collect_stats(_Pool(conn))
         intro = stats["introspection"]
         assert "unavailable" not in intro, f"the metric query failed: {intro}"
-        assert intro["assessments"] == 15
-        # 4 fragmentation families collapse to 1 stem each (enrichment chain,
-        # trend metric, node-count metric, goal-keyed) = 4, plus 5 genuinely
-        # distinct = 9. Two pairs MUST stay apart: "(physics)"/"(chemistry)"
-        # (the metric strips only recognised METRIC suffixes, not any trailing
-        # parenthetical) and SDG "#3"/"#4" (the goal collapse fires only when the
-        # EXTRACTED DOMAIN is bookkeeping in full, not when it merely contains a
-        # numbered goal).
-        assert intro["distinct_stems"] == 9, (
-            f"stems: {intro['distinct_stems']} — either a family is not collapsed, "
-            f"or two legitimate assessments were wrongly merged")
-        assert intro["duplication"] == round(15 / 9, 2)
-        assert intro["legacy_chained"] == 3, "the BECAUSE orphans must stay countable"
+        # 4 live rows, 4 distinct keys: the duplicates could not even be stored
+        # live, which is the refactor working at the schema level.
+        assert intro["assessments"] == 4
+        assert intro["distinct_stems"] == 4
+        assert intro["duplication"] == 1.0
+        assert intro["legacy_chained"] == 0, "all rows carry structural keys"
+
+        # A pre-refactor row the back-fill could not identify still shows up.
+        await conn.execute(
+            """INSERT INTO symbol_nodes (label, node_type, normalized_label,
+                   embedding, groundedness)
+               VALUES ('I have very few nodes about event', 'self_observation',
+                       'i have very few nodes about event', $1::vector, 1)""", vec)
+        intro2 = (await SM.collect_stats(_Pool(conn)))["introspection"]
+        assert intro2["legacy_chained"] == 1, (
+            "a prose-keyed row must stay visible until the runbook retires it")
     finally:
         await conn.close()
-
-
 async def test_retention_never_archives_a_self_observation_by_label_shape():
     """Two sweeps were written here and both were removed. This pins WHY.
 
@@ -1064,139 +1054,251 @@ async def test_a_genuine_external_goal_assessment_is_never_archived():
         await conn.close()
 
 
-async def test_the_built_derivation_sql_maps_every_template():
-    """The coverage test that runs the SHIPPED SQL, not a Python copy of it.
 
-    Review replaced `legacy_to_canonical_sql` with a function returning its input
-    unchanged and the previous version of this test STILL PASSED, because it
-    re-implemented the derivation in Python from the constants. That is the same
-    defect class as "a fake pool cannot validate SQL", which this file exists to
-    close. So the expression is built and evaluated by Postgres.
+
+# ── Structural-identity back-fill ───────────────────────────────────────────
+
+async def test_backfill_merges_the_rows_that_were_always_one_assessment():
+    """The cutover step. Merging is the point, not a side effect.
+
+    Live on Michelle: one canonical `self_limitation` at groundedness 11 beside
+    ELEVEN orphans stuck at 1, because the enrichment rewrote the label and so the
+    key. All twelve are the same assessment — a claim that could not be made from
+    prose in three review rounds, and is trivially true once the key is
+    (kind, subject). Groundedness is SUMMED because each orphan was a
+    re-observation that should have incremented the survivor.
     """
     from nmem_sym import self_model as SM
 
-    # (label as written before fcc4417, label written today)
-    pairs = [
-        ("I have very few nodes about event (3 total)",
-         "I have very few nodes about event"),
-        ("My predictions about concept are often wrong (accuracy: 40%)",
-         "My predictions about concept are often wrong"),
-        ("My predictions about entity are reliable (accuracy: 90%)",
-         "My predictions about entity are reliable"),
-        ("My accuracy on entity is improving (+23% over last 4 cycles)",
-         "My accuracy on entity is improving"),
-        ("My accuracy on entity is degrading (-8% over last 11 cycles)",
-         "My accuracy on entity is degrading"),
-        ("I'm fixated on the curiosity drive — it fired 9 times consecutively",
-         "I'm fixated on the curiosity drive"),
-        ("I'm neglecting the social drive — pressure was high 4 times but it never fired",
-         "I'm neglecting the social drive"),
-        ("My attention is skewed toward curiosity — it accounts for 61% of all drive firings",
-         "My attention is skewed toward curiosity"),
-        ("Agent 'michelle' is strong in a, b (30 total symbols)",
-         "Agent 'michelle' is strong in a, b"),
-        ("Knowledge is heavily concentrated in agent 'a' (30 symbols) vs 'b' (4 symbols)",
-         "Knowledge is heavily concentrated in agent 'a' vs 'b'"),
-        # The RENAMES: no strip can reach these.
-        ("My integration bridge has 4 errors",
-         "My integration bridge is reporting errors"),
-        ("My hypothesis hit rate dropped from 100% to 50%",
-         "My hypothesis hit rate is dropping"),
-        # The cascade review found: the count is stripped, and a chained rule then
-        # ate the domain's own parenthetical. The domain must survive verbatim.
-        ("I have very few nodes about Unicode block (128 symbols) (3 total)",
-         "I have very few nodes about Unicode block (128 symbols)"),
-        # Matches no template, so it is NOT legacy and must be returned unchanged.
-        ("My predictions about Unicode (128 symbols) vs ASCII are reliable",
-         "My predictions about Unicode (128 symbols) vs ASCII are reliable"),
-        ("I have very few nodes about event_sequence",
-         "I have very few nodes about event_sequence"),
-    ]
-
     conn = await asyncpg.connect(_DSN)
     try:
-        expr = SM.legacy_to_canonical_sql("v.label")
-        rows = await conn.fetch(
-            f"SELECT v.label, {expr} AS canonical "
-            f"FROM unnest($1::text[]) AS v(label)",
-            [legacy for legacy, _ in pairs])
-        got = {r["label"]: r["canonical"] for r in rows}
-        wrong = [(lg, got[lg], want) for lg, want in pairs if got[lg] != want]
-        assert not wrong, "\n".join(
-            f"{lg!r}\n  got  {g!r}\n  want {w!r}" for lg, g, w in wrong)
+        await _fresh(conn)
+        vec = str([0.0] * 384)
+        src_ids = '[{"tier": "self_model", "domain": "concept", "confidence": 0.8}]'
 
-        # And every canonical form must be STABLE: deriving it again changes
-        # nothing, or the sweep would treat today's label as legacy.
-        canon = sorted({w for _, w in pairs})
-        rows2 = await conn.fetch(
-            f"SELECT v.label, {expr} AS canonical "
-            f"FROM unnest($1::text[]) AS v(label)", canon)
-        unstable = [(r["label"], r["canonical"]) for r in rows2
-                    if r["label"] != r["canonical"]]
-        assert not unstable, f"current labels treated as legacy: {unstable}"
+        canonical = await conn.fetchval(
+            """INSERT INTO symbol_nodes (label, node_type, normalized_label,
+                   embedding, groundedness, source_ids)
+               VALUES ('I struggle with concept predictions', 'self_limitation',
+                       'i struggle with concept predictions', $1::vector, 11,
+                       $2::jsonb) RETURNING id""", vec, src_ids)
+        orphans = []
+        for i in range(11):
+            orphans.append(await conn.fetchval(
+                """INSERT INTO symbol_nodes (label, node_type, normalized_label,
+                       embedding, groundedness, source_ids)
+                   VALUES ($1, 'self_limitation', $2, $3::vector, 1, $4::jsonb)
+                   RETURNING id""",
+                f"I struggle with concept predictions BECAUSE: avg LTP 0.{i}",
+                f"i struggle with concept predictions because: avg ltp 0.{i}",
+                vec, src_ids))
+
+        dry = await SM.backfill_structural_identity(_Pool(conn), dry_run=True)
+        assert dry["merged"] == 11 and dry["rekeyed"] == 1, dry
+        assert await conn.fetchval(
+            "SELECT count(*) FROM symbol_nodes WHERE archived") == 0, (
+            "a dry run must not write")
+
+        got = await SM.backfill_structural_identity(_Pool(conn))
+        assert got["merged"] == 11 and got["rekeyed"] == 1, got
+
+        row = await conn.fetchrow(
+            "SELECT normalized_label, groundedness, archived, label "
+            "FROM symbol_nodes WHERE id = $1", canonical)
+        assert row["normalized_label"] == SM.self_identity("prediction_skill", "concept")
+        assert row["archived"] is False
+        assert row["groundedness"] == 11 + 11, (
+            "each orphan was a re-observation and must be folded back in")
+        assert row["label"] == "I struggle with concept predictions", (
+            "the back-fill must not touch the prose")
+        for oid in orphans:
+            assert await conn.fetchval(
+                "SELECT archived FROM symbol_nodes WHERE id = $1", oid) is True
+            assert await conn.fetchval(
+                "SELECT count(*) FROM symbol_nodes WHERE id = $1", oid) == 1, (
+                "ARCHIVE, never delete — these rows are the observation history")
+
+        # Idempotent: a second run has nothing to do.
+        again = await SM.backfill_structural_identity(_Pool(conn))
+        assert again["merged"] == 0 and again["rekeyed"] == 0, again
     finally:
         await conn.close()
 
 
-async def test_the_stem_collapses_metric_snapshots_and_separates_domains():
-    """The property the metric actually needs — not injectivity.
+async def test_backfill_leaves_what_it_cannot_identify():
+    """And that is what finally makes the cleanup sound.
 
-    Review made the point that killed the previous version of this test: raw-label
-    injectivity is the WRONG property, because different metric snapshots of one
-    observation are SUPPOSED to collapse. Asserting "no two labels derive alike"
-    passed only because every generated label had a distinct domain, so it proved
-    nothing about the thing that matters.
-
-    The semantic identity is (template, domain). Two labels must share a stem when
-    they differ only in the METRIC, and must not when they differ in the DOMAIN —
-    including domains that are themselves shaped like metrics, which is where a
-    label-shaped rule goes wrong. Evaluated by Postgres, on the built expression.
+    A pre-fix `self_observation` persisted only tier and trigger — no domain — so
+    its subject is unrecoverable. It keeps its prose key, which makes it
+    IDENTIFIABLE as pre-refactor. Three review rounds could not build that test
+    from the label; it falls out of the refactor for free.
     """
     from nmem_sym import self_model as SM
 
-    # (label A, label B, must they share a stem?)
-    cases = [
-        # Same observation, different metric snapshot -> MUST collapse.
-        ("I have very few nodes about event (3 total)",
-         "I have very few nodes about event (7 total)", True),
-        ("My accuracy on entity is improving (+23% over last 4 cycles)",
-         "My accuracy on entity is improving (+31% over last 9 cycles)", True),
-        ("My predictions about concept are often wrong (accuracy: 40%)",
-         "My predictions about concept are often wrong (accuracy: 12%)", True),
-        ("I'm fixated on the curiosity drive — it fired 9 times consecutively",
-         "I'm fixated on the curiosity drive — it fired 2 times consecutively", True),
-        # Different DOMAIN -> must NOT collapse.
-        ("I have very few nodes about event (3 total)",
-         "I have very few nodes about event_sequence (3 total)", False),
-        ("My accuracy on entity is improving (+23% over last 4 cycles)",
-         "My accuracy on concept is improving (+23% over last 4 cycles)", False),
-        # Different domain, and one of them is SHAPED like a metric. This is the
-        # case every label-shaped rule got wrong.
-        ("I have very few nodes about thing (3 total)",
-         "I have very few nodes about thing (7 total)", True),
-        ("I have very few nodes about Unicode block (128 symbols) (3 total)",
-         "I have very few nodes about Unicode block (3 total)", False),
-        # Different TEMPLATE, same domain -> different observation.
-        ("My predictions about concept are often wrong (accuracy: 40%)",
-         "My predictions about concept are reliable (accuracy: 90%)", False),
-    ]
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+        vec = str([0.0] * 384)
+        unknowable = await conn.fetchval(
+            """INSERT INTO symbol_nodes (label, node_type, normalized_label,
+                   embedding, groundedness, source_ids)
+               VALUES ('I have very few nodes about event', 'self_observation',
+                       'i have very few nodes about event', $1::vector, 4,
+                       '[{"tier": "self_model", "trigger": "coverage_gap"}]'::jsonb)
+               RETURNING id""", vec)
+        # Same producer, but written by the CURRENT code, so the domain is there.
+        knowable = await conn.fetchval(
+            """INSERT INTO symbol_nodes (label, node_type, normalized_label,
+                   embedding, groundedness, source_ids, metadata)
+               VALUES ('I have very few nodes about entity', 'self_observation',
+                       'i have very few nodes about entity', $1::vector, 2,
+                       '[{"tier": "self_model"}]'::jsonb,
+                       '{"trigger": "coverage_gap",
+                         "evidence": {"domain": "entity", "count": 3}}'::jsonb)
+               RETURNING id""", vec)
+
+        got = await SM.backfill_structural_identity(_Pool(conn))
+        assert got["unidentifiable"] == 1, got
+        assert got["rekeyed"] == 1, got
+
+        assert await conn.fetchval(
+            "SELECT normalized_label FROM symbol_nodes WHERE id = $1", knowable
+        ) == SM.self_identity("node_count", "entity")
+        assert await conn.fetchval(
+            "SELECT normalized_label FROM symbol_nodes WHERE id = $1", unknowable
+        ) == "i have very few nodes about event", "an unknowable row must be left alone"
+        assert await conn.fetchval(
+            "SELECT archived FROM symbol_nodes WHERE id = $1", unknowable) is False
+        assert SM.is_self_identity("i have very few nodes about event") is False, (
+            "and it must be identifiable as pre-refactor")
+    finally:
+        await conn.close()
+
+
+async def test_the_writer_matches_what_the_backfill_wrote():
+    """The property the whole cutover rests on.
+
+    If the back-filled key and the key the writer computes differ by so much as
+    normalization, the first cycle mints a duplicate of every assessment and the
+    back-fill was worse than useless. This is why the back-fill is Python calling
+    `self_identity()` rather than SQL re-implementing `normalize_label` — which
+    does camelCase splitting, and would have been reproduced by hand.
+    """
+    from nmem_sym import self_model as SM
 
     conn = await asyncpg.connect(_DSN)
     try:
-        expr = SM.legacy_to_canonical_sql("v.label")
-        labels = sorted({s for a, b, _ in cases for s in (a, b)})
+        await _fresh(conn)
+        vec = str([0.0] * 384)
+        # A domain that exercises normalization: camelCase and a separator.
+        await conn.execute(
+            """INSERT INTO symbol_nodes (label, node_type, normalized_label,
+                   embedding, groundedness, source_ids)
+               VALUES ('I have sparse coverage of DriveEngine', 'self_coverage',
+                       'i have sparse coverage of driveengine', $1::vector, 5,
+                       '[{"tier":"self_model","domain":"DriveEngine"}]'::jsonb)""",
+            vec)
+        await SM.backfill_structural_identity(_Pool(conn))
+        backfilled = await conn.fetchval(
+            "SELECT normalized_label FROM symbol_nodes WHERE NOT archived "
+            "AND node_type = 'self_coverage'")
+
+        # What the WRITER would compute for the same assessment.
+        writer = SM.SelfAssessment(
+            label="I have dense knowledge about DriveEngine",
+            node_type='self_coverage', domain='DriveEngine',
+            confidence=0.5, kind='coverage').identity()
+        assert backfilled == writer, (
+            f"back-fill wrote {backfilled!r} but the writer computes {writer!r}; "
+            f"the first cycle would duplicate every assessment")
+    finally:
+        await conn.close()
+
+
+async def test_evidence_changes_no_longer_mint_a_row():
+    """The whole refactor, stated as one behaviour.
+
+    Run the same producer twice with DIFFERENT evidence. Before the refactor this
+    minted two rows, because the metric was in the label and the label was the
+    key. Now it must deepen one row and re-render its prose.
+    """
+    from nmem_sym import self_model as SM
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+
+        class _Embedder:
+            def embed(self, text):
+                return [0.0] * 384
+
+        pool, emb = _Pool(conn), _Embedder()
+
+        async def cycle(accuracy):
+            stats = {'domain_accuracy': {'concept': {'accuracy': accuracy,
+                                                     'total': 20}}}
+            await SM.record_observations(pool, stats, emb, None)
+
+        await cycle(0.10)          # "often wrong"
+        await cycle(0.05)          # still wrong, different accuracy
         rows = await conn.fetch(
-            f"SELECT v.label, {expr} AS stem FROM unnest($1::text[]) AS v(label)",
-            labels)
-        stem = {r["label"]: r["stem"] for r in rows}
-        wrong = []
-        for a, b, should_match in cases:
-            got = stem[a] == stem[b]
-            if got != should_match:
-                wrong.append(
-                    f"{a!r} -> {stem[a]!r}\n{b!r} -> {stem[b]!r}\n"
-                    f"  {'collapsed' if got else 'separated'}, expected "
-                    f"{'collapse' if should_match else 'separation'}")
-        assert not wrong, "\n\n".join(wrong)
+            "SELECT label, normalized_label, groundedness FROM symbol_nodes "
+            "WHERE node_type = 'self_observation' AND NOT archived")
+        assert len(rows) == 1, (
+            f"two evidence values minted {len(rows)} rows: {[r['label'] for r in rows]}")
+        assert rows[0]["groundedness"] == 2, "the second cycle must DEEPEN the row"
+        assert rows[0]["normalized_label"] == SM.self_identity(
+            'prediction_accuracy', 'concept')
+
+        # And the ANSWER flipping must update the same row, not mint a rival.
+        await cycle(0.95)          # now "reliable"
+        rows = await conn.fetch(
+            "SELECT label, groundedness FROM symbol_nodes "
+            "WHERE node_type = 'self_observation' AND NOT archived")
+        assert len(rows) == 1, (
+            "flipping the answer minted a rival row; the kind must be the "
+            "QUESTION, so that a change of answer is an update")
+        assert "reliable" in rows[0]["label"], (
+            "the label is a rendering of current evidence and must be refreshed")
+        assert rows[0]["groundedness"] == 3
+    finally:
+        await conn.close()
+
+
+async def test_an_observation_without_a_kind_is_refused_not_mis_keyed():
+    """A new producer that starts persisting must fail loudly, not silently.
+
+    Without the guard it would key on '' and collide with every other kindless
+    row — a fragmentation bug of a new shape, introduced by the fix for the old
+    one.
+    """
+    from nmem_sym import self_model as SM
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+
+        class _Embedder:
+            def embed(self, text):
+                return [0.0] * 384
+
+        # Drive the identity boundary directly with one kindless observation and
+        # one that declares a kind, so the test proves the guard discriminates
+        # rather than that nothing was written.
+        obs = [
+            SM.SelfObservation(label="Something I noticed", trigger='novel'),
+            SM.SelfObservation(label="I have very few nodes about entity",
+                               kind='node_count', subject='entity',
+                               trigger='coverage_gap',
+                               data={'domain': 'entity', 'count': 3}),
+        ]
+        written = await SM.persist_observations(_Pool(conn), obs, _Embedder())
+        assert written == 1, f"expected exactly the kinded observation, got {written}"
+        rows = await conn.fetch(
+            "SELECT label, normalized_label FROM symbol_nodes "
+            "WHERE node_type = 'self_observation'")
+        assert len(rows) == 1
+        assert rows[0]["label"] == "I have very few nodes about entity"
+        assert rows[0]["normalized_label"] == SM.self_identity('node_count', 'entity')
     finally:
         await conn.close()

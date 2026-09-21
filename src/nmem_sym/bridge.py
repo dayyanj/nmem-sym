@@ -3306,13 +3306,17 @@ class SymbolBridge:
         if erow is None or erow["source_id"] is None:
             return
         sid = int(erow["source_id"])
+        # `label`, not `normalized_label`: this value is DISPLAYED in a relational
+        # interaction event, and normalized text is not display text. It also
+        # matters now that self nodes key on a structural identity — this is the
+        # one read that could have surfaced "self:coverage:entity" to a person.
         nrow = await pool.fetchrow(
-            "SELECT normalized_label, node_type FROM symbol_nodes WHERE id = $1", sid)
+            "SELECT label, node_type FROM symbol_nodes WHERE id = $1", sid)
         from nmem_sym.interaction_events import insert_event
         from nmem_sym.relational_producers import conflict_event_kwargs
         kw = conflict_event_kwargs(
             node_id=sid,
-            node_label=(nrow["normalized_label"] if nrow else ""),
+            node_label=(nrow["label"] if nrow else ""),
             node_type=(nrow["node_type"] if nrow else "concept"),
             owner_agent=self.effective_owner(),
             contradiction_ref=str(eid),

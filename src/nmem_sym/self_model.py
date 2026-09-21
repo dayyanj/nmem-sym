@@ -65,24 +65,96 @@ SELF_NODE_TYPES = frozenset({
 })
 
 
+# ── Structural identity for self-model nodes ────────────────────────────
+#
+# A self-assessment's IDENTITY is the QUESTION it answers — (kind, subject) —
+# not the sentence that answers it.
+#
+# `symbol_nodes` is content-addressed: `UNIQUE (normalized_label, node_type)
+# WHERE NOT archived`. For world nodes that is exactly right — two mentions of
+# "pasta sauce" ARE the same concept, and the label is the thing. For
+# self-assessments it is exactly wrong: the label is a RENDERING of identity plus
+# CURRENT EVIDENCE, and evidence changes constantly. Deriving `normalized_label`
+# from that rendering made every evidence update an identity change, which is the
+# entire fragmentation class we have been chasing:
+#
+#   * a metric in the label minted a row per snapshot (11 orphans at
+#     groundedness 1 beside one canonical row at 11);
+#   * the causal enrichment appended " BECAUSE: …" and orphaned the very row it
+#     was enriching, repeatedly — the worst label carried 24 clauses;
+#   * a cluster's prose label became an assessment's `domain`, minting one
+#     capability and one coverage row PER GOAL ID.
+#
+# Nothing here required a schema change: `label` and `normalized_label` are
+# already separate columns, and no reader surfaces a self node's
+# `normalized_label` (verified across the repo). So self nodes put a DECLARED key
+# in `normalized_label` and keep the prose in `label`. Existing rows are re-keyed
+# by migration 035, which merges the rows that were only ever one assessment.
+#
+# THE KIND IS THE QUESTION, NEVER THE ANSWER. "often wrong" and "reliable" are
+# two answers to `prediction_accuracy`; "dense" and "sparse" are two answers to
+# `coverage`. Splitting those into separate kinds would mean a domain flipping
+# its answer orphans the old row — the same bug in miniature.
+SELF_IDENTITY_PREFIX = 'self:'
+
+
+def self_identity(kind: str, subject: str = '') -> str:
+    """The `normalized_label` a self node is keyed by.
+
+    `kind` is a stable slug for the question being answered. `subject` is what it
+    is about (a domain, a cluster label), normalized with the same function world
+    nodes use so "Entity" and "entity" agree. Omit `subject` for a singleton
+    observation that is about the agent as a whole.
+    """
+    if not kind:
+        raise ValueError("a self node must declare a kind")
+    subject = normalize_label(subject) if subject else ''
+    return f"{SELF_IDENTITY_PREFIX}{kind}:{subject}" if subject else f"{SELF_IDENTITY_PREFIX}{kind}"
+
+
+def is_self_identity(normalized_label: str | None) -> bool:
+    """True when a row carries a structural key rather than normalized prose.
+
+    This is what makes the legacy cleanup sound, after three review rounds could
+    not make a label-shaped test work: a pre-refactor row is identifiable by
+    LACKING a structural key, which no amount of parsing its prose could
+    establish.
+    """
+    return bool(normalized_label) and normalized_label.startswith(SELF_IDENTITY_PREFIX)
+
+
 @dataclass
 class SelfAssessment:
     """A derived self-assessment (capability, limitation, coverage, etc.)."""
-    label: str
+    label: str           # RENDERING — free to change, never the identity
     node_type: str       # self_capability | self_limitation | self_coverage
     domain: str          # the node_type from world-knowledge this relates to
     confidence: float    # evidence strength (0-1)
+    kind: str = ''       # IDENTITY — the question this answers; see self_identity()
     evidence: dict = field(default_factory=dict)  # supporting data
     is_new: bool = False
+
+    def identity(self) -> str:
+        return self_identity(self.kind, self.domain)
 
 
 @dataclass
 class SelfObservation:
     """A freeform thing the system noticed about itself."""
-    label: str
+    label: str           # RENDERING — free to change, never the identity
     related_node_ids: list[int] = field(default_factory=list)  # world-knowledge nodes this relates to
     trigger: str = ''    # what caused this observation
     data: dict = field(default_factory=dict)
+    # IDENTITY. Only the observations that record_observations PERSISTS need one;
+    # the attention, agent-profile, somatic, concern, reliability and
+    # counterfactual producers build SelfObservation objects that are never
+    # written to symbol_nodes (they drive pressure and counts), so they leave
+    # `kind` empty and record_observations is what enforces it.
+    kind: str = ''
+    subject: str = ''
+
+    def identity(self) -> str:
+        return self_identity(self.kind, self.subject)
 
 
 @dataclass
@@ -159,84 +231,6 @@ _GOAL_BOOKKEEPING_RE = re.compile(_GOAL_BOOKKEEPING_SQL, re.IGNORECASE)
 #
 # Every entry below is read off this module's git history (the pre-`fcc4417`
 # templates), not guessed.
-# Each entry is (FULL-LABEL regex with the domain captured, rebuild using
-# backreferences). Full templates, FIRST MATCH WINS — not a chain of strips.
-#
-# A chain was the second attempt and it cascades. Given
-#     "I have very few nodes about Unicode block (128 symbols) (3 total)"
-# the count rule fires first, and then the "(N symbols)" rule eats DOMAIN TEXT,
-# yielding "...about Unicode block". A sufficiently grounded observation about
-# plain "Unicode block" would then license archiving an observation about a
-# different subject. The domain slot is an unconstrained interpolation fed by a
-# cluster label, and cluster labels are LLM-extracted, so it can contain anything
-# — including parentheses that look exactly like a metric.
-#
-# Matching the WHOLE template and rebuilding from the capture preserves the domain
-# verbatim whatever is in it, and a label matching no template is simply not
-# legacy. Read off this module's git history (pre-`fcc4417`), not guessed.
-_LEGACY_TEMPLATES: tuple[tuple[str, str], ...] = (
-    (r"^I have very few nodes about (.+) \([0-9]+ total\)$",
-     r"I have very few nodes about \1"),
-    (r"^My predictions about (.+) are often wrong \(accuracy: [0-9]+%\)$",
-     r"My predictions about \1 are often wrong"),
-    (r"^My predictions about (.+) are reliable \(accuracy: [0-9]+%\)$",
-     r"My predictions about \1 are reliable"),
-    (r"^My accuracy on (.+) is improving \([+-]?[0-9]+% over last [0-9]+ cycles\)$",
-     r"My accuracy on \1 is improving"),
-    (r"^My accuracy on (.+) is degrading \([+-]?[0-9]+% over last [0-9]+ cycles\)$",
-     r"My accuracy on \1 is degrading"),
-    (r"^I'm fixated on the (.+) drive — it fired [0-9]+ times consecutively$",
-     r"I'm fixated on the \1 drive"),
-    (r"^I'm neglecting the (.+) drive — pressure was high [0-9]+ times but it never fired$",
-     r"I'm neglecting the \1 drive"),
-    (r"^My attention is skewed toward (.+) — it accounts for [0-9]+% of all drive firings$",
-     r"My attention is skewed toward \1"),
-    (r"^Agent '(.+)' is strong in (.+) \([0-9]+ total symbols\)$",
-     r"Agent '\1' is strong in \2"),
-    # KNOWN OVER-COLLAPSE, tolerated because this is metric-only. Agent ids are
-    # arbitrary strings, so an id containing "' (N symbols) vs '" makes the greedy
-    # captures ambiguous and two different labels can collapse to one stem. That
-    # would have been a data-loss bug while this drove archival; as a duplication
-    # count it over-reports, which is the safe direction for a number whose job is
-    # to prompt a look.
-    (r"^Knowledge is heavily concentrated in agent '(.+)' \([0-9]+ symbols\) vs '(.+)' \([0-9]+ symbols\)$",
-     r"Knowledge is heavily concentrated in agent '\1' vs '\2'"),
-    # RENAMED rather than suffix-stripped: no strip can reach these replacements,
-    # so without an explicit template these rows survive forever.
-    (r"^My integration bridge has [0-9]+ errors$",
-     "My integration bridge is reporting errors"),
-    (r"^My hypothesis hit rate dropped from [0-9]+% to [0-9]+%$",
-     "My hypothesis hit rate is dropping"),
-)
-
-
-# Assessment templates whose domain slot is filled from a CLUSTER LABEL, paired
-# with the stem to report when that domain is goal bookkeeping.
-#
-# Used only by the duplication metric, and only when the EXTRACTED DOMAIN matches
-# the anchored bookkeeping pattern IN FULL. An earlier version normalised any
-# "goal #N" anywhere in the label, which collapsed "I have dense knowledge about
-# UN Sustainable Development Goal #3" and "...#4" into one stem and reported two
-# legitimate assessments as a duplicate — the precise failure this metric exists
-# to avoid.
-_GOAL_KEYED_ASSESSMENT_STEMS: tuple[tuple[str, str], ...] = (
-    (r"^I'm good at predicting (.+) outcomes$",
-     "I'm good at predicting «goal» outcomes"),
-    (r"^I struggle with (.+) predictions$",
-     "I struggle with «goal» predictions"),
-    (r"^I have dense knowledge about (.+)$",
-     "I have dense knowledge about «goal»"),
-    (r"^I have sparse coverage of (.+)$",
-     "I have sparse coverage of «goal»"),
-    (r"^I have very few nodes about (.+)$",
-     "I have very few nodes about «goal»"),
-    (r"^My predictions about (.+) are often wrong$",
-     "My predictions about «goal» are often wrong"),
-    (r"^My predictions about (.+) are reliable$",
-     "My predictions about «goal» are reliable"),
-)
-
-
 # The self-node types the introspection metric measures. `self_coverage` is in
 # scope because the goal-keyed fragmentation minted one coverage row per goal id
 # as well as one capability; measuring capability alone hid half of it.
@@ -245,56 +239,6 @@ ASSESSMENT_NODE_TYPES = (
     'self_capability', 'self_limitation', 'self_trend',
     'self_coverage', 'self_observation',
 )
-
-
-def _sql_str(s: str) -> str:
-    """Quote a MODULE CONSTANT as a SQL literal. Never called on input."""
-    return "'" + s.replace("'", "''") + "'"
-
-
-def legacy_to_canonical_sql(col: str = 'label') -> str:
-    """Map a legacy self-node label to the label the current code would write.
-
-    FOR MEASUREMENT ONLY. This began as the identity test for a retention sweep
-    that archived legacy rows, and three review rounds established that no
-    label-shaped test can carry that weight: the domain is an unconstrained
-    interpolation, so `I have very few nodes about thing (3 total)` is produced
-    BOTH by the old writer (domain `thing`, metric 3) and by the current one
-    (domain literally `thing (3 total)`). Structured identity would settle it, but
-    the pre-fix writer persisted no domain — only tier and trigger — so for the
-    rows this would target, the information needed was never written. The sweep is
-    gone; see `dreamstate.run_retention`.
-
-    What is left is the duplication metric, where the stakes invert: a wrong
-    collapse over-reports a number an operator reads, instead of archiving an
-    observation. That is a proportionate use of a heuristic, and it is the only
-    use this should be put to.
-
-    Whole templates, first match wins, each rebuilding from the captured domain —
-    not a chain of strips, which cascade: the count rule fires, then a later rule
-    eats the domain's own parenthetical.
-    """
-    cases = "".join(
-        f"\n         WHEN {col} ~ {_sql_str(pat)}"
-        f"\n              THEN regexp_replace({col}, {_sql_str(pat)}, {_sql_str(rep)})"
-        for pat, rep in _LEGACY_TEMPLATES
-    )
-    return f"CASE{cases}\n         ELSE {col}\n    END"
-
-
-def goal_keyed_stem_sql(col: str) -> str:
-    """Collapse goal-keyed assessments onto one stem per template, for the metric.
-
-    Guarded on the EXTRACTED DOMAIN matching the anchored bookkeeping pattern in
-    full, so a domain that merely contains a numbered goal is left alone.
-    """
-    cases = "".join(
-        f"\n         WHEN substring({col} from {_sql_str(pat)}) ~* "
-        f"{_sql_str(_GOAL_BOOKKEEPING_SQL)}"
-        f"\n              THEN {_sql_str(stem)}"
-        for pat, stem in _GOAL_KEYED_ASSESSMENT_STEMS
-    )
-    return f"CASE{cases}\n         ELSE {col}\n    END"
 
 
 # One definition of "eligible to be clustered", applied at EVERY point that
@@ -644,44 +588,31 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
     # share with groundedness > 1: proof the dedup is actually firing, since a
     # stable identity is the only way an assessment can deepen.
     try:
-        # Duplication is measured on a STEM, not on `normalized_label`. Counting
-        # distinct labels reported a healthy 1.00 for Michelle's actual graph,
-        # because every fragmentation family VARIES the label: the enrichment
-        # orphans each carry a different BECAUSE clause and the goal-keyed
-        # capabilities each carry a different goal id.
+        # Duplication is now an EXACT measure, not a heuristic.
         #
-        # The stem reuses `legacy_to_canonical_sql` — the same definition the
-        # retention sweep archives on — so the metric and the cleanup cannot
-        # disagree about what a legacy label is. An earlier version stripped ANY
-        # trailing parenthetical, which collapsed genuinely distinct labels ending
-        # " (physics)" and " (chemistry)" into one stem and reported duplication
-        # that did not exist.
+        # `normalized_label` is the structural identity — it no longer varies with
+        # the evidence — so counting distinct keys counts distinct assessments,
+        # full stop. This is the same `COUNT(DISTINCT normalized_label)` that was
+        # useless before the refactor: it reported a healthy 1.00 on a graph of 22
+        # rows and 5 real assessments, because every fragmentation family varied
+        # the label. Making the key structural made the naive measure correct, and
+        # deleted ~120 lines of stem regex along with every caveat about the
+        # families it could not see.
         #
-        # `node_type` is part of the identity (it is half the upsert key), so the
-        # denominator counts distinct (stem, node_type) pairs — the same stem under
-        # two types is two assessments, not a duplicate.
-        #
-        # Still a heuristic: it recognises the fragmentation families OBSERVED
-        # (enrichment chains, the legacy metric labels, goal ids). A new family
-        # reads as 1.00 until a rule is added here, so a clean number is evidence
-        # about known families only.
-        q = await pool.fetchrow(f"""
-            WITH s AS (
-                SELECT node_type, label, metadata, groundedness,
-                       {goal_keyed_stem_sql(
-                           legacy_to_canonical_sql(
-                               "regexp_replace(label, ' BECAUSE:.*$', '')"))} AS stem
-                FROM symbol_nodes
-                WHERE node_type = ANY($1::text[])
-                  AND NOT archived
-            )
+        # `legacy_chained` now counts rows still carrying a PROSE key —
+        # pre-refactor observations whose subject was never persisted, so the
+        # back-fill could not identify them. It falls to 0 as the runbook retires
+        # them, and it is an exact count rather than a pattern match.
+        q = await pool.fetchrow("""
             SELECT
-                COUNT(*)                                         AS rows,
-                COUNT(DISTINCT (stem, node_type))                AS distinct_labels,
-                COUNT(*) FILTER (WHERE metadata ? 'because')     AS evidenced,
-                COUNT(*) FILTER (WHERE groundedness > 1)          AS reobserved,
-                COUNT(*) FILTER (WHERE label LIKE '% BECAUSE:%')  AS legacy_chained
-            FROM s
+                COUNT(*)                                                    AS rows,
+                COUNT(DISTINCT (normalized_label, node_type))               AS distinct_labels,
+                COUNT(*) FILTER (WHERE metadata ? 'because')                AS evidenced,
+                COUNT(*) FILTER (WHERE groundedness > 1)                     AS reobserved,
+                COUNT(*) FILTER (WHERE normalized_label NOT LIKE 'self:%')   AS legacy_chained
+            FROM symbol_nodes
+            WHERE node_type = ANY($1::text[])
+              AND NOT archived
         """, list(ASSESSMENT_NODE_TYPES))
         rows = (q['rows'] or 0) if q else 0
         distinct = (q['distinct_labels'] or 0) if q else 0
@@ -858,6 +789,7 @@ async def record_observations(
                 # normalized_label every time the count moved, so the upsert
                 # below never matched and each snapshot minted a new node.
                 label=f"I have very few nodes about {domain}",
+                kind='node_count', subject=domain,
                 trigger='coverage_gap',
                 data={'domain': domain, 'count': count},
             ))
@@ -870,12 +802,16 @@ async def record_observations(
         if accuracy < config.settings.self_model_limitation_threshold:
             observations.append(SelfObservation(
                 label=f"My predictions about {domain} are often wrong",
+                # Same kind as "are reliable": one question, two answers. A
+                # domain flipping between them must UPDATE, not mint a rival row.
+                kind='prediction_accuracy', subject=domain,
                 trigger='prediction_failure',
                 data={'domain': domain, 'accuracy': accuracy, **acc_data},
             ))
         elif accuracy >= config.settings.self_model_capability_threshold:
             observations.append(SelfObservation(
                 label=f"My predictions about {domain} are reliable",
+                kind='prediction_accuracy', subject=domain,
                 trigger='prediction_success',
                 data={'domain': domain, 'accuracy': accuracy, **acc_data},
             ))
@@ -887,6 +823,7 @@ async def record_observations(
             # Counter in `data`, not the label — see record_observations. A
             # moving count in the label mints a node per distinct value.
             label="My integration bridge is reporting errors",
+            kind='bridge_errors',          # singleton: about the agent as a whole
             trigger='bridge_errors',
             data=bridge,
         ))
@@ -909,11 +846,26 @@ async def record_observations(
         if prev_hit > 0 and curr_hit < prev_hit * 0.7:
             observations.append(SelfObservation(
                 label="My hypothesis hit rate is dropping",
+                kind='hypothesis_hit_rate',    # singleton
                 trigger='hypothesis_degradation',
                 data={'previous': prev_hit, 'current': curr_hit},
             ))
 
-    # Store each observation as a self_observation node
+    await persist_observations(pool, observations, embedder)
+    return observations
+
+
+async def persist_observations(pool, observations, embedder) -> int:
+    """Write observations as `self_observation` nodes. Returns how many landed.
+
+    Split out from `record_observations` because this is the IDENTITY BOUNDARY:
+    it is the only place a SelfObservation becomes a row, and therefore the only
+    place the "must declare a kind" contract can be enforced or tested. Six other
+    producers in this module build SelfObservation objects that are never written
+    — they drive pressure and counts — so the contract cannot live on the
+    dataclass.
+    """
+    written = 0
     for obs in observations:
         embedding = embedder.embed(obs.label)
         source_ref = json.dumps([{"tier": "self_model", "trigger": obs.trigger}])
@@ -926,6 +878,19 @@ async def record_observations(
         # `because`, and a bare jsonb blob ("{\"total\": 15, \"domain\": ...}")
         # in key order is not what belongs in an LLM prompt. detect_trends writes
         # its magnitude the same way.
+        # A persisted observation MUST declare its identity. Six producers in
+        # this module build SelfObservation objects that are never written
+        # (attention, agent profiles, somatic, concern, reliability,
+        # counterfactual) — they drive pressure and counts — so the contract is
+        # enforced here, at the only place observations become rows, rather than
+        # on the dataclass. Without this a new producer that starts persisting
+        # would silently key on '' and collide with every other kindless row.
+        if not obs.kind:
+            log.warning(
+                "self-model: refusing to persist an observation with no kind: %r",
+                obs.label)
+            continue
+
         _ev = obs.data or {}
         _pairs = ", ".join(f"{k} {v}" for k, v in _ev.items()
                            if isinstance(v, (int, float, str)))
@@ -940,17 +905,23 @@ async def record_observations(
                                       groundedness, source_ids, salience, metadata)
             VALUES ($1, 'self_observation', $2, $3::vector, 1, $4::jsonb, 0.7, $5::jsonb)
             ON CONFLICT (normalized_label, node_type) WHERE NOT archived DO UPDATE SET
+                -- The label is a RENDERING of current evidence, not the
+                -- identity, so it is refreshed here. Before the identity was
+                -- structural this line could not exist: changing the label WAS
+                -- changing the key, which is what minted a row per snapshot.
+                label = $1,
                 groundedness = symbol_nodes.groundedness + 1,
                 salience = LEAST(1.0, symbol_nodes.salience + 0.1),
                 metadata = COALESCE(symbol_nodes.metadata, '{}'::jsonb) || $5::jsonb,
                 updated_at = NOW()
         """,
             obs.label,
-            normalize_label(obs.label),
+            obs.identity(),
             json.dumps(embedding),
             source_ref,
             obs_meta,
         )
+        written += 1
 
         # Create self_observes edges to related world-knowledge nodes if any
         if obs.data.get('domain'):
@@ -964,7 +935,188 @@ async def record_observations(
             if central:
                 obs.related_node_ids.append(central['id'])
 
-    return observations
+    return written
+
+
+# ── Structural-identity back-fill ───────────────────────────────────────
+
+# `trigger` is the observation writer's OWN discriminator, so mapping it to a
+# kind is a rename, not an inference from prose. Anything not listed is left
+# alone — see the docstring on why that is the safe direction.
+_TRIGGER_TO_KIND = {
+    'coverage_gap':           'node_count',
+    'prediction_failure':     'prediction_accuracy',
+    'prediction_success':     'prediction_accuracy',
+    'bridge_errors':          'bridge_errors',
+    'hypothesis_degradation': 'hypothesis_hit_rate',
+}
+
+_NODE_TYPE_TO_KIND = {
+    'self_capability': 'prediction_skill',
+    'self_limitation': 'prediction_skill',
+    'self_coverage':   'coverage',
+    'self_trend':      'accuracy_trend',
+}
+
+# Kinds that are about the agent as a whole and therefore need no subject.
+_SINGLETON_KINDS = frozenset({'bridge_errors', 'hypothesis_hit_rate'})
+
+
+def _backfill_identity_for(row) -> str | None:
+    """The structural key for an existing row, or None if it cannot be known.
+
+    Subject comes from STRUCTURED provenance only — `source_ids[].domain` for
+    assessments and trends (recorded both before and after the stable-label fix),
+    `metadata.evidence.domain` for observations the current writer produced. It is
+    never parsed out of the label: three review rounds established that a label
+    cannot distinguish a legacy row from a current one whose domain merely looks
+    like a metric.
+    """
+    if is_self_identity(row['normalized_label']):
+        return row['normalized_label']          # already re-keyed
+
+    node_type = row['node_type']
+    meta = row['metadata'] or {}
+    if isinstance(meta, str):
+        try:
+            meta = json.loads(meta)
+        except (ValueError, TypeError):
+            meta = {}
+
+    source_ids = row['source_ids'] or []
+    if isinstance(source_ids, str):
+        try:
+            source_ids = json.loads(source_ids)
+        except (ValueError, TypeError):
+            source_ids = []
+    if not isinstance(source_ids, list):
+        source_ids = []
+
+    if node_type == 'self_observation':
+        # `trigger` moved between the two writers: the PRE-FIX one put it in
+        # `source_ids` ([{"tier": "self_model", "trigger": ...}]) and the current
+        # one puts it in `metadata`. Reading only metadata made every pre-fix
+        # observation unidentifiable by KIND, which hid the fact that its SUBJECT
+        # is the thing actually unrecoverable — and made a mutation that guessed
+        # the subject from prose undetectable, because no row ever reached that
+        # code. Found by mutation testing, not by review.
+        trigger = meta.get('trigger')
+        if not trigger:
+            for entry in source_ids:
+                if isinstance(entry, dict) and entry.get('trigger'):
+                    trigger = entry['trigger']
+                    break
+        kind = _TRIGGER_TO_KIND.get(trigger or '')
+    else:
+        kind = _NODE_TYPE_TO_KIND.get(node_type)
+    if not kind:
+        return None
+
+    if kind in _SINGLETON_KINDS:
+        return self_identity(kind)
+
+    subject = None
+    for entry in source_ids:
+        if isinstance(entry, dict) and entry.get('domain'):
+            subject = entry['domain']
+            break
+    if not subject:
+        ev = meta.get('evidence')
+        if isinstance(ev, dict):
+            subject = ev.get('domain')
+    if not subject:
+        return None                              # unidentifiable — leave it
+    return self_identity(kind, str(subject))
+
+
+async def backfill_structural_identity(pool, *, dry_run: bool = False) -> dict:
+    """Re-key existing self nodes onto their structural identity.
+
+    Runs at startup, after migrations, before any self-model cycle — so the new
+    writer never meets a graph it cannot match, which would mint a duplicate of
+    every assessment. Idempotent: a row already carrying a `self:` key is treated
+    as already done, and rows that cannot be identified are skipped every time,
+    so repeated runs converge and then do nothing.
+
+    MERGING IS THE POINT, not a side effect. Rows that were only ever one
+    assessment collapse onto one key. That is sound precisely because the key is
+    structural: two rows sharing (kind, subject) are the same assessment by
+    construction — the claim that could not be made from prose. `groundedness` is
+    SUMMED, because each orphan represents a re-observation that should have
+    incremented the survivor and instead minted a row; the survivor is the
+    most-grounded, tie-broken by lowest id so the run is deterministic.
+
+    Losers are ARCHIVED, never deleted — they are the agent's observation history,
+    and the unique index is partial (`WHERE NOT archived`) so an archived row does
+    not hold its key.
+
+    WHAT IS DELIBERATELY LEFT BEHIND: a pre-fix `self_observation` persisted only
+    `{"tier": "self_model", "trigger": ...}` with no domain, so its subject is
+    unrecoverable. Those rows keep their prose key, and that is what finally makes
+    the cleanup sound — such a row is identifiable by LACKING a structural key,
+    which no amount of parsing could establish. They are retired by
+    docs/runbooks/retire-legacy-self-labels.md once a structural replacement has
+    appeared.
+    """
+    stats = {'examined': 0, 'rekeyed': 0, 'merged': 0, 'unidentifiable': 0,
+             'dry_run': dry_run}
+    try:
+        rows = await pool.fetch("""
+            SELECT id, node_type, label, normalized_label, groundedness,
+                   source_ids, metadata
+            FROM symbol_nodes
+            WHERE node_type = ANY($1::text[]) AND NOT archived
+            ORDER BY id
+        """, list(SELF_NODE_TYPES))
+    except Exception as e:  # noqa: BLE001 — startup must not fail on hygiene
+        log.warning("self-model: identity back-fill could not read nodes: %s", e)
+        stats['unavailable'] = True
+        return stats
+
+    groups: dict[tuple[str, str], list] = {}
+    for row in rows:
+        stats['examined'] += 1
+        key = _backfill_identity_for(row)
+        if key is None:
+            stats['unidentifiable'] += 1
+            continue
+        groups.setdefault((row['node_type'], key), []).append(row)
+
+    for (node_type, key), members in groups.items():
+        members.sort(key=lambda r: (-int(r['groundedness'] or 0), int(r['id'])))
+        winner, losers = members[0], members[1:]
+        already = is_self_identity(winner['normalized_label'])
+        if already and not losers:
+            continue                              # nothing to do
+
+        extra = sum(int(r['groundedness'] or 0) for r in losers)
+        if dry_run:
+            stats['merged'] += len(losers)
+            if not already:
+                stats['rekeyed'] += 1
+            continue
+
+        # Archive losers FIRST: the partial unique index is on non-archived rows,
+        # so their key must be released before the winner can take it.
+        if losers:
+            await pool.execute(
+                "UPDATE symbol_nodes SET archived = TRUE, updated_at = NOW() "
+                "WHERE id = ANY($1::bigint[])", [int(r['id']) for r in losers])
+            stats['merged'] += len(losers)
+        await pool.execute(
+            "UPDATE symbol_nodes SET normalized_label = $2, "
+            "groundedness = groundedness + $3, updated_at = NOW() WHERE id = $1",
+            int(winner['id']), key, extra)
+        if not already:
+            stats['rekeyed'] += 1
+
+    if stats['rekeyed'] or stats['merged']:
+        log.info(
+            "self-model identity back-fill%s: %d re-keyed, %d merged, "
+            "%d left unidentifiable (of %d)",
+            " (DRY RUN)" if dry_run else "", stats['rekeyed'], stats['merged'],
+            stats['unidentifiable'], stats['examined'])
+    return stats
 
 
 # ── Observation promotion ─────────────────────────────────────
@@ -1068,6 +1220,7 @@ async def derive_assessments(
             cap = SelfAssessment(
                 label=f"I'm good at predicting {domain} outcomes",
                 node_type='self_capability',
+                kind='prediction_skill',
                 domain=domain,
                 confidence=accuracy,
                 evidence=acc_data,
@@ -1078,6 +1231,7 @@ async def derive_assessments(
             lim = SelfAssessment(
                 label=f"I struggle with {domain} predictions",
                 node_type='self_limitation',
+                kind='prediction_skill',
                 domain=domain,
                 confidence=1.0 - accuracy,  # high confidence in limitation
                 evidence=acc_data,
@@ -1116,6 +1270,7 @@ async def derive_assessments(
             capabilities.append(SelfAssessment(
                 label=f"I'm good at predicting {label_text} outcomes",
                 node_type='self_capability',
+                kind='prediction_skill',
                 domain=label_text,
                 confidence=accuracy,
                 evidence=evidence,
@@ -1124,6 +1279,7 @@ async def derive_assessments(
             limitations.append(SelfAssessment(
                 label=f"I struggle with {label_text} predictions",
                 node_type='self_limitation',
+                kind='prediction_skill',
                 domain=label_text,
                 confidence=1.0 - accuracy,
                 evidence=evidence,
@@ -1157,6 +1313,8 @@ async def derive_assessments(
             capabilities.append(SelfAssessment(
                 label=f"I have dense knowledge about {label_text}",
                 node_type='self_coverage',
+                # Same kind as "sparse coverage": one question, two answers.
+                kind='coverage',
                 domain=label_text,
                 confidence=min(1.0, size / 200),
                 evidence=coverage_evidence,
@@ -1165,6 +1323,7 @@ async def derive_assessments(
             limitations.append(SelfAssessment(
                 label=f"I have sparse coverage of {label_text}",
                 node_type='self_coverage',
+                kind='coverage',
                 domain=label_text,
                 confidence=0.5,
                 evidence=coverage_evidence,
@@ -1179,6 +1338,7 @@ async def derive_assessments(
             capabilities.append(SelfAssessment(
                 label=f"I have dense knowledge about {domain}",
                 node_type='self_coverage',
+                kind='coverage',
                 domain=domain,
                 confidence=min(1.0, count / 200),
                 evidence={'node_count': count},
@@ -1187,6 +1347,7 @@ async def derive_assessments(
             limitations.append(SelfAssessment(
                 label=f"I have sparse coverage of {domain}",
                 node_type='self_coverage',
+                kind='coverage',
                 domain=domain,
                 confidence=0.5,
                 evidence={'node_count': count},
@@ -1206,6 +1367,11 @@ async def derive_assessments(
                                       groundedness, source_ids, salience)
             VALUES ($1, $2, $3, $4::vector, 1, $5::jsonb, $6)
             ON CONFLICT (normalized_label, node_type) WHERE NOT archived DO UPDATE SET
+                -- The label is a RENDERING of current evidence, not the
+                -- identity, so it is refreshed here. Before the identity was
+                -- structural this line could not exist: changing the label WAS
+                -- changing the key, which is what minted a row per snapshot.
+                label = $1,
                 groundedness = symbol_nodes.groundedness + 1,
                 -- REPLACE, not append. While the enrichment bug orphaned this
                 -- node every cycle, `||` was bounded by the row's short life;
@@ -1221,7 +1387,7 @@ async def derive_assessments(
         """,
             assessment.label,
             assessment.node_type,
-            normalize_label(assessment.label),
+            assessment.identity(),
             json.dumps(embedding),
             source_ref,
             assessment.confidence,
@@ -1356,13 +1522,19 @@ async def detect_trends(pool: asyncpg.Pool, embedder: Any) -> list[dict]:
                                       groundedness, source_ids, salience, metadata)
             VALUES ($1, $2, $3, $4::vector, 1, $5::jsonb, 0.8, $6::jsonb)
             ON CONFLICT (normalized_label, node_type) WHERE NOT archived DO UPDATE SET
+                -- The label is a RENDERING of current evidence, not the
+                -- identity, so it is refreshed here. Before the identity was
+                -- structural this line could not exist: changing the label WAS
+                -- changing the key, which is what minted a row per snapshot.
+                label = $1,
                 groundedness = symbol_nodes.groundedness + 1,
                 salience = LEAST(1.0, symbol_nodes.salience + 0.1),
                 source_ids = $5::jsonb,
                 metadata = COALESCE(symbol_nodes.metadata, '{}'::jsonb) || $6::jsonb,
                 updated_at = NOW()
             RETURNING id
-        """, label, node_type, normalize_label(label), json.dumps(embedding),
+        """, label, node_type, self_identity('accuracy_trend', domain),
+             json.dumps(embedding),
              source_ref, trend_meta)
 
         if row:

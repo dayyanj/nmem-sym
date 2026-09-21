@@ -198,6 +198,19 @@ class SymbolGraph:
         # Apply any pending migrations
         await runner.run()
 
+        # Re-key self-model nodes onto their structural identity. MUST run after
+        # migrations and before any self-model cycle: the new writer keys on
+        # `self:<kind>:<subject>`, so meeting an un-keyed graph would mint a
+        # duplicate of every assessment rather than deepening it. Idempotent, so
+        # this is a no-op on every startup after the first.
+        try:
+            from nmem_sym.self_model import backfill_structural_identity
+            await backfill_structural_identity(self._pool)
+        except Exception as e:  # noqa: BLE001 — never block startup on hygiene
+            import logging
+            logging.getLogger(__name__).warning(
+                "self-model identity back-fill skipped: %s", e)
+
     async def close(self):
         """Close the connection pool and any sensory context connections."""
         if self._pool:

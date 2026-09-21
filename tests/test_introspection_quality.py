@@ -116,7 +116,8 @@ def test_enrichment_still_computes_and_keeps_the_causal_factors():
 
 def test_observation_evidence_is_persisted_to_metadata():
     """Moving the metric out of the label must not lose it."""
-    src = inspect.getsource(self_model.record_observations)
+    src = (inspect.getsource(self_model.record_observations)
+           + inspect.getsource(self_model.persist_observations))
     assert "obs_meta" in src
     assert "evidence" in src
     # refreshed on conflict, not only on insert
@@ -128,7 +129,8 @@ def test_observation_evidence_is_persisted_to_metadata():
 def test_the_dedup_machinery_is_the_thing_that_now_works():
     """The ON CONFLICT clause was always correct; the label change is what lets it
     fire. Assert both halves, so a future label change cannot quietly un-fix it."""
-    src = inspect.getsource(self_model.record_observations)
+    src = (inspect.getsource(self_model.record_observations)
+           + inspect.getsource(self_model.persist_observations))
     assert "ON CONFLICT (normalized_label, node_type)" in src
     assert "groundedness = symbol_nodes.groundedness + 1" in src
 
@@ -253,7 +255,8 @@ def test_observation_evidence_is_read_back_into_the_seed():
     metadata.evidence — which nothing read. That is the same write-only
     regression as the assessments', one node type over: the seed text lost the
     numbers with no read-back."""
-    src = inspect.getsource(self_model.record_observations)
+    src = (inspect.getsource(self_model.record_observations)
+           + inspect.getsource(self_model.persist_observations))
     # A PROSE summary, not just the raw values: the seed/prompt reader renders
     # `because`, and a bare jsonb blob in key order is not prompt material.
     assert '"because"' in src and "_pairs" in src
@@ -386,29 +389,25 @@ def test_the_goal_pattern_catches_bookkeeping_and_spares_world_knowledge():
 
 # ── Duplication metric (item 3) ─────────────────────────────────────────────
 
-def test_duplication_is_measured_on_a_stem_not_on_the_label():
-    """The obvious metric reads 1.00 on a graph with 22 rows and 5 assessments.
+def test_duplication_counts_the_structural_key():
+    """The measure that was a heuristic is now exact.
 
-    Counting distinct labels cannot see any of the three fragmentation families,
-    because each family VARIES the label: enrichment appends a different BECAUSE
-    clause per row, the metric labels append different parentheses, and the
-    goal-keyed assessments carry different goal ids. A metric that reports
-    healthy on the graph that motivated the workstream is worse than none.
+    Before the refactor this was `COUNT(*) / COUNT(DISTINCT normalized_label)` and
+    it reported a healthy 1.00 on the graph that motivated the whole workstream —
+    22 rows, 5 real assessments — because every fragmentation family varied the
+    label. Making the key structural made the naive measure CORRECT, so the ~120
+    lines of stem regex that worked around it are gone and must not come back.
     """
     src = _src("self_model.py")
-    blk = src[src.index("stats['introspection'] = {") - 4000:
+    blk = src[src.index("stats['introspection'] = {") - 2500:
               src.index("stats['introspection'] = {")]
-    q = blk[blk.rindex("WITH s AS ("):]
-    assert "COUNT(DISTINCT (stem, node_type))" in q, (
-        "node_type is half the upsert key, so it is part of the identity")
-    assert "COUNT(DISTINCT normalized_label)" not in q, (
-        "distinct-label counting reported 4.40-worth of duplication as 1.00")
-    assert "BECAUSE" in q, "the stem does not collapse enrichment chains"
-    assert "goal" in q.lower(), "the stem does not collapse goal ids"
-    # The legacy families must come from the ONE shared definition, so the metric
-    # and the retention sweep cannot disagree about what a legacy label is.
-    assert "legacy_to_canonical_sql" in q, (
-        "the stem must reuse the shared legacy definition, not its own copy")
+    q = blk[blk.rindex("SELECT"):]
+    assert "COUNT(DISTINCT (normalized_label, node_type))" in q, (
+        "duplication must count the structural identity")
+    for gone in ("regexp_replace", "BECAUSE", "substring("):
+        assert gone not in q, (
+            f"{gone!r} is back in the metric — the key is structural now, so "
+            f"nothing should be parsing prose to count assessments")
 
 
 # ── Legacy label sweep (item 2) ─────────────────────────────────────────────
@@ -426,8 +425,8 @@ def test_retention_contains_no_label_shaped_archival_of_self_nodes():
     body = src[src.index("async def run_retention"):]
     body = body[:body.index("\n# ") if "\n# " in body else len(body)]
     for forbidden, why in [
-        ("legacy_to_canonical_sql", "the derivation is METRIC-ONLY; it must not drive archival"),
         ("starts_with(", "prefix matching does not establish observation identity"),
+        ("regexp_replace", "a label-shaped rule must not drive archival"),
         ("jsonb_array_elements(source_ids)", "the recorded domain cannot prove bookkeeping provenance"),
     ]:
         assert forbidden not in body, f"{forbidden} is back in run_retention — {why}"
@@ -439,53 +438,135 @@ def test_retention_contains_no_label_shaped_archival_of_self_nodes():
             f"an operator after review, not by a label heuristic")
 
 
-def test_every_legacy_template_is_anchored_and_preserves_its_domain():
-    """Structural guards on the mapping. Behaviour is tested against real SQL.
 
-    Review proved the previous version of this test was worthless for its stated
-    purpose: it re-implemented the derivation in Python, so it passed with
-    `legacy_to_canonical_sql` stubbed to return its input unchanged. The
-    behavioural coverage now runs the BUILT SQL against Postgres
-    (test_phase0_sql_is_valid.py). What is left here is what source can prove.
+
+# ── Structural identity ─────────────────────────────────────────────────────
+
+def test_every_persisted_self_node_declares_a_kind():
+    """Exhaustive by AST, because enumerating writers by regex has failed here.
+
+    A regex scan of this module missed four producers (somatic, concern,
+    reliability, counterfactual) purely because they write `label=(` with the
+    f-string on the next line. Identity is not something to enumerate by pattern:
+    walk the tree, find every SelfObservation/SelfAssessment construction inside
+    a function that PERSISTS, and require a kind on each.
     """
-    import re
-    from nmem_sym.self_model import _LEGACY_TEMPLATES
+    import ast
+    import inspect as _inspect
+    from nmem_sym import self_model as SM
 
-    for pat, rep in _LEGACY_TEMPLATES:
-        assert pat.startswith('^') and pat.endswith('$'), (
-            f"{pat!r} is not a full-label template; partial rules CASCADE — a "
-            f"later one ate domain text in exactly this way")
-        # A destructive rule like '^.*$' would match everything and erase the
-        # label, which the previous 'anchored' check happily accepted.
-        assert '.*' not in pat, f"{pat!r} is too permissive to identify a family"
-        n_groups = re.compile(pat).groups
-        if n_groups:
-            for i in range(1, n_groups + 1):
-                assert f'\\{i}' in rep, (
-                    f"{pat!r} captures the domain but its rebuild {rep!r} drops "
-                    f"group {i} — the domain must survive verbatim")
-        else:
-            # No capture means a RENAME: the whole label is replaced by a constant.
-            assert '\\' not in rep
+    tree = ast.parse(_inspect.getsource(SM))
+    src_all = _inspect.getsource(SM)
+    bodies = {n.name: (ast.get_source_segment(src_all, n) or "")
+              for n in ast.walk(tree)
+              if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    # A producer persists if it writes, OR calls something that writes. The
+    # observation path gained that indirection when the identity boundary was
+    # split out, and a test that only looked for the INSERT silently stopped
+    # covering the five observation producers.
+    writes = {k for k, v in bodies.items() if "INSERT INTO symbol_nodes" in v}
+    persisting = set(writes)
+    for _ in range(3):
+        persisting |= {k for k, v in bodies.items()
+                       if any(f"{w}(" in v for w in persisting)}
+    assert {"record_observations", "derive_assessments"} <= persisting, (
+        f"the set of persisting producers moved: {sorted(persisting)}")
+
+    def owner(node):
+        best = None
+        for n in ast.walk(tree):
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) \
+                    and n.lineno <= node.lineno <= (n.end_lineno or n.lineno) \
+                    and (best is None or n.lineno > best.lineno):
+                best = n
+        return best.name if best else "?"
+
+    missing = []
+    for n in ast.walk(tree):
+        if not (isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                and n.func.id in ("SelfObservation", "SelfAssessment")):
+            continue
+        if owner(n) not in persisting:
+            continue                      # built for drive pressure, never stored
+        kinds = [k for k in n.keywords if k.arg == "kind"]
+        if not kinds or (isinstance(kinds[0].value, ast.Constant)
+                         and not kinds[0].value.value):
+            missing.append(f"{owner(n)}:{n.lineno}")
+    assert not missing, (
+        f"persisted self nodes with no declared kind: {missing}. Without one the "
+        f"row keys on '' and collides with every other kindless row.")
 
 
-def test_the_goal_stem_only_fires_on_a_fully_bookkeeping_domain():
-    """Otherwise two legitimate numbered subjects report as a duplicate.
+def test_the_kind_is_the_question_not_the_answer():
+    """Two answers to one question must share an identity.
 
-    Review finding: normalising any "goal #N" anywhere in the label collapsed
-    "...about UN Sustainable Development Goal #3" and "...#4" into one stem, so
-    the metric reported duplication 2.0 for two real assessments.
+    "often wrong" and "reliable" are answers to `prediction_accuracy`; "dense" and
+    "sparse" to `coverage`. If each answer had its own kind, a domain flipping its
+    answer would mint a rival row and orphan the old one — the original bug, in
+    miniature, reintroduced by the fix for it.
+
+    Scoped to the PERSISTING producers. A first version searched the module text
+    and matched inside `promote_observations`, which builds the same phrases but
+    never writes a row — the same mistake as enumerating writers by regex.
     """
-    import re
-    from nmem_sym.self_model import (
-        _GOAL_BOOKKEEPING_SQL, _GOAL_KEYED_ASSESSMENT_STEMS)
-    rx = re.compile(_GOAL_BOOKKEEPING_SQL, re.IGNORECASE)
+    import ast
 
-    for pat, _stem in _GOAL_KEYED_ASSESSMENT_STEMS:
-        assert pat.startswith('^') and pat.endswith('$')
-        compiled = re.compile(pat)
-        collapsed = compiled.match("I have dense knowledge about UN Sustainable "
-                                   "Development Goal #3")
-        if collapsed:
-            assert not rx.search(collapsed.group(1)), (
-                "a domain that merely CONTAINS a numbered goal must not collapse")
+    # Comments blanked: a first version matched "dense knowledge about black hole
+    # thermodynamics" inside a docstring-adjacent comment. Blanking preserves
+    # positions, so the AST offsets still line up.
+    src = _src("self_model.py")
+    tree = ast.parse(src)
+    allb = {n.name: (ast.get_source_segment(src, n) or "")
+            for n in ast.walk(tree)
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    writes = {k for k, v in allb.items() if "INSERT INTO symbol_nodes" in v}
+    persisting = set(writes)
+    for _ in range(3):
+        persisting |= {k for k, v in allb.items()
+                       if any(f"{w}(" in v for w in persisting)}
+    bodies = {k: allb[k] for k in persisting}
+    assert bodies, "found no persisting producers to check"
+    joined = "\n".join(bodies.values())
+
+    for a, b, kind in [
+        ('are often wrong', 'are reliable', 'prediction_accuracy'),
+        ('dense knowledge about', 'sparse coverage of', 'coverage'),
+        ("I'm good at predicting", 'I struggle with', 'prediction_skill'),
+    ]:
+        for phrase in (a, b):
+            assert phrase in joined, f"{phrase!r} is no longer written by a persister"
+            i = 0
+            while (i := joined.find(phrase, i)) != -1:
+                assert f"kind='{kind}'" in joined[i:i + 300], (
+                    f"{phrase!r} at offset {i} does not declare kind={kind!r}; "
+                    f"an answer must not have its own identity")
+                i += 1
+
+
+def test_the_label_is_refreshed_because_it_is_no_longer_the_identity():
+    """The line that could not exist before.
+
+    While the label WAS the key, updating it on conflict was impossible — it
+    changed the thing being matched. Now it is a rendering of current evidence and
+    must be refreshed, or the prose freezes at whatever the first cycle said.
+    """
+    src = _src("self_model.py")
+    upserts = src.count("INSERT INTO symbol_nodes")
+    refreshes = src.count("label = $1,")
+    assert upserts == 3, f"expected 3 self-node upserts, found {upserts}"
+    assert refreshes == 3, (
+        f"{refreshes} of {upserts} upserts refresh the label; a stale rendering "
+        f"is what the agent reads in its own prompt")
+
+
+def test_no_self_upsert_keys_on_normalized_prose():
+    """The regression that would undo the whole refactor."""
+    src = _src("self_model.py")
+    assert "normalize_label(obs.label)" not in src
+    assert "normalize_label(assessment.label)" not in src
+    assert "normalize_label(label)" not in src, (
+        "a self upsert is keying on normalized prose again; every evidence "
+        "update would once more be an identity change")
+    for expected in ("obs.identity()", "assessment.identity()",
+                     "self_identity('accuracy_trend'"):
+        assert expected in src, f"{expected} missing — an upsert lost its identity"

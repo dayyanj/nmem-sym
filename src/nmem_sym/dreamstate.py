@@ -425,8 +425,12 @@ async def run_retention(pool) -> dict:
     # So the cleanup is an OPERATIONAL step, not nightly hygiene: list the rows,
     # have a person confirm them, archive by explicit id. ~28 rows, once, on one
     # deployment. `stats['introspection']` keeps them visible in the meantime.
-    # `legacy_to_canonical_sql` survives for the METRIC, where a wrong collapse
-    # over-reports duplication instead of destroying an observation.
+    # Since the structural-identity refactor these rows are trivially
+    # IDENTIFIABLE — they are the self nodes whose `normalized_label` is not a
+    # `self:` key, because the back-fill could not recover their subject. That is
+    # the sound test three review rounds could not build from prose. Retiring them
+    # is still the runbook's job: it needs a person to confirm each one, because a
+    # replacement may not exist yet.
 
     # ── NOT DONE: retiring the goal-keyed assessments already written ──
     #

@@ -657,7 +657,11 @@ async def test_bridge_records_conflict_only_when_unresolved(monkeypatch):
             if "FROM symbol_edges" in sql:
                 return {"source_id": 88}
             if "FROM symbol_nodes" in sql:
-                return {"normalized_label": "spwig pricing", "node_type": "concept"}
+                # `label`, not `normalized_label`: this value is DISPLAYED in the
+                # interaction event. Self nodes now key on a structural identity,
+                # so reading the normalized column here would have surfaced
+                # "self:coverage:entity" to a person.
+                return {"label": "Spwig pricing", "node_type": "concept"}
             return None
     pool = _RecPool()
     fake = _fake_self(None, pool)
