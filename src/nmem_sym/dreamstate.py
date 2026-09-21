@@ -50,6 +50,11 @@ _HOLE_BRIDGE_SOURCE_ID = 0
 @dataclass
 class DreamstateStats:
     """Statistics from a single dreamstate exploration cycle."""
+    # True when the expected-gain budget DECLINED to run hypothesis generation
+    # this cycle. Distinguishes "we did not look" from "we looked and found
+    # nothing", which the convergence and diminishing-returns signals must not
+    # conflate — see _is_converged.
+    hypothesis_generation_skipped: bool = False
     targets_budget: int = 0
     targets_selected: int = 0
     explorations_run: int = 0
@@ -805,6 +810,7 @@ class DreamstateScheduler:
                                  else _YIELD_BASIS_ROWS))
             else:
                 await record_op_outcome(self._pool, "hypothesis_generation", ran=False)
+                stats.hypothesis_generation_skipped = True
                 log.info("  Hypothesis generation skipped this cycle (low expected gain)")
 
             # Step 6: Hypotheses for structural holes (top 5)
@@ -1151,7 +1157,21 @@ class DreamstateScheduler:
         return stats.hypotheses_stored + stats.hebbian_shortcuts_created + stats.holes_bridged
 
     def _is_converged(self, current: DreamstateStats, previous: DreamstateStats | None) -> bool:
-        """Convergence: 2 consecutive low-action cycles."""
+        """Convergence: 2 consecutive low-action cycles.
+
+        A cycle whose hypothesis generation was SKIPPED BY THE BUDGET is not a
+        data point. `_material_actions` is dominated by `hypotheses_stored`, so a
+        deliberate skip looks identical to an exhausted graph — and it would then
+        shrink the exploration budget and end the session early, throttling hole
+        detection and Hebbian consolidation because a DIFFERENT op was throttled.
+        That branch was unreachable before verdict-based yield made the budget
+        actually bite, so the conflation had never been exercised.
+
+        Bounded: `_MAX_SKIPS` forces a re-measurement within 5 cycles and
+        `max_cycles` caps the session, so this cannot defer convergence forever.
+        """
+        if current.hypothesis_generation_skipped:
+            return False
         threshold = config.DREAMSTATE_CONVERGENCE_THRESHOLD
         cur = self._material_actions(current)
         if previous is None:
@@ -1160,7 +1180,14 @@ class DreamstateScheduler:
         return cur < threshold and prev < threshold
 
     def _update_diminishing_returns(self, stats: DreamstateStats):
-        """Reduce budget after K consecutive empty cycles. Reset on success."""
+        """Reduce budget after K consecutive empty cycles. Reset on success.
+
+        A budget-skipped cycle is neither empty nor productive — we did not look.
+        Counting it as empty would let one op's throttle halve the exploration
+        budget for every other op.
+        """
+        if stats.hypothesis_generation_skipped:
+            return
         material = self._material_actions(stats)
         if material == 0:
             self._consecutive_empty += 1

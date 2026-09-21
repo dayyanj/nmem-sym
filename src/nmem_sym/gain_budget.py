@@ -97,24 +97,46 @@ ALTER TABLE dreamstate_op_gain
     ADD COLUMN IF NOT EXISTS yield_basis TEXT;
 """
 
+# `runs` counts every run, measured or not, so it could satisfy the warm-up while
+# the EWMA had seen fewer than _WARMUP_RUNS actual observations — letting a
+# throttle be decided on too little evidence, which is the very thing the warm-up
+# exists to prevent (and which the basis-change `runs` reset was written to avoid).
+# The warm-up gate now counts MEASURED runs.
+OP_GAIN_MEASURED_SQL = """
+ALTER TABLE dreamstate_op_gain
+    ADD COLUMN IF NOT EXISTS measured_runs INT NOT NULL DEFAULT 0;
+"""
+
 _RAN_SQL = """
 INSERT INTO dreamstate_op_gain
-    (op_name, gain_ewma, runs, consecutive_skips, last_ran_at, yield_basis)
-VALUES ($1, $2, 1, 0, NOW(), $4)
+    (op_name, gain_ewma, runs, consecutive_skips, last_ran_at, yield_basis,
+     measured_runs)
+VALUES ($1, $2, 1, 0, NOW(), $4, 1)
 ON CONFLICT (op_name) DO UPDATE SET
     -- Blend only when the stored average is in the SAME units. A basis change
     -- makes the old value meaningless, and blending would let it dominate for
     -- ~1/alpha runs.
+    -- COALESCE, because a pre-upgrade row has yield_basis NULL and that means
+    -- LEGACY stored-row units, not "unknown". Treating NULL as merely different
+    -- would replace the EWMA of every other op on upgrade too — postmortem
+    -- distillation has always fed a row count and its average is still valid.
     gain_ewma = CASE
-        WHEN dreamstate_op_gain.yield_basis IS DISTINCT FROM $4 THEN $2
+        WHEN COALESCE(dreamstate_op_gain.yield_basis, $5) IS DISTINCT FROM $4
+            THEN $2
         ELSE $3 * $2 + (1 - $3) * dreamstate_op_gain.gain_ewma
     END,
     runs = CASE
-        -- A basis change restarts the warm-up too: `runs` is what gates
+        -- A basis change restarts the warm-up too: `measured_runs` gates
         -- should_run_op's "still measuring" branch, and carrying it forward would
         -- let a single fresh sample in new units decide a throttle.
-        WHEN dreamstate_op_gain.yield_basis IS DISTINCT FROM $4 THEN 1
+        WHEN COALESCE(dreamstate_op_gain.yield_basis, $5) IS DISTINCT FROM $4
+            THEN 1
         ELSE dreamstate_op_gain.runs + 1
+    END,
+    measured_runs = CASE
+        WHEN COALESCE(dreamstate_op_gain.yield_basis, $5) IS DISTINCT FROM $4
+            THEN 1
+        ELSE COALESCE(dreamstate_op_gain.measured_runs, 0) + 1
     END,
     consecutive_skips = 0,
     consecutive_unmeasured = 0,
@@ -135,14 +157,20 @@ ON CONFLICT (op_name) DO UPDATE SET
 # Reproduced over 30 cycles: runs=7, gain_ewma=0.0, no recovery.
 _RAN_UNMEASURED_SQL = """
 INSERT INTO dreamstate_op_gain
-    (op_name, gain_ewma, runs, consecutive_skips, consecutive_unmeasured, last_ran_at)
-VALUES ($1, $2, 1, 0, 1, NOW())
+    (op_name, gain_ewma, runs, consecutive_skips, consecutive_unmeasured,
+     last_ran_at, yield_basis)
+VALUES ($1, $2, 1, 0, 1, NOW(), $3)
 ON CONFLICT (op_name) DO UPDATE SET
     runs = dreamstate_op_gain.runs + 1,
     consecutive_skips = 0,
     consecutive_unmeasured = dreamstate_op_gain.consecutive_unmeasured + 1,
     updated_at = NOW(),
-    last_ran_at = NOW()
+    last_ran_at = NOW(),
+    -- Record the basis even without a measurement. Dropping it (the earlier cut)
+    -- left a permanently-unmeasurable deployment holding a stale stored-rows
+    -- average forever, masked only by the fail-open. gain_ewma is deliberately
+    -- NOT touched here; only the declared units are.
+    yield_basis = $3
 """
 
 _SKIP_SQL = """
@@ -163,6 +191,7 @@ async def _ensure_table(pool) -> bool:
         await pool.execute(OP_GAIN_LAST_RAN_SQL)    # additive; pre-existing tables
         await pool.execute(OP_GAIN_UNMEASURED_SQL)  # additive; pre-existing tables
         await pool.execute(OP_GAIN_BASIS_SQL)       # additive; pre-existing tables
+        await pool.execute(OP_GAIN_MEASURED_SQL)    # additive; pre-existing tables
         _table_ready = True
     except Exception as e:  # noqa: BLE001
         log.warning("dreamstate_op_gain table ensure failed: %s", e)
@@ -209,10 +238,19 @@ async def should_run_op(pool, op_name: str, *, floor: float = _GAIN_FLOOR,
             return True
         row = await pool.fetchrow(
             "SELECT gain_ewma, runs, consecutive_skips, "
-            "COALESCE(consecutive_unmeasured, 0) AS consecutive_unmeasured "
+            "COALESCE(consecutive_unmeasured, 0) AS consecutive_unmeasured, "
+            # Pre-upgrade rows have measured_runs 0 but a real `runs` history, so
+            # fall back to `runs` rather than forcing a fresh warm-up on upgrade.
+            "GREATEST(COALESCE(measured_runs, 0), 0) AS measured_runs "
             "FROM dreamstate_op_gain WHERE op_name = $1", op_name)
-        if row is None or row["runs"] < warmup:
-            return True                                  # never seen / still measuring
+        if row is None:
+            return True                                  # never seen
+        # Warm-up counts MEASURED runs: an unmeasured run advances `runs` without
+        # contributing an observation, so gating on `runs` could decide a throttle
+        # on fewer than `warmup` actual samples.
+        measured = row["measured_runs"] or row["runs"]
+        if measured < warmup:
+            return True                                  # still measuring
         if row["consecutive_skips"] >= max_skips:
             return True                                  # forced re-measurement
         if row["consecutive_unmeasured"] >= _MAX_UNMEASURED:
@@ -264,9 +302,10 @@ async def record_op_outcome(pool, op_name: str, *, ran: bool,
             # Seeded at the CALLER's floor, not the module default: should_run_op
             # compares against its own `floor=` argument, so a non-default floor
             # would otherwise get a below-floor seed and the bug returns.
-            await pool.execute(_RAN_UNMEASURED_SQL, op_name, float(floor))
+            await pool.execute(_RAN_UNMEASURED_SQL, op_name, float(floor),
+                               yield_basis)
         else:
             await pool.execute(_RAN_SQL, op_name, float(yield_count), _ALPHA,
-                               yield_basis)
+                               yield_basis, _YIELD_BASIS_ROWS)
     except Exception as e:  # noqa: BLE001
         log.debug("record_op_outcome(%s) failed: %s", op_name, e)

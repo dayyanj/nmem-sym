@@ -26,14 +26,17 @@ class _Pool:
         return self.row
 
 
-def _row(gain=0.0, runs=10, skips=0, unmeasured=0):
+def _row(gain=0.0, runs=10, skips=0, unmeasured=0, measured=None):
     # `consecutive_unmeasured` gates the fail-open path: should_run_op runs the op
     # unconditionally once measurement has broken down _MAX_UNMEASURED times in a
     # row, because throttling on an absent signal turns a storage glitch into a
     # permanent cognitive deficit. A fake row omitting it makes the KeyError hit
     # the broad except and fail open, which silently defeats every floor test here.
     return {"gain_ewma": gain, "runs": runs, "consecutive_skips": skips,
-            "consecutive_unmeasured": unmeasured}
+            "consecutive_unmeasured": unmeasured,
+            # The warm-up gates on MEASURED runs, not all runs: an unmeasured run
+            # advances `runs` without adding an observation.
+            "measured_runs": runs if measured is None else measured}
 
 
 @pytest.fixture(autouse=True)
@@ -97,6 +100,7 @@ async def test_record_ran_updates_ewma_with_yield_and_alpha(monkeypatch):
     # op, yield, ALPHA, yield_basis. The basis is what lets a caller that changes
     # how yield is computed discard the stored average instead of blending with it.
     assert ins[0][1] == ("hypgen", 4.0, gain_budget._ALPHA,
+                         gain_budget._YIELD_BASIS_ROWS,
                          gain_budget._YIELD_BASIS_ROWS)
     assert "consecutive_skips = 0" in ins[0][0]               # a run resets the skip counter
 

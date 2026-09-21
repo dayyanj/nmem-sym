@@ -2155,7 +2155,8 @@ async def learning_yield_since(
     *,
     hypothesis_types: "list[str] | None" = None,
     seed_query_prefix: str | None = None,
-    max_lookback_hours: int = 168,          # 7d > _MAX_SKIPS(5) x daily cadence
+    max_lookback_hours: int = 336,          # 14d; see the window note below
+    min_window_hours: int | None = None,    # default: the grounding age floor
 ) -> int | None:
     """Gradable terminal verdicts reached since `since` — a LAGGING value signal.
 
@@ -2187,14 +2188,43 @@ async def learning_yield_since(
     carry a producer marker INTO the ledger at write time: a schema change,
     deferred deliberately rather than argued away.
 
-    `max_lookback_hours` CLAMPS the window, because `since` comes from a
+    `min_window_hours` REFUSES TO MEASURE a window too short to contain a verdict,
+    and this is the load-bearing guard, not a nicety.
+
+    Dreamstate runs up to DREAMSTATE_MAX_SESSION_CYCLES (10) cycles BACK TO BACK
+    in one session, while grounding only resolves hypotheses aged
+    `hypothesis_grounding_min_age_hours` (24h) or more, against LTM evidence that
+    does not arrive mid-session. So cycles 2..N of a session have windows of
+    seconds and are STRUCTURALLY empty — not "the loop stopped learning", but
+    "no verdict could possibly live here". Counting those as measured zeros
+    multiplies the EWMA by (1-alpha)=0.7 per cycle: 3.0 * 0.7^9 = 0.12, so every
+    session ended below the floor whether the loop resolved fifty verdicts or
+    none, and the floor stopped discriminating — the exact property this change
+    was made to obtain.
+
+    Returning None instead makes those cycles RAN-BUT-UNMEASURED: the average is
+    left alone and the fail-open keeps the op running. The throttle then operates
+    at SESSION granularity, which is the only granularity at which a lagging
+    verdict signal means anything. Every "cadence" figure in this module is in
+    sessions while the counters advance per cycle — that mismatch is what made
+    two earlier clamp values wrong.
+
+    `max_lookback_hours` CLAMPS the far end, because `since` comes from a
     persisted timestamp: re-enabling after an outage would otherwise make the
-    first measurement weeks of accumulated verdicts, spike the EWMA and leave
-    the op unthrottleable for dozens of cycles. The default must exceed
-    `_MAX_SKIPS` x the session cadence or the forced re-measurement can measure
-    a window that EXCLUDES the op's own last resolved batch — reinstating the
-    self-defeating escape hatch by a different route. At one dreamstate session
-    per day and `_MAX_SKIPS=5` that is 5 days, so 7 days with margin.
+    first measurement weeks of accumulated verdicts, spike the EWMA and leave the
+    op unthrottleable for dozens of cycles. The worst case it must clear:
+
+        (_MAX_SKIPS(5) + 1) sessions between forced re-measurements
+        x ~24h session cadence                                   = 144h
+        + hypothesis_grounding_min_age_hours(24)                  = 168h
+
+    and GREATEST clips the OLDEST end, exactly where the previous batch's
+    verdicts sit. At 168h the margin is zero, so 336h doubles it. Recompute if
+    `_MAX_SKIPS`, the session cadence or the grounding age floor change.
+
+    `since` is also clamped to not exceed now: a restored dump or a backward
+    clock step would otherwise give a future `since`, a confident 0, and no
+    fail-open to catch it.
 
     KNOWN LIMITATION (deliberate): this is an absolute count over a variable
     window, compared against a shared fixed floor, so running more often shrinks
@@ -2220,12 +2250,21 @@ async def learning_yield_since(
     """
     if since is None:
         return None
+    # Refuse a window too short to contain a verdict — see the docstring. Uses the
+    # deployment's own grounding age floor so the two cannot drift apart.
+    floor_hours = (min_window_hours if min_window_hours is not None
+                   else config.settings.hypothesis_grounding_min_age_hours)
     try:
+        elapsed = await pool.fetchval(
+            "SELECT EXTRACT(EPOCH FROM (NOW() - LEAST($1::timestamptz, NOW()))) / 3600.0",
+            since)
+        if elapsed is None or float(elapsed) < float(floor_hours):
+            return None
         return await pool.fetchval(
             """
             SELECT COUNT(*)
             FROM symbol_hypothesis_verdicts v
-            WHERE v.decided_at > GREATEST($1::timestamptz,
+            WHERE v.decided_at > GREATEST(LEAST($1::timestamptz, NOW()),
                                           NOW() - make_interval(hours => $2))
               AND v.verdict IN ('grounded', 'disputed')
               AND v.surprise_level IS DISTINCT FROM 'low'
