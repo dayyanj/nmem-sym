@@ -85,6 +85,7 @@ async def _capture_all() -> list[tuple[str, tuple]]:
     await H.record_verdicts_bulk(pool, [1, 2], "grounded")
     await H.update_hypothesis_status(pool, 1, "grounded")
     await H.supersede_competitors(pool, 1)  # its UPDATE ... RETURNING id
+    await H.learning_yield_since(pool, "2026-01-01T00:00:00+00:00")
     return pool.sql
 
 
@@ -101,6 +102,8 @@ _MUST_CAPTURE = [
     "INSERT INTO symbol_hypothesis_verdicts",  # record_verdicts_bulk
     "UPDATE symbol_hypotheses",                # update_hypothesis_status
     "RETURNING id",                            # supersede_competitors
+    "verdict IN ('grounded', 'disputed')",     # learning_yield_since (Phase 0.1)
+    "nongradable",                             # ledger_rates gradable accounting
 ]
 
 

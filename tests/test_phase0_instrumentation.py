@@ -344,7 +344,7 @@ async def test_ledger_rates_none_below_minimum_sample():
     """
     pool = _Pool(row_map={"symbol_hypothesis_verdicts": {
         "grounded": 19, "disputed": 0, "unfalsified": 0, "superseded": 0,
-        "ledger_rows": 19}})
+        "ledger_rows": 19, "nongradable": 0}})
     out = await ledger_rates(pool)
     assert out["ledger_resolved"] == 19
     assert out["ledger_hit_rate"] is None
@@ -355,7 +355,7 @@ async def test_ledger_rates_none_below_minimum_sample():
 async def test_ledger_rates_reported_at_sample():
     pool = _Pool(row_map={"symbol_hypothesis_verdicts": {
         "grounded": 15, "disputed": 5, "unfalsified": 3, "superseded": 0,
-        "ledger_rows": 23}})
+        "ledger_rows": 23, "nongradable": 0}})
     out = await ledger_rates(pool)
     assert out["ledger_resolved"] == 20
     assert out["ledger_hit_rate"] == pytest.approx(0.75)
@@ -372,7 +372,7 @@ async def test_ledger_hit_rate_suppressed_when_nothing_was_ever_refuted():
     """
     pool = _Pool(row_map={"symbol_hypothesis_verdicts": {
         "grounded": 25, "disputed": 0, "unfalsified": 0, "superseded": 0,
-        "ledger_rows": 25}})
+        "ledger_rows": 25, "nongradable": 0}})
     out = await ledger_rates(pool)
     assert out["ledger_resolved"] == 25
     assert out["ledger_hit_rate"] is None
@@ -458,7 +458,7 @@ async def test_reversal_is_not_double_counted():
         # 30 distinct hypotheses by latest verdict, but 34 ledger rows:
         # 4 hypotheses were revised.
         "grounded": 18, "disputed": 6, "unfalsified": 0, "superseded": 6,
-        "ledger_rows": 34}})
+        "ledger_rows": 34, "nongradable": 0}})
     out = await ledger_rates(pool)
     assert out["ledger_resolved"] == 24          # 18 + 6, not 34
     assert out["ledger_hit_rate"] == pytest.approx(0.75)
@@ -471,7 +471,7 @@ async def test_collapse_ranks_by_precedence_not_recency():
     """Collapsing must happen in SQL, per hypothesis, newest first."""
     pool = _Pool(row_map={"symbol_hypothesis_verdicts": {
         "grounded": 1, "disputed": 0, "unfalsified": 0, "superseded": 0,
-        "ledger_rows": 1}})
+        "ledger_rows": 1, "nongradable": 0}})
     await ledger_rates(pool)
     sql = pool.last_fetchrow_sql
     assert "DISTINCT ON (hypothesis_id)" in sql

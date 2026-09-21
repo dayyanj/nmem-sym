@@ -27,6 +27,16 @@ _table_ready = False
 
 _ALPHA = 0.3            # EWMA weight on the newest yield observation
 _GAIN_FLOOR = 0.5       # run an op whose rolling yield is >= this (else consider skipping)
+#
+# WHAT "YIELD" MUST MEAN. The floor only works if yield tracks VALUE. Feeding it a
+# volume count makes the budget reward whichever op emits the most rows, and then
+# protects that op from ever being throttled. Observed live on Michelle 2026-09-21:
+# hypothesis_generation was fed its raw stored-row count and sat at gain_ewma 24.26
+# — 48x this floor, rated her most productive activity by 4x — while 93% of those
+# hypotheses were self-confirmed and 56% unfalsifiable. She reported "burning cycles
+# on hypothesis" and was right; the mechanism built to prevent that was causing it.
+# A caller passing yield_count MUST pass something that degrades when the op stops
+# producing value, not when it stops producing rows.
 _WARMUP_RUNS = 3        # always run until we have this many measurements
 _MAX_SKIPS = 5          # force a re-measurement run after this many consecutive skips
 
@@ -70,6 +80,25 @@ async def _ensure_table(pool) -> bool:
         log.warning("dreamstate_op_gain table ensure failed: %s", e)
         return False
     return True
+
+
+async def last_run_at(pool, op_name: str):
+    """When this op last RAN (not merely when it was considered), or None.
+
+    Used to window a LAGGING yield measurement: "what did the work I did last
+    time actually produce since then?". Returns None on any failure or before
+    the first run, and callers must treat None as "no window" rather than
+    inventing one.
+    """
+    try:
+        if not await _ensure_table(pool):
+            return None
+        return await pool.fetchval(
+            "SELECT updated_at FROM dreamstate_op_gain WHERE op_name = $1 AND runs > 0",
+            op_name)
+    except Exception as e:  # noqa: BLE001 — budgeting must never break a cycle
+        log.debug("last_run_at(%s) failed: %s", op_name, e)
+        return None
 
 
 async def should_run_op(pool, op_name: str, *, floor: float = _GAIN_FLOOR,

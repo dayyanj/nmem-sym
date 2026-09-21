@@ -700,7 +700,12 @@ class DreamstateScheduler:
             # dreamstate cost (an LLM call per exploration). Skip it this cycle when its
             # recent yield is low; a forced re-measurement keeps it recoverable if the graph
             # changes. Byte-identical when the flag is off (should_run_op → True).
-            from nmem_sym.gain_budget import record_op_outcome, should_run_op
+            from nmem_sym.gain_budget import (
+                last_run_at, record_op_outcome, should_run_op,
+            )
+            # Captured BEFORE the run: the window over which the PREVIOUS run's
+            # output had a chance to reach a verdict (see the yield note below).
+            _gain_since = await last_run_at(self._pool, "hypothesis_generation")
             if await should_run_op(self._pool, "hypothesis_generation"):
                 _hyp_before = stats.hypotheses_generated
                 for result in all_results:
@@ -733,8 +738,34 @@ class DreamstateScheduler:
                             })
                     except Exception as e:
                         log.warning("  Hypothesis generation failed: %s", e)
+                # YIELD = value, not volume.
+                #
+                # This used to be `stats.hypotheses_generated - _hyp_before` — the
+                # number of rows stored. That makes the budget reward whichever op
+                # emits the most rows and then shields it from throttling: live on
+                # Michelle it reached gain_ewma 24.26 against a 0.5 floor (48x),
+                # ranked her most productive op, while 93% of those hypotheses were
+                # self-confirmed and 56% unfalsifiable. She reported burning cycles
+                # on hypothesis generation; the throttle meant to stop that was the
+                # thing causing it.
+                #
+                # Now: gradable terminal verdicts reached since this op last ran —
+                # a LAGGING signal that falls when the loop stops resolving
+                # anything. None (unmeasurable: no prior run, or no ledger on this
+                # deployment) falls back to the legacy count rather than recording
+                # a 0, because a measurement failure must not throttle a healthy op
+                # into silence.
+                _yield = stats.hypotheses_generated - _hyp_before
+                if config.settings.dreamstate_gain_yield_from_verdicts:
+                    from nmem_sym.hypothesis import learning_yield_since
+                    _verdicts = await learning_yield_since(self._pool, _gain_since)
+                    if _verdicts is not None:
+                        _yield = _verdicts
+                        log.info("  hypothesis_generation yield: %d verdict(s) since "
+                                 "last run (stored %d this cycle)",
+                                 _verdicts, stats.hypotheses_generated - _hyp_before)
                 await record_op_outcome(self._pool, "hypothesis_generation", ran=True,
-                                        yield_count=stats.hypotheses_generated - _hyp_before)
+                                        yield_count=_yield)
             else:
                 await record_op_outcome(self._pool, "hypothesis_generation", ran=False)
                 log.info("  Hypothesis generation skipped this cycle (low expected gain)")

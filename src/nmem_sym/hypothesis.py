@@ -2149,8 +2149,56 @@ async def record_verdicts_bulk(
         return 0
 
 
+async def learning_yield_since(pool: asyncpg.Pool, since) -> int | None:
+    """Gradable terminal verdicts reached since `since` — a LAGGING value signal.
+
+    This is what hypothesis generation should be budgeted on. The count of rows
+    it emitted says only that it ran; the count of those rows that later reached
+    a terminal verdict says the pipeline is producing work the system can
+    actually resolve. When resolution stops, this falls and the budget throttles
+    — which is the behaviour the floor was written for.
+
+    Counts `grounded` and `disputed` only. `superseded` is excluded on purpose:
+    a hypothesis losing to a better-evidenced rival is a belief-arbitration
+    outcome, not evidence that generating it earned its cycles, and including it
+    would let a burst of near-duplicate hypotheses inflate the score — the same
+    volume-rewards-volume trap in a new costume.
+
+    Returns None when it cannot be measured (no window, or the ledger is absent
+    on this deployment), so the caller can fall back rather than read a failure
+    as "this op produced nothing" and throttle a healthy op into silence.
+    """
+    if since is None:
+        return None
+    try:
+        return await pool.fetchval(
+            """
+            SELECT COUNT(*) FROM symbol_hypothesis_verdicts
+            WHERE decided_at > $1
+              AND verdict IN ('grounded', 'disputed')
+              AND surprise_level IS DISTINCT FROM 'low'
+            """,
+            _naive_or_aware(since),
+        )
+    except Exception as e:  # noqa: BLE001 — budgeting must never break a cycle
+        log.debug("learning_yield_since failed: %s", e)
+        return None
+
+
+def _naive_or_aware(dt):
+    """symbol_hypothesis_verdicts.decided_at is TIMESTAMPTZ, and dreamstate_op_gain
+    .updated_at is too, so they compare directly. Kept as a seam because nmem's own
+    timestamps are naive (see _naive) and a future caller may hand us one."""
+    return dt
+
+
 async def ledger_rates(pool: asyncpg.Pool, window_days: int | None = None) -> dict:
     """Retention-neutral belief-revision rates from the verdict ledger.
+
+    Computed over the GRADABLE subset (surprise_level IS DISTINCT FROM 'low'),
+    the same population as hit_rate_v06, so the two surfaces are directly
+    comparable. `ledger_rows` remains the whole-row count and
+    `ledger_nongradable` is what the filter removed, so the numbers reconcile.
 
     The live table cannot answer these honestly: run_retention prunes disputed
     at 14d and grounded at 90d, so any grounded/(grounded+disputed) ratio over
@@ -2178,7 +2226,7 @@ async def ledger_rates(pool: asyncpg.Pool, window_days: int | None = None) -> di
         "ledger_hit_rate": None, "ledger_refutation_rate": None,
         "ledger_window_days": window,
         "ledger_unfalsified_implemented": False,
-        "ledger_rows": 0, "ledger_reversals": 0,
+        "ledger_rows": 0, "ledger_nongradable": 0, "ledger_reversals": 0,
         "ledger_unavailable": True,
     }
     try:
@@ -2208,6 +2256,17 @@ async def ledger_rates(pool: asyncpg.Pool, window_days: int | None = None) -> di
                 SELECT DISTINCT ON (hypothesis_id) hypothesis_id, verdict
                 FROM symbol_hypothesis_verdicts
                 WHERE decided_at > NOW() - make_interval(days => $1)
+                  -- GRADABLE subset only, matching hit_rate_v06's denominator.
+                  --
+                  -- These rates previously filtered nothing while hit_rate_v06
+                  -- excluded surprise_level='low' (hole-bridge rows are
+                  -- structural pointers, not testable claims). Same-named
+                  -- quantity over two different populations: observed live on
+                  -- 2026-09-21 as ledger_hit_rate 0.958 vs hit_rate_v06 0.857,
+                  -- with no way for an operator to reconcile them. That is the
+                  -- duplicate-metric class this whole slice set out to remove,
+                  -- reintroduced in a new place.
+                  AND surprise_level IS DISTINCT FROM 'low'
                 ORDER BY hypothesis_id,
                          CASE verdict
                              WHEN 'disputed'    THEN 1
@@ -2224,7 +2283,12 @@ async def ledger_rates(pool: asyncpg.Pool, window_days: int | None = None) -> di
                 COUNT(*) FILTER (WHERE verdict = 'unfalsified')  AS unfalsified,
                 COUNT(*) FILTER (WHERE verdict = 'superseded')   AS superseded,
                 (SELECT COUNT(*) FROM symbol_hypothesis_verdicts
-                 WHERE decided_at > NOW() - make_interval(days => $1)) AS ledger_rows
+                 WHERE decided_at > NOW() - make_interval(days => $1)) AS ledger_rows,
+                -- Rows the gradable filter excluded. Reported rather than
+                -- dropped so ledger_rows still reconciles against the rates.
+                (SELECT COUNT(*) FROM symbol_hypothesis_verdicts
+                 WHERE decided_at > NOW() - make_interval(days => $1)
+                   AND surprise_level IS NOT DISTINCT FROM 'low') AS nongradable
             FROM latest
             """,
             window,
@@ -2239,6 +2303,7 @@ async def ledger_rates(pool: asyncpg.Pool, window_days: int | None = None) -> di
         g, d, u = row["grounded"] or 0, row["disputed"] or 0, row["unfalsified"] or 0
         _superseded = row["superseded"] or 0
         _rows = row["ledger_rows"] or 0
+        _nongradable = row["nongradable"] or 0
         resolved = g + d
         out["ledger_unavailable"] = False
         out.update(ledger_grounded=g, ledger_disputed=d, ledger_unfalsified=u,
@@ -2253,7 +2318,12 @@ async def ledger_rates(pool: asyncpg.Pool, window_days: int | None = None) -> di
                    # Rows vs hypotheses: a gap means reversals happened, which is
                    # itself a signal that belief revision is occurring.
                    ledger_rows=_rows,
-                   ledger_reversals=max(_rows - (g + d + u + _superseded), 0))
+                   ledger_nongradable=_nongradable,
+                   # Reversals are counted over the GRADABLE rows the rates use,
+                   # so the non-gradable rows must come out of the row count
+                   # first or every hole-pointer reads as a reversal.
+                   ledger_reversals=max(
+                       (_rows - _nongradable) - (g + d + u + _superseded), 0))
         if resolved >= config.settings.hypothesis_min_resolved_sample:
             # Same two guards as hit_rate_v06: a revision rate is undefined
             # until a revision has been observed in both directions.
