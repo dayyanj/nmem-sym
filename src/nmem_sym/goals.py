@@ -210,6 +210,57 @@ async def resolve_goal_scope_node(pool, embedding, parent_scope_node_id: int | N
     return None                                       # young/ambiguous graph → coarse-only
 
 
+async def _find_duplicate_goal(pool, objective: str, embedding, owner_agent) -> int | None:
+    """The id of an existing goal already covering `objective` for this owner, or None.
+
+    Two passes, cheapest first:
+
+      1. EXACT objective match — no vector work. On michelle this alone accounted for 373 of 881
+         rows (881 goals, 508 distinct objectives).
+      2. EMBEDDING SIMILARITY at/above ``goal_dedup_similarity`` — the LLM re-phrases the same
+         intent ("Execute a recursive grep for 'DJ-AI' …" appeared at 225-296 characters across
+         208 goals), so exact match alone misses most of a runaway.
+
+    Both passes consider a goal a duplicate when it is OPEN, or when it ENDED within
+    ``goal_dedup_terminal_cooldown_hours``. The terminal window is the load-bearing half: the
+    observed runaway re-derived an objective that had already failed 167 times.
+
+    Fail-open — a dedup read that errors must never block goal creation, because the failure mode
+    of this function returning None is a duplicate row, while the failure mode of it raising is an
+    agent that cannot form goals at all.
+    """
+    try:
+        cooldown = float(config.settings.goal_dedup_terminal_cooldown_hours)
+        sim = float(config.settings.goal_dedup_similarity)
+        owner = owner_agent or ""
+        # `alive` = open, or recently terminal. Written once and shared by both passes so the two
+        # can never disagree about what counts as still-covering.
+        alive = """
+            (status = ANY($2::text[])
+             OR ($3 > 0 AND updated_at > NOW() - make_interval(hours => $3)))
+        """
+        row = await pool.fetchrow(
+            f"""SELECT id FROM symbol_goals
+                 WHERE ($1 = '' OR owner_agent = $1) AND objective = $4 AND {alive}
+                 ORDER BY id DESC LIMIT 1""",
+            owner, list(ACTIVE_STATUSES), cooldown, objective)
+        if row is not None:
+            return int(row["id"])
+        if embedding is None or sim >= 1.0:
+            return None
+        row = await pool.fetchrow(
+            f"""SELECT id, 1 - (objective_embedding <=> $4::vector) AS similarity
+                 FROM symbol_goals
+                 WHERE ($1 = '' OR owner_agent = $1) AND objective_embedding IS NOT NULL AND {alive}
+                 ORDER BY objective_embedding <=> $4::vector ASC LIMIT 1""",
+            owner, list(ACTIVE_STATUSES), cooldown, json.dumps(embedding))
+        if row is not None and float(row["similarity"]) >= sim:
+            return int(row["id"])
+    except Exception as e:  # noqa: BLE001 — a dedup miss costs a row; a raise costs every goal
+        log.debug("goal dedup check failed (minting anyway): %s", e)
+    return None
+
+
 async def create_goal(
     pool,
     embedder,
@@ -269,6 +320,24 @@ async def create_goal(
         scope = await resolve_goal_scope_node(pool, embedding, parent_scope_node_id=parent_scope)
         if scope:
             sref.update(scope)
+
+    # ── Dedup on mint (§16) ─────────────────────────────────────────────────────────────
+    # `create_goal` had no dedup: the persona path deduped externally before calling it, and every
+    # other producer (drive intents, decomposition, remedy acquisition) minted unconditionally.
+    # Live consequence on michelle: 881 goals for 508 distinct objectives, ONE objective re-derived
+    # 208 times, and 368 pending near-duplicate acquisition goals for a single underlying need.
+    #
+    # Returns the EXISTING goal's id rather than minting: the caller asked for a goal covering this
+    # objective and one already covers it. That is also why the TERMINAL cooldown matters — the
+    # runaway ran THROUGH the failed state (167 of those 208 were 'failed' and re-derived anyway),
+    # so deduping only against open goals would not have stopped it.
+    if config.settings.goal_dedup_enabled:
+        existing = await _find_duplicate_goal(pool, objective, embedding, owner_agent)
+        if existing is not None:
+            log.info("goal dedup: %r already covered by goal #%d — not minting",
+                     objective[:70], existing)
+            await viz_emit("goal.deduped", {"objective": objective[:120], "existing_id": existing})
+            return existing
 
     row = await pool.fetchrow("""
         INSERT INTO symbol_goals
