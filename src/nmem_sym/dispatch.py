@@ -75,6 +75,9 @@ async def dispatch_pending(
     embedder=None,
     context: str | None = None,
     llm=None,
+    order_by: str = "fifo",
+    addressee: str | None = None,
+    exclude_ids: list | None = None,
 ) -> list[dict]:
     """Consider pending utterances for delivery NOW and deliver the ones worth it.
 
@@ -120,6 +123,27 @@ async def dispatch_pending(
     else:
         cv_sql, join_sql, params = "NULL AS comms_value", "", [ctx_emb, lim]
 
+    # Ordering: 'fifo' (default, unchanged) says the oldest worth-saying thing first. 'relevance'
+    # ranks the most ON-TOPIC note first (ctx_sim, then magnitude·relevance), so a note that bears on
+    # the CURRENT conversation surfaces at its moment instead of being starved behind an old backlog —
+    # what a proactive chat delivery wants. NULLS LAST keeps a no-context call falling back to worth
+    # then recency. The clause is a fixed allow-listed string (never interpolated input).
+    order_sql = ("ctx_sim DESC NULLS LAST, p.magnitude * p.relevance DESC, p.created_at ASC"
+                 if order_by == "relevance" else "p.created_at")
+    # Filter to ONE addressee IN THE QUERY, before the LIMIT — so a caller delivering for a specific
+    # present recipient gets a batch of THAT recipient's notes, not a batch of some other recipient's
+    # (or unaddressed) rows that the per-row check then discards, leaving eligible notes unfetched.
+    addr_clause = ""
+    if addressee is not None:
+        params.append(addressee)
+        addr_clause = f" AND p.addressee = ${len(params)}"
+    # Exclude specific ids IN THE QUERY (before the limit) — a caller that skips some rows downstream
+    # (e.g. a per-note delivery cooldown) passes them here so the limited batch is filled with OTHER
+    # eligible rows instead of the same skipped ones every call (which would starve later notes).
+    excl_clause = ""
+    if exclude_ids:
+        params.append([int(i) for i in exclude_ids])
+        excl_clause = f" AND p.id <> ALL(${len(params)}::bigint[])"
     try:
         rows = await pool.fetch(
             f"""
@@ -132,7 +156,9 @@ async def dispatch_pending(
             WHERE p.status = 'pending'
               AND p.speech_act IS DISTINCT FROM 'request_action'
               AND p.speech_act IS DISTINCT FROM 'relate'
-            ORDER BY p.created_at
+              {addr_clause}
+              {excl_clause}
+            ORDER BY {order_sql}
             LIMIT $2
             """,
             *params,

@@ -49,6 +49,10 @@ class Recipient:
     kind: str = "human"                  # 'human' | 'peer' — routes the resolved addressee's sink
     can_answer: list[str] = field(default_factory=list)  # topics this recipient can ANSWER (ASK)
     can_do: list[str] = field(default_factory=list)      # task_types a PEER can DO (REQUEST)
+    permissive: bool = False             # "interested in everything" → relevance always 1.0. For a
+    #   JUDGE-MANAGED recipient (the host decides worth downstream, not interest overlap): with empty
+    #   interests best_match would score 0.0 and the producer's min_relevance gate would DROP the note
+    #   at mint. permissive keeps it 1.0 so the note is stored + reaches the host's judge.
     # Lazy cache of interest embeddings (embedding-relevance path); not part of identity.
     _iemb: dict = field(default_factory=dict, compare=False, repr=False)
 
@@ -188,8 +192,11 @@ def relevance(payload: dict, recipient: Recipient, *, embedder=None,
     cosine when an `embedder` is supplied AND `PENDING_UTTERANCE_EMBEDDING_RELEVANCE` is on —
     semantic match ("a bug in production" ≈ interest "code regression"). No embedder / flag
     off → token overlap, preserving the generic/standalone contract. A recipient with no
-    interests scores 0 (nothing is their concern). `subject_emb` lets best_match embed the
+    interests scores 0 (nothing is their concern), UNLESS it is `permissive` (judge-managed →
+    interested in everything, 1.0). `subject_emb` lets best_match embed the
     (recipient-independent) subject once and reuse it across recipients."""
+    if getattr(recipient, "permissive", False):
+        return 1.0                                 # judge-managed: interested in everything (see Recipient)
     if embedder is not None and config.settings.pending_utterance_embedding_relevance:
         return _relevance_embedding(payload, recipient, embedder, subject_emb=subject_emb)
     return _relevance_tokens(payload, recipient)
