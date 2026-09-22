@@ -730,6 +730,7 @@ class SymSettings(BaseSettings):
 
     # ── Emotional architecture ───────────────────────────────
     emotion_enabled: bool = Field(default=True, description="Synthesize internal signals into continuous affective state (needs drives_enabled).")
+    emotion_activation_mode: str = Field(default="active", description="T003/T004/T086: whether the current affect steers retrieval breadth. 'off' = affect never reaches activation (the old write-only state); 'canary' = log the params it would apply, change nothing; 'active' = apply a BOUNDED, per-call broaden of the activation gate (more hops / lower firing threshold) when the emotion's action tendency is exploratory (approach/persist/make_amends), scaled by intensity and clamped by the metacog ceilings. Composed with any metacog directive via broaden-wins. Needs emotion_enabled.")
     emotion_arousal_weight_drives: float = Field(default=0.3, description="Arousal weight: drive pressure.")
     emotion_arousal_weight_errors: float = Field(default=0.2, description="Arousal weight: errors.")
     emotion_arousal_weight_dead_ends: float = Field(default=0.15, description="Arousal weight: dead ends.")

@@ -270,7 +270,8 @@ class SymbolGraph:
             embedder=self.embedder,  # reuse the graph's provider (one model/process)
         )
 
-    async def activate(self, query: str, *, directive=None, params=None) -> ActivationResult:
+    async def activate(self, query: str, *, directive=None, params=None,
+                       emotion=None) -> ActivationResult:
         """Run spreading activation for a query.
 
         When `config.settings.trace_persist_enabled` is true and the call is sampled
@@ -290,7 +291,11 @@ class SymbolGraph:
         whole gate is fail-open: any error falls back to the un-gated call.
         """
         emb = self.embedder.embed(query)
-        params = self._metacog_activation_params(directive, params)
+        # Explicit params bypass BOTH gates (unchanged contract). Otherwise: metacog directive gate
+        # first, then the affect broaden on top (T003/T004/T086).
+        if params is None:
+            params = self._metacog_activation_params(directive, None)
+            params = self._emotion_activation_params(emotion, params)
         collector: TraceCollector | None = None
         if config.settings.trace_persist_enabled and random.random() < config.settings.trace_sample_rate:
             collector = TraceCollector(query=query)
@@ -329,6 +334,35 @@ class SymbolGraph:
         except Exception as e:  # noqa: BLE001
             log.debug("metacog activation gate failed (fail-open to un-gated): %s", e)
             return None
+
+    def _emotion_activation_params(self, emotion, params):
+        """Apply the affect broaden on top of the (metacog-derived or default) params (T003/T004/
+        T086). Returns `params` unchanged when there's no emotion, the emotion gate is off/canary,
+        the affect asks for nothing, or on any error (fail-open). In `active` it returns a fresh,
+        BOUNDED broaden of the base — the retrieval consumer the regulation params never had."""
+        if emotion is None:
+            return params
+        try:
+            from nmem_sym import metacog
+            mode = metacog.emotion_activation_mode()
+            if mode == "off":
+                return params
+            base = params if params is not None else metacog.QUERY_PARAMS
+            broadened = metacog.emotion_activation_params(emotion, base=base)
+            if broadened is None:
+                return params           # neutral/narrowing affect → no change
+            if mode == "canary":
+                log.info(
+                    "[emotion canary] activation would broaden: hops %d→%d threshold %.3f→%.3f "
+                    "(category=%s intensity=%.2f tendency=%s)",
+                    base.max_hops, broadened.max_hops, base.threshold_scale,
+                    broadened.threshold_scale, getattr(emotion, "category", "?"),
+                    getattr(emotion, "intensity", 0.0), getattr(emotion, "action_tendency", "?"))
+                return params
+            return broadened            # mode == "active"
+        except Exception as e:  # noqa: BLE001
+            log.debug("emotion activation gate failed (fail-open to un-gated): %s", e)
+            return params
 
     async def _persist_activation_trace(
         self,

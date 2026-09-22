@@ -132,13 +132,52 @@ def test_no_accumulation_across_calls():
     assert first == second                        # frozen, per-call, no shared state
 
 
-def test_emotion_precedence_broaden_wins():
-    # deliberation alone would give modest broadening; a broader emotion params wins,
-    # still clamped to ceilings.
-    emo = ActivationParams(max_hops=5, threshold_scale=0.5, timeout_ms=400)
-    p = activation_params_for(ControlDirective(deliberation=0.1), emotion=emo)
-    assert p.max_hops == metacog._HOPS_CEILING
-    assert p.threshold_scale == metacog._MIN_THRESHOLD_SCALE
+# ── emotion_activation_params: bounded affect broaden-on-top (T003/T004/T086) ──
+
+from types import SimpleNamespace
+
+
+def _emo(tendency, intensity, category="curiosity"):
+    return SimpleNamespace(action_tendency=tendency, intensity=intensity, category=category)
+
+
+def test_exploratory_emotion_broadens_bounded():
+    # 'approach' (→ 'approach' strategy) lowers the firing threshold; full intensity is clamped
+    # to the same floor as the deliberation gate, and never exceeds the hop ceiling.
+    p = metacog.emotion_activation_params(_emo("approach", 1.0))
+    assert p is not None
+    assert p.threshold_scale < QUERY_PARAMS.threshold_scale        # broadened (lower threshold)
+    assert p.threshold_scale >= metacog._MIN_THRESHOLD_SCALE       # clamped
+    assert p.max_hops <= metacog._HOPS_CEILING
+    # 'persist' (→ 'reappraise') also adds a hop.
+    p2 = metacog.emotion_activation_params(_emo("persist", 1.0))
+    assert p2.max_hops > QUERY_PARAMS.max_hops
+
+
+def test_neutral_or_narrowing_emotion_requests_nothing():
+    assert metacog.emotion_activation_params(_emo("consolidate", 1.0)) is None   # neutral tendency
+    assert metacog.emotion_activation_params(_emo("avoid", 1.0)) is None          # narrowing → no broaden
+    assert metacog.emotion_activation_params(_emo("approach", 0.0)) is None       # zero intensity
+
+
+def test_emotion_broaden_scales_with_intensity():
+    mild = metacog.emotion_activation_params(_emo("approach", 0.2))
+    strong = metacog.emotion_activation_params(_emo("approach", 1.0))
+    assert strong.threshold_scale < mild.threshold_scale          # stronger feeling broadens more
+
+
+def test_emotion_broaden_is_fresh_per_call():
+    a = metacog.emotion_activation_params(_emo("approach", 0.5))
+    b = metacog.emotion_activation_params(_emo("approach", 0.5))
+    assert a == b and a is not b                                  # frozen, no shared/accumulated state
+
+
+def test_emotion_activation_mode_gated_by_emotion_enabled(monkeypatch):
+    monkeypatch.setattr(ccfg.settings, "emotion_enabled", False, raising=False)
+    monkeypatch.setattr(ccfg.settings, "emotion_activation_mode", "active", raising=False)
+    assert metacog.emotion_activation_mode() == "off"             # emotion off forces off
+    monkeypatch.setattr(ccfg.settings, "emotion_enabled", True, raising=False)
+    assert metacog.emotion_activation_mode() == "active"
 
 
 # ── activation_mode gate ─────────────────────────────────────

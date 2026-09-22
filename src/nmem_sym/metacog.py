@@ -383,7 +383,6 @@ def activation_params_for(
     directive: ControlDirective,
     *,
     base: ActivationParams = QUERY_PARAMS,
-    emotion: ActivationParams | None = None,
 ) -> ActivationParams:
     """Derive a **bounded, frozen, per-call** ActivationParams from a directive.
 
@@ -393,11 +392,9 @@ def activation_params_for(
     can produce an unbounded search. Returns a fresh object each call: there is no
     accumulation and no shared state to leak across concurrent requests (codex B1).
 
-    Precedence (emotion vs deliberation): when an ``emotion`` params object is
-    supplied, we take the **broader** of the two per field (max hops, min threshold —
-    i.e. whichever explores more) and then hard-clamp to the ceilings. Rationale:
-    both signals asking for care should not cancel; the envelope keeps it safe. (In
-    step 1 ``emotion`` is always None; the parameter fixes the contract for step 2.)
+    Affect composition (T004): the affect broaden is applied SEPARATELY, on top of this
+    directive-derived base, by :func:`emotion_activation_params` at the retrieval site — so a
+    single bounded broaden-on-top step replaces the previously-dead ``emotion`` parameter here.
     """
     # "Either signal requests expansion" policy (§21.6 P2-6): the activation gate deepens on
     # whichever ambient signal is higher — deliberation (uncertainty/difficulty) OR
@@ -415,15 +412,48 @@ def activation_params_for(
     timeout_ms = min(int(base.timeout_ms * (1.0 + d * (_TIMEOUT_MULT_MAX - 1.0))),
                      _TIMEOUT_CEILING_MS)
 
-    if emotion is not None:
-        # broaden-wins, then clamp
-        max_hops = min(max(max_hops, emotion.max_hops), _HOPS_CEILING)
-        threshold_scale = max(min(threshold_scale, emotion.threshold_scale),
-                              _MIN_THRESHOLD_SCALE)
-        timeout_ms = min(max(timeout_ms, emotion.timeout_ms), _TIMEOUT_CEILING_MS)
-
     return replace(base, max_hops=max_hops, threshold_scale=threshold_scale,
                    timeout_ms=timeout_ms)
+
+
+# T003/T004/T086: which action tendencies request BROADER retrieval, and the (threshold_mult,
+# hops_delta) they map to — mirrors regulation._apply_strategy's approach/reappraise arms
+# (approach → lower threshold; reappraise → more hops + lower threshold). These are the affect
+# states that should WIDEN the activation gate; narrowing/neutral tendencies request nothing (the
+# gate never hides information on affect alone). Fed into activation_params_for's emotion arg, which
+# takes the broader-of and hard-clamps — so this can only ever widen within the safety envelope.
+_EXPLORATORY_RETRIEVAL: dict[str, tuple[float, int]] = {
+    "approach": (0.8, 0),        # DEFAULT_STRATEGIES: approach → 'approach'
+    "persist": (0.7, 1),         # → 'reappraise'
+    "make_amends": (0.7, 1),     # → 'reappraise'
+}
+
+
+def emotion_activation_params(emotion, *, base: ActivationParams = QUERY_PARAMS) -> ActivationParams | None:
+    """Build the BOUNDED broaden request an exploratory emotion makes of the activation gate, or
+    ``None`` when the current affect asks for nothing (neutral/narrowing tendency, or zero
+    intensity). Stateless + fresh per call + clamped (T086 "bound/reset"): no accumulation, unlike
+    the old regulation ``_activation_params`` dict. The magnitude scales toward the neutral base as
+    intensity → 0, so a mild feeling nudges retrieval only slightly."""
+    delta = _EXPLORATORY_RETRIEVAL.get(getattr(emotion, "action_tendency", "") or "")
+    intensity = _clamp(getattr(emotion, "intensity", 0.0) or 0.0)
+    if delta is None or intensity <= 0.0:
+        return None
+    threshold_mult, hops_delta = delta
+    # Scale toward neutral (mult→1.0, delta→0) by intensity.
+    threshold_mult = 1.0 - (1.0 - threshold_mult) * intensity
+    max_hops = min(base.max_hops + round(hops_delta * intensity), _HOPS_CEILING)
+    threshold_scale = max(base.threshold_scale * threshold_mult, _MIN_THRESHOLD_SCALE)
+    return replace(base, max_hops=max_hops, threshold_scale=threshold_scale)
+
+
+def emotion_activation_mode() -> str:
+    """Resolved emotion→activation actuator mode: 'off' | 'canary' | 'active'. Gated by
+    emotion_enabled (affect must exist before it can steer)."""
+    if not getattr(config.settings, "emotion_enabled", False):
+        return "off"
+    mode = getattr(config.settings, "emotion_activation_mode", "off")
+    return mode if mode in ("off", "canary", "active") else "off"
 
 
 def activation_mode() -> str:

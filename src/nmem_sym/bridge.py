@@ -3684,6 +3684,13 @@ class SymbolBridge:
             return self._emotion.current_emotion.as_dict()
         return None
 
+    def _retrieval_emotion(self):
+        """The live AppraisalResult to steer retrieval breadth (T003/T004), or None when emotion is
+        disabled. The graph's emotion gate decides whether/how it applies (mode + exploratory
+        tendency); this just supplies the current affect."""
+        emo = getattr(self, "_emotion", None)
+        return getattr(emo, "current_emotion", None) if emo is not None else None
+
     def inject_pressure(self, drive_name: str, amount: float, reason: str = ""):
         """Inject external pressure into a drive (e.g., from a human operator).
 
@@ -7281,7 +7288,9 @@ class SymbolBridge:
 
         surfacing_meta: dict = {}
         try:
-            result = await self._graph.activate(query)
+            # T003/T004: let the current affect steer retrieval breadth (the graph's emotion gate
+            # applies it, bounded, only in 'active'; None/off → byte-identical).
+            result = await self._graph.activate(query, emotion=self._retrieval_emotion())
             if not result.activated_nodes:
                 return ""
 

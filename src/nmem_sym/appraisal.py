@@ -221,8 +221,9 @@ class Appraiser:
         # Tertiary appraisal (trend + context)
         tertiary = self._tertiary_appraisal(state, intents)
 
-        # Classify into emotional category
-        category, intensity, action_tendency = _classify(state)
+        # Classify into emotional category — T076: the tertiary context now bends the category and
+        # intensity, so the same raw dimensions no longer map to one fixed emotion regardless of it.
+        category, intensity, action_tendency = _classify(state, tertiary)
 
         # Track category transitions
         if category != self._prev_category:
@@ -313,15 +314,32 @@ class Appraiser:
         }
 
 
-def _classify(state: InteroceptiveState) -> tuple[str, float, str]:
+# T076: how much the 3-layer appraisal CONTEXT bends the dimensional classification. Small, bounded
+# nudges so context tips only borderline cases (the raw dimensions still dominate) — a declining
+# trend favours a context-congruent negative emotion, importance/goal-relevance make the state felt
+# more intensely. context=None (every unit-test call) → byte-identical to the pre-T076 behaviour.
+_TREND_CATEGORY_BIAS = 0.1
+_IMPORTANCE_INTENSITY = 0.3
+_GOAL_INTENSITY = 0.15
+
+
+def _classify(state: InteroceptiveState, context: dict | None = None) -> tuple[str, float, str]:
     """Find the best-matching emotion region for the current state.
 
     Uses nearest-center scoring in dimensional space. Regions define
     ranges on 2-3 dimensions. Score = how close to center of each range.
     Fallback to "neutral" if no region scores above 0.
 
+    ``context`` is the tertiary appraisal (``trend`` / ``importance`` / ``goal_relevant``, T076):
+    it nudges a plausible candidate toward a trend-congruent valence and scales intensity by how
+    much the situation matters — so the same raw dimensions no longer map to one fixed emotion
+    regardless of appraised context. ``None`` = dimensions only (byte-identical).
+
     Returns: (category, intensity, action_tendency)
     """
+    trend = (context or {}).get("trend", "stable")
+    trend_dir = {"declining": -1, "improving": 1}.get(trend, 0)
+
     best_name = "neutral"
     best_score = 0.0
     best_action = "consolidate"
@@ -359,10 +377,23 @@ def _classify(state: InteroceptiveState) -> tuple[str, float, str]:
 
         if checks > 0:
             normalized = score / checks
+            # T076: only bias an already-plausible candidate (normalized > 0), so context tips
+            # borderline classifications without resurrecting an implausible region. A declining
+            # trend rewards negative-valence regions (and penalises positive), improving the reverse.
+            if trend_dir and normalized > 0.0 and "valence" in region:
+                lo, hi = region["valence"]
+                polarity = 1 if (lo + hi) / 2 > 0 else -1 if (lo + hi) / 2 < 0 else 0
+                normalized = max(0.0, normalized + _TREND_CATEGORY_BIAS * trend_dir * polarity)
             if normalized > best_score:
                 best_name = region["name"]
                 best_score = normalized
                 best_action = region.get("action", "consolidate")
 
     intensity = min(1.0, max(0.0, best_score))
+    # T076: an important, goal-relevant situation is FELT more intensely (bounded).
+    if context:
+        importance = float(context.get("importance", 0.0) or 0.0)
+        goal_relevant = 1.0 if context.get("goal_relevant") else 0.0
+        intensity = min(1.0, intensity * (1.0 + _IMPORTANCE_INTENSITY * importance
+                                          + _GOAL_INTENSITY * goal_relevant))
     return best_name, intensity, best_action
