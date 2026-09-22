@@ -941,7 +941,19 @@ async def reinforce_procedure(
 
 
 async def procedure_stats(pool) -> dict:
-    """Get procedure statistics."""
+    """Get procedure statistics.
+
+    ``match_rate`` (T002) is aggregate application reliability — the share of
+    procedure *applications* that succeeded, Σsuccess_count / Σtrial_count over
+    ACTIVE procedures that have actually been tried. It is the only ungameable
+    procedural-competence signal available (you cannot inflate success/trial by
+    abandoning), and it is what interoception's dominance/competence term wants.
+    It is emitted ONLY when there is measured evidence: with zero trials the
+    ratio is undefined, so the key is omitted and consumers keep their neutral
+    default (interoception → 0.0) rather than reading a metrics artefact as a
+    demonstrated failure — the same discipline collect_stats' prediction /
+    hypothesis blocks apply.
+    """
     rows = await pool.fetch("""
         SELECT status, COUNT(*) as cnt
         FROM symbol_procedures
@@ -954,11 +966,33 @@ async def procedure_stats(pool) -> dict:
         WHERE status = 'active' AND myelinated = TRUE
     """)
 
-    return {
+    # Aggregate over ALL statuses, NOT active-only: abandon_skill()/retirement
+    # flips a procedure to 'retired', so an active-only sum would let abandoning a
+    # poor procedure drop its failures and INFLATE the competence signal — the very
+    # gaming the dominance blend claims to resist. Historical outcomes count
+    # regardless of whether the procedure is still eligible for retrieval.
+    trials = await pool.fetchrow("""
+        SELECT COALESCE(SUM(success_count), 0) AS successes,
+               COALESCE(SUM(trial_count), 0)   AS trials
+        FROM symbol_procedures
+    """)
+
+    out = {
         "total": sum(by_status.values()),
         "by_status": by_status,
         "myelinated": myelinated or 0,
     }
+    if trials and trials["trials"] > 0:
+        # Clamp to [0,1]. The compilation path (_promote_to_procedure) increments
+        # success_count and trial_count INDEPENDENTLY (confirmed-prediction count
+        # vs trace count), so Σsuccess can exceed Σtrial and the raw ratio can go
+        # above 1.0 — the L13 / T024 counter-pollution. Left unbounded it would
+        # saturate the dominance blend from a bookkeeping artefact. Bounding keeps
+        # it a valid rate; de-polluting the counters themselves is T024's scope,
+        # so until then match_rate is an UPPER-biased competence proxy, not a pure
+        # application-reliability figure.
+        out["match_rate"] = round(min(1.0, trials["successes"] / trials["trials"]), 3)
+    return out
 
 
 # ── E4: Composability ─────────────────────────────────────

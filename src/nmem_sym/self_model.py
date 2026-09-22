@@ -595,6 +595,22 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
             'grounded_gradable': 0, 'stats_unavailable': True,
         }
 
+    # Procedural competence (T002) — the third self-model stat interoception
+    # caches. procedure_stats emits `match_rate` (Σsuccess/Σtrial over tried
+    # active procedures) ONLY when there is measured evidence; with no trials
+    # the key is absent and interoception falls back to its documented 0.0.
+    # Fail-open, mirroring the hypothesis/prediction blocks: a metrics failure
+    # (or a deployment without the procedures table) degrades to an empty block,
+    # never a raise and never a fabricated competence claim.
+    try:
+        from nmem_sym.procedural import procedure_stats
+        stats['procedures'] = await procedure_stats(pool)
+    except Exception as e:  # noqa: BLE001 — snapshot collection must not fail
+        log.warning("collect_stats: procedure stats unavailable: %s", e)
+        stats['procedures'] = {
+            'by_status': {}, 'total': 0, 'myelinated': 0, 'stats_unavailable': True,
+        }
+
     # ── Introspection QUALITY, not just volume ──
     #
     # Every metric this subsystem had counted self-nodes. A genuine insight and

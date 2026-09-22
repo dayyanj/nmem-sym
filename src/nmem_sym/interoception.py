@@ -332,9 +332,14 @@ class Interoceptor:
         signals['hypothesis_hit_rate'] = self._cached_stats.get(
             'hypotheses', {}
         ).get('hit_rate', 0.2)
-        signals['procedure_match_rate'] = self._cached_stats.get(
-            'procedures', {}
-        ).get('match_rate', 0.0)
+        _procs = self._cached_stats.get('procedures', {})
+        signals['procedure_match_rate'] = _procs.get('match_rate', 0.0)
+        # T002: distinguish "no procedure has been tried" (match_rate key absent
+        # → the 0.0 above is an absence-default, NOT a measurement) from "tried,
+        # 0% reliable" (key present with value 0.0). The G1 dominance blend uses
+        # this so a metrics gap never lowers dominance, while a genuine 0% still
+        # counts. Existing consumers keep reading the 0.0-defaulted rate.
+        signals['procedure_match_measured'] = 'match_rate' in _procs
 
         return signals
 
@@ -394,11 +399,26 @@ class Interoceptor:
             # 1.0 so `raw` is already in [0, 1] (no shift, unlike the legacy formula).
             events = signals.get('verified_advancement_events', 0.0)
             advancement = 1.0 - math.exp(-config.settings.dominance_advancement_k * events)
-            raw = (
-                config.settings.emotion_dominance_weight_myelination
-                * signals.get('myelination_ratio', 0.0)
-                + config.settings.emotion_dominance_weight_advancement * advancement
-            )
+            myel = signals.get('myelination_ratio', 0.0)
+            w_myel = config.settings.emotion_dominance_weight_myelination
+            w_adv = config.settings.emotion_dominance_weight_advancement
+            if signals.get('procedure_match_measured'):
+                # T002: demonstrated procedural reliability joins as a competence
+                # term alongside structural myelination. Its weight is carved out
+                # of the existing pair (scaled by 1-w_match, preserving the
+                # myelination:advancement RATIO so advancement stays the dominant
+                # ungameable anchor) → the three weights still sum to 1.0. Only
+                # when a procedure has actually been tried; otherwise the original
+                # two-term formula stands so a metrics gap can't lower dominance.
+                w_match = config.settings.emotion_dominance_weight_procedure_match
+                scale = 1.0 - w_match
+                raw = (
+                    w_myel * scale * myel
+                    + w_match * signals.get('procedure_match_rate', 0.0)
+                    + w_adv * scale * advancement
+                )
+            else:
+                raw = w_myel * myel + w_adv * advancement
             dom = raw
         else:
             # Legacy formula. Raw range: -0.35 to +0.65 → normalize to [0, 1].
