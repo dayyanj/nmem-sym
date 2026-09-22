@@ -1558,3 +1558,203 @@ async def test_a_changed_answer_changes_the_embedding():
             "and activation-based seeding, so this is not cosmetic")
     finally:
         await conn.close()
+
+
+# ── A1: falsifiability and temporal verdicts ────────────────────────────────
+
+async def _hyp(conn, *, desc, predicate, status='speculative',
+               confirming=0, refuting=0, horizon=None, valid_from=None):
+    import json as _j
+    return await conn.fetchval(
+        """INSERT INTO symbol_hypotheses
+               (description, path_nodes, path_edges, novelty_score, plausibility,
+                confidence, status, test_predicate, evidence_confirming,
+                evidence_refuting, horizon_at, valid_from)
+           VALUES ($1,'[]'::jsonb,'[]'::jsonb,0.5,0.5,0.5,$2,$3::jsonb,$4,$5,$6,$7)
+           RETURNING id""",
+        desc, status, _j.dumps(predicate), confirming, refuting, horizon, valid_from)
+
+
+async def test_silence_past_the_horizon_refutes_a_falsifiable_hypothesis():
+    """95.2% of 482 live hypotheses sat in `speculative`, never revisited.
+
+    They did not fail — nothing COULD make them fail, because a claim with no
+    deadline is never wrong, only pending. This is the channel through which
+    absence of evidence becomes evidence.
+    """
+    from datetime import datetime, timedelta, timezone
+    from nmem_sym import hypothesis as H
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+        await conn.execute("DELETE FROM symbol_hypotheses")
+        past = datetime.now(timezone.utc) - timedelta(days=1)
+
+        falsifiable = await _hyp(
+            conn, desc="x causes y",
+            predicate={"kind": "ltm_observation", "watch_for": "w",
+                       "refute_when": "r", "falsifiable": True,
+                       "temporal_scope": "persistent"},
+            horizon=past)
+        # No refuting observation was ever offered, so silence says nothing
+        # about the claim — only about the test.
+        unfalsifiable = await _hyp(
+            conn, desc="vague claim",
+            predicate={"kind": "ltm_observation", "watch_for": "w",
+                       "falsifiable": False, "temporal_scope": "persistent"},
+            horizon=past)
+        # Partly borne out: under-evidenced, not refuted.
+        partly = await _hyp(
+            conn, desc="half seen",
+            predicate={"kind": "ltm_observation", "watch_for": "w",
+                       "refute_when": "r", "falsifiable": True,
+                       "temporal_scope": "persistent"},
+            horizon=past, confirming=1)
+        not_due = await _hyp(
+            conn, desc="still watching",
+            predicate={"kind": "ltm_observation", "watch_for": "w",
+                       "refute_when": "r", "falsifiable": True,
+                       "temporal_scope": "persistent"},
+            horizon=datetime.now(timezone.utc) + timedelta(days=7))
+
+        out = await H.expire_hypotheses_past_horizon(_Pool(conn))
+        assert out["expired"] == 1, out
+
+        async def status(hid):
+            return await conn.fetchval(
+                "SELECT status FROM symbol_hypotheses WHERE id = $1", hid)
+
+        assert await status(falsifiable) == "disputed"
+        assert await status(unfalsifiable) == "speculative", (
+            "silence refuted a hypothesis whose test could never have failed — "
+            "that manufactures an error signal out of the generator's weakness")
+        assert await status(partly) == "speculative", (
+            "a partly-evidenced claim is under-evidenced, not refuted")
+        assert await status(not_due) == "speculative"
+
+        assert await conn.fetchval(
+            "SELECT closure_reason FROM symbol_hypotheses WHERE id = $1",
+            falsifiable) == "refuted_by_silence", (
+            "a verdict from silence must be distinguishable from one from an "
+            "observation — it is weaker evidence")
+    finally:
+        await conn.close()
+
+
+async def test_a_belief_that_stops_holding_lapses_rather_than_being_refuted():
+    """The distinction a terminal status could not express.
+
+    `refuted` means it never held — the belief was an error. `lapsed` means it
+    held and the world moved on — the belief was CORRECT when formed. Recording a
+    regime change as an error would train the agent to distrust its own
+    well-evidenced conclusions.
+    """
+    from datetime import datetime, timedelta, timezone
+    from nmem_sym import config, hypothesis as H
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+        await conn.execute("DELETE FROM symbol_hypotheses")
+        thresh = config.settings.hypothesis_refutation_threshold
+        was = datetime.now(timezone.utc) - timedelta(days=30)
+
+        persistent = await _hyp(
+            conn, desc="x persistently causes y", status='grounded',
+            predicate={"kind": "ltm_observation", "watch_for": "w",
+                       "refute_when": "r", "falsifiable": True,
+                       "temporal_scope": "persistent"},
+            refuting=thresh, valid_from=was)
+        # A single occurrence does not stop having happened.
+        point = await _hyp(
+            conn, desc="x happened once", status='grounded',
+            predicate={"kind": "ltm_observation", "watch_for": "w",
+                       "refute_when": "r", "falsifiable": True,
+                       "temporal_scope": "point"},
+            refuting=thresh, valid_from=was)
+
+        out = await H.lapse_hypotheses_no_longer_holding(_Pool(conn))
+        assert out["lapsed"] == 1, out
+
+        row = await conn.fetchrow(
+            "SELECT status, valid_from, valid_until, closure_reason "
+            "FROM symbol_hypotheses WHERE id = $1", persistent)
+        assert row["status"] == "grounded", (
+            "a lapse must NOT be recorded as a refutation — the belief was right "
+            "when it was formed")
+        assert row["valid_until"] is not None, "the interval must be closed"
+        assert row["valid_from"] is not None, "and it must have a start"
+        assert row["valid_until"] > row["valid_from"]
+        assert row["closure_reason"] == "lapsed_regime_change"
+
+        assert await conn.fetchval(
+            "SELECT valid_until FROM symbol_hypotheses WHERE id = $1",
+            point) is None, "a point claim cannot lapse"
+
+        # Current belief = grounded AND valid_until IS NULL, the same bitemporal
+        # convention symbol_edges and the relational lane already use.
+        assert await conn.fetchval(
+            "SELECT count(*) FROM symbol_hypotheses "
+            "WHERE status = 'grounded' AND valid_until IS NULL") == 1
+
+        # Idempotent — a second sweep must not re-close the interval.
+        before = row["valid_until"]
+        await H.lapse_hypotheses_no_longer_holding(_Pool(conn))
+        assert await conn.fetchval(
+            "SELECT valid_until FROM symbol_hypotheses WHERE id = $1",
+            persistent) == before
+    finally:
+        await conn.close()
+
+
+async def test_a_retracted_edge_stops_confirming_a_hypothesis():
+    """`symbol_edges` has carried valid_from/valid_until since the start and the
+    symbolic lane never read them — all 2,308 of her edges have both NULL — so a
+    retracted edge went on confirming a claim about the present forever."""
+    from nmem_sym import hypothesis as H
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+        await conn.execute("DELETE FROM symbol_hypotheses")
+        vec = str([0.0] * 384)
+        ids = []
+        for label in ("alpha", "beta"):
+            ids.append(await conn.fetchval(
+                """INSERT INTO symbol_nodes (label, node_type, normalized_label,
+                       embedding, groundedness)
+                   VALUES ($1,'concept',$1,$2::vector,3) RETURNING id""",
+                label, vec))
+        hid = await _hyp(conn, desc="alpha causes beta",
+                         predicate={"kind": "edge_appearance",
+                                    "anchors": ["alpha", "beta"],
+                                    "expected_edge_type": "causes",
+                                    "watch_for": "w", "refute_when": "r",
+                                    "falsifiable": True})
+        row = await conn.fetchrow(
+            "SELECT id, created_at, description FROM symbol_hypotheses WHERE id=$1", hid)
+
+        async def edge(valid_until):
+            await conn.execute("DELETE FROM symbol_edges")
+            await conn.execute(
+                """INSERT INTO symbol_edges (source_id, target_id, edge_type,
+                       groundedness, valid_until)
+                   VALUES ($1,$2,'causes',3,$3)""", ids[0], ids[1], valid_until)
+
+        from datetime import datetime, timedelta, timezone
+        await edge(None)                       # still held
+        c, r, _ = await H._check_edge_appearance(
+            _Pool(conn), row, {"anchors": ["alpha", "beta"],
+                               "expected_edge_type": "causes"}, "confirms", set())
+        assert c == 1, "a live edge should confirm"
+
+        await edge(datetime.now(timezone.utc) - timedelta(days=1))   # retracted
+        c2, _r2, _ = await H._check_edge_appearance(
+            _Pool(conn), row, {"anchors": ["alpha", "beta"],
+                               "expected_edge_type": "causes"}, "confirms", set())
+        assert c2 == 0, (
+            "a retracted edge still confirmed the hypothesis; what was true then "
+            "is not evidence about now")
+    finally:
+        await conn.close()

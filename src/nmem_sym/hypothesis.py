@@ -1005,11 +1005,142 @@ async def store_hypotheses(
     return ids
 
 
+async def expire_hypotheses_past_horizon(pool, *, event_emitter=None) -> dict:
+    """Silence past the horizon refutes a FALSIFIABLE hypothesis.
+
+    95.2% of 482 live hypotheses sat in `speculative` having simply never been
+    revisited. They did not fail — nothing could make them fail, because a claim
+    with no deadline is never wrong, only pending. A horizon turns absence of
+    evidence into evidence.
+
+    TWO GUARDS, both deliberate:
+
+      * Only FALSIFIABLE hypotheses expire. If the generator never gave us an
+        observation that could fail, silence tells us about the test rather than
+        the claim, and expiring it would MANUFACTURE an error signal out of our
+        own weakness instead of discovering one in the world.
+
+      * Only hypotheses with NO confirming evidence at all. A claim that was
+        partly borne out but never crossed the threshold is under-evidenced, not
+        refuted; it stays speculative and keeps its horizon extended by the sweep
+        that did find something.
+
+    `closure_reason` records that this verdict came from silence, so a later
+    reader can tell it apart from one contradicted by an observation. That
+    distinction matters: refutation-by-silence is weaker evidence, and a future
+    caller may reasonably choose not to apply LTD for it.
+    """
+    out = {"expired": 0, "skipped_unfalsifiable": 0}
+    try:
+        due = await pool.fetch(
+            """
+            SELECT id, description, test_predicate, evidence_confirming,
+                   evidence_refuting, path_edges, horizon_at
+            FROM symbol_hypotheses
+            WHERE status = 'speculative'
+              AND horizon_at IS NOT NULL
+              AND horizon_at <= NOW()
+            ORDER BY horizon_at
+            LIMIT 200
+            """)
+    except Exception as e:  # noqa: BLE001 — a sweep must not break the cycle
+        log.debug("horizon sweep unavailable: %s", e)
+        out["unavailable"] = True
+        return out
+
+    for row in due:
+        predicate = _coerce_predicate(row["test_predicate"])
+        if not predicate.get("falsifiable"):
+            # Should not be reachable — horizon_at is only set for falsifiable
+            # predicates — but a hand-written or back-filled row could get here,
+            # and silently refuting it would be the worst kind of wrong.
+            out["skipped_unfalsifiable"] += 1
+            continue
+        if (row["evidence_confirming"] or 0) > 0:
+            continue
+        await update_hypothesis_status(
+            pool, row["id"], "disputed", grounded_by=[],
+            closure_reason="refuted_by_silence",
+        )
+        out["expired"] += 1
+        await _emit_hypothesis_event(
+            event_emitter, "hypothesis.disputed", row, [],
+        )
+        log.info("  Hypothesis %s refuted by silence past horizon: %s",
+                 row["id"], (row["description"] or "")[:90])
+    if out["expired"]:
+        log.info("  Horizon sweep: %d refuted by silence", out["expired"])
+    return out
+
+
+async def lapse_hypotheses_no_longer_holding(pool, *, embedder=None,
+                                             event_emitter=None) -> dict:
+    """A grounded belief that stops holding has LAPSED, not been refuted.
+
+    This is the distinction a terminal `status` could not express, and getting it
+    wrong teaches the opposite of the lesson:
+
+      * refuted — it never held. The belief was an error, so LTD is right: weaken
+        the edges that suggested it.
+      * lapsed — it held, and the world moved on. The belief was CORRECT when
+        formed. Applying LTD here would punish edges for having been right, and
+        would train the agent to distrust its own well-evidenced conclusions.
+
+    So a lapse sets `valid_until` and leaves `status = 'grounded'` — the row now
+    reads "this held from valid_from to valid_until" — and applies NO plasticity.
+    Current belief is `status = 'grounded' AND valid_until IS NULL`, which is the
+    bitemporal convention `symbol_edges` and the relational lane already use.
+
+    Only `persistent` claims can lapse. A `point` claim asserted a single
+    occurrence, and that occurrence does not stop having happened.
+    """
+    out = {"lapsed": 0, "checked": 0}
+    try:
+        held = await pool.fetch(
+            """
+            SELECT id, description, test_predicate, evidence_refuting,
+                   valid_from, created_at
+            FROM symbol_hypotheses
+            WHERE status = 'grounded'
+              AND valid_until IS NULL
+              AND evidence_refuting >= $1
+            ORDER BY evidence_refuting DESC
+            LIMIT 100
+            """,
+            config.settings.hypothesis_refutation_threshold)
+    except Exception as e:  # noqa: BLE001
+        log.debug("lapse sweep unavailable: %s", e)
+        out["unavailable"] = True
+        return out
+
+    for row in held:
+        out["checked"] += 1
+        predicate = _coerce_predicate(row["test_predicate"])
+        if predicate.get("temporal_scope") != "persistent":
+            continue
+        await pool.execute(
+            """
+            UPDATE symbol_hypotheses
+            SET valid_until = NOW(),
+                closure_reason = 'lapsed_regime_change',
+                evaluated_at = NOW()
+            WHERE id = $1 AND valid_until IS NULL
+            """, row["id"])
+        out["lapsed"] += 1
+        log.info("  Hypothesis %s LAPSED (held, no longer): %s",
+                 row["id"], (row["description"] or "")[:90])
+    if out["lapsed"]:
+        log.info("  Lapse sweep: %d beliefs stopped holding (no LTD applied — "
+                 "they were right when formed)", out["lapsed"])
+    return out
+
+
 async def update_hypothesis_status(
     pool: asyncpg.Pool,
     hypothesis_id: int,
     status: str,
     grounded_by: list[int] | None = None,
+    closure_reason: str | None = None,
 ):
     """Transition hypothesis status: speculative → grounded | disputed | archived.
 
@@ -1029,12 +1160,19 @@ async def update_hypothesis_status(
     await pool.execute(
         """
         UPDATE symbol_hypotheses
-        SET status = $2, grounded_by = $3::jsonb, evaluated_at = NOW()
+        SET status = $2, grounded_by = $3::jsonb, evaluated_at = NOW(),
+            closure_reason = COALESCE($4, closure_reason),
+            -- A hypothesis that becomes grounded starts HOLDING now. Recorded
+            -- here so "when did she come to believe this" is answerable, and so
+            -- a later lapse has a start for its interval.
+            valid_from = CASE WHEN $2 = 'grounded' AND valid_from IS NULL
+                              THEN NOW() ELSE valid_from END
         WHERE id = $1
         """,
         hypothesis_id,
         status,
         json.dumps(grounded_by) if grounded_by else None,
+        closure_reason,
     )
     if status in TERMINAL_VERDICTS:
         await record_verdict(pool, hypothesis_id, status)
@@ -1692,6 +1830,47 @@ async def _check_ltm_observation(
         else:
             confirming_ids.append(m["id"])
 
+    # ── Tier 3: search for the REFUTING observation in its own right ──
+    #
+    # This is what was missing, and it is why `disputed` had never once occurred
+    # across 482 live hypotheses. The two-sided accumulator, the thresholds and
+    # the LTD path all existed; nothing ever FED the refuting side, because the
+    # search only ever looked for `watch_for`. Refuting evidence turned up only
+    # when the LLM judge happened to classify a watch_for-similar row as
+    # contradicting — an accident, not a test.
+    #
+    # `refute_when` is a different observation, so it needs its own embedding and
+    # its own search. Runs on the embedding tier regardless of whether the LLM
+    # judge ran, because a missing LLM budget must not silently remove the only
+    # channel through which the agent can discover it was wrong.
+    refute_query = (predicate.get("refute_query_hint")
+                    or predicate.get("refute_when") or "")
+    if refute_query:
+        try:
+            r_emb = embedder.embed(refute_query)
+            r_matches = await pool.fetch(
+                f"""
+                SELECT id FROM nmem_long_term_memory
+                WHERE created_at > $2
+                  AND embedding IS NOT NULL
+                  AND 1 - (embedding <=> $1::vector) > {sim}
+                ORDER BY 1 - (embedding <=> $1::vector) DESC
+                LIMIT 10
+                """,
+                json.dumps(r_emb), _naive(row["created_at"]),
+            )
+            for m in r_matches:
+                # Never let one observation count on both sides: a row already
+                # taken as confirming stays confirming, and the dedupe set still
+                # applies across cycles.
+                if (m["id"] in seen_ids or m["id"] in confirming_ids
+                        or m["id"] in refuting_ids):
+                    continue
+                refuting_ids.append(m["id"])
+        except Exception as e:  # noqa: BLE001 — a failed refute search must not
+            # take down the confirming result we already have
+            log.debug("  refuting-evidence search failed: %s", e)
+
     # Cap per-pass increments to prevent a single noisy LTM batch from
     # crossing the threshold in one go.
     confirming_ids = confirming_ids[:3]
@@ -1745,6 +1924,14 @@ async def _check_edge_appearance(
           AND LOWER(b.label) = LOWER($2)
           AND e.edge_type = ANY($4::text[])
           AND e.created_at > $3
+          -- Only edges that are STILL HELD count as confirming a claim about
+          -- now. `symbol_edges` has carried valid_from/valid_until from the
+          -- start ("NULL = always true" / "NULL = still true") and the
+          -- relational lane uses them, but the symbolic lane never has — so a
+          -- retracted edge went on confirming a hypothesis forever. NULL means
+          -- unbounded, which is the existing convention.
+          AND (e.valid_from IS NULL OR e.valid_from <= NOW())
+          AND (e.valid_until IS NULL OR e.valid_until > NOW())
         LIMIT 3
         """,
         anchor_a, anchor_b, row["created_at"], edge_types,

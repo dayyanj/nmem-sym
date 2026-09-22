@@ -1095,6 +1095,30 @@ class DreamstateScheduler:
             except Exception as e:
                 log.warning("  Hypothesis auto-grounding failed: %s", e)
 
+            # ── Temporal verdicts, AFTER accumulation ──
+            #
+            # Order matters. The horizon sweep asks "did anything turn up by the
+            # deadline", so it must run once this cycle's evidence has landed,
+            # or a hypothesis confirmed moments ago would be refuted by a
+            # silence that is no longer true.
+            try:
+                from nmem_sym.hypothesis import (
+                    expire_hypotheses_past_horizon,
+                    lapse_hypotheses_no_longer_holding,
+                )
+                horizon = await expire_hypotheses_past_horizon(
+                    self._pool, event_emitter=drive_emit)
+                stats.hypotheses_disputed += horizon.get("expired", 0)
+                # Lapses are NOT counted as disputes. A belief that held and
+                # then stopped holding was not an error, and folding it into the
+                # dispute count would make the agent look wrong for having been
+                # right at the time.
+                await lapse_hypotheses_no_longer_holding(
+                    self._pool, embedder=self._embedder,
+                    event_emitter=drive_emit)
+            except Exception as e:  # noqa: BLE001
+                log.warning("  Temporal hypothesis sweeps failed: %s", e)
+
         # Step 9: Retention — prune unbounded generative output (TTL cleanup).
         # Supersedes the old blanket archive_stale_hypotheses (which deleted
         # every status at one 30d TTL): run_retention is status/deadline-aware
