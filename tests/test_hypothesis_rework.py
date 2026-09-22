@@ -120,15 +120,68 @@ class TestPromptRewrite:
             end_label="B",
             domain="pharmacology",
             seed_query="metformin safety",
+            edge_vocabulary="causes, part_of",
         )
         # Must ask for the five output fields
         for field_name in ("hypothesis", "mechanism", "test", "surprise_level", "plausibility"):
             assert field_name in prompt, f"prompt missing '{field_name}'"
 
+    def test_prompt_demands_a_falsifying_observation(self):
+        """99.3% of 482 live hypotheses were emitted `confirms`-only.
+
+        The prompt used to carry ONE observation plus a polarity label, and said
+        "usually confirms" — so the model complied and the test could only ever
+        succeed. A test with no failing observation is not a test.
+        """
+        prompt = hypothesis.PLAUSIBILITY_PROMPT.format(
+            path_description="x", start_label="A", end_label="B",
+            domain="general", seed_query="?", edge_vocabulary="causes",
+        )
+        # In the OUTPUT SCHEMA, not merely in the prose above it. A first version
+        # checked the whole prompt and so passed when the field was deleted from
+        # the JSON template but left in the explanation — the model emits the
+        # schema, not the commentary.
+        schema = prompt[prompt.index("Respond with ONLY a JSON object"):]
+        assert "refute_when" in schema, (
+            "the output schema does not ask for a refuting observation, so the "
+            "model has nothing to fill in")
+        assert "REQUIRED" in prompt, "refute_when must not be presented as optional"
+        # And it must not invite a negation, which is unobservable.
+        assert "not its negation" in prompt or "not observable" in prompt
+
+    def test_prompt_carries_temporal_scope_and_horizon(self):
+        """What is true today may not be true tomorrow, and vice versa.
+
+        Without a scope a contradiction cannot be told apart from a change, and
+        without a horizon silence never counts — which is why 95.2% of her
+        hypotheses sit in `speculative` having simply never been revisited.
+        """
+        prompt = hypothesis.PLAUSIBILITY_PROMPT.format(
+            path_description="x", start_label="A", end_label="B",
+            domain="general", seed_query="?", edge_vocabulary="causes",
+        )
+        schema = prompt[prompt.index("Respond with ONLY a JSON object"):]
+        for token in ("temporal_scope", "horizon_days"):
+            assert token in schema, f"output schema missing '{token}'"
+        for token in ("persistent", "windowed", "point"):
+            assert token in prompt, f"prompt does not explain '{token}'"
+
+    def test_prompt_constrains_the_edge_vocabulary(self):
+        """59.1% of edge_appearance predicates named a type the graph lacks."""
+        prompt = hypothesis.PLAUSIBILITY_PROMPT.format(
+            path_description="x", start_label="A", end_label="B",
+            domain="general", seed_query="?",
+            edge_vocabulary="causes, part_of, correlates_with",
+        )
+        assert "causes, part_of, correlates_with" in prompt, (
+            "the live vocabulary is not reaching the generator")
+        assert "unresolvable" in prompt.lower()
+
     def test_prompt_asks_for_testable_claim_not_just_rating(self):
         prompt = hypothesis.PLAUSIBILITY_PROMPT.format(
             path_description="x", start_label="A", end_label="B",
             domain="general", seed_query="?",
+            edge_vocabulary="causes, part_of",
         )
         # The old prompt asked "Is there a plausible direct relationship?"
         # The new one asks for proposition + mechanism + test.
@@ -141,6 +194,7 @@ class TestPromptRewrite:
             path_description="x", start_label="A", end_label="B",
             domain="pharmacology",
             seed_query="metformin renal safety",
+            edge_vocabulary="causes, part_of",
         )
         assert "pharmacology" in prompt
         assert "metformin renal safety" in prompt
@@ -590,3 +644,86 @@ class TestSchemaInSyncWithInsert:
                 f"will fail on the post-0.5.1 INSERT in "
                 f"hypothesis.store_hypotheses. See codex review of 0.5.1."
             )
+
+
+# ──────────────────────────────────────────────────────────────
+# A1 — falsifiability and temporal validity
+# ──────────────────────────────────────────────────────────────
+
+
+class TestFalsifiableTemporalPredicates:
+    """Measured on a restored 19 Sep copy of a live brain: 402 of 405 predicates
+    (99.3%) were `confirms`-only, 59.1% of edge predicates named an edge type the
+    graph does not have, and `disputed` had NEVER occurred in 482 hypotheses.
+
+    A system that cannot be wrong cannot learn, so these pin the two properties
+    that make being wrong possible: a failing observation, and a deadline.
+    """
+
+    @staticmethod
+    def _p(raw):
+        return hypothesis._normalise_test_predicate(
+            raw, fallback_anchors=["a", "b"], fallback_watch_for="t")
+
+    def test_a_predicate_without_a_refuting_observation_is_not_falsifiable(self):
+        p = self._p({"kind": "edge_appearance", "watch_for": "x causes y",
+                     "polarity": "confirms"})
+        assert p["falsifiable"] is False, (
+            "the old shape — one observation plus a polarity label — must not be "
+            "counted as a test; 99.3% of live hypotheses had exactly this shape")
+
+    def test_a_refuting_observation_makes_it_falsifiable(self):
+        p = self._p({"kind": "edge_appearance", "watch_for": "x causes y",
+                     "refute_when": "y occurs with no x beforehand"})
+        assert p["falsifiable"] is True
+        assert p["refute_when"]
+        assert p["refute_query_hint"], "the refuting side needs its own search hint"
+
+    def test_silence_never_refutes_an_unfalsifiable_hypothesis(self):
+        """Absence of evidence is evidence only when the test could have failed.
+
+        Otherwise the horizon would manufacture an error signal out of the
+        generator's weakness rather than discovering one in the world.
+        """
+        from datetime import datetime, timezone
+        now = datetime(2026, 9, 22, tzinfo=timezone.utc)
+        weak = self._p({"kind": "ltm_observation", "watch_for": "w"})
+        assert hypothesis.predicate_horizon(weak, now) is None
+        strong = self._p({"kind": "ltm_observation", "watch_for": "w",
+                          "refute_when": "r"})
+        assert hypothesis.predicate_horizon(strong, now) is not None
+
+    def test_a_point_claim_has_no_deadline(self):
+        """One occurrence suffices and may arrive at any time, so silence about a
+        point claim is genuinely uninformative — unlike a persistent one."""
+        from datetime import datetime, timezone
+        now = datetime(2026, 9, 22, tzinfo=timezone.utc)
+        pt = self._p({"kind": "ltm_observation", "watch_for": "w",
+                      "refute_when": "r", "temporal_scope": "point"})
+        assert hypothesis.predicate_horizon(pt, now) is None
+        persistent = self._p({"kind": "ltm_observation", "watch_for": "w",
+                              "refute_when": "r", "temporal_scope": "persistent"})
+        assert hypothesis.predicate_horizon(persistent, now) is not None
+
+    def test_temporal_scope_defaults_and_is_validated(self):
+        assert self._p({"watch_for": "w"})["temporal_scope"] == "persistent"
+        assert self._p({"watch_for": "w",
+                        "temporal_scope": "nonsense"})["temporal_scope"] == "persistent"
+        for scope in ("persistent", "windowed", "point"):
+            assert self._p({"watch_for": "w",
+                            "temporal_scope": scope})["temporal_scope"] == scope
+
+    def test_horizon_is_clamped_to_something_sane(self):
+        assert self._p({"watch_for": "w", "horizon_days": 99999})["horizon_days"] == 365.0
+        assert self._p({"watch_for": "w", "horizon_days": 0})["horizon_days"] > 0
+        assert self._p({"watch_for": "w", "horizon_days": "junk"})["horizon_days"] > 0
+
+    def test_the_old_shape_still_parses(self):
+        """Her 482 existing hypotheses must keep working — they are simply
+        recorded as unfalsifiable rather than rejected."""
+        p = self._p({"kind": "edge_appearance", "anchors": ["a", "b"],
+                     "watch_for": "w", "polarity": "confirms",
+                     "ltm_query_hint": "h", "expected_edge_type": "causes"})
+        assert p["kind"] == "edge_appearance"
+        assert p["expected_edge_type"] == "causes"
+        assert p["falsifiable"] is False

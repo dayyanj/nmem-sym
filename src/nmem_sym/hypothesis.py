@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import time
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 
 import asyncpg
@@ -96,14 +97,41 @@ Based on this path AND your knowledge of {domain}:
    play. Usually "confirms" but for hypotheses framed as negations
    (e.g. "X does NOT cause Y"), "refutes" is correct.
 
+   "refute_when" is REQUIRED and is the whole point of the test: the
+   concrete observation that would show the hypothesis is WRONG. It is
+   a different observation from watch_for, not its negation — "X does
+   not cause Y" is not observable, but "Y occurs with no X beforehand"
+   is. If you cannot state one, the hypothesis is not worth recording;
+   say so in "test" and keep refute_when empty rather than inventing a
+   condition that cannot be seen.
+
+   "temporal_scope" says how long the claim is asserted to hold, because
+   what is true now may not be later:
+     "persistent" — expected to keep holding. A later contradiction
+                    means the world CHANGED, not that you were wrong.
+     "windowed"   — expected to hold for a bounded period.
+     "point"      — one occurrence is enough; it cannot lapse.
+
+   "horizon_days" is how long to watch before silence counts against
+   the hypothesis. Short for things that should show up quickly, long
+   for slow relationships. Without it a hypothesis never fails, it is
+   just never revisited.
+
    "ltm_query_hint" is the embedding-search query — terser than
    watch_for, optimized for similarity match.
 
    "expected_edge_type" is OPTIONAL — only set it when
-   kind="edge_appearance". The exact edge type the watcher should
-   look for (e.g. "causes", "prevents", "correlates_with"). If
-   omitted, the watcher checks any causal-class edge between the
-   anchors as the safer default.
+   kind="edge_appearance". It MUST be one of the edge types this graph
+   actually uses, listed here:
+
+   {edge_vocabulary}
+
+   Inventing a type outside that list makes the test unresolvable: the
+   watcher looks for an edge that can never appear, so the hypothesis
+   can neither be confirmed nor refuted. 59% of previously generated
+   predicates failed this way. If none of the listed types fits, omit
+   the field and the watcher will check any causal-class edge between
+   the anchors.
 
 Respond with ONLY a JSON object (no other text):
 {{
@@ -116,8 +144,12 @@ Respond with ONLY a JSON object (no other text):
     "kind": "ltm_observation" | "edge_appearance" | "prediction_outcome",
     "anchors": ["<concept>", "<concept>"],
     "watch_for": "<concrete expected observation>",
+    "refute_when": "<concrete observation that would show this is WRONG>",
     "polarity": "confirms" | "refutes",
-    "ltm_query_hint": "<short phrase for similarity search>"
+    "ltm_query_hint": "<short phrase for similarity search>",
+    "refute_query_hint": "<short phrase for the refuting observation>",
+    "temporal_scope": "persistent" | "windowed" | "point",
+    "horizon_days": <number>
   }}
 }}"""
 
@@ -231,6 +263,23 @@ class HypothesisCandidate:
 _VALID_PREDICATE_KINDS = {"ltm_observation", "edge_appearance", "prediction_outcome"}
 _VALID_POLARITIES = {"confirms", "refutes"}
 
+# How long a claim is asserted to hold. Truth here is time-bounded — a
+# relationship that holds today may not next month — so a test that does not say
+# WHEN it should hold cannot be evaluated, only accumulated.
+#
+#   persistent — expected to keep holding; a later contradiction is a LAPSE
+#                (the world moved), not an error
+#   windowed   — expected to hold for a bounded period; silence past the horizon
+#                refutes it
+#   point      — a single occurrence is enough; it never lapses
+_VALID_TEMPORAL_SCOPES = {"persistent", "windowed", "point"}
+
+# Default watch period before absence of evidence counts against a falsifiable
+# hypothesis. Conservative: long enough that a quiet week does not refute a real
+# claim, short enough that hypotheses stop living forever (95.2% of hers sit in
+# `speculative` having never been revisited).
+_DEFAULT_HORIZON_DAYS = 14
+
 
 def _normalise_test_predicate(
     raw: dict,
@@ -281,6 +330,28 @@ def _normalise_test_predicate(
     if polarity not in _VALID_POLARITIES:
         polarity = "confirms"
 
+    # ── Falsifiability: the observation that would make this WRONG ──
+    #
+    # The old contract carried one `watch_for` plus a polarity LABEL, and the
+    # prompt said "usually confirms" — so 99.3% of 482 live hypotheses were
+    # emitted as `confirms` and the test could only ever succeed. A test with no
+    # failing observation is not a test.
+    #
+    # `refute_when` is a SEPARATE observation, not the negation of `watch_for`:
+    # "X does not cause Y" is not observable, whereas "Y occurs without X" is.
+    refute_when = str(raw.get("refute_when") or "").strip()
+    refute_query_hint = str(raw.get("refute_query_hint") or "").strip() or refute_when
+
+    temporal_scope = str(raw.get("temporal_scope") or "").strip().lower()
+    if temporal_scope not in _VALID_TEMPORAL_SCOPES:
+        temporal_scope = "persistent"
+
+    try:
+        horizon_days = float(raw.get("horizon_days") or 0) or _DEFAULT_HORIZON_DAYS
+    except (TypeError, ValueError):
+        horizon_days = _DEFAULT_HORIZON_DAYS
+    horizon_days = max(1.0, min(horizon_days, 365.0))
+
     ltm_query_hint = str(raw.get("ltm_query_hint") or "").strip()
     if not ltm_query_hint:
         ltm_query_hint = watch_for
@@ -296,10 +367,42 @@ def _normalise_test_predicate(
         "watch_for": watch_for,
         "polarity": polarity,
         "ltm_query_hint": ltm_query_hint,
+        "temporal_scope": temporal_scope,
+        "horizon_days": horizon_days,
+        # Recorded explicitly so the watcher never has to INFER whether silence
+        # is meaningful, and so the share of falsifiable hypotheses is a
+        # queryable number rather than something to be re-derived.
+        "falsifiable": bool(refute_when),
     }
+    if refute_when:
+        out["refute_when"] = refute_when
+        out["refute_query_hint"] = refute_query_hint
     if expected_edge_type:
         out["expected_edge_type"] = expected_edge_type
     return out
+
+
+def predicate_horizon(predicate: dict, created_at):
+    """When this test should have produced an observation.
+
+    Past this with no confirming evidence, silence refutes a FALSIFIABLE
+    hypothesis. It must never refute an unfalsifiable one: if the generator gave
+    us no failing observation, absence tells us nothing about the claim, only
+    about the test — and punishing the hypothesis for the test's weakness would
+    manufacture an error signal rather than discover one.
+    """
+    from datetime import timedelta
+    if not isinstance(predicate, dict) or not predicate.get("falsifiable"):
+        return None
+    if predicate.get("temporal_scope") == "point":
+        # A single occurrence suffices and may come at any time; silence here is
+        # genuinely uninformative.
+        return None
+    try:
+        days = float(predicate.get("horizon_days") or _DEFAULT_HORIZON_DAYS)
+    except (TypeError, ValueError):
+        days = _DEFAULT_HORIZON_DAYS
+    return created_at + timedelta(days=days)
 
 
 # ── Stage 1: Find novel paths ──────────────────────────────
@@ -703,6 +806,21 @@ async def score_plausibility(
          for nid in (c.path_node_ids or [])],
     ) if pool_for_evidence is not None else {}
 
+    # The live edge vocabulary, supplied to the generator rather than only
+    # measured after the fact. `live_edge_vocabulary` already existed — Phase 0
+    # added it to COUNT unresolvable predicates — but nothing fed it back into
+    # generation, so the model kept inventing types (59.1% of edge_appearance
+    # predicates named something the graph does not have, making those tests
+    # unresolvable in both directions).
+    edge_vocab_str = "(unavailable — omit expected_edge_type)"
+    if pool_for_evidence is not None:
+        try:
+            vocab = await live_edge_vocabulary(pool_for_evidence)
+            if vocab:
+                edge_vocab_str = ", ".join(sorted(vocab))
+        except Exception as e:  # noqa: BLE001 — generation must not depend on it
+            log.debug("edge vocabulary unavailable for generation: %s", e)
+
     for c in ranked[:config.HYPOTHESIS_MAX_PER_ACTIVATION]:
         # Build path description
         parts = []
@@ -721,6 +839,7 @@ async def score_plausibility(
             end_label=c.path_labels[-1],
             domain=domain_str,
             seed_query=seed_str,
+            edge_vocabulary=edge_vocab_str,
         )
 
         try:
@@ -833,12 +952,19 @@ async def store_hypotheses(
                  novelty_score, plausibility, confidence, status,
                  seed_query, seed_node_ids, domain_context,
                  mechanism, test_description, surprise_level,
-                 hypothesis_type, test_predicate, surprise_source)
+                 hypothesis_type, test_predicate, surprise_source,
+                 horizon_at)
             VALUES ($1, $2::jsonb, $3::jsonb,
                     $4, $5, $6, 'speculative',
                     $7, $8::jsonb, $9,
                     $10, $11, $12,
-                    $13, $14::jsonb, $15::jsonb)
+                    $13, $14::jsonb, $15::jsonb,
+                    -- Set at birth, from the predicate's own horizon, so the
+                    -- deadline is the generator's claim rather than a global
+                    -- sweep policy applied retrospectively. NULL when the test
+                    -- is not falsifiable: silence must never refute a
+                    -- hypothesis whose test could not have failed anyway.
+                    $16)
             RETURNING id
             """,
             c.description or f"[{c.path_labels[0]}] may relate to [{c.path_labels[-1]}]",
@@ -856,6 +982,7 @@ async def store_hypotheses(
             c.hypothesis_type or "path_bridge",
             json.dumps(c.test_predicate) if c.test_predicate else None,
             json.dumps(c.surprise_source) if c.surprise_source else None,
+            predicate_horizon(c.test_predicate or {}, datetime.now(timezone.utc)),
         )
         ids.append(row["id"])
         log.info(f"  Stored hypothesis #{row['id']}: confidence={c.confidence:.2f}")
