@@ -2321,12 +2321,13 @@ async def ledger_rates(pool: asyncpg.Pool, window_days: int | None = None) -> di
     """
     window = (window_days if window_days is not None
               else config.settings.hypothesis_metrics_window_days)
-    # NOTE ledger_unfalsified will read 0 until Phase 3 introduces the
-    # terminal `unfalsified` status (decision D4). Until then a never-resolved
-    # hypothesis is DELETED by run_retention at the speculative TTL and is
-    # never ledgered at all, so a 0 here means "not yet implemented", NOT
-    # "nothing went unfalsified" — on current data the true figure is most of
-    # the population. Do not build an alert on this field before Phase 3.
+    # D4 LANDED (design §17): `ledger_unfalsified` now has a producer —
+    # bridge._retire_unfalsifiable archives a speculation that has failed to
+    # ground `uncertainty_giveup_attempts` times and ledgers the verdict. A 0
+    # here therefore means "nothing went unfalsified" again, and the field is
+    # safe to alert on. It reads 0 on a deployment that leaves the knob at its
+    # default 0 (never give up), which `ledger_unfalsified_implemented` cannot
+    # distinguish — check the config, not just the flag, before concluding.
     # `ledger_unavailable` starts TRUE and is cleared only on a successful
     # read. Without it the fail-open's hard zeros are indistinguishable from a
     # genuinely empty ledger — which is exactly how a syntax error in this
@@ -2338,7 +2339,12 @@ async def ledger_rates(pool: asyncpg.Pool, window_days: int | None = None) -> di
         "ledger_superseded": 0, "ledger_resolved": 0,
         "ledger_hit_rate": None, "ledger_refutation_rate": None,
         "ledger_window_days": window,
-        "ledger_unfalsified_implemented": False,
+        # D4 LANDED (design §17): the terminal `unfalsified` status now has a producer
+        # (bridge._retire_unfalsifiable, gated by uncertainty_giveup_attempts), so a 0 in
+        # `ledger_unfalsified` once again means "nothing went unfalsified" rather than "not
+        # implemented". The flag stays in the payload because consumers read it to decide whether
+        # the count is interpretable; it is now True.
+        "ledger_unfalsified_implemented": True,
         "ledger_rows": 0, "ledger_nongradable": 0, "ledger_reversals": 0,
         "ledger_unavailable": True,
     }
