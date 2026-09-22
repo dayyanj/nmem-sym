@@ -4195,11 +4195,20 @@ class SymbolBridge:
             # NON-TERMINAL rows: a bump must not disturb an achieved/failed/abandoned goal (a
             # re-request of terminal work is a separate concern that dedup's terminal cooldown owns).
             if gid is not None and gid > 0:
+                # MERGE the injection's source_ref too (jsonb ||, right-wins): when create_goal dedups
+                # to an existing goal that lacks this provenance (e.g. a persona objective or a prior
+                # drive goal), the reinforce must still stamp it — else a chat injection that deduped
+                # would leave the goal WITHOUT origin='chat', so the chat-aware pursuit would exclude it
+                # and persona reconciliation could retire it. Existing keys (scope_node_id, drive, …)
+                # survive; empty source_ref → '{}' → a no-op merge.
+                import json as _json
                 try:
                     await self._graph.pool.execute(
-                        "UPDATE symbol_goals SET priority = GREATEST(priority, $2), updated_at = now() "
+                        "UPDATE symbol_goals SET priority = GREATEST(priority, $2), "
+                        "source_ref = COALESCE(source_ref, '{}'::jsonb) || $3::jsonb, "
+                        "updated_at = now() "
                         "WHERE id = $1 AND status NOT IN ('achieved','failed','abandoned')",
-                        gid, float(priority))
+                        gid, float(priority), _json.dumps(source_ref or {}))
                 except Exception as e:  # noqa: BLE001 — the bump is best-effort; the goal still exists
                     log.warning("inject_goal priority reinforce failed for #%s: %s", gid, e)
             return gid

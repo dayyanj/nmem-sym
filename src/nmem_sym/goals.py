@@ -1116,6 +1116,7 @@ async def find_active_goals(
 async def get_actionable_goals(
     pool, *, source_type: str | None = None, limit: int = 5, min_priority: float = 0.0,
     owner_agent: str | None = None, plan_states: tuple = ("none", "executing"),
+    or_origin: str | None = None,
 ) -> list[Goal]:
     """Actionable goals for a host actuator to pursue, ranked by PRIORITY (not query
     similarity, unlike find_active_goals). Filters to the active status set and, optionally,
@@ -1139,6 +1140,11 @@ async def get_actionable_goals(
     if bad:
         raise ValueError(f"get_actionable_goals: unknown plan_states {bad}")
     ps = "plan_state IN (" + ", ".join(f"'{s}'" for s in plan_states) + ")"
+    # `or_origin` (§): UNION a second admission into the source_type filter — a goal qualifies if it
+    # matches source_type OR its source_ref->>'origin' equals or_origin (e.g. 'drive_intent' OR the
+    # human-directed 'chat' goals the drive pursuit admits). ONE ranked+limited query, so FIFO
+    # (created_at ASC) is preserved and a chat goal is never hidden behind `limit` higher-priority
+    # non-chat rows. None → the OR arm is dead and this is the plain source_type filter (unchanged).
     rows = await pool.fetch(f"""
         SELECT id, objective, priority, status, parent_id, depth, progress,
                impasse_cycles, impasse_type, procedure_ids, source_type, source_ref
@@ -1146,11 +1152,12 @@ async def get_actionable_goals(
         WHERE status IN ('pending', 'active', 'decomposed')
           AND {ps}
           AND priority >= $1
-          AND ($2::text IS NULL OR source_type = $2)
+          AND (($2::text IS NULL OR source_type = $2)
+               OR ($5::text IS NOT NULL AND source_ref->>'origin' = $5))
           AND ($4::text IS NULL OR owner_agent = $4)
         ORDER BY priority DESC, created_at ASC
         LIMIT $3
-    """, min_priority, source_type, limit, owner_agent)
+    """, min_priority, source_type, limit, owner_agent, or_origin)
 
     return [
         Goal(
