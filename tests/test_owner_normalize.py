@@ -9,12 +9,17 @@ from nmem_sym.owner_normalize import normalize_owner_scope, _rowcount, _TABLES
 
 
 class _FakePool:
-    def __init__(self, counts=None, missing=(), episodes_moved=0):
+    def __init__(self, counts=None, missing=(), episodes_moved=0, failures_moved=0,
+                 transitions_moved=0):
         self.counts = counts or {}
         self.missing = set(missing)
         self.updated: dict = {}
         self.episodes_moved = episodes_moved     # legacy '' episode rows to be moved/deleted
         self.episodes_inserted = False
+        self.failures_moved = failures_moved     # legacy '' failure rows to be moved/deleted (T035)
+        self.failures_inserted = False
+        self.transitions_moved = transitions_moved   # legacy '' transition rows moved (T019)
+        self.transitions_inserted = False
 
     async def execute(self, sql, *a):
         s = sql.strip()
@@ -34,6 +39,23 @@ class _FakePool:
             return f"INSERT 0 {self.episodes_moved}"
         if s.startswith("DELETE FROM symbol_relational_episodes"):
             return f"DELETE {self.episodes_moved}"
+        # Failure memory move-with-dedup (T035): owner partition already holds distilled rows,
+        # so it's a copy-ignoring-conflicts + delete-originals, not a plain owner UPDATE.
+        if s.startswith("INSERT INTO symbol_failures"):
+            if "symbol_failures" in self.missing:
+                raise RuntimeError("relation symbol_failures does not exist")
+            self.failures_inserted = True
+            return f"INSERT 0 {self.failures_moved}"
+        if s.startswith("DELETE FROM symbol_failures"):
+            return f"DELETE {self.failures_moved}"
+        # World-model transitions count-merge (T019).
+        if s.startswith("INSERT INTO symbol_transitions"):
+            if "symbol_transitions" in self.missing:
+                raise RuntimeError("relation symbol_transitions does not exist")
+            self.transitions_inserted = True
+            return f"INSERT 0 {self.transitions_moved}"
+        if s.startswith("DELETE FROM symbol_transitions"):
+            return f"DELETE {self.transitions_moved}"
         return "OK"
 
 
@@ -48,6 +70,48 @@ def test_ledger_is_normalized():
     # The surfacing ledger MUST be included, else its legacy '' rows re-split the
     # relational self via the producer (codex owner-review #5).
     assert ("symbol_surfacing_ledger", "agent_id") in _TABLES
+
+
+@pytest.mark.asyncio
+async def test_world_model_transitions_merge_with_count_sum():
+    # T019: transitions are NOT a plain _TABLES UPDATE — a scoped writer can create an owner-owned
+    # transition before the fold runs, so the fold must SUM counts on collision (never abort and
+    # strand legacy history), then delete the originals.
+    assert not any(t == "symbol_transitions" for t, _ in _TABLES)   # not a plain UPDATE fold
+    pool = _FakePool(transitions_moved=4)
+    stats = await normalize_owner_scope(pool, "michelle")
+    assert pool.transitions_inserted is True
+    assert stats["symbol_transitions"] == 4
+
+
+@pytest.mark.asyncio
+async def test_transitions_missing_table_is_skipped_not_fatal():
+    pool = _FakePool(counts={"symbol_goals": 2}, missing={"symbol_transitions"},
+                     transitions_moved=3)
+    stats = await normalize_owner_scope(pool, "michelle")
+    assert stats.get("symbol_goals") == 2
+    assert "symbol_transitions" not in stats
+
+
+@pytest.mark.asyncio
+async def test_failures_move_with_dedup_onto_owner():
+    # T035: symbol_failures is NOT in the simple _TABLES UPDATE list — its owner partition
+    # already holds distilled (postmortem) rows, so it folds via INSERT-ON-CONFLICT-DO-NOTHING
+    # + DELETE (keep the distilled owner row, retire the raw '' duplicate).
+    assert not any(t == "symbol_failures" for t, _ in _TABLES)   # not a plain UPDATE fold
+    pool = _FakePool(failures_moved=6)
+    stats = await normalize_owner_scope(pool, "michelle")
+    assert pool.failures_inserted is True
+    assert stats["symbol_failures"] == 6
+
+
+@pytest.mark.asyncio
+async def test_failures_missing_table_is_skipped_not_fatal():
+    # A DB without symbol_failures (feature never enabled) must not abort the whole fold.
+    pool = _FakePool(counts={"symbol_goals": 2}, missing={"symbol_failures"}, failures_moved=3)
+    stats = await normalize_owner_scope(pool, "michelle")
+    assert stats.get("symbol_goals") == 2
+    assert "symbol_failures" not in stats
 
 
 @pytest.mark.asyncio

@@ -76,10 +76,20 @@ ON CONFLICT (agent_id, situation_key) DO UPDATE SET
 # Claim a batch atomically: mark rows consolidated AND return them in one statement, with
 # FOR UPDATE SKIP LOCKED so concurrent runs take DISJOINT batches (exactly-once even under
 # overlapping nightly + pressure-driven triggers or multiple workers).
-_CLAIM_SQL = """
+#
+# T028: the claim is OWNER-SCOPED. The old form claimed every agent's unconsolidated episodes
+# and attributed the mined patterns to the caller — so on a shared graph one agent's run swallowed
+# a peer's opposite-outcome episodes (and marked them consumed, starving the rightful owner). The
+# inner SELECT now filters to a single owner partition so each owner's experience consolidates
+# under its own key. `consolidate_all_owners` drives this per owner; a truthy owner claims exactly
+# that owner ($2), the '' bucket claims the legacy/unowned partition (owner_agent NULL or '').
+def _claim_sql(owner_scoped: bool) -> str:
+    owner_pred = ("AND owner_agent = $2" if owner_scoped
+                  else "AND (owner_agent IS NULL OR owner_agent = '')")
+    return f"""
 UPDATE symbol_episodes SET consolidated = TRUE
 WHERE id IN (
-    SELECT id FROM symbol_episodes WHERE NOT consolidated
+    SELECT id FROM symbol_episodes WHERE NOT consolidated {owner_pred}
     ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED
 )
 RETURNING id, action_type, status, goal_id, utility
@@ -157,14 +167,20 @@ def _row_to_episode(row) -> dict:
 
 
 async def consolidate_episodes(pool, *, agent_id: str = "", batch_limit: int = 1000) -> dict:
-    """Sweep unconsolidated episodes into the per-situation pattern ledger, then mark them
-    consumed (exactly once). Returns a summary dict. No-op (``enabled=False``) unless
+    """Sweep ONE owner's unconsolidated episodes into the per-situation pattern ledger, then
+    mark them consumed (exactly once). ``agent_id`` scopes BOTH the claim (only this owner's
+    episodes) AND the attribution (patterns written under this owner) — so a shared graph never
+    lets one agent consume/attribute a peer's episodes (T028). A falsy ``agent_id`` claims the
+    legacy/unowned partition (``owner_agent`` NULL or ''). Use :func:`consolidate_all_owners` to
+    sweep every owner. Returns a summary dict. No-op (``enabled=False``) unless
     ``NMEM_SYM_CONSOLIDATION_ENABLED``. Best-effort; never raises."""
     if not getattr(config.settings, "consolidation_enabled", False):
         return {"enabled": False, "episodes": 0, "patterns": 0}
     if not await _ensure_table(pool):
         return {"episodes": 0, "patterns": 0, "error": "ensure_failed"}
 
+    owner_scoped = bool(agent_id)
+    claim_sql = _claim_sql(owner_scoped)
     episodes: list[dict] = []
     patterns: list[Pattern] = []
     try:
@@ -174,7 +190,8 @@ async def consolidate_episodes(pool, *, agent_id: str = "", batch_limit: int = 1
         # double-count.
         async with pool.acquire() as conn:
             async with conn.transaction():
-                rows = await conn.fetch(_CLAIM_SQL, batch_limit)
+                rows = (await conn.fetch(claim_sql, batch_limit, agent_id) if owner_scoped
+                        else await conn.fetch(claim_sql, batch_limit))
                 episodes = [_row_to_episode(r) for r in rows]
                 if episodes:
                     patterns = _mine_patterns(episodes)
@@ -199,6 +216,37 @@ async def consolidate_episodes(pool, *, agent_id: str = "", batch_limit: int = 1
     log.info("consolidated %d episodes → %d patterns (%d strategy, %d failure)",
              result["episodes"], result["patterns"], result["strategies"], result["failures"])
     return result
+
+
+async def consolidate_all_owners(pool, *, batch_limit: int = 1000) -> dict:
+    """Consolidate EVERY owner's unconsolidated episodes, each under its own owner (T028).
+
+    The keeper's dreamstate runs one graph-global consolidation pass, but episodes belong to
+    different agents — so this enumerates the distinct owner partitions among unconsolidated
+    episodes and consolidates each with its own ``agent_id``. That replaces the old single
+    unscoped sweep that attributed everyone's patterns to '' (and, on a hive, let the keeper
+    swallow peers' episodes). The '' bucket covers legacy/postmortem-off episodes whose
+    ``owner_agent`` is NULL/''. Returns an aggregate summary. Best-effort; never raises."""
+    if not getattr(config.settings, "consolidation_enabled", False):
+        return {"enabled": False, "episodes": 0, "patterns": 0, "owners": 0}
+    if not await _ensure_table(pool):
+        return {"episodes": 0, "patterns": 0, "owners": 0, "error": "ensure_failed"}
+    try:
+        owner_rows = await pool.fetch(
+            "SELECT DISTINCT COALESCE(owner_agent, '') AS owner "
+            "FROM symbol_episodes WHERE NOT consolidated")
+    except Exception as e:  # noqa: BLE001 — enumeration failure is non-fatal
+        log.warning("consolidate_all_owners: owner enumeration failed: %s", e)
+        return {"episodes": 0, "patterns": 0, "owners": 0, "error": "enumerate_failed"}
+
+    agg = {"episodes": 0, "patterns": 0, "strategies": 0, "failures": 0, "owners": 0}
+    for row in owner_rows:
+        r = await consolidate_episodes(pool, agent_id=row["owner"], batch_limit=batch_limit)
+        if r.get("episodes"):
+            agg["owners"] += 1
+        for k in ("episodes", "patterns", "strategies", "failures"):
+            agg[k] += r.get(k, 0)
+    return agg
 
 
 # ── Consumption side ──────────────────────────────────────────────────────────
@@ -254,8 +302,10 @@ async def fetch_patterns(
     "strategy". ``order`` is a whitelisted key into :data:`_ORDERINGS`. Best-effort:
     returns ``[]`` if consolidation is disabled, the table is missing, or on any error.
 
-    Note: consolidation currently writes the ledger under ``agent_id=""`` (the
-    dreamstate trigger's default), so a per-host reader should keep the default.
+    Note: consolidation now writes the ledger PER OWNER (T028 — see
+    :func:`consolidate_all_owners`), so a reader must pass the acting agent's
+    ``effective_owner()`` to see its own patterns; the '' default reads only the
+    legacy/unowned bucket.
     """
     if not getattr(config.settings, "consolidation_enabled", False):
         return []

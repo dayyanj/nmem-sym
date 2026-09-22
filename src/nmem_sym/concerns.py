@@ -48,11 +48,37 @@ CREATE TABLE IF NOT EXISTS symbol_concerns (
     -- Kept in lockstep with migration 017 (owner_agent agency scoping). On a FRESH
     -- DB this lazy CREATE runs AFTER 017's `ALTER TABLE IF EXISTS`, so 017 no-ops and
     -- the column must be declared here too; on existing DBs `IF NOT EXISTS` skips this
-    -- CREATE entirely (017 already added the column). Nullable = the isolated-agent
-    -- convention.
+    -- CREATE entirely (017 already added the column). Nullable in the declaration (isolated-
+    -- agent convention), but promoted to NOT NULL below when it joins the composite primary key.
     owner_agent      TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_symbol_concerns_drive ON symbol_concerns (drive);
+
+-- T055: composite ownership key. This table was born PRIMARY KEY (key) alone, so on a shared/
+-- hive graph two agents' identical concern keys collided and the flush's ON CONFLICT (key)
+-- reassigned the row to the last writer (and the prune ran globally). Move the identity to
+-- (owner_agent, key) so each owner keeps its own concern. Idempotent + self-contained so it
+-- applies on any boot (this DDL runs unconditionally on the concern-load path) as well as via
+-- migration 036: backfill the legacy nullable owner to '' (a PK column can't be NULL — the
+-- isolated fold separately migrates ''→effective_owner), then swap the PK only while it is
+-- still the single-column form. Resolve the relation via to_regclass so introspection is scoped
+-- to the search_path table, never a same-named table in another schema.
+DO $$
+DECLARE rel regclass := to_regclass('symbol_concerns'); pk_name text; pk_cols int;
+BEGIN
+    IF rel IS NULL THEN
+        RETURN;
+    END IF;
+    EXECUTE format('UPDATE %s SET owner_agent = '''' WHERE owner_agent IS NULL', rel);
+    SELECT c.conname, array_length(c.conkey, 1) INTO pk_name, pk_cols
+    FROM pg_constraint c WHERE c.conrelid = rel AND c.contype = 'p';
+    IF pk_name IS NULL THEN
+        EXECUTE format('ALTER TABLE %s ADD PRIMARY KEY (owner_agent, key)', rel);
+    ELSIF pk_cols = 1 THEN
+        EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I', rel, pk_name);
+        EXECUTE format('ALTER TABLE %s ADD PRIMARY KEY (owner_agent, key)', rel);
+    END IF;
+END $$;
 """
 
 

@@ -728,13 +728,18 @@ class DreamstateScheduler:
         # NMEM_SYM_CONSOLIDATION_ENABLED. This one call serves both triggers — the nightly
         # scheduler and the coherence→dreamstate drive both route through here.
         try:
-            from nmem_sym.consolidation import consolidate_episodes
-            cons = await consolidate_episodes(self._pool)
+            # T028: consolidate PER OWNER. The keeper's dreamstate is graph-global, but episodes
+            # belong to different agents — an unscoped sweep attributed everyone's patterns to ''
+            # (and on a hive let the keeper swallow peers' episodes). consolidate_all_owners
+            # enumerates the owner partitions and consolidates each under its own key.
+            from nmem_sym.consolidation import consolidate_all_owners
+            cons = await consolidate_all_owners(self._pool)
             if cons.get("episodes"):
                 log.info("  Episode consolidation: %d episodes → %d patterns "
-                         "(%d strategy, %d failure)",
+                         "(%d strategy, %d failure) across %d owner(s)",
                          cons["episodes"], cons["patterns"],
-                         cons.get("strategies", 0), cons.get("failures", 0))
+                         cons.get("strategies", 0), cons.get("failures", 0),
+                         cons.get("owners", 0))
         except Exception as e:
             log.warning("  Episode consolidation failed: %s", e)
 

@@ -2800,9 +2800,16 @@ class SymbolBridge:
         from nmem_sym.concerns import CONCERNS_TABLE_SQL, Concern
 
         pool = self._graph.pool
+        # Owner-scope the load (T055): rehydrate ONLY this agent's concerns. The old unscoped
+        # `SELECT * FROM symbol_concerns` pulled every agent's rows into this store on a shared
+        # graph — one agent booting adopted its peers' pressures as its own. The isolated fold
+        # (run at 2249, before this load) has already migrated legacy ''/NULL rows onto
+        # effective_owner(), so scoping to it loses nothing on an isolated DB.
+        owner = self.effective_owner()
         try:
             await pool.execute(CONCERNS_TABLE_SQL)
-            rows = await pool.fetch("SELECT * FROM symbol_concerns")
+            rows = await pool.fetch(
+                "SELECT * FROM symbol_concerns WHERE owner_agent = $1", owner)
         except Exception as e:
             log.debug("Concern load: setup/fetch failed: %s", e)
             return
@@ -2838,8 +2845,11 @@ class SymbolBridge:
         added = store.rehydrate(revived)
         if drop:
             try:
+                # Owner-scope the delete (T055): only ever prune THIS owner's decayed rows —
+                # `drop` keys came from this owner's loaded set, but a peer could share a key.
                 await pool.execute(
-                    "DELETE FROM symbol_concerns WHERE key = ANY($1::text[])", drop)
+                    "DELETE FROM symbol_concerns WHERE owner_agent = $1 AND key = ANY($2::text[])",
+                    owner, drop)
             except Exception as e:
                 log.debug("Concern load: prune failed: %s", e)
         if added or drop:
@@ -2863,8 +2873,13 @@ class SymbolBridge:
         import json
         pool = self._graph.pool
         store = drives.concerns
+        owner = self.effective_owner()
         try:
             for r in store.serialize_native():
+                # ON CONFLICT (owner_agent, key) — T055: the identity is now composite (migration
+                # 036 / CONCERNS_TABLE_SQL). The old ON CONFLICT (key) alone meant two agents'
+                # identical concern keys collided and this UPDATE reassigned the row's owner to the
+                # last writer; the composite target lets each owner keep its own row.
                 await pool.execute(
                     """
                     INSERT INTO symbol_concerns
@@ -2872,27 +2887,31 @@ class SymbolBridge:
                          pressure, times_reinforced, times_acted, created_at,
                          last_reinforced, activation_hint, owner_agent)
                     VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7,$8,$9,$10,$11,$12)
-                    ON CONFLICT (key) DO UPDATE SET
+                    ON CONFLICT (owner_agent, key) DO UPDATE SET
                         pressure = EXCLUDED.pressure,
                         times_reinforced = EXCLUDED.times_reinforced,
                         times_acted = EXCLUDED.times_acted,
                         description = EXCLUDED.description,
                         last_reinforced = EXCLUDED.last_reinforced,
-                        activation_hint = EXCLUDED.activation_hint,
-                        owner_agent = EXCLUDED.owner_agent
+                        activation_hint = EXCLUDED.activation_hint
                     """,
                     r["key"], r["drive"], r["target_kind"], json.dumps(r["target_ref"]),
                     r["description"], r["pressure"], r["times_reinforced"],
                     r["times_acted"], r["created_at"], r["last_reinforced"],
-                    r["activation_hint"], self.effective_owner(),
+                    r["activation_hint"], owner,
                 )
-            # Prune rows for concerns that have since resolved/decayed away.
+            # Prune rows for concerns that have since resolved/decayed away — owner-scoped
+            # (T055): the old unscoped SELECT+DELETE meant this agent's flush wiped EVERY other
+            # agent's concerns (their keys weren't in this store's keep-set). Only ever prune
+            # this owner's own departed keys.
             keep = store.native_keys()
-            existing = await pool.fetch("SELECT key FROM symbol_concerns")
+            existing = await pool.fetch(
+                "SELECT key FROM symbol_concerns WHERE owner_agent = $1", owner)
             stale = [row["key"] for row in existing if row["key"] not in keep]
             if stale:
                 await pool.execute(
-                    "DELETE FROM symbol_concerns WHERE key = ANY($1::text[])", stale)
+                    "DELETE FROM symbol_concerns WHERE owner_agent = $1 AND key = ANY($2::text[])",
+                    owner, stale)
         except Exception as e:
             log.debug("Concern flush failed: %s", e)
 
@@ -4161,12 +4180,29 @@ class SymbolBridge:
             return None
         try:
             from .goals import create_goal
-            return await create_goal(
+            gid = await create_goal(
                 self._graph.pool, self._graph._embedder,
                 objective=objective, priority=priority,
                 source_type=source_type, source_ref=source_ref, deadline=deadline,
                 owner_agent=self.effective_owner(),
             )
+            # inject == "inject OR REINFORCE": create_goal returns an EXISTING goal's id when
+            # goal_dedup collapses a near-duplicate objective (default-on) but does NOT raise its
+            # priority. An external injection is a fresh, first-class signal ("the human asked for
+            # this" / "I promised it"), so GREATEST-bump the returned goal to the requested priority
+            # — a no-op on a just-minted goal (already == priority), a genuine reinforce on a deduped
+            # one, so an asked-for objective outranks idle curiosity in get_actionable_goals. Only
+            # NON-TERMINAL rows: a bump must not disturb an achieved/failed/abandoned goal (a
+            # re-request of terminal work is a separate concern that dedup's terminal cooldown owns).
+            if gid is not None and gid > 0:
+                try:
+                    await self._graph.pool.execute(
+                        "UPDATE symbol_goals SET priority = GREATEST(priority, $2), updated_at = now() "
+                        "WHERE id = $1 AND status NOT IN ('achieved','failed','abandoned')",
+                        gid, float(priority))
+                except Exception as e:  # noqa: BLE001 — the bump is best-effort; the goal still exists
+                    log.warning("inject_goal priority reinforce failed for #%s: %s", gid, e)
+            return gid
         except Exception as e:
             log.warning("inject_goal failed: %s", e)
             return None
@@ -4354,8 +4390,13 @@ class SymbolBridge:
         if not (state and action):
             return
         from .world_model import record_transition
+        # Owner-scope the transition (T019): the writer historically omitted agent_id, so on a
+        # shared graph every agent's transitions blended into one '' partition (a hive agent's
+        # P(S′|S,A) polluted by peers). Stamp effective_owner() at BOTH write and read
+        # (predict_transition) so each agent learns its own forward model; the boot-time fold
+        # migrates existing '' rows onto the owner.
         await record_transition(self._graph.pool, state=state, action=action,
-                                next_state=status)
+                                next_state=status, agent_id=self.effective_owner())
 
     async def predict_transition(self, state: str, action: str):
         """Host-facing forward model: P(S′|S,A) for (state, action) as a TransitionModel, or
@@ -4363,7 +4404,10 @@ class SymbolBridge:
         if self._graph is None:
             return None
         from .world_model import predict_next_state
-        return await predict_next_state(self._graph.pool, state, action)
+        # Read under the SAME owner the writer stamps (T019) — else a scoped write + '' read
+        # would return the blended/empty distribution instead of this agent's own.
+        return await predict_next_state(
+            self._graph.pool, state, action, agent_id=self.effective_owner())
 
     async def _record_capability_from_outcome(self, kwargs: dict) -> None:
         """Fold a real outcome into the capability's running stats (Slice D+). Best-effort;
@@ -4457,11 +4501,16 @@ class SymbolBridge:
                      + (f" for goal {goal_id}" if goal_id is not None else "")
                      + (f": {outcome}" if outcome else " failed"))
         from .failures import record_failure
+        # Owner-scope the raw write to the SAME key the distillation (postmortem Stage A) and
+        # recall use (T035): both go through effective_owner(), so a raw '' write here would
+        # split failure memory — distilled lessons land under the owner and never reach the ''
+        # recall, and raw '' rows never surface to the owner's analogical retrieval. On a shared
+        # graph the '' rows also leak across agents. effective_owner() folds them into one key.
         await record_failure(
             self._graph.pool, embedder,
             action_type=action_type, goal_id=goal_id,
             failure_signature=signature, attempted_strategy=action_type,
-            reason_failed=outcome)
+            reason_failed=outcome, agent_id=self.effective_owner())
 
     def set_goal_enrichment_context(self, objectives: str = "", world_entities: str = "",
                                     findings_provider=None) -> None:
@@ -7402,7 +7451,10 @@ class SymbolBridge:
             return ""
         try:
             from nmem_sym.failures import find_analogous_failures
-            failures = await find_analogous_failures(self._graph.pool, embedder, query)
+            # Read under the SAME owner the raw write + distillation use (T035) — else recall
+            # reads the '' partition and never surfaces this agent's distilled lessons.
+            failures = await find_analogous_failures(
+                self._graph.pool, embedder, query, agent_id=self.effective_owner())
         except Exception:  # noqa: BLE001 — additive context, never a blocker
             return ""
         if not failures:

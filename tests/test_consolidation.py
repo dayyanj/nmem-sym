@@ -144,6 +144,89 @@ async def test_consolidate_empty_makes_no_writes(monkeypatch):
     assert not any("INSERT INTO symbol_consolidated_patterns" in s for s in _sqls(pool))
 
 
+@pytest.mark.asyncio
+async def test_consolidate_claim_is_owner_scoped(monkeypatch):
+    """T028: a truthy owner claims strictly that owner ($2); a falsy owner claims only the
+    legacy/unowned partition — never every agent's episodes."""
+    monkeypatch.setattr(sym_config.settings, "consolidation_enabled", True)
+    scoped = _Pool([_ep(1, "a", "success")])
+    await consolidate_episodes(scoped, agent_id="agent-x")
+    claim = next(c for c in scoped.calls if c[0] == "FETCH")[1]
+    assert "owner_agent = $2" in claim
+
+    monkeypatch.setattr(consolidation, "_table_ready", False)
+    unowned = _Pool([_ep(1, "a", "success")])
+    await consolidate_episodes(unowned)
+    claim0 = next(c for c in unowned.calls if c[0] == "FETCH")[1]
+    assert "owner_agent IS NULL OR owner_agent = ''" in claim0
+    assert "= $2" not in claim0                         # no owner bound in the unowned sweep
+
+
+# ── consolidate_all_owners: per-owner attribution ─────────────────────────────
+
+class _OConn:
+    def __init__(self, pool):
+        self._pool = pool
+
+    def transaction(self):
+        return _Txn()
+
+    async def fetch(self, sql, *args):        # the atomic per-owner claim
+        owner = args[1] if len(args) > 1 else ""     # (batch_limit, agent_id) when owner-scoped
+        eps = self._pool.eps_by_owner.get(owner, [])
+        self._pool.eps_by_owner[owner] = []          # consumed (one-shot)
+        return eps
+
+    async def execute(self, sql, *args):
+        if "INSERT INTO symbol_consolidated_patterns" in sql:
+            self._pool.upserts.append(args)           # args[0] = agent_id attribution
+
+
+class _OAcquire:
+    def __init__(self, pool):
+        self._pool = pool
+
+    async def __aenter__(self):
+        return _OConn(self._pool)
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _OwnerAwarePool:
+    """Serves a DISTINCT-owner enumeration + per-owner claims keyed on the bound agent_id."""
+    def __init__(self, eps_by_owner):
+        self.eps_by_owner = eps_by_owner
+        self.upserts = []
+
+    async def execute(self, sql, *args):       # _ensure_table
+        pass
+
+    async def fetch(self, sql, *args):         # owner enumeration
+        assert "DISTINCT" in sql and "owner_agent" in sql
+        return [{"owner": o} for o in self.eps_by_owner]
+
+    def acquire(self):
+        return _OAcquire(self)
+
+
+@pytest.mark.asyncio
+async def test_consolidate_all_owners_attributes_each_under_own_key(monkeypatch):
+    """T028: each owner's episodes consolidate under THAT owner — the keeper's global pass never
+    attributes one agent's experience to another (or collapses everyone onto '')."""
+    monkeypatch.setattr(sym_config.settings, "consolidation_enabled", True)
+    pool = _OwnerAwarePool({
+        "default": [_ep(1, "search", "success", goal_id=7)],
+        "agent-b": [_ep(2, "search", "failure", goal_id=7)],
+    })
+    out = await consolidation.consolidate_all_owners(pool)
+    assert out["owners"] == 2
+    assert out["episodes"] == 2
+    # every pattern upsert is attributed under the owner that owned the episode (args[0]).
+    owners_written = {u[0] for u in pool.upserts}
+    assert owners_written == {"default", "agent-b"}
+
+
 # ── consumption side: fetch_patterns / lookup_pattern (mock pool) ──────────────
 
 def _pat_row(situation_key="search|7", action_type="search", goal_id=7, kind="strategy",

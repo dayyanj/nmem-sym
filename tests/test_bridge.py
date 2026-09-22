@@ -88,22 +88,30 @@ class FakePool:
         if s.startswith("create"):
             return
         if s.startswith("insert into symbol_concerns"):
-            self.rows[args[0]] = {
+            # T055: owner-scoped composite identity — row keyed by (owner_agent, key),
+            # owner is the last bound arg.
+            owner = args[11]
+            self.rows[(owner, args[0])] = {
                 "key": args[0], "drive": args[1], "target_kind": args[2],
                 "target_ref": args[3], "description": args[4], "pressure": args[5],
                 "times_reinforced": args[6], "times_acted": args[7],
                 "created_at": args[8], "last_reinforced": args[9],
-                "activation_hint": args[10],
+                "activation_hint": args[10], "owner_agent": owner,
             }
             return
         if s.startswith("delete from symbol_concerns"):
-            for k in (args[0] or []):
-                self.rows.pop(k, None)
+            # T055: DELETE … WHERE owner_agent = $1 AND key = ANY($2)
+            owner, keys = args[0], (args[1] or [])
+            for k in keys:
+                self.rows.pop((owner, k), None)
             return
 
     async def fetch(self, sql, *args):
         if "from symbol_concerns" in sql.lower():
-            return [dict(r) for r in self.rows.values()]
+            # T055: SELECT … WHERE owner_agent = $1 — filter to the requested owner.
+            owner = args[0] if args else None
+            return [dict(r) for r in self.rows.values()
+                    if owner is None or r.get("owner_agent") == owner]
         return []
 
     async def fetchrow(self, sql, *args):
@@ -557,6 +565,96 @@ class TestConcernPersistence:
         await b2._maybe_load_concerns()
         assert b2._drives.concerns.count() == 0
         assert len(pool.rows) == 0
+
+    @pytest.mark.asyncio
+    async def test_failure_and_world_model_use_effective_owner(self, monkeypatch):
+        """T035/T019: the raw outcome path writes AND reads failure memory + world-model
+        transitions under effective_owner(). The old '' calls split failure memory (distilled
+        lessons under the owner never reached the '' recall) and blended hive world models."""
+        import nmem_sym.failures as failures_mod
+        import nmem_sym.world_model as wm_mod
+        cap: dict = {}
+
+        async def fake_record_failure(pool, embedder, **kw):
+            cap["failure_write"] = kw.get("agent_id")
+            return True
+
+        async def fake_find_analogous(pool, embedder, query, *, agent_id="", limit=5):
+            cap["failure_read"] = agent_id
+            return []
+
+        async def fake_record_transition(pool, *, state, action, next_state, agent_id=""):
+            cap["wm_write"] = agent_id
+            return True
+
+        async def fake_predict(pool, state, action, *, agent_id=""):
+            cap["wm_read"] = agent_id
+            return None
+
+        monkeypatch.setattr(failures_mod, "record_failure", fake_record_failure)
+        monkeypatch.setattr(failures_mod, "find_analogous_failures", fake_find_analogous)
+        monkeypatch.setattr(wm_mod, "record_transition", fake_record_transition)
+        monkeypatch.setattr(wm_mod, "predict_next_state", fake_predict)
+        monkeypatch.setattr(sym_config.settings, "failure_memory_enabled", True)
+        monkeypatch.setattr(sym_config.settings, "world_model_enabled", True)
+
+        b = SymbolBridge(make_mock_graph())
+        b.connect(MockMemory())
+        b._agent_id = "owner-x"
+
+        await b._record_failure_from_outcome(
+            {"action_type": "search", "goal_id": 1, "actual_outcome": "boom"})
+        await b._surface_analogous_failures("search failed")
+        await b._record_transition_from_outcome(
+            {"source": "idle", "action_type": "search"}, "failure")
+        await b.predict_transition("idle", "search")
+
+        assert cap == {"failure_write": "owner-x", "failure_read": "owner-x",
+                       "wm_write": "owner-x", "wm_read": "owner-x"}
+
+    @pytest.mark.asyncio
+    async def test_flush_does_not_wipe_another_agents_concerns(self, monkeypatch):
+        """T055: on a shared graph, agent B's flush must NOT prune agent A's concerns. The old
+        unscoped prune (`SELECT/DELETE … WHERE key = ANY(...)`, no owner) meant every agent's
+        flush deleted every other agent's rows (their keys weren't in this store's keep-set)."""
+        self._enable(monkeypatch)
+        pool = FakePool()
+        pool.hypo_status[5] = "disputed"
+        pool.hypo_status[7] = "disputed"
+
+        # Agent A persists a concern.
+        a = SymbolBridge(make_mock_graph())
+        a.connect(MockMemory())
+        a._graph.pool = pool
+        a._agent_id = "agent-A"
+        a._drives.on_event({"type": "hypothesis.disputed",
+                            "data": {"hypothesis_id": 5, "description": "A owns this"}})
+        await a._maybe_flush_concerns()
+        assert len(pool.rows) == 1
+
+        # Agent B — a DIFFERENT owner on the SAME pool — forms its own concern and flushes.
+        b = SymbolBridge(make_mock_graph())
+        b.connect(MockMemory())
+        b._graph.pool = pool
+        b._agent_id = "agent-B"
+        b._drives.on_event({"type": "hypothesis.disputed",
+                            "data": {"hypothesis_id": 7, "description": "B owns this"}})
+        await b._maybe_flush_concerns()
+
+        # Both rows coexist, each under its own owner — B's flush left A's concern intact.
+        assert len(pool.rows) == 2
+        assert ("agent-A", "coherence:hypothesis:hypothesis_id=5") in pool.rows
+        assert ("agent-B", "coherence:hypothesis:hypothesis_id=7") in pool.rows
+
+        # And A, reloading, still sees ONLY its own concern (not B's).
+        a2 = SymbolBridge(make_mock_graph())
+        a2.connect(MockMemory())
+        a2._graph.pool = pool
+        a2._agent_id = "agent-A"
+        await a2._maybe_load_concerns()
+        assert a2._drives.concerns.count() == 1
+        c = a2._drives.concerns.top("coherence")
+        assert c is not None and c.target_ref == {"hypothesis_id": 5}
 
     @pytest.mark.asyncio
     async def test_mirrored_concerns_are_not_persisted(self, monkeypatch):

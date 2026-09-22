@@ -36,6 +36,11 @@ _TABLES = [
     ("symbol_interaction_events", "owner_agent"),
     ("symbol_relational_edges", "owner_agent"),
     ("symbol_concerns", "owner_agent"),
+    # NOTE: symbol_transitions (T019) is NOT a simple UPDATE fold — see the count-summing merge
+    # below. A scoped writer (record_action_outcome) can create an owner-owned transition BEFORE
+    # this normalization runs on the first tick, so the owner partition is not guaranteed empty;
+    # a plain owner UPDATE would then hit UNIQUE (agent_id, state_sig, action, next_state) and
+    # abort — stranding every legacy '' transition permanently. Merge counts instead.
     # NOTE: symbol_relationships (companion C1) is deliberately NOT folded here. It is born
     # owner-scoped (upsert_relationship always writes the caller's owner_agent), so there is never
     # legacy ''-owned data to migrate — a fold entry would be pure speculation. It also carries a
@@ -111,6 +116,62 @@ async def normalize_owner_scope(pool, owner: str) -> dict:
             failed.append("symbol_relational_episodes")
             log.debug("owner-normalize: symbol_relational_episodes move raised (missing table)",
                       exc_info=True)
+    # World-model transitions (T019): count-summing merge. Copy each legacy '' transition onto
+    # `owner`, and where the owner already observed the same (state_sig, action, next_state) ADD
+    # the counts (never drop history to a unique collision), then delete the originals.
+    try:
+        await pool.execute(
+            """
+            INSERT INTO symbol_transitions
+                  (agent_id, state_sig, action, next_state, count, updated_at)
+            SELECT $1, state_sig, action, next_state, count, updated_at
+            FROM symbol_transitions
+            WHERE agent_id = '' OR agent_id IS NULL
+            ON CONFLICT (agent_id, state_sig, action, next_state)
+            DO UPDATE SET count = symbol_transitions.count + EXCLUDED.count, updated_at = NOW()
+            """, owner)
+        deleted = await pool.execute(
+            "DELETE FROM symbol_transitions WHERE agent_id = '' OR agent_id IS NULL")
+        n = _rowcount(deleted)
+        if n:
+            stats["symbol_transitions"] = n
+    except Exception:  # noqa: BLE001 — missing table → skip
+        failed.append("symbol_transitions")
+        log.debug("owner-normalize: symbol_transitions merge raised (missing table)", exc_info=True)
+
+    # Failure memory (T035): its owner partition is NOT empty — the postmortem Stage A
+    # distiller already writes lessons under effective_owner() while the raw outcome path
+    # historically wrote under ''. So a plain owner UPDATE would abort on any situation_key
+    # shared between the '' (raw) and owner (distilled) sets (UNIQUE (agent_id, situation_key)).
+    # Move-with-reconcile — copy the '' rows onto `owner`; on a collision KEEP the richer distilled
+    # owner row's fields but take GREATEST(seen_count) so a repeatedly-failing strategy isn't
+    # under-reported (postmortem distillation writes seen_count=1 with bump_seen=False, so the raw
+    # '' row is the one carrying the true recurrence count). Then drop the originals.
+    try:
+        await pool.execute(
+            """
+            INSERT INTO symbol_failures
+                  (agent_id, situation_key, action_type, goal_id, failure_signature,
+                   signature_embedding, attempted_strategy, reason_failed, recovery_action,
+                   preventative_rule, failure_class, episode_id, remedy, seen_count,
+                   created_at, updated_at)
+            SELECT $1, situation_key, action_type, goal_id, failure_signature,
+                   signature_embedding, attempted_strategy, reason_failed, recovery_action,
+                   preventative_rule, failure_class, episode_id, remedy, seen_count,
+                   created_at, updated_at
+            FROM symbol_failures
+            WHERE agent_id = '' OR agent_id IS NULL
+            ON CONFLICT (agent_id, situation_key)
+            DO UPDATE SET seen_count = GREATEST(symbol_failures.seen_count, EXCLUDED.seen_count)
+            """, owner)
+        deleted = await pool.execute(
+            "DELETE FROM symbol_failures WHERE agent_id = '' OR agent_id IS NULL")
+        n = _rowcount(deleted)
+        if n:
+            stats["symbol_failures"] = n
+    except Exception:  # noqa: BLE001 — missing table → skip
+        failed.append("symbol_failures")
+        log.debug("owner-normalize: symbol_failures move raised (missing table)", exc_info=True)
     if failed:
         # Not silent (codex): a collision means some ''-owned rows are genuine duplicates
         # of an existing effective-owner row and can't be folded; surface which.
