@@ -89,6 +89,24 @@ CREATE INDEX IF NOT EXISTS idx_goals_objective_emb
 
 # Active statuses for filtering
 ACTIVE_STATUSES = ('pending', 'active', 'decomposed', 'pursuing')
+# Terminal (resolved) statuses — a goal here is done and must never be resurrected (T030) or
+# re-counted as an open child (T071).
+TERMINAL_STATUSES = ('achieved', 'failed', 'abandoned')
+# Every status a parent may be auto-resolved FROM into 'achieved' — i.e. everything EXCEPT an
+# already-achieved parent (so the transition is idempotent, no re-emit). Includes the terminal
+# 'failed'/'abandoned' so a reopened child's later success can RECOVER a parent the eager T071
+# failure had resolved.
+NON_ACHIEVED_STATUSES = ('pending', 'active', 'decomposed', 'pursuing', 'failed', 'abandoned')
+
+# T032: only SUPPORTING causal edges yield an affirmative prerequisite when reverse-walked. The
+# decomposition asks "what must I ESTABLISH for this goal?" — so from the goal it walks INCOMING
+# edges to their sources and makes each an "Establish: <source>" sub-goal. That is only valid for
+# edges whose source POSITIVELY brings about the target ("A causes/triggers B"). Reverse-walking an
+# INHIBITORY edge (prevents / decreases_risk / resolves) would establish the very thing that
+# SUPPRESSES the goal (e.g. "outage --prevents--> availability" → "Establish: outage"), and
+# increases_risk / temporal_after are not affirmative enablers either. So filter to the supporting
+# subset rather than the full CAUSAL_EDGE_TYPES.
+DECOMPOSITION_PREREQ_EDGE_TYPES = frozenset({"causes", "triggers"})
 
 
 # ── Goal-planning G1 (§23) ─────────────────────────────────
@@ -443,7 +461,6 @@ async def decompose_goal(pool, graph: "SymbolGraph", goal_id: int) -> GoalDecomp
     Creates sub-goals for each stepping stone, and matches procedures.
     """
     from .activation import ActivationParams, spread_activation
-    from .prediction import CAUSAL_EDGE_TYPES
 
     result = GoalDecomposition(parent_goal_id=goal_id)
 
@@ -463,14 +480,18 @@ async def decompose_goal(pool, graph: "SymbolGraph", goal_id: int) -> GoalDecomp
         goal["objective_embedding"], str
     ) else goal["objective_embedding"]
 
+    # T032: decompose along INCOMING causal edges (reverse=True) so the stepping stones are the
+    # goal's UPSTREAM PREREQUISITES (what must hold for it), not its downstream consequences. The
+    # old outgoing+interventional run surfaced effects — so "Establish: <effect>" sub-goals were
+    # backwards, and observing an effect reached by another cause spuriously completed the parent.
     params = ActivationParams(
         max_hops=3,
         decay_factor=0.7,
         max_activated_nodes=30,
         timeout_ms=500,
         threshold_scale=0.7,
-        edge_type_filter=frozenset(CAUSAL_EDGE_TYPES),
-        interventional=True,
+        edge_type_filter=DECOMPOSITION_PREREQ_EDGE_TYPES,
+        reverse=True,
     )
 
     activation_result = await spread_activation(
@@ -481,8 +502,7 @@ async def decompose_goal(pool, graph: "SymbolGraph", goal_id: int) -> GoalDecomp
         log.debug("Goal #%d: no activated nodes for decomposition", goal_id)
         return result
 
-    # Identify stepping stones — nodes not directly matching the goal
-    # but on the causal path toward it
+    # Identify stepping stones — upstream prerequisite nodes reached by the reverse causal walk
     sub_goal_candidates = []
     for node in activation_result.activated_nodes:
         # Skip seeds (they're the starting point, not stepping stones)
@@ -507,24 +527,45 @@ async def decompose_goal(pool, graph: "SymbolGraph", goal_id: int) -> GoalDecomp
             parent_id=goal_id,
             owner_agent=goal["owner_agent"],
         )
-        if sub_id > 0:
-            result.sub_goals_created += 1
+        if sub_id <= 0:
+            continue
 
-            # Try to match a procedure for this sub-goal
-            from .procedural import find_matching_procedures
-            sub_emb = graph._embedder.embed(sub_objective)
-            procs = await find_matching_procedures(pool, sub_emb, limit=1)
-            if procs:
-                result.procedures_matched += 1
-                await pool.execute("""
-                    UPDATE symbol_goals
-                    SET status = 'pursuing',
-                        procedure_ids = $2::jsonb,
-                        updated_at = NOW()
-                    WHERE id = $1
-                """, sub_id, json.dumps([p.id for p in procs]))
-            else:
-                result.gaps += 1
+        # T030: create_goal may have RETURNED AN EXISTING goal (dedup) instead of minting — and
+        # that goal can be TERMINAL (achieved/failed/abandoned within the dedup cooldown), a child of
+        # ANOTHER parent, or an ALREADY in-flight child of ours. Only a freshly-created, still-'pending'
+        # child of THIS decomposition is a real new stepping stone: that excludes resurrecting a
+        # terminal goal, adopting another parent's child, AND resetting an in-flight ('pursuing') or
+        # already-advanced ('active'/'decomposed') child of ours to re-claimable (double-pursuit). A
+        # dedup hit outside that narrow case is left exactly as it was.
+        child = await pool.fetchrow(
+            "SELECT status, parent_id FROM symbol_goals WHERE id = $1", sub_id)
+        if child is None or child["parent_id"] != goal_id or child["status"] != "pending":
+            continue
+
+        result.sub_goals_created += 1
+
+        # Try to match a procedure for this sub-goal
+        from .procedural import find_matching_procedures
+        sub_emb = graph._embedder.embed(sub_objective)
+        procs = await find_matching_procedures(pool, sub_emb, limit=1)
+        if procs:
+            result.procedures_matched += 1
+            # T031: a matched procedure makes the child READY TO EXECUTE — mark it 'active', NOT
+            # 'pursuing'. 'pursuing' is the actuator's in-flight claim (via mark_goal_pursuing) and
+            # get_actionable_goals EXCLUDES it, so setting it here stranded the child (a procedure
+            # made it LESS actionable). 'active' keeps it in the actionable set with its procedure
+            # attached, and — unlike 'pending' — the decompose driver won't re-decompose it. The
+            # WHERE status='pending' makes the advance ATOMIC: a concurrent actuator claim between
+            # the fetch above and here is never clobbered.
+            await pool.execute("""
+                UPDATE symbol_goals
+                SET status = 'active',
+                    procedure_ids = $2::jsonb,
+                    updated_at = NOW()
+                WHERE id = $1 AND status = 'pending'
+            """, sub_id, json.dumps([p.id for p in procs]))
+        else:
+            result.gaps += 1
 
     # Update parent goal status
     if result.sub_goals_created > 0:
@@ -563,6 +604,8 @@ async def update_goal_progress(pool, goal_id: int, owner_agent: str | None = Non
 
     total = len(rows)
     achieved = sum(1 for r in rows if r["status"] == "achieved")
+    terminal = sum(1 for r in rows if r["status"] in TERMINAL_STATUSES)
+    failed = sum(1 for r in rows if r["status"] == "failed")
     progress = achieved / total
 
     await pool.execute("""
@@ -576,10 +619,35 @@ async def update_goal_progress(pool, goal_id: int, owner_agent: str | None = Non
         "progress": round(progress, 3),
     })
 
-    # If all sub-goals achieved, mark parent as achieved (owner-scoped so the resolve's own
-    # upward propagation cannot cross into a foreign ancestor).
+    # Resolve the parent from its children's outcomes. The two branches are guarded ASYMMETRICALLY
+    # against resolve_goal's unconditional UPDATE (it has no open-status predicate):
+    #
+    #   progress >= 1.0 (all achieved) → 'achieved'. Allowed to RECOVER a parent that the failure
+    #     branch below had marked 'failed': the wrong-strategy remedy can reopen a failed CHILD, and
+    #     if that retry later succeeds every child is achieved — the ancestor MUST be able to complete
+    #     (else it is stranded 'failed' forever despite progress 1.0). Skip only when already
+    #     'achieved' (no re-emit/re-reward).
+    #
+    #   T071 — all children terminal but not all achieved → resolve an OPEN parent (instead of
+    #     lingering 'decomposed' forever, exiting only via stale-abandon): 'failed' if a child hard-
+    #     failed (so the wrong-strategy remedy can act on it), else 'abandoned'. Gated on the parent
+    #     being OPEN so a child terminalizing after the parent was independently resolved (e.g.
+    #     achieved directly) never overwrites that outcome. 'failed' here is NOT final for the tree —
+    #     the recovery path above can still lift it to 'achieved'.
+    #
+    # Owner-scoped throughout so upward propagation can't cross into a foreign ancestor. Each branch
+    # passes ``require_status`` so the guard lives IN resolve_goal's UPDATE — atomic, no TOCTOU window
+    # between a status SELECT and the resolving UPDATE (a parent completing concurrently can't be
+    # overwritten).
     if progress >= 1.0:
-        await resolve_goal(pool, goal_id, "achieved", owner_agent=owner_agent)
+        # anything-but-'achieved' → 'achieved': completes an open parent AND recovers one the failure
+        # branch below had marked failed/abandoned; a no-op on an already-achieved parent (no re-emit).
+        await resolve_goal(pool, goal_id, "achieved",
+                           owner_agent=owner_agent, require_status=NON_ACHIEVED_STATUSES)
+    elif terminal == total:
+        # only an OPEN parent may be failed/abandoned — never overwrite an independently-resolved one.
+        await resolve_goal(pool, goal_id, "failed" if failed else "abandoned",
+                           owner_agent=owner_agent, require_status=ACTIVE_STATUSES)
 
     return progress
 
@@ -590,6 +658,7 @@ async def resolve_goal(
     *,
     credit_procedures: bool = True,
     owner_agent: str | None = None,
+    require_status: tuple[str, ...] | None = None,
 ) -> None:
     """Mark a goal as achieved, failed, or abandoned.
 
@@ -601,6 +670,12 @@ async def resolve_goal(
     None`` PRESERVES any IDs already on the row (see the CASE below), so a stored-ID goal
     would otherwise be rewarded from ``_reward_goal_procedures`` reading them off the row —
     the flag is the safe way to say "resolve, but do not touch A2".
+
+    ``require_status`` makes the resolution CONDITIONAL and ATOMIC: the UPDATE only fires when the
+    row's CURRENT status is in the set, and when it matches nothing we emit/reward/propagate NOTHING
+    (RETURNING drives the same short-circuit as the owner-scope miss). update_goal_progress uses it
+    so a parent-completion race can't overwrite/duplicate an independently-resolved outcome without a
+    separate SELECT (which would be a TOCTOU window). ``None`` = unconditional (legacy).
     """
     # Hive agency scoping (Path B / B-i): when `owner_agent` is given, only the owning
     # agent may resolve its goal; if the row isn't ours the UPDATE matches nothing and we
@@ -621,13 +696,15 @@ async def resolve_goal(
             updated_at = NOW()
         WHERE id = $1
           AND ($4::text IS NULL OR owner_agent = $4)
+          AND ($6::text[] IS NULL OR status = ANY($6))
         RETURNING id
     """, goal_id, status,
         json.dumps(procedure_ids) if procedure_ids else None,
         owner_agent, plan_terminal,
+        list(require_status) if require_status is not None else None,
     )
-    if owner_agent is not None and resolved is None:
-        return   # not our goal on the shared graph — resolve/emit/reward nothing
+    if resolved is None and (owner_agent is not None or require_status is not None):
+        return   # not ours, or the atomic status guard didn't match — resolve/emit/reward nothing
 
     if status == "achieved":
         await viz_emit("goal.achieved", {

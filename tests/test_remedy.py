@@ -28,7 +28,7 @@ class _Pool:
             return {"id": 1} if self._status == "failed" else None
         if "SELECT status FROM symbol_goals" in sql:
             return {"status": self._status} if self._status else None
-        if "status = 'pending'" in sql:            # _REOPEN_SQL
+        if "attempts = 0" in sql and "resolved_at = NULL" in sql:  # _REOPEN_SQL (T034: status is now a CASE)
             return self._reopen_row
         if "SELECT objective FROM symbol_goals" in sql:
             return {"objective": self._obj} if self._obj else None

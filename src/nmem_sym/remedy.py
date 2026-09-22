@@ -127,13 +127,17 @@ async def _abandon(pool, goal_id, agent_id: str) -> str:
 
 # Merge a re-plan counter + the distilled lesson into source_ref.postmortem, atomically, and
 # reopen the goal — only while under the re-plan cap and only for a FAILED goal.
-# LANE-PRESERVING (B.3): a drive-dispatched goal (plan_state 'none') reopens back to 'none' so it
-# re-enters the SAME dispatchable lane it was pursued in; a planned goal (plan_state 'failed', i.e.
-# it was 'executing') reopens to 'assessing' for a re-plan. Forcing everything to 'assessing' would
-# strand drive goals in a planning lane they may have no registry for.
+# LANE-PRESERVING (B.3): a drive-dispatched goal (plan_state 'none') reopens back to (pending, none)
+# so it re-enters the SAME dispatchable lane it was pursued in; a planned goal (plan_state 'failed',
+# i.e. it was 'executing') reopens to (active, assessing) for a re-plan. Forcing everything to
+# 'assessing' would strand drive goals in a planning lane they may have no registry for.
+# T034: the status MUST match the lane. assess_and_defer_goals (the only re-plan driver) selects
+# status IN ('active','decomposed','pursuing'), so the planned lane reopens to 'active' — reopening
+# it to 'pending' produced (pending, assessing), a state NO selector admits (decompose wants
+# plan_state='none'; assess wants an active-set status), stranding every re-planned goal forever.
 _REOPEN_SQL = """
 UPDATE symbol_goals
-SET status = 'pending',
+SET status = CASE WHEN plan_state = 'none' THEN 'pending' ELSE 'active' END,
     plan_state = CASE WHEN plan_state = 'none' THEN 'none' ELSE 'assessing' END,
     attempts = 0, resolved_at = NULL,
     source_ref = COALESCE(source_ref, '{}'::jsonb) || jsonb_build_object(

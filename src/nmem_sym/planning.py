@@ -397,11 +397,17 @@ def validate_plan(steps: list[dict], by_name: dict[str, dict],
 
 async def plan_goal_llm(backends: list[str], model: str, objective: str,
                         descriptors: list[dict], *, max_steps: int,
-                        timeout_s: float = 12.0) -> list[dict] | None:
+                        timeout_s: float = 12.0, lesson: dict | None = None) -> list[dict] | None:
     """Ask the LLM to extract the goal's requirements and bind each to a registered actuator, as an
     ordered step list. Reuses the _enrich_goal_objective httpx + response_format pattern
     (response_format is the only enforcing path; guided_json is a no-op). Returns raw steps (validated
-    by validate_plan) or None on no-backend / bad reply / error — never raises into the lifecycle."""
+    by validate_plan) or None on no-backend / bad reply / error — never raises into the lifecycle.
+
+    T036: ``lesson`` carries the post-mortem of a PRIOR failed attempt at this goal
+    (``preventative_rule`` / ``recovery_action``, stashed in source_ref.postmortem by the
+    wrong-strategy remedy). When present it is injected into the prompt so the re-plan actually
+    avoids the strategy that failed — otherwise the planner re-derives the same failed plan and the
+    remedy loop never converges."""
     import httpx
     if not backends:
         return None
@@ -416,9 +422,18 @@ async def plan_goal_llm(backends: list[str], model: str, objective: str,
         "Bind every step to one actuator by its exact name and provide its args (satisfying that "
         "actuator's action_schema). If the goal cannot be achieved with the available actuators, "
         "return an EMPTY steps list — never invent an actuator. No preamble.")
+    lesson_block = ""
+    prevent = (lesson or {}).get("preventative_rule") or ""
+    recover = (lesson or {}).get("recovery_action") or ""
+    if prevent or recover:
+        lesson_block = (
+            "\n\nA PRIOR ATTEMPT AT THIS GOAL FAILED. Do NOT repeat the failed strategy:\n"
+            + (f"- Avoid: {prevent}\n" if prevent else "")
+            + (f"- Prefer: {recover}\n" if recover else ""))
     user = (
         f"GOAL: {objective}\n\nCATALOGUE (the ONLY actuators you may use):\n"
-        f"{json.dumps(catalogue, indent=2)}\n\n"
+        f"{json.dumps(catalogue, indent=2)}"
+        f"{lesson_block}\n\n"
         f"Return up to {max_steps} steps. Each step: step_index (int, from 0), requirement (what it "
         "satisfies), actuator (exact name from the catalogue), args (object), expected_effect "
         "(string), depends_on (list of earlier step_index it needs).")
@@ -500,6 +515,19 @@ async def try_plan_goal(pool, graph, goal_id: int, objective: str, owner_agent: 
         if not descriptors:
             return False, []  # no actuators → can't plan → defer (honest)
 
+        # T036: read the wrong-strategy remedy's stashed lesson (source_ref.postmortem) so a RE-plan
+        # avoids the strategy that just failed. Best-effort — a missing/malformed ref plans as before.
+        lesson = None
+        try:
+            sref = await pool.fetchval(
+                "SELECT source_ref->'postmortem' FROM symbol_goals WHERE id = $1", goal_id)
+            if sref:
+                pm = json.loads(sref) if isinstance(sref, str) else sref
+                if pm and (pm.get("preventative_rule") or pm.get("recovery_action")):
+                    lesson = pm
+        except Exception as e:  # noqa: BLE001 — lesson is additive; never block planning
+            log.debug("try_plan_goal: lesson read failed (planning without it): %s", e)
+
         # §30.3: deterministic catch-all first (eligibility-gated); then injected/LLM planner.
         raw_steps = _catch_all_plan(objective, source_type, descriptors)
         if not raw_steps:
@@ -511,7 +539,7 @@ async def try_plan_goal(pool, graph, goal_id: int, objective: str, owner_agent: 
                 if backends:
                     raw_steps = await plan_goal_llm(
                         backends, model, objective, descriptors,
-                        max_steps=config.settings.goal_plan_max_steps)
+                        max_steps=config.settings.goal_plan_max_steps, lesson=lesson)
         if not raw_steps:
             return False, []
 

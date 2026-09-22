@@ -43,6 +43,10 @@ class ActivationParams:
     threshold_scale: float = 1.0  # multiplier on firing_threshold (<1 = more permissive)
     edge_type_filter: frozenset[str] | None = None  # restrict traversal to these edge types
     interventional: bool = False  # do-operator: cut incoming edges to seed nodes (Pearl's do(X))
+    # T032: traverse edges BACKWARD (along incoming edges) instead of forward. With a causal
+    # edge filter this walks from an effect to its UPSTREAM CAUSES — i.e. the prerequisites of a
+    # goal, not its downstream consequences. Default False = every existing caller is byte-identical.
+    reverse: bool = False
 
 
 QUERY_PARAMS = ActivationParams()
@@ -182,6 +186,51 @@ async def get_outgoing_edges(
     return [dict(r) for r in rows]
 
 
+async def get_incoming_edges(
+    pool: asyncpg.Pool,
+    node_ids: list[int],
+    edge_type_filter: frozenset[str] | None = None,
+) -> list[dict]:
+    """Get INCOMING edges to a set of nodes, myelinated first — the mirror of
+    :func:`get_outgoing_edges` for reverse (backward-chaining) traversal (T032).
+
+    The row shape is IDENTICAL to get_outgoing_edges so spread_activation's loop is unchanged:
+    the far node (the edge's SOURCE — an upstream cause) is exposed under the ``target_*`` keys
+    and as ``target_id``, and the frontier node (the edge's real TARGET) as ``source_id``. So the
+    algorithm still reads ``target_id`` as "the next node to activate" and ``source_id`` as "the
+    parent it came from" — it just now flows effect→cause instead of cause→effect.
+    """
+    swap = ("e.target_id AS source_id, e.source_id AS target_id, e.edge_type, e.weight, "
+            "e.id, e.ltp_score, e.myelinated, e.confidence, e.somatic_marker, "
+            "n.label AS target_label, n.node_type AS target_type, "
+            "n.firing_threshold AS target_threshold, n.salience AS target_salience")
+    if edge_type_filter:
+        rows = await pool.fetch(
+            f"""
+            SELECT {swap}
+            FROM symbol_edges e
+            JOIN symbol_nodes n ON n.id = e.source_id
+            WHERE e.target_id = ANY($1) AND NOT n.archived
+              AND e.edge_type = ANY($2)
+            ORDER BY e.myelinated DESC, e.weight DESC
+            """,
+            node_ids,
+            list(edge_type_filter),
+        )
+    else:
+        rows = await pool.fetch(
+            f"""
+            SELECT {swap}
+            FROM symbol_edges e
+            JOIN symbol_nodes n ON n.id = e.source_id
+            WHERE e.target_id = ANY($1) AND NOT n.archived
+            ORDER BY e.myelinated DESC, e.weight DESC
+            """,
+            node_ids,
+        )
+    return [dict(r) for r in rows]
+
+
 def _safe_observe(observer, method: str, *args):
     """Call an observer method with crash isolation. Never raises."""
     try:
@@ -255,10 +304,14 @@ async def spread_activation(
     hops_reached = 0
     frontier = list(activated.keys())
 
+    # T032: reverse traversal walks incoming edges (effect→cause) instead of outgoing.
+    edge_fetcher = get_incoming_edges if p.reverse else get_outgoing_edges
+
     # do-operator (Pearl): remove seeds that are targets of other seeds.
     # This severs incoming causal edges to the intervention node, preventing
     # confounders (common causes) from propagating through the intervention.
-    if p.interventional and len(activated) > 1:
+    # (Inapplicable to reverse traversal, whose whole purpose is to follow those incoming edges.)
+    if p.interventional and not p.reverse and len(activated) > 1:
         seed_ids = list(activated.keys())
         confounded = await pool.fetch(
             """SELECT DISTINCT target_id FROM symbol_edges
@@ -285,7 +338,7 @@ async def spread_activation(
         if len(activated) >= p.max_activated_nodes or not frontier:
             break
 
-        edges = await get_outgoing_edges(pool, frontier, edge_type_filter=p.edge_type_filter)
+        edges = await edge_fetcher(pool, frontier, edge_type_filter=p.edge_type_filter)
         total_edges_traversed += len(edges)
 
         pending: dict[int, float] = {}
