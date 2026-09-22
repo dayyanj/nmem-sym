@@ -385,6 +385,7 @@ class SymSettings(BaseSettings):
     # ── A2 — utility-weighted plasticity ─────────────────────
     utility_plasticity_enabled: bool = Field(default=True, description="Reinforce procedures by achieved goal utility; blend a reward EWMA into ranking.")
     utility_reward_alpha: float = Field(default=0.3, description="EWMA smoothing for the procedure reward signal.")
+    procedure_plasticity_rank_weight: float = Field(default=0.25, ge=0.0, le=1.0, description="T026: weight of the LTP/LTD plasticity balance (ltp_score - ltd_score, in [-1,1]) added to `reward` when ranking retrieval, so explicit reinforcement/penalty moves retrieval order without needing a myelination flip. Bounded so a bad run demotes but can never remove a procedure from the candidate set (still retrievable by similarity). At 0.0 the ORDER BY is byte-identical to pre-T026.")
 
     # ── Representational self-improvement (Phase 1) — surfacing credit assignment ──
     # The edge-level analogue of A2: reinforce the edges/hypotheses that were SURFACED

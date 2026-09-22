@@ -780,13 +780,41 @@ async def find_matching_procedures(
     # the pre-A2 query returned (codex A2 review, P2). Off → the original
     # similarity-ordered query, byte-identical. The interpolated fragments are
     # fixed constants chosen by a bool (no user input) — no injection surface.
+    # T026: the LTP/LTD plasticity balance (ltp_score - ltd_score ∈ [-1,1]) is
+    # blended into the ranking key so explicit reinforce/penalize actually moves
+    # retrieval order — previously only the `reward` EWMA did, so LTP/LTD were
+    # invisible to rank unless they crossed the myelination threshold. Bounded by
+    # `procedure_plasticity_rank_weight` and added as a MIDDLE sort tier (under
+    # `myelinated`, above similarity), so a bad run demotes a procedure but never
+    # removes it from the candidate set (Michelle's safety-floor: no paralysis). At
+    # weight 0.0 both clauses are byte-identical to pre-T026 (`+ 0*·` / a constant
+    # middle key that can't reorder). The coefficient is a bound $ parameter — no
+    # interpolation, no injection surface.
+    w_plast = config.settings.procedure_plasticity_rank_weight
     if config.settings.utility_plasticity_enabled:
         where_extra = "AND (1 - (trigger_embedding <=> $1::vector)) >= $3"
-        order_clause = ("myelinated DESC, reward DESC, "
+        order_clause = ("myelinated DESC, "
+                        "(reward + $4::float8 * (ltp_score - ltd_score)) DESC, "
                         "(1 - (trigger_embedding <=> $1::vector)) DESC")
         query_args = (json.dumps(query_embedding), limit,
+                      config.settings.procedure_similarity_threshold, w_plast)
+    elif w_plast > 0.0:
+        # Once plasticity can outrank similarity, the similarity threshold MUST be
+        # applied in SQL *before* LIMIT — the same guard the utility-on branch
+        # carries (codex four-eyes). Otherwise a high-plasticity but sub-threshold
+        # procedure can fill the LIMIT ahead of a valid high-similarity match, which
+        # the Python filter below then discards → the match is dropped entirely and
+        # goal decomposition reports a false gap.
+        where_extra = "AND (1 - (trigger_embedding <=> $1::vector)) >= $4"
+        order_clause = ("myelinated DESC, "
+                        "($3::float8 * (ltp_score - ltd_score)) DESC, "
+                        "(1 - (trigger_embedding <=> $1::vector)) DESC")
+        query_args = (json.dumps(query_embedding), limit, w_plast,
                       config.settings.procedure_similarity_threshold)
     else:
+        # weight 0.0: byte-identical to pre-T026 — similarity-first ordering, so the
+        # top-LIMIT rows are already the most similar and the Python-only threshold
+        # filter is safe (no SQL threshold needed).
         where_extra = ""
         order_clause = "myelinated DESC, (1 - (trigger_embedding <=> $1::vector)) DESC"
         query_args = (json.dumps(query_embedding), limit)
@@ -925,14 +953,24 @@ async def reinforce_procedure(
             "success": True,
         })
     else:
+        # T025: myelination must not be a one-way ratchet. Retrieval sorts
+        # `myelinated DESC` FIRST, so a once-reliable procedure that now fails
+        # every time would stay pinned atop retrieval forever. Mirror the
+        # promotion: when accumulated LTD crosses MYELINATION_THRESHOLD, clear the
+        # flag so the procedure drops out of the reliable tier (it stays active and
+        # retrievable — demotion, not removal).
         await pool.execute("""
             UPDATE symbol_procedures
             SET trial_count = trial_count + 1,
                 ltd_score = LEAST(ltd_score + $2, 1.0),
                 ltp_score = GREATEST(ltp_score - $2 * 0.3, 0.0),
+                myelinated = CASE
+                    WHEN ltd_score + $2 >= $3 THEN FALSE
+                    ELSE myelinated
+                END,
                 updated_at = NOW()
             WHERE id = $1
-        """, procedure_id, config.LTD_INCREMENT)
+        """, procedure_id, config.LTD_INCREMENT, config.MYELINATION_THRESHOLD)
 
         await viz_emit("procedure.applied", {
             "procedure_id": procedure_id,

@@ -246,25 +246,36 @@ _EMB = [0.1] * 384
 async def test_find_orders_by_reward_and_filters_threshold_when_flag_on(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "utility_plasticity_enabled", True)
     monkeypatch.setattr(sym_config.settings, "procedure_similarity_threshold", 0.55)
+    monkeypatch.setattr(sym_config.settings, "procedure_plasticity_rank_weight", 0.25)
     pool = RecordingPool(fetch_ret=[])
     await find_matching_procedures(pool, _EMB, limit=3)
     sql, args = pool.fetch_calls[0]
-    assert "reward DESC" in sql
+    # T026: reward is now blended with the LTP/LTD plasticity balance as the
+    # middle sort tier, so explicit reinforce/penalize moves order.
+    assert "(reward + $4::float8 * (ltp_score - ltd_score)) DESC" in sql
     assert "myelinated DESC" in sql
     # P2 fix: similarity threshold applied in SQL *before* LIMIT, not only in Python
     assert ">= $3" in sql
-    assert len(args) == 3            # embedding, limit, threshold
+    assert len(args) == 4            # embedding, limit, threshold, plasticity weight
     assert args[1] == 3             # limit
     assert args[2] == pytest.approx(0.55)   # threshold passed to SQL
+    assert args[3] == pytest.approx(0.25)   # T026 plasticity rank weight
 
 
 @pytest.mark.asyncio
 async def test_find_ignores_reward_when_flag_off(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "utility_plasticity_enabled", False)
+    monkeypatch.setattr(sym_config.settings, "procedure_plasticity_rank_weight", 0.25)
     pool = RecordingPool(fetch_ret=[])
     await find_matching_procedures(pool, _EMB, limit=3)
     sql, args = pool.fetch_calls[0]
-    assert "reward DESC" not in sql
-    assert "myelinated DESC" in sql   # still ranks as before
-    assert ">= $3" not in sql         # no SQL threshold — Python filter unchanged
-    assert len(args) == 2             # byte-identical arg list
+    assert "reward DESC" not in sql   # no utility EWMA in the order
+    assert "myelinated DESC" in sql   # top tier unchanged
+    # T026: even without utility plasticity, LTP/LTD now moves rank — the whole
+    # point of the finding (reinforcement was invisible to ranking).
+    assert "($3::float8 * (ltp_score - ltd_score)) DESC" in sql
+    # codex four-eyes: because plasticity can now outrank similarity, the threshold
+    # is applied in SQL before LIMIT on this branch too (was Python-only pre-T026).
+    assert ">= $4" in sql
+    assert len(args) == 4             # embedding, limit, plasticity weight, threshold
+    assert args[2] == pytest.approx(0.25)
