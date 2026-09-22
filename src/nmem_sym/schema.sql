@@ -133,6 +133,20 @@ CREATE TABLE IF NOT EXISTS symbol_hypotheses (
 
     -- Lifecycle
     status          TEXT NOT NULL DEFAULT 'speculative', -- speculative | grounded | disputed | archived
+    -- Temporal validity. Truth here is time-bounded: a relationship that holds
+    -- today may not next month. `status` alone cannot tell "I was mistaken"
+    -- (disputed) from "it held and the world moved on" (grounded with
+    -- valid_until set) — different lessons, and conflating them teaches the
+    -- agent either to distrust correct beliefs or never to correct wrong ones.
+    -- Current belief = status='grounded' AND valid_until IS NULL, the same
+    -- convention symbol_edges uses. See migration 035.
+    valid_from      TIMESTAMPTZ,                    -- NULL = since we knew of it
+    valid_until     TIMESTAMPTZ,                    -- NULL = still holding
+    -- Deadline for the test. Past this with no confirming evidence, silence
+    -- refutes a FALSIFIABLE hypothesis. Without it a hypothesis never fails, it
+    -- is just never revisited — 95.2% of one live brain's 482 sat that way.
+    horizon_at      TIMESTAMPTZ,
+    closure_reason  TEXT,                           -- refuted_by_evidence | refuted_by_silence | lapsed_regime_change
     grounded_by     JSONB,                          -- nmem entry IDs that confirmed/disputed
 
     -- 0.5.1 context fields (also in migrations/008_hypothesis_context.sql).
