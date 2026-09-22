@@ -551,17 +551,12 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
     try:
         from nmem_sym.hypothesis import hypothesis_stats
         _hyp = await hypothesis_stats(pool)
+        _gradable = _hyp.get('gradable', 0)
         stats['hypotheses'] = {
             'by_status': _hyp.get('by_status', {}),
             'total': _hyp.get('total', 0),
-            'gradable': _hyp.get('gradable', 0),
+            'gradable': _gradable,
             'grounded_gradable': _hyp.get('grounded_gradable', 0),
-            # Consumers (interoception, the degradation trend below) expect a
-            # float. hit_rate is defined over the gradable population and is
-            # 0 on an empty graph, so it never legitimately returns None —
-            # unlike the Phase-0 rates, which are deliberately nullable and
-            # are therefore passed through untouched for operator surfaces.
-            'hit_rate': _hyp.get('hit_rate', 0),
             # Phase 0: carried through so a self-observation can be raised on
             # a loop that is confirming itself (see F18) rather than learning.
             'self_confirmed_rate': _hyp.get('self_confirmed_rate'),
@@ -570,6 +565,14 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
             'unfalsifiable_rate': _hyp.get('unfalsifiable_rate'),
             'self_model_endpoint_rate': _hyp.get('self_model_endpoint_rate'),
         }
+        # Publish hit_rate ONLY over a non-empty gradable population. With zero
+        # gradable hypotheses the ratio is 0/0 → reported as 0, and now that
+        # interoception consumes it (T001) that evidence-free 0 would replace the
+        # neutral 0.2 prior and depress valence for an empty graph. Both live
+        # consumers already handle an absent key: interoception falls back to 0.2,
+        # and the degradation trend below skips when 'hit_rate' not in the block.
+        if _gradable > 0:
+            stats['hypotheses']['hit_rate'] = _hyp.get('hit_rate', 0)
     except Exception as e:  # noqa: BLE001 — snapshot collection must not fail
         log.warning("collect_stats: hypothesis stats unavailable: %s", e)
         # Deliberately NO 'hit_rate' key, and an explicit unavailable flag.
@@ -676,8 +679,16 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
         stats['predictions'] = {
             'by_status': pred_by_status,
             'total_resolved': total_resolved,
-            'accuracy': round(confirmed / max(total_resolved, 1), 3),
         }
+        # Publish a numeric accuracy ONLY when there is measured evidence.
+        # With zero resolved predictions the accuracy is not 0% — it is unknown,
+        # and now that interoception consumes this block (T001) a hard 0 would
+        # read as a catastrophic track record on an empty graph, dragging valence
+        # down for a metrics artefact. Omitting the key lets consumers fall back
+        # to their neutral default (interoception → 0.5) — the same discipline the
+        # hypothesis block above applies to hit_rate.
+        if total_resolved > 0:
+            stats['predictions']['accuracy'] = round(confirmed / total_resolved, 3)
 
         # Per-domain prediction accuracy
         domain_rows = await pool.fetch("""
@@ -703,7 +714,12 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
             for r in domain_rows
         }
     except Exception:
-        stats['predictions'] = {'by_status': {}, 'total_resolved': 0, 'accuracy': 0}
+        # A metrics OUTAGE must not masquerade as measured prediction failure:
+        # omit 'accuracy' (interoception falls back to its neutral 0.5) and flag
+        # the outage, mirroring the hypothesis block's stats_unavailable handling.
+        stats['predictions'] = {
+            'by_status': {}, 'total_resolved': 0, 'stats_unavailable': True,
+        }
         stats['domain_accuracy'] = {}
 
     # 0.5.2: concept-cluster aggregation alongside the existing
@@ -2541,6 +2557,10 @@ class SelfModelPlugin:
         self._graph = graph
         self._drives: DriveAccumulator | None = None
         self._bridge_stats: Any = None
+        # T001: kept so _observe can push the freshly-collected stats back into
+        # interoception's cache on the dreamstate cadence. Read lazily (the
+        # emotion facade may be absent, disabled, or built after this handle).
+        self._bridge: Any = None
 
     async def setup(self):
         """Create tables if needed (idempotent)."""
@@ -2555,6 +2575,7 @@ class SelfModelPlugin:
             depends_on="prediction_ground",
         )
         self._bridge_stats = bridge.stats
+        self._bridge = bridge  # T001: interoception cache refresh in _observe
         if hasattr(bridge, '_drives') and bridge._drives:
             self._drives = bridge._drives
             # Register tick handler for attention pattern logging
@@ -2600,6 +2621,22 @@ class SelfModelPlugin:
 
         # Step 1: Collect stats
         stats = await collect_stats(pool, self._bridge_stats)
+
+        # Step 1b (T001): feed the freshly-collected stats back into
+        # interoception's cache. Without this the interoceptor's _cached_stats
+        # stays empty and prediction_accuracy / hypothesis_hit_rate read their
+        # neutral defaults (0.5 / 0.2) forever, baking a constant bias into
+        # every valence and freezing the honesty-metric suite. This is the
+        # "refreshed on dreamstate" cadence the cache documents. procedures
+        # .match_rate is deliberately still absent from `stats` (see T002).
+        # Lazy + guarded: emotion may be disabled or the facade not yet built.
+        try:
+            emotion = getattr(self._bridge, "_emotion", None)
+            interoceptor = getattr(emotion, "_interoceptor", None)
+            if interoceptor is not None:
+                interoceptor.update_cached_stats(stats)
+        except Exception as e:  # noqa: BLE001 — a cache refresh must never break observation
+            log.debug("Interoception stats refresh skipped: %s", e)
 
         # Step 2: Store snapshot
         previous = await pool.fetchrow("""
