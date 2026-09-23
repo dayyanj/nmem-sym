@@ -5763,8 +5763,11 @@ class SymbolBridge:
                     from .hypothesis import record_verdict
                     await record_verdict(pool, target_id, "superseded")
                     if config.settings.hypothesis_posterior_enabled:
-                        from .hypothesis import renormalize_competitor_posteriors
-                        await renormalize_competitor_posteriors(pool, int(best['id']))
+                        # T015: full recompute — reflects this reconciliation's
+                        # transitions (winner + all superseded losers) globally,
+                        # so no loser is left with a stale posterior.
+                        from .hypothesis import recompute_exclusivity_posteriors
+                        await recompute_exclusivity_posteriors(pool)
                     log.info("Reconcile(hypothesis): disputed #%s superseded by better-supported "
                              "competitor #%s (evidence %.2f)",
                              target_id, best['id'], best['evidence_score'] or 0.0)
@@ -5830,12 +5833,13 @@ class SymbolBridge:
             # moved are recorded.
             from .hypothesis import record_verdicts_bulk
             await record_verdicts_bulk(pool, moved_loser_ids, "superseded")
-            # Re-normalise the posterior over the winner's surviving competing set so superseded
-            # members' stale posteriors don't linger (exposed by the hypothesis MCP tools and
-            # consumed by select_discriminating_experiment) — same as the grounding path does.
+            # T015: full recompute so superseded members' stale posteriors don't
+            # linger (exposed by the hypothesis MCP tools and consumed by
+            # select_discriminating_experiment) — recomputes every row from
+            # current state, so every loser and its neighbours are corrected.
             if config.settings.hypothesis_posterior_enabled:
-                from .hypothesis import renormalize_competitor_posteriors
-                await renormalize_competitor_posteriors(pool, winner_id)
+                from .hypothesis import recompute_exclusivity_posteriors
+                await recompute_exclusivity_posteriors(pool)
             log.info("Reconcile(hypothesis): #%s beats its competitors (evidence %.2f vs %.2f, "
                      "margin %.2f) → superseded %d competitor(s)",
                      winner_id, top_score, best_loser_score, margin, n)

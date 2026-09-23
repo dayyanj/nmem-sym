@@ -272,7 +272,7 @@ class TestT014ExclusivitySupersession:
         monkeypatch.setattr(hypothesis, "record_verdicts_bulk",
                             lambda *a, **k: _noop())
         async def judge(backends, model, winner, competitors, *, budget=None):
-            return {10}  # only the contradictory one is exclusive
+            return {10}, True  # only the contradictory one is exclusive
         monkeypatch.setattr(hypothesis, "_llm_judge_exclusivity", judge)
         pool = SupersedePool(self._winner(), self._comps(), moved=[{"id": 10}])
         n = await hypothesis.supersede_competitors(
@@ -299,7 +299,7 @@ class TestT014ExclusivitySupersession:
         monkeypatch.setattr(
             config.settings, "hypothesis_supersession_requires_exclusivity", True)
         async def judge(backends, model, winner, competitors, *, budget=None):
-            return set()  # LLM judged all compatible
+            return set(), True  # LLM judged all compatible
         monkeypatch.setattr(hypothesis, "_llm_judge_exclusivity", judge)
         pool = SupersedePool(self._winner(), self._comps())
         n = await hypothesis.supersede_competitors(
@@ -312,7 +312,7 @@ class TestT014ExclusivitySupersession:
         monkeypatch.setattr(
             config.settings, "hypothesis_supersession_requires_exclusivity", True)
         async def judge(backends, model, winner, competitors, *, budget=None):
-            return None  # LLM error
+            return None, False  # LLM error
         monkeypatch.setattr(hypothesis, "_llm_judge_exclusivity", judge)
         pool = SupersedePool(self._winner(), self._comps())
         n = await hypothesis.supersede_competitors(
@@ -322,6 +322,46 @@ class TestT014ExclusivitySupersession:
 
 async def _noop():
     return None
+
+
+class TestNoEvidenceStillRenormalizes:
+    """T015 (codex): a row with no new evidence must still renormalise, so an
+    exclusivity judging (which also retries unjudged rows) runs each pass."""
+
+    @pytest.mark.asyncio
+    async def test_recompute_runs_once_per_pass_even_with_no_evidence(self, monkeypatch):
+        """The batch recompute runs ONCE after the row loop regardless of whether
+        any row had new evidence — so unjudged rows are retried and posteriors
+        stay current without per-transition bookkeeping."""
+        monkeypatch.setattr(config.settings, "hypothesis_posterior_enabled", True)
+        monkeypatch.setattr(
+            config.settings, "hypothesis_grounding_exclude_self_authored", False)
+        calls = []
+        async def spy_recompute(pool, **kw):
+            calls.append(kw)
+        monkeypatch.setattr(
+            hypothesis, "recompute_exclusivity_posteriors", spy_recompute)
+
+        pending = [{"id": 42, "description": "d", "path_edges": [100],
+                    "path_nodes": [50], "created_at": "2026-06-01",
+                    "test_predicate": None, "evidence_confirming": 0,
+                    "evidence_refuting": 0, "hypothesis_type": "path_bridge"}]
+
+        class _P:
+            async def fetch(self, sql, *a):
+                if "FROM symbol_hypotheses" in sql and "status = 'speculative'" in sql:
+                    return pending
+                return []                       # no LTM matches → no evidence
+            async def execute(self, sql, *a):
+                return "UPDATE 1"
+            async def fetchrow(self, sql, *a):
+                return None
+
+        emb = MagicMock()
+        emb.embed = MagicMock(return_value=[0.1] * 384)
+        stats = await hypothesis.auto_ground_hypotheses(_P(), emb)
+        assert stats.skipped_no_evidence == 1
+        assert len(calls) == 1, "recompute runs exactly once per pass"
 
 
 class TestExclusivityJudgeParsing:
@@ -346,22 +386,22 @@ class TestExclusivityJudgeParsing:
         ]})
         monkeypatch.setattr(hypothesis.httpx, "AsyncClient",
                             lambda *a, **k: self._client(content))
-        out = await hypothesis._llm_judge_exclusivity(
+        out, complete = await hypothesis._llm_judge_exclusivity(
             ["http://b"], "m", "A increases B",
             [{"id": 10, "description": "A decreases B"},
              {"id": 20, "description": "A improves B's reliability"}])
-        assert out == {10}
+        assert out == {10} and complete is True
 
     @pytest.mark.asyncio
     async def test_empty_competitors_returns_empty(self):
-        out = await hypothesis._llm_judge_exclusivity(["http://b"], "m", "x", [])
-        assert out == set()
+        out, complete = await hypothesis._llm_judge_exclusivity(["http://b"], "m", "x", [])
+        assert out == set() and complete is True
 
     @pytest.mark.asyncio
     async def test_no_backend_returns_none(self):
-        out = await hypothesis._llm_judge_exclusivity([], "m", "x",
+        out, complete = await hypothesis._llm_judge_exclusivity([], "m", "x",
                                                       [{"id": 1, "description": "y"}])
-        assert out is None
+        assert out is None and complete is False
 
     def _client(self, content):
         return TestExclusivityJudgeParsing._FakeClient(content)
@@ -390,9 +430,24 @@ class TestExclusivityBudget:
             raise AssertionError("must not call with no budget")
         monkeypatch.setattr(hypothesis, "_exclusivity_judge_call", fake_call)
         budget = hypothesis._ExclusivityBudget(remaining=0)
-        out = await hypothesis._llm_judge_exclusivity(
+        out, complete = await hypothesis._llm_judge_exclusivity(
             ["http://b"], "m", "w", [{"id": 1, "description": "d"}], budget=budget)
         assert out is None, "nothing judged → no positive exclusivity evidence"
+        assert complete is False, "budget-skipped → incomplete, eligible for retry"
+
+    @pytest.mark.asyncio
+    async def test_partial_budget_is_incomplete_but_keeps_edges(self, monkeypatch):
+        """Codex: some chunks judged, some budget-skipped → complete=False (so the
+        caller leaves the row eligible for retry) yet the confirmed edges return."""
+        async def fake_call(backends, model, winner, chunk):
+            return {chunk[0]["id"]}
+        monkeypatch.setattr(hypothesis, "_exclusivity_judge_call", fake_call)
+        comps = [{"id": i, "description": "d"} for i in range(25)]  # 3 chunks
+        budget = hypothesis._ExclusivityBudget(remaining=2)
+        out, complete = await hypothesis._llm_judge_exclusivity(
+            ["http://b"], "m", "w", comps, budget=budget)
+        assert complete is False, "one chunk was budget-skipped"
+        assert out is not None and out, "confirmed edges from the judged chunks kept"
 
 
 class TestExclusivityOversizedClaims:

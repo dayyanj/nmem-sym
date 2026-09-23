@@ -118,6 +118,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_symbol_edges_unique ON symbol_edges (sourc
 -- ============================================================
 -- HYPOTHESIS LOG: Track generated hypotheses for evaluation
 -- ============================================================
+-- T015: globally-unique keys for exclusive_group (see the column comment).
+CREATE SEQUENCE IF NOT EXISTS symbol_hypothesis_exclusive_group_seq;
+
 CREATE TABLE IF NOT EXISTS symbol_hypotheses (
     id              BIGSERIAL PRIMARY KEY,
 
@@ -173,7 +176,10 @@ CREATE TABLE IF NOT EXISTS symbol_hypotheses (
     evidence_refuting          INT   NOT NULL DEFAULT 0,
     evidence_ids               JSONB NOT NULL DEFAULT '[]'::jsonb,
     competes_with              JSONB,
-    posterior                  FLOAT,   -- A4: normalised P over the competes_with set (NULL = no competition)
+    exclusive_group            BIGINT,  -- T015: globally-unique key (symbol_hypothesis_exclusive_group_seq) of the DISJOINT mutually-exclusive group this claim belongs to
+    exclusivity_judged         BOOLEAN NOT NULL DEFAULT FALSE,  -- T015: has this claim's competition component been partitioned
+    exclusivity_attempted_at   TIMESTAMPTZ,  -- T015: when its component was last partition-ATTEMPTED (rotation/backoff)
+    posterior                  FLOAT,   -- A4/T015: normalised P within its exclusive_group (NULL = no exclusive competition / unjudged)
     superseded_by              BIGINT,
     journal_entry_id           BIGINT,
     journal_consolidation_tier TEXT,

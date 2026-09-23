@@ -9,6 +9,7 @@ Three-stage cascade:
 Most activations produce zero hypotheses. The cascade ensures LLM cost
 is incurred only for genuinely novel multi-hop connections.
 """
+import asyncio
 import itertools
 import json
 import logging
@@ -1337,6 +1338,11 @@ async def auto_ground_hypotheses(
     exclusivity_budget = _ExclusivityBudget(
         remaining=config.settings.hypothesis_supersession_llm_max_per_cycle,
     )
+    # T015: a distinct per-pass budget for lazy posterior-grouping exclusivity
+    # judging, so it never starves supersession (which runs first per row).
+    posterior_budget = _ExclusivityBudget(
+        remaining=config.settings.hypothesis_supersession_llm_max_per_cycle,
+    )
 
     _cols = ("id, description, path_edges, path_nodes, created_at, test_predicate, "
              "evidence_confirming, evidence_refuting, evidence_ids, hypothesis_type")
@@ -1502,17 +1508,21 @@ async def auto_ground_hypotheses(
                     confirm_threshold, refute_threshold,
                 )
 
-            # A4: re-normalise the posterior over this row's competing set AFTER the
-            # status transition + supersession, so it reflects the final state — a
-            # softmax over the still-speculative members, with resolved (grounded/
-            # disputed/superseded) members cleared to NULL so stale probabilities
-            # never surface. Off by default (byte-identical); best-effort.
-            if config.settings.hypothesis_posterior_enabled:
-                await renormalize_competitor_posteriors(pool, row["id"])
         except Exception as e:
             log.warning("auto_ground_hypotheses: row %s failed: %s",
                         row.get("id"), e)
             continue
+
+    # A4/T015: ONE idempotent full recompute of competitor posteriors over the
+    # exclusivity graph, AFTER all this pass's transitions + supersessions — it
+    # re-derives every row's posterior from current state (judging any unjudged
+    # rows within the shared per-pass budget), so no per-transition bookkeeping
+    # can leave a stale or missed value. Best-effort; never blocks grounding.
+    if config.settings.hypothesis_posterior_enabled:
+        await recompute_exclusivity_posteriors(
+            pool, vllm_backends=backends, vllm_model=model,
+            exclusivity_budget=posterior_budget,
+        )
 
     # Fair-rotation stamp: mark EVERY row pulled this pass as checked-now —
     # evidence found or not, and even if the per-row body threw above. The
@@ -1862,50 +1872,189 @@ async def _exclusivity_judge_call(
         return None
     by_index = {i: c["id"] for i, c in enumerate(fit, 1)}
     exclusive: set[int] = set()
+    answered: set[int] = set()
     for j in judgments:
         try:
             idx = int(j.get("index"))
         except (TypeError, ValueError):
             continue
-        cid = by_index.get(idx)
-        if cid is not None and str(j.get("relation") or "").lower() == "exclusive":
-            exclusive.add(cid)
+        if idx not in by_index:
+            continue
+        rel = str(j.get("relation") or "").lower()
+        if rel not in ("exclusive", "compatible"):
+            continue
+        answered.add(idx)
+        if rel == "exclusive":
+            exclusive.add(by_index[idx])
+    # Coverage check: every rival we SENT must come back with a valid verdict.
+    # A response that silently omits some rivals is treated as a chunk failure
+    # (→ None → the row stays unjudged and is retried) rather than being cached
+    # as a complete judgment over competitors that were never examined (codex).
+    if answered != set(by_index):
+        return None
     return exclusive
 
 
 async def _llm_judge_exclusivity(
     backends: list[str], model: str, winner_desc, competitors: list[dict],
     *, budget: "_ExclusivityBudget | None" = None,
-) -> set[int] | None:
+) -> tuple[set[int] | None, bool]:
     """Ask the LLM which competitors are MUTUALLY EXCLUSIVE with the winning
     hypothesis (T014). `competitors` is a list of dicts with 'id' + 'description'.
 
-    Judges in bounded chunks and unions the exclusive ids (compatible/unsure
-    rivals omitted so they survive). A chunk that errors contributes nothing —
-    its rivals survive (conservative). `budget`, when given, is the per-pass call
-    cap shared across winners: once exhausted, remaining chunks are skipped and
-    their rivals conservatively retained. Returns None only when nothing could be
-    judged at all (no backend, no budget, or EVERY attempted chunk errored),
-    which the caller treats as 'no positive exclusivity evidence' → supersede
-    nothing. Empty competitor list → empty set."""
+    Returns ``(exclusive_ids | None, complete)``:
+      * exclusive_ids — the union of ids judged exclusive (compatible/unsure
+        rivals omitted so they survive), or None when nothing could be judged at
+        all (no backend / budget, or EVERY attempted chunk errored).
+      * complete — True iff EVERY chunk was attempted AND succeeded. False when a
+        chunk errored or was skipped because the shared per-pass budget ran out,
+        so the caller can keep the confirmed edges but leave the row eligible for
+        a later retry of its un-examined competitors (codex) rather than caching
+        an incomplete judgment as final.
+
+    Judges in bounded chunks; a chunk that errors or is budget-skipped contributes
+    nothing (its rivals survive — conservative). Empty competitor list →
+    ``(set(), True)``."""
     if not competitors:
-        return set()
+        return set(), True
     if not backends or not model:
-        return None
+        return None, False
     exclusive: set[int] = set()
     any_ok = False
+    complete = True
     for start in range(0, len(competitors), _EXCLUSIVITY_CHUNK):
         if budget is not None:
             if budget.remaining <= 0:
-                break  # per-pass cap hit → remaining rivals survive (conservative)
+                complete = False  # budget-skipped → unexamined rivals remain
+                break
             budget.remaining -= 1
         chunk = competitors[start:start + _EXCLUSIVITY_CHUNK]
         result = await _exclusivity_judge_call(backends, model, winner_desc, chunk)
         if result is None:
-            continue  # chunk failed → its rivals survive (conservative)
+            complete = False  # chunk errored → these rivals un-examined
+            continue
         any_ok = True
         exclusive |= result
-    return exclusive if any_ok else None
+    return (exclusive if any_ok else None), complete
+
+
+# ── T015: LLM partition of a competition set into DISJOINT exclusive groups ────
+
+# The whole set is partitioned in ONE call (a partition can't be chunked), so
+# bound the input: components larger than this, or with an over-long claim, are
+# left unjudged this pass (posterior NULL — conservative) rather than truncated.
+_PARTITION_MAX_CLAIMS = 40
+
+_PARTITION_PROMPT = """\
+The following hypotheses all concern the SAME entities. Partition them into GROUPS
+so that:
+- within a group, the hypotheses are MUTUALLY EXCLUSIVE — at most one can be true
+  (e.g. opposite directions of the same effect, or incompatible mechanisms for the
+  same outcome); and
+- hypotheses in DIFFERENT groups are COMPATIBLE — they can hold at the same time.
+
+A hypothesis that conflicts with none of the others forms its own single-member
+group. When unsure whether two genuinely conflict, put them in SEPARATE groups —
+do not force compatible claims to compete.
+
+HYPOTHESES:
+{claims}
+
+Respond with ONLY JSON — a partition of the 1-based indices, every index from 1 to \
+{n} appearing in EXACTLY one group:
+{{"groups": [[<indices>], [<indices>], ...]}}"""
+
+_PARTITION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "groups": {
+            "type": "array",
+            "items": {"type": "array", "items": {"type": "integer"}},
+        },
+    },
+    "required": ["groups"],
+}
+
+
+async def _llm_partition_exclusive_groups(
+    backends: list[str], model: str, claims: list[dict],
+) -> list[list[int]] | None:
+    """Ask the LLM to partition `claims` (dicts with 'id' + 'description') into
+    DISJOINT groups of mutually-exclusive alternatives (T015).
+
+    Returns a list of id-groups (a valid partition — every claim in exactly one
+    group), or None on any error, oversize input, or a response that is not a
+    valid, total, disjoint partition of the claims (→ leave unjudged, retry). A
+    single claim → one singleton group."""
+    if not claims:
+        return []
+    if not backends or not model:
+        return None
+    if len(claims) > _PARTITION_MAX_CLAIMS:
+        return None  # too large to partition reliably in one call — defer
+    if any(len(str(c.get("description") or "")) > _EXCL_MAX_DESC for c in claims):
+        return None  # a claim we can't show in full — don't guess its grouping
+    if len(claims) == 1:
+        return [[int(claims[0]["id"])]]     # trivial partition, no LLM needed
+    numbered = "\n".join(
+        f"{i}. {str(c.get('description') or '')}" for i, c in enumerate(claims, 1))
+    prompt = _PARTITION_PROMPT.format(claims=numbered, n=len(claims))
+    try:
+        async with httpx.AsyncClient() as client:
+            async with viz_llm("hypothesis", REGION_PARIETAL, model=model):
+                resp = await client.post(
+                    f"{backends[0]}/chat/completions",
+                    json={
+                        "model": model,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0.1,
+                        "max_tokens": 64 + len(claims) * 8,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": {
+                                "name": "hypothesis_exclusive_partition",
+                                "schema": _PARTITION_SCHEMA,
+                            },
+                        },
+                    },
+                    timeout=60.0,
+                )
+                resp.raise_for_status()
+                await viz_record_usage(resp.json().get("usage"), model=model)
+        content = resp.json()["choices"][0]["message"].get("content", "").strip()
+        if content.startswith("```"):
+            content = content.strip("`")
+            if content.startswith("json"):
+                content = content[4:]
+        groups_raw = json.loads(content).get("groups") or []
+    except Exception as e:
+        log.warning("  Hypothesis LLM exclusivity partition failed: %s", e)
+        return None
+    if not isinstance(groups_raw, list):
+        return None
+    by_index = {i: int(c["id"]) for i, c in enumerate(claims, 1)}
+    out: list[list[int]] = []
+    seen: set[int] = set()
+    for g in groups_raw:
+        if not isinstance(g, list):      # malformed shape (e.g. {"groups":[1,2]})
+            return None
+        members: list[int] = []
+        for idx in g:
+            try:
+                idx = int(idx)
+            except (TypeError, ValueError):
+                return None
+            cid = by_index.get(idx)
+            if cid is None or idx in seen:       # unknown index or duplicate → invalid
+                return None
+            seen.add(idx)
+            members.append(cid)
+        if members:
+            out.append(members)
+    if seen != set(by_index):                    # not a TOTAL partition → invalid
+        return None
+    return out
 
 
 def _supports_is_false(metadata) -> bool:
@@ -4367,64 +4516,280 @@ def _softmax(scores: dict[int, float], temperature: float = 1.0) -> dict[int, fl
     return {i: e / z for i, e in exps.items()}
 
 
-async def renormalize_competitor_posteriors(
-    pool, hypothesis_id: int, *, temperature: float | None = None,
-) -> None:
-    """Re-normalise the posterior over a hypothesis's competing set (A4).
+def _exclusivity_components(spec_ids, adj):
+    """Union-find the speculative ids into connected components of the exclusivity
+    graph. Edges are treated as UNDIRECTED (an edge counts if EITHER endpoint
+    lists the other), so a one-sided write can't change the grouping; only edges
+    between two speculative members bridge (a resolved node never bridges live
+    competitors). Returns list[list[int]]."""
+    parent = {i: i for i in spec_ids}
 
-    The competing set is ``{hypothesis_id} ∪ competes_with``. The posterior is a
-    LIVE distribution over the still-``speculative`` members: each speculative
-    member's ``posterior`` becomes ``softmax(evidence_score)`` over the speculative
-    subset, so competitors hold a shared distribution that all shift when any one
-    gets evidence. Members that have resolved (grounded / disputed / superseded /
-    archived) are cleared to NULL so a stale probability never surfaces for a
-    hypothesis no longer in the race. A hypothesis with no competitors has its
-    posterior cleared to NULL. Best-effort — never blocks grounding.
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[ra] = rb
+
+    for i in spec_ids:
+        for j in adj.get(i, ()):  # i lists j
+            if j in parent:
+                union(i, j)
+    groups: dict[int, list[int]] = {}
+    for i in spec_ids:
+        groups.setdefault(find(i), []).append(i)
+    return list(groups.values())
+
+
+# Serialises recompute so two overlapping calls (e.g. the grounding sweep and a
+# bridge reconcile) can't interleave partition reads/writes — an older LLM result
+# landing after a newer one would otherwise clobber part of a fresher partition
+# and permanently cache a mixed group no call produced (codex). nmem-sym runs one
+# process per agent, so an in-process lock is sufficient.
+_RECOMPUTE_LOCK = asyncio.Lock()
+
+
+async def recompute_exclusivity_posteriors(
+    pool, *, temperature: float | None = None,
+    vllm_backends: list[str] | None = None, vllm_model: str | None = None,
+    exclusivity_budget: "_ExclusivityBudget | None" = None,
+) -> None:
+    """Serialising entry point (see _RECOMPUTE_LOCK); body in the _locked helper."""
+    async with _RECOMPUTE_LOCK:
+        await _recompute_exclusivity_posteriors_locked(
+            pool, temperature=temperature,
+            vllm_backends=vllm_backends, vllm_model=vllm_model,
+            exclusivity_budget=exclusivity_budget,
+        )
+
+
+async def _recompute_exclusivity_posteriors_locked(
+    pool, *, temperature: float | None = None,
+    vllm_backends: list[str] | None = None, vllm_model: str | None = None,
+    exclusivity_budget: "_ExclusivityBudget | None" = None,
+) -> None:
+    """Idempotent FULL recompute of competitor posteriors (T015). Once per pass.
+
+    The posterior is a distribution over genuine MUTUALLY-EXCLUSIVE alternatives,
+    not merely topically-overlapping claims. `competes_with` is the topical
+    (same-node, same-type) candidate set; an LLM PARTITIONS each competition
+    component into DISJOINT exclusive groups (`exclusive_group` = the min member
+    id, cached). The posterior is one softmax(evidence_score) per group. Because
+    the groups are disjoint, a single posterior column represents them exactly and
+    pairwise NON-TRANSITIVITY ("x>0" vs "x<=0" vs "x>10") can't force compatible
+    claims to compete — the flaw of connected-component grouping (codex).
+
+    Being a full recompute from current state, it is immune to the incremental-
+    maintenance hazards a per-transition update suffers (missed neighbours,
+    reconciliation losers left stale, order-dependent splits): it re-derives every
+    posterior each pass. Partitioning is cached (`exclusivity_judged`) and re-run
+    only for a component with an unjudged member (a newcomer), bounded by a shared
+    per-pass call budget. A component that can't be partitioned now (LLM off /
+    budget spent / oversize / bad response) yields no groups → posteriors NULL
+    (conservative). Best-effort — never blocks grounding.
     """
     try:
-        row = await pool.fetchrow(
-            "SELECT competes_with FROM symbol_hypotheses WHERE id = $1",
-            hypothesis_id,
-        )
-        if row is None:
-            return
-        raw = row["competes_with"]
-        competitors = json.loads(raw) if isinstance(raw, str) else (raw or [])
-        if not competitors:
-            # No competition — clear any stale posterior so it can't mislead.
-            await pool.execute(
-                "UPDATE symbol_hypotheses SET posterior = NULL WHERE id = $1",
-                hypothesis_id,
-            )
-            return
-        ids = list({int(hypothesis_id), *(int(c) for c in competitors)})
+        t = (config.settings.hypothesis_posterior_temperature
+             if temperature is None else temperature)
+        # Always bound partitioning — a caller that omits a budget (e.g. the
+        # bridge reconcile path) must NOT turn this into an unbounded run of LLM
+        # calls over the whole backlog (codex P1).
+        if exclusivity_budget is None:
+            exclusivity_budget = _ExclusivityBudget(
+                remaining=config.settings.hypothesis_supersession_llm_max_per_cycle)
+
+        # All speculative competitive rows + grouping state, ordered by the
+        # partition-attempt stamp (NULLS FIRST = never-attempted first). Components
+        # are attempted in this order, and every attempt (success OR failure)
+        # stamps its members, so a component that keeps failing rotates to the BACK
+        # and can't consume the per-pass budget every pass and starve components
+        # that would succeed (codex) — while a transient failure is still retried
+        # once it is least-recent again.
         rows = await pool.fetch(
-            "SELECT id, status, evidence_score FROM symbol_hypotheses "
-            "WHERE id = ANY($1)",
-            ids,
+            "SELECT id, description, evidence_score, competes_with, "
+            "exclusivity_judged, exclusive_group FROM symbol_hypotheses "
+            "WHERE status = 'speculative' AND ("
+            "  (competes_with IS NOT NULL AND jsonb_array_length(competes_with) > 0)"
+            # A cached exclusive-group member must be fetched even if its OWN
+            # competes_with is now empty (a one-sided link, or a compatible bridge
+            # that connected it resolved), else its valid posterior is cleared and
+            # its group is silently severed (codex).
+            "  OR exclusive_group IS NOT NULL)"
+            "ORDER BY exclusivity_attempted_at ASC NULLS FIRST, id ASC",
         )
-        if not rows:
-            return
-        live = {r["id"]: float(r["evidence_score"] or 0.0)
-                for r in rows if r["status"] == "speculative"}
-        resolved = [r["id"] for r in rows if r["status"] != "speculative"]
-        # Resolved members are out of the race — clear their posterior.
-        if resolved:
+        spec = {r["id"]: r for r in rows}
+        # Include speculative endpoints REFERENCED by a competes_with link but not
+        # fetched above — mark_competitors writes each side separately and swallows
+        # a reverse-write failure, so A may list B while B's competes_with is empty
+        # (a one-sided link). Without B, A would be treated as a singleton and the
+        # pair never judged together (codex).
+        referenced: set[int] = set()
+        for r in rows:
+            raw = r["competes_with"]
+            cw = json.loads(raw) if isinstance(raw, str) else (raw or [])
+            referenced.update(int(x) for x in cw)
+        missing = [i for i in referenced if i not in spec]
+        if missing:
+            extra = await pool.fetch(
+                "SELECT id, description, evidence_score, competes_with, "
+                "exclusivity_judged, exclusive_group FROM symbol_hypotheses "
+                "WHERE id = ANY($1::bigint[]) AND status = 'speculative'",
+                missing,
+            )
+            for r in extra:
+                spec.setdefault(r["id"], r)
+        # Build an UNDIRECTED adjacency among speculative rows. Two rows are in the
+        # same PARTITION UNIT if they compete_with-connect (an edge from either
+        # side connects the pair — one-sided links still form one component) OR
+        # they already share a cached exclusive_group. The group-cohesion edges
+        # keep an exclusive group together as ONE unit even after a compatible
+        # bridge resolved and split their topical component, so a newcomer joining
+        # one side re-partitions the FULL group rather than severing it (codex).
+        adj_sets: dict[int, set[int]] = {i: set() for i in spec}
+        for i, r in spec.items():
+            raw = r["competes_with"]
+            cw = json.loads(raw) if isinstance(raw, str) else (raw or [])
+            for x in cw:
+                x = int(x)
+                if x in spec:
+                    adj_sets[i].add(x)
+                    adj_sets[x].add(i)
+        by_group: dict[int, list[int]] = {}
+        for i, r in spec.items():
+            g = r["exclusive_group"]
+            if g is not None:
+                by_group.setdefault(int(g), []).append(i)
+        for members in by_group.values():
+            for m in members[1:]:                     # chain each to the first member
+                adj_sets[members[0]].add(m)
+                adj_sets[m].add(members[0])
+        adj: dict[int, list[int]] = {i: list(s) for i, s in adj_sets.items()}
+
+        backends = vllm_backends or config.settings.vllm_backends
+        model = vllm_model or config.settings.vllm_model
+        # Partitioning is independent of the SUPERSESSION policy — it only needs an
+        # LLM (the caller already gates on hypothesis_posterior_enabled) (codex).
+        can_partition = bool(backends and model)
+
+        # list(spec) preserves the fair-rotation fetch order, so components are
+        # attempted in a rotating order across passes (see the ORDER BY above).
+        components = _exclusivity_components(list(spec), adj)
+
+        # ── Partition each competition component into disjoint exclusive groups ──
+        group_of: dict[int, int] = {}   # hypothesis id → its exclusive_group key
+        for comp in components:
+            # A component needs (re)partitioning when any member is unjudged (a
+            # newcomer) OR is judged but has NO group key — a successful partition
+            # always assigns every member a key, so a judged+NULL row is a corrupt
+            # / mid-upgrade state (e.g. exclusivity_judged carried over from the
+            # 038 pairwise model before exclusive_group existed) that must NOT be
+            # treated as cached, or its posterior stays NULL forever (codex).
+            if any((not spec[i]["exclusivity_judged"])
+                   or spec[i]["exclusive_group"] is None for i in comp):
+                # Do it if we can and the budget allows; otherwise skip (its
+                # members stay out of a group this pass → NULL).
+                claims = [{"id": i, "description": spec[i]["description"]}
+                          for i in sorted(comp)]
+                # Eligibility BEFORE charging the budget — an oversize component
+                # (too many claims / an over-long claim) makes no LLM call, so it
+                # must not consume a budget unit and starve a valid component that
+                # is visited later in the same order every pass (codex).
+                eligible = (len(claims) <= _PARTITION_MAX_CLAIMS and all(
+                    len(str(c["description"] or "")) <= _EXCL_MAX_DESC
+                    for c in claims))
+                if not can_partition or not eligible \
+                        or exclusivity_budget.remaining <= 0:
+                    continue
+                exclusivity_budget.remaining -= 1
+                partition = await _llm_partition_exclusive_groups(
+                    list(backends), model, claims)
+                if partition is None:
+                    # Stamp the attempt so a persistently-failing component rotates
+                    # to the back next pass (leaves exclusivity_judged FALSE →
+                    # retried later); bad response / error → retry.
+                    await pool.execute(
+                        "UPDATE symbol_hypotheses SET exclusivity_attempted_at = NOW() "
+                        "WHERE id = ANY($1::bigint[])",
+                        list(comp),
+                    )
+                    continue
+                # One GLOBALLY-UNIQUE key per group (from the sequence), so groups
+                # can be normalised DB-wide without a stale key colliding with a
+                # fresh one and without a compatible-bridge resolution splitting an
+                # exclusive group (codex).
+                key_rows = await pool.fetch(
+                    "SELECT nextval('symbol_hypothesis_exclusive_group_seq') AS k "
+                    "FROM generate_series(1, $1)",
+                    len(partition),
+                )
+                keys = [r["k"] for r in key_rows]
+                assigned = {m: keys[gi]
+                            for gi, grp in enumerate(partition) for m in grp}
+                # Persist the WHOLE component's assignment in ONE set-based UPDATE
+                # (atomic): a per-member loop that failed mid-way would leave a
+                # permanently-cached MIXED partition (some members judged with the
+                # new keys, others stale) that recompute would never re-run (codex).
+                member_ids = list(comp)
+                await pool.execute(
+                    "UPDATE symbol_hypotheses AS h "
+                    "SET exclusive_group = v.grp, exclusivity_judged = TRUE, "
+                    "    exclusivity_attempted_at = NOW(), "
+                    # Clear the posterior IN THE SAME statement as the re-key: the
+                    # old posterior was normalised over the OLD grouping, so once
+                    # the keys change it is invalid. Leaving it until the pass-end
+                    # renormalisation lets select_discriminating_experiment observe
+                    # a bogus distribution (a regrouped set summing to > 1) in the
+                    # interim, and a cancellation / later error would persist it
+                    # (codex). NULL until this pass recomputes the correct value.
+                    "    posterior = NULL "
+                    "FROM (SELECT unnest($1::bigint[]) AS id, "
+                    "             unnest($2::bigint[]) AS grp) v "
+                    "WHERE h.id = v.id",
+                    member_ids, [assigned[m] for m in member_ids],
+                )
+                for m in member_ids:
+                    group_of[m] = assigned[m]
+            else:
+                # Cached partition — reuse each member's stored group key.
+                for i in comp:
+                    g = spec[i]["exclusive_group"]
+                    if g is not None:
+                        group_of[i] = int(g)
+
+        # ── Normalise evidence_score within each disjoint exclusive group ──
+        # Group DB-WIDE by the globally-unique exclusive_group key: members sharing
+        # a key ARE one disjoint exclusive group (the partition guarantees it), so
+        # a group survives a compatible bridge resolving and splitting its topical
+        # component, and a unique key can't collide across re-partitions (codex).
+        keep: dict[int, float] = {}
+        groups: dict[int, list[int]] = {}
+        for i, g in group_of.items():
+            groups.setdefault(g, []).append(i)
+        for members in groups.values():
+            if len(members) < 2:
+                continue  # alone in its exclusive group → no competition
+            live = {m: float(spec[m]["evidence_score"] or 0.0) for m in members}
+            keep.update(_softmax(live, t))
+
+        # Set the kept distributions; clear every OTHER row that still carries a
+        # posterior (resolved rows, singletons, superseded, legacy values).
+        have = await pool.fetch(
+            "SELECT id FROM symbol_hypotheses WHERE posterior IS NOT NULL")
+        clear = [r["id"] for r in have if r["id"] not in keep]
+        if clear:
             await pool.execute(
                 "UPDATE symbol_hypotheses SET posterior = NULL WHERE id = ANY($1)",
-                resolved,
+                clear,
             )
-        if live:
-            t = (config.settings.hypothesis_posterior_temperature
-                 if temperature is None else temperature)
-            for hid, p in _softmax(live, t).items():
-                await pool.execute(
-                    "UPDATE symbol_hypotheses SET posterior = $2 WHERE id = $1",
-                    hid, p,
-                )
+        for hid, p in keep.items():
+            await pool.execute(
+                "UPDATE symbol_hypotheses SET posterior = $2 WHERE id = $1", hid, p)
     except Exception as e:
-        log.warning("posterior renormalisation for hypothesis #%s failed: %s",
-                    hypothesis_id, e)
+        log.warning("posterior recompute failed: %s", e)
 
 
 async def select_discriminating_experiment(pool) -> int | None:
@@ -4443,14 +4808,18 @@ async def select_discriminating_experiment(pool) -> int | None:
     Best-effort; never raises.
     """
     try:
+        # Group DB-wide by the globally-unique exclusive_group key — the SAME
+        # disjoint groups recompute normalised over. Unique keys mean no topology
+        # is needed here: members sharing a key are one exclusive group even if a
+        # compatible bridge resolved and split their topical component, and two
+        # groups can't collide on a key (codex).
         rows = await pool.fetch(
             """
-            SELECT id, posterior, competes_with
+            SELECT id, posterior, exclusive_group
             FROM symbol_hypotheses
             WHERE status = 'speculative'
               AND posterior IS NOT NULL
-              AND competes_with IS NOT NULL
-              AND jsonb_array_length(competes_with) > 0
+              AND exclusive_group IS NOT NULL
             """
         )
     except Exception as e:  # noqa: BLE001 — selection is advisory, never a blocker
@@ -4460,38 +4829,28 @@ async def select_discriminating_experiment(pool) -> int | None:
         return None
 
     post: dict[int, float] = {}
-    competes: dict[int, list[int]] = {}
+    groups: dict[int, list[int]] = {}
     for r in rows:
-        raw = r["competes_with"]
-        if isinstance(raw, str):
-            try:
-                raw = json.loads(raw)
-            except (ValueError, TypeError):
-                raw = []
         post[r["id"]] = float(r["posterior"])
-        competes[r["id"]] = list(raw or [])
+        groups.setdefault(int(r["exclusive_group"]), []).append(r["id"])
 
-    # Build unique competing sets (canonical frozenset key), score each by the Shannon
-    # entropy of its speculative members' posteriors, and keep the max-entropy set.
-    best_set: frozenset | None = None
+    # Score each exclusive group by the Shannon entropy of its members'
+    # posteriors; the max-entropy (least-discriminated) group is where a test
+    # yields the most information.
+    best_group: list[int] | None = None
     best_entropy = -1.0
-    seen: set = set()
-    for hid in post:
-        members = frozenset([hid, *competes.get(hid, [])])
-        if members in seen:
-            continue
-        seen.add(members)
-        ps = [post[m] for m in members if m in post]     # speculative members with a posterior
-        if len(ps) < 2:
-            continue                                      # not a live competition
-        entropy = -sum(p * math.log(p) for p in ps if p > 0.0)
+    for members in groups.values():
+        if len(members) < 2:
+            continue                              # not a live competition
+        entropy = -sum(post[m] * math.log(post[m])
+                       for m in members if post[m] > 0.0)
         if entropy > best_entropy:
-            best_entropy, best_set = entropy, members
+            best_entropy, best_group = entropy, members
 
-    if best_set is None:
+    if best_group is None:
         return None
-    # Challenge the front-runner of the least-discriminated set.
-    return max((m for m in best_set if m in post), key=lambda m: post[m])
+    # Challenge the front-runner of the least-discriminated group.
+    return max(best_group, key=lambda m: post[m])
 
 
 # ── 0.6.0 Stage F: Competition + supersession ───────────────
@@ -4691,8 +5050,11 @@ async def supersede_competitors(
         backends = vllm_backends or config.settings.vllm_backends
         model = vllm_model or config.settings.vllm_model
         exclusive = None
+        complete = False
         if backends and model:
-            exclusive = await _llm_judge_exclusivity(
+            # Supersession supersedes only confirmed-exclusive competitors
+            # (a partial judgment is conservative; the rest re-judge later).
+            exclusive, _complete = await _llm_judge_exclusivity(
                 list(backends), model, row["description"],
                 [{"id": r["id"], "description": r["description"]} for r in comp_rows],
                 budget=exclusivity_budget,
