@@ -61,10 +61,17 @@ VALUES ($1, $2, $3, $4, 1, $5, NOW())
 ON CONFLICT (agent_id, capability) DO UPDATE SET
     success_count = self_capability_stats.success_count + EXCLUDED.success_count,
     failure_count = self_capability_stats.failure_count + EXCLUDED.failure_count,
+    -- T007: an EWMA (recency-weighted), NOT a non-decaying cumulative mean. The
+    -- old `(mean*N + new)/(N+1)` made recovery arithmetically unreachable — a
+    -- capability at 0.288 over 542 samples needs hundreds of consecutive
+    -- successes to climb — so felt competence never lifts when performance
+    -- actually improves. `(1-alpha)*old + alpha*new` ($6 = capability_mean_alpha)
+    -- lets recent outcomes move it: a few successes recover it. sample_size still
+    -- accrues for the confidence gate; success/failure counts keep the lifetime
+    -- history. (Michelle's over-smoothing concern.)
     mean_task_success = (
-        (self_capability_stats.mean_task_success * self_capability_stats.sample_size
-         + EXCLUDED.mean_task_success)
-        / (self_capability_stats.sample_size + 1)
+        (1.0 - $6::float8) * self_capability_stats.mean_task_success
+        + $6::float8 * EXCLUDED.mean_task_success
     ),
     sample_size = self_capability_stats.sample_size + 1,
     updated_at = NOW()
@@ -105,12 +112,19 @@ class CapabilityStat:
 
     @property
     def stance(self) -> str:
-        """unfamiliar (too few samples) | strong | weak | mixed."""
+        """unfamiliar (too few samples) | strong | weak | mixed.
+
+        T007: split on mean_task_success (the recency-weighted EWMA), NOT the
+        lifetime success_rate. The felt-competence signal the contract consumes
+        is the EWMA; deriving the stance from the same signal keeps the
+        self-model coherent — a recovering capability reads 'strong' once its
+        recent outcomes justify it, instead of staying 'weak' because lifetime
+        counts still remember every old failure."""
         if not self.known:
             return "unfamiliar"
-        if self.success_rate >= STRONG_RATE:
+        if self.mean_task_success >= STRONG_RATE:
             return "strong"
-        if self.success_rate <= WEAK_RATE:
+        if self.mean_task_success <= WEAK_RATE:
             return "weak"
         return "mixed"
 
@@ -162,8 +176,9 @@ async def record_capability_outcome(
     # a positive diagnostic utility — mirror episodes.record_action_outcome's A2 rule.
     ts = (task_success if task_success is not None else 1.0) if success else 0.0
     try:
+        alpha = float(getattr(config.settings, "capability_mean_alpha", 0.3))
         await pool.execute(_UPSERT_SQL, agent_id, capability,
-                           1 if success else 0, 0 if success else 1, float(ts))
+                           1 if success else 0, 0 if success else 1, float(ts), alpha)
         return True
     except Exception as e:  # noqa: BLE001
         log.debug("record_capability_outcome failed (non-fatal): %s", e)
@@ -211,11 +226,14 @@ async def format_capability_context(pool, *, agent_id: str = "", max_items: int 
     unfamiliar = [s for s in stats if s.stance == "unfamiliar"]
     if not (strong or weak or unfamiliar):
         return ""
+    # T007: show the RECENT (EWMA) score — the same signal the stance is classified on
+    # (mean_task_success), not the lifetime success_rate — so the number and the verdict
+    # never contradict (no "strong ...: 29% over 545"). sample_size still conveys depth.
     lines = ["## Self-assessment (act confidently where strong; test where unfamiliar)"]
     for s in strong:
-        lines.append(f"- ✅ strong at {s.capability}: {s.success_rate:.0%} over {s.sample_size}")
+        lines.append(f"- ✅ strong at {s.capability}: {s.mean_task_success:.0%} recent over {s.sample_size}")
     for s in weak:
-        lines.append(f"- ⚠️ weak at {s.capability}: {s.success_rate:.0%} over {s.sample_size} "
+        lines.append(f"- ⚠️ weak at {s.capability}: {s.mean_task_success:.0%} recent over {s.sample_size} "
                      "— change approach or verify")
     for s in unfamiliar:
         lines.append(f"- ❓ unfamiliar with {s.capability}: only {s.sample_size} tries "

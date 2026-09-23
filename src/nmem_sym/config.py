@@ -630,6 +630,7 @@ class SymSettings(BaseSettings):
     self_model_observation_promotion_count: int = Field(default=3, description="Observations before a self-observation is promoted.")
     self_model_capability_threshold: float = Field(default=0.7, description="Success rate above which a capability is asserted.")
     self_model_limitation_threshold: float = Field(default=0.3, description="Success rate below which a limitation is asserted.")
+    capability_mean_alpha: float = Field(default=0.3, description="T007: EWMA smoothing for self_capability_stats.mean_task_success — the competence self-model signal. Each outcome blends in as (1-alpha)*old + alpha*new, so RECENT performance dominates and a recovering capability actually recovers, instead of a non-decaying cumulative mean where erasing N failures needs ~N successes (recovery arithmetically unreachable — measured live: pursue_knowledge pinned at 0.288 over 542 samples). 0.3 matches the procedure reward EWMA (utility_reward_alpha): ~3-outcome half-life — responsive to recent streaks. Lower = smoother/slower recovery; a metacog self-assessment stance derives from this same signal.")
     self_model_trend_window: int = Field(default=5, description="Window used for self-model trend detection.")
     self_model_concept_clusters: bool = Field(default=True, description="Also derive assessments keyed by concept clusters (not just node_type).")
     self_model_cluster_cutoff: float = Field(default=0.3, description="Cosine-distance cutoff for hierarchical concept clustering.")

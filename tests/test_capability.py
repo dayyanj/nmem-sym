@@ -61,10 +61,20 @@ def test_stance_unfamiliar_below_min_samples():
 
 
 def test_stance_strong_weak_mixed():
-    assert _stat(9, 1).stance == "strong"            # 0.90 ≥ 0.7
-    assert _stat(2, 8).stance == "weak"              # 0.20 ≤ 0.4
-    assert _stat(5, 5).stance == "mixed"             # 0.50 between
-    assert _stat(9, 1).success_rate == pytest.approx(0.9)
+    # T007: stance derives from mean_task_success (the recency-weighted EWMA), NOT
+    # the lifetime success_rate. samples≥KNOWN_MIN_SAMPLES so `known` holds.
+    assert _stat(9, 1, mts=0.9).stance == "strong"   # 0.90 ≥ 0.7
+    assert _stat(2, 8, mts=0.2).stance == "weak"     # 0.20 ≤ 0.4
+    assert _stat(5, 5, mts=0.5).stance == "mixed"    # 0.50 between
+    assert _stat(9, 1).success_rate == pytest.approx(0.9)   # success_rate is still lifetime
+
+
+def test_stance_tracks_recent_not_lifetime():
+    """T007: a capability with a strong lifetime record but poor RECENT performance
+    reads 'weak' (and vice-versa) — the whole point of the EWMA switch: felt
+    competence follows where you are now, not the accumulated history."""
+    assert _stat(90, 10, samples=100, mts=0.2).stance == "weak"     # 90% lifetime, 20% recent
+    assert _stat(10, 90, samples=100, mts=0.9).stance == "strong"   # 10% lifetime, 90% recent
 
 
 def test_confidence_saturates_at_confident_n():
@@ -94,11 +104,12 @@ async def test_record_success_and_failure_args(monkeypatch):
     pool = _Pool()
     await record_capability_outcome(pool, capability="code_fix", success=True)
     up = next(c for c in pool.execs if "INSERT INTO self_capability_stats" in c[0])
-    assert up[1] == ("", "code_fix", 1, 0, 1.0)      # agent, cap, succ, fail, task_success
+    # agent, cap, succ, fail, task_success, alpha (T007 EWMA smoothing, default 0.3)
+    assert up[1] == ("", "code_fix", 1, 0, 1.0, 0.3)
     pool2 = _Pool()
     await record_capability_outcome(pool2, capability="code_fix", success=False)
     up2 = next(c for c in pool2.execs if "INSERT INTO self_capability_stats" in c[0])
-    assert up2[1] == ("", "code_fix", 0, 1, 0.0)
+    assert up2[1] == ("", "code_fix", 0, 1, 0.0, 0.3)
 
 
 @pytest.mark.asyncio
@@ -110,7 +121,7 @@ async def test_record_failure_forces_zero_task_success(monkeypatch):
     await record_capability_outcome(pool, capability="code_fix", success=False,
                                     task_success=0.9)      # caller-reported diagnostic value
     up = next(c for c in pool.execs if "INSERT INTO self_capability_stats" in c[0])
-    assert up[1] == ("", "code_fix", 0, 1, 0.0)            # clamped to 0.0, not 0.9
+    assert up[1] == ("", "code_fix", 0, 1, 0.0, 0.3)       # clamped to 0.0, not 0.9 (+ alpha)
 
 
 @pytest.mark.asyncio

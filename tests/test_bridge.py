@@ -1476,6 +1476,34 @@ class TestScopeSource:
         assert spy.await_count == 2
 
     @pytest.mark.asyncio
+    async def test_coarse_capability_skips_non_execution(self, monkeypatch):
+        """T006: the COARSE capability write folds in an outcome only when the capability
+        was actually EXERCISED. blocked (never ran) / error (faulted) are not incompetence
+        and must not drag mean_task_success — mirrors the scoped eligibility gate. Success
+        CREDIT still tracks the verified coarse status, so a ran-but-unverified action is a
+        real failure sample (not a skip, not a spurious success)."""
+        monkeypatch.setattr(sym_config.settings, "self_capability_enabled", True, raising=False)
+        bridge = SymbolBridge(make_mock_graph())
+        rec = AsyncMock(return_value=True)
+        monkeypatch.setattr("nmem_sym.capability.record_capability_outcome", rec)
+        common = dict(action_type="x", source="s")
+        # ran + verified → recorded as a success
+        await bridge.record_action_outcome(status="success", outcome_status="success", proposal_id="p1", **common)
+        assert rec.await_count == 1 and rec.await_args.kwargs["success"] is True
+        # ran but failed VERIFICATION (outcome_status success, coarse status failure) → real failure sample
+        await bridge.record_action_outcome(status="failure", outcome_status="success", proposal_id="p2", **common)
+        assert rec.await_count == 2 and rec.await_args.kwargs["success"] is False
+        # BLOCKED (never ran, coarse flattened to failure) → skipped, not a sample
+        await bridge.record_action_outcome(status="failure", outcome_status="blocked", proposal_id="p3", **common)
+        assert rec.await_count == 2
+        # ERROR (raised|unknown) → skipped
+        await bridge.record_action_outcome(status="error", outcome_status="error", proposal_id="p4", **common)
+        assert rec.await_count == 2
+        # a genuine failure that RAN → recorded
+        await bridge.record_action_outcome(status="failure", outcome_status="failure", proposal_id="p5", **common)
+        assert rec.await_count == 3 and rec.await_args.kwargs["success"] is False
+
+    @pytest.mark.asyncio
     async def test_scope_resolved_from_goal_id(self, monkeypatch):
         monkeypatch.setattr(sym_config.settings, "metacog_scoped_competence_enabled", True, raising=False)
         monkeypatch.setattr(sym_config.settings, "metacog_scope_source_enabled", True, raising=False)

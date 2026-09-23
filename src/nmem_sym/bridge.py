@@ -4431,6 +4431,24 @@ class SymbolBridge:
         capability = kwargs.get("action_type") or ""
         if not capability:
             return
+        # T006: only fold in outcomes where the capability was actually EXERCISED.
+        # The coarse `status` collapses to "failure" for everything unverified —
+        # including blocked/errored actions that never ran (a gate refused it, an
+        # executor faulted). Those are not evidence of (in)competence; counting
+        # them as failures is what pinned pursue_knowledge's mean at 0.288. The
+        # host forwards the executor's TRUE status as `outcome_status`
+        # (success|failure|blocked|error); gate on it exactly as the scoped-
+        # competence path does. Fail-open: hosts that don't forward it (empty)
+        # fall back to the coarse status, so legacy behaviour is unchanged.
+        # ELIGIBILITY gate ONLY: was the capability exercised at all? Skip when it
+        # wasn't (blocked/error). Do NOT use eff_status for success CREDIT — an
+        # action that RAN but failed verification is outcome_status='success' yet
+        # status='failure', and that is a genuine incompetence signal, not a win.
+        # Credit stays on the verified coarse `status`, exactly as the episode and
+        # scoped-competence paths do (§12.9).
+        eff_status = kwargs.get("outcome_status") or kwargs.get("status") or ""
+        if eff_status not in ("success", "failure"):
+            return
         util = kwargs.get("utility") or {}
         ts = util.get("task_success") if isinstance(util, dict) else None
         from .capability import record_capability_outcome
