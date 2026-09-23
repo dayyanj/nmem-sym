@@ -559,6 +559,14 @@ async def _extract_preconditions(
     }
 
 
+def _as_id_list(v) -> list:
+    """Parse a JSONB id-list column asyncpg may hand back as a JSON string OR an already-decoded
+    list (depends on codec registration). Returns [] for NULL."""
+    if v is None:
+        return []
+    return json.loads(v) if isinstance(v, str) else list(v)
+
+
 async def _promote_to_procedure(
     pool, embedder, group: PatternGroup
 ) -> str:
@@ -576,32 +584,43 @@ async def _promote_to_procedure(
     # Check if a matching procedure already exists
     pattern_json = json.dumps(group.edge_type_sequence)
     existing = await pool.fetchrow("""
-        SELECT id, success_count, trial_count, source_trace_ids
+        SELECT id, success_count, trial_count, source_trace_ids, source_prediction_ids
         FROM symbol_procedures
         WHERE edge_type_sequence = $1::jsonb
           AND status = 'active'
     """, pattern_json)
 
     if existing:
-        # Reinforce: merge new trace IDs, increment counts
-        old_traces = json.loads(existing["source_trace_ids"]) if isinstance(
-            existing["source_trace_ids"], str
-        ) else existing["source_trace_ids"]
-        merged_traces = list(set(old_traces + group.trace_ids))
+        # T024: attribute per SOURCE, not per compile-cycle. `_scan_activation_traces` reads an
+        # OVERLAPPING time window, so the same traces (and the same confirmed predictions) recur on
+        # successive dreamstate cycles. Incrementing by the FULL group each time inflated trial/
+        # success counts purely from dream frequency, not new experience. The source_*_ids columns
+        # are the per-procedure dedup ledgers: credit ONLY traces/predictions not already recorded,
+        # and merge them in. (success_count/trial_count ALSO carry execution-outcome increments from
+        # reinforce_procedure, so we ADD the new-only delta rather than recomputing absolutely.)
+        old_traces = _as_id_list(existing["source_trace_ids"])
+        old_preds = _as_id_list(existing["source_prediction_ids"])
+        old_trace_set, old_pred_set = set(old_traces), set(old_preds)
+        new_traces = [t for t in group.trace_ids if t not in old_trace_set]
+        new_preds = [p for p in group.confirmed_prediction_ids if p not in old_pred_set]
+        merged_traces = old_traces + new_traces          # order-preserving; new_* already exclude old
+        merged_preds = old_preds + new_preds
 
         await pool.execute("""
             UPDATE symbol_procedures
             SET success_count = success_count + $2,
                 trial_count = trial_count + $3,
                 source_trace_ids = $4::jsonb,
-                avg_confidence = $5,
+                source_prediction_ids = $5::jsonb,
+                avg_confidence = $6,
                 updated_at = NOW()
             WHERE id = $1
         """,
             existing["id"],
-            len(group.confirmed_prediction_ids),
-            len(group.trace_ids),
+            len(new_preds),                              # only NEW confirmed predictions
+            len(new_traces),                             # only NEW source traces
             json.dumps(merged_traces),
+            json.dumps(merged_preds),
             avg_conf,
         )
 

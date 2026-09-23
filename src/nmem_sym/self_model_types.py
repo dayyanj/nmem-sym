@@ -19,6 +19,12 @@ class HopSignalTrace:
     fired: bool                     # whether the node crossed threshold
     edge_contributions: list[dict] = field(default_factory=list)
     # Each: {edge_id: int, source_id: int, contribution: float}
+    # T023: the fired node's type/label. on_node_evaluated already RECEIVES these; persisting them
+    # into the trace JSONB (via asdict) is what lets procedural._extract_sequences build a non-empty
+    # node_type_sequence — without them the compiler's pattern key was always empty and NO procedure
+    # ever compiled from live reasoning. Defaulted so pre-T023 stored traces still deserialize.
+    node_type: str = ""
+    label: str = ""
 
 
 @dataclass
@@ -132,6 +138,8 @@ class TraceCollector:
             margin=round(total_signal - threshold, 6),
             fired=fired,
             edge_contributions=contributions,
+            node_type=node_type,      # T023: persist so _extract_sequences can build the pattern key
+            label=label,              # T023: kept for trace inspection / LLM enrichment
         ))
         self.trace.total_nodes_evaluated += 1
 
