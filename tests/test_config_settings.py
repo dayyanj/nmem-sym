@@ -145,6 +145,7 @@ _DEFAULT_ON = {
     "goal_registry_enabled", "goal_reinforce_post_enrich", "goals_enabled",
     "hypothesis_counterfactual_enabled", "hypothesis_grounding_exclude_self_authored",
     "hypothesis_grounding_llm_enabled", "hypothesis_posterior_enabled",
+    "hypothesis_supersession_requires_exclusivity",
     "metacog_live_concern_signals", "metacog_scope_source_enabled", "metacog_scoped_competence_enabled",
     "obligation_persistence_enabled", "obligations_enabled", "postmortem_remedy_goals",
     "prediction_enabled", "prediction_grounding_llm_enabled", "prediction_llm_reasoning_enabled",

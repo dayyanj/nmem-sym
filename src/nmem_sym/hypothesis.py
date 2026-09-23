@@ -578,12 +578,22 @@ async def find_novel_paths(
             n = nodes_by_id.get(nid)
             labels.append(n.label if n else f"#{nid}")
 
-        for n in activated_nodes:
-            if n.id in node.path and n.edges_in:
-                for e in n.edges_in:
-                    if e.get("edge_id") and e["edge_id"] not in edge_ids:
-                        edge_ids.append(e["edge_id"])
-                        edge_types.append(e["edge_type"])
+        # T013: build the edge sequence from ADJACENT path pairs only. The
+        # prior code collected EVERY incoming edge of any path node, so an edge
+        # arriving from an OFF-path node (a convergence onto a path node) was
+        # credited to this path — the edge sequence no longer matched the node
+        # sequence, and confirm/refute plasticity then reinforced/weakened
+        # unrelated edges. For each step prev→cur, take only cur's incoming
+        # edges whose source IS the path predecessor.
+        for prev, cur in zip(node.path, node.path[1:]):
+            cur_node = nodes_by_id.get(cur)
+            if not cur_node or not cur_node.edges_in:
+                continue
+            for e in cur_node.edges_in:
+                if (e.get("source_id") == prev and e.get("edge_id")
+                        and e["edge_id"] not in edge_ids):
+                    edge_ids.append(e["edge_id"])
+                    edge_types.append(e["edge_type"])
 
         # 0.5.1 Item E — reject paths composed entirely of associative
         # edges. These are structurally guaranteed to produce
@@ -1141,8 +1151,19 @@ async def update_hypothesis_status(
     status: str,
     grounded_by: list[int] | None = None,
     closure_reason: str | None = None,
-):
+    *,
+    require_status: tuple[str, ...] | None = None,
+) -> bool:
     """Transition hypothesis status: speculative → grounded | disputed | archived.
+
+    Returns True iff the transition was actually applied. When ``require_status``
+    is given the UPDATE is atomically guarded (``id`` AND ``status = ANY(...)``),
+    so a row already resolved by an EARLIER in-batch decision — e.g. superseded
+    by a competitor that grounded first this pass — is not re-transitioned from a
+    later iteration's stale snapshot (T012). Without the guard, a superseded row
+    could be re-grounded while still carrying ``superseded_by``, leaving status
+    and the competition decision in contradiction. The verdict ledger is written
+    only when the transition committed.
 
     Phase 0: this is the single choke point for every terminal transition, so
     it is where the verdict ledger is written. Instrumenting the two call sites
@@ -1157,7 +1178,7 @@ async def update_hypothesis_status(
     the recorded evidence counts match the row rather than a stale pre-update
     snapshot.
     """
-    await pool.execute(
+    tag = await pool.execute(
         """
         UPDATE symbol_hypotheses
         SET status = $2, grounded_by = $3::jsonb, evaluated_at = NOW(),
@@ -1168,14 +1189,25 @@ async def update_hypothesis_status(
             valid_from = CASE WHEN $2 = 'grounded' AND valid_from IS NULL
                               THEN NOW() ELSE valid_from END
         WHERE id = $1
+          AND ($5::text[] IS NULL OR status = ANY($5))
         """,
         hypothesis_id,
         status,
         json.dumps(grounded_by) if grounded_by else None,
         closure_reason,
+        list(require_status) if require_status else None,
     )
-    if status in TERMINAL_VERDICTS:
+    # asyncpg returns a command tag "UPDATE <n>"; a fake/legacy pool returns
+    # None → treat as applied (guard is a no-op there, preserving behaviour).
+    applied = True
+    if isinstance(tag, str):
+        try:
+            applied = int(tag.rsplit(" ", 1)[-1]) > 0
+        except (ValueError, IndexError):
+            applied = True
+    if applied and status in TERMINAL_VERDICTS:
         await record_verdict(pool, hypothesis_id, status)
+    return applied
 
 
 # ── 0.6.0 Stage B: Closed test loop ──────────────────────────
@@ -1300,6 +1332,11 @@ async def auto_ground_hypotheses(
             backends=list(backends), model=model,
             remaining=config.settings.hypothesis_grounding_llm_max_per_cycle,
         )
+    # T014: a SEPARATE per-pass budget shared across every winner's supersession
+    # exclusivity judging (codex) — bounds worst-case LLM calls for the pass.
+    exclusivity_budget = _ExclusivityBudget(
+        remaining=config.settings.hypothesis_supersession_llm_max_per_cycle,
+    )
 
     _cols = ("id, description, path_edges, path_nodes, created_at, test_predicate, "
              "evidence_confirming, evidence_refuting, evidence_ids, hypothesis_type")
@@ -1397,48 +1434,65 @@ async def auto_ground_hypotheses(
             )
 
             if should_dispute:
-                await update_hypothesis_status(
+                # T012: guard on still-`speculative`. A row an earlier iteration
+                # this pass already superseded/resolved must not be re-transitioned
+                # from this stale snapshot — skip its side-effects when the guarded
+                # UPDATE is a no-op.
+                disputed_ok = await update_hypothesis_status(
                     pool, row["id"], "disputed", grounded_by=evidence_ids,
+                    require_status=("speculative",),
                 )
-                stats.disputed += 1
-                # NB the verdict ledger is written by update_hypothesis_status
-                # above — the choke point every transition path shares. Do not
-                # re-add a write here: it would use this loop's stale
-                # pre-UPDATE row and record evidence_confirming=0.
-                ltd_count = await _apply_plasticity(pool, row, apply_ltd=True)
-                stats.ltd_edges_applied += ltd_count
-                await _emit_hypothesis_event(
-                    event_emitter, "hypothesis.disputed", row, evidence_ids,
-                )
-                log.info(
-                    "Hypothesis #%d disputed: %d refuting evidence (threshold=%d)",
-                    row["id"], new_refuting, refute_threshold,
-                )
+                if disputed_ok:
+                    stats.disputed += 1
+                    # NB the verdict ledger is written by update_hypothesis_status
+                    # above — the choke point every transition path shares. Do not
+                    # re-add a write here: it would use this loop's stale
+                    # pre-UPDATE row and record evidence_confirming=0.
+                    ltd_count = await _apply_plasticity(pool, row, apply_ltd=True)
+                    stats.ltd_edges_applied += ltd_count
+                    await _emit_hypothesis_event(
+                        event_emitter, "hypothesis.disputed", row, evidence_ids,
+                    )
+                    log.info(
+                        "Hypothesis #%d disputed: %d refuting evidence (threshold=%d)",
+                        row["id"], new_refuting, refute_threshold,
+                    )
+                else:
+                    log.debug("Hypothesis #%d already resolved; skipping stale dispute",
+                              row["id"])
             elif should_ground:
-                await update_hypothesis_status(
+                grounded_ok = await update_hypothesis_status(
                     pool, row["id"], "grounded", grounded_by=evidence_ids,
+                    require_status=("speculative",),
                 )
-                stats.confirmed += 1
-                ltp_count = await _apply_plasticity(pool, row, apply_ltd=False)
-                stats.ltp_edges_applied += ltp_count
-                await _emit_hypothesis_event(
-                    event_emitter, "hypothesis.confirmed", row, evidence_ids,
-                )
-                # 0.6.0 Stage F: a grounded hypothesis supersedes its
-                # competitors (same path_nodes, same type, different
-                # mechanism). The competing rows get status='superseded'
-                # — kept for lineage but excluded from hit_rate
-                # denominators. They do NOT get LTD: we don't know
-                # they're wrong, they just lost to a better-evidenced
-                # explanation.
-                if config.settings.hypothesis_competition_enabled:
-                    superseded = await supersede_competitors(pool, row["id"])
-                    if superseded:
-                        stats.superseded += superseded
-                log.info(
-                    "Hypothesis #%d grounded: %d confirming evidence (threshold=%d)",
-                    row["id"], new_confirming, confirm_threshold,
-                )
+                if grounded_ok:
+                    stats.confirmed += 1
+                    ltp_count = await _apply_plasticity(pool, row, apply_ltd=False)
+                    stats.ltp_edges_applied += ltp_count
+                    await _emit_hypothesis_event(
+                        event_emitter, "hypothesis.confirmed", row, evidence_ids,
+                    )
+                    # 0.6.0 Stage F: a grounded hypothesis supersedes its
+                    # competitors. T014: only competitors judged MUTUALLY
+                    # EXCLUSIVE with the winner (an LLM call, conservative when
+                    # unavailable) — compatible claims over the same nodes are
+                    # kept. Superseded rows do NOT get LTD (they lost to a
+                    # better-evidenced explanation, not shown wrong).
+                    if config.settings.hypothesis_competition_enabled:
+                        superseded = await supersede_competitors(
+                            pool, row["id"],
+                            vllm_backends=backends, vllm_model=model,
+                            exclusivity_budget=exclusivity_budget,
+                        )
+                        if superseded:
+                            stats.superseded += superseded
+                    log.info(
+                        "Hypothesis #%d grounded: %d confirming evidence (threshold=%d)",
+                        row["id"], new_confirming, confirm_threshold,
+                    )
+                else:
+                    log.debug("Hypothesis #%d already resolved; skipping stale ground",
+                              row["id"])
             else:
                 # Below threshold — accumulating but not transitioning.
                 # The state lives in the DB; next pass continues.
@@ -1680,6 +1734,178 @@ async def _llm_judge_hypothesis_evidence(
             refuting_ids.append(cand["id"])
         # "irrelevant" → counted as neither (the whole point of the judge)
     return confirming_ids, refuting_ids
+
+
+# ── T014: LLM exclusivity judge for supersession ──────────────────────────────
+
+_EXCLUSIVITY_JUDGE_PROMPT = """\
+Several hypotheses concern the SAME entities. Decide, for each numbered rival, \
+its relationship to the PRIMARY hypothesis.
+
+PRIMARY HYPOTHESIS
+  {winner}
+
+RIVAL HYPOTHESES (same entities):
+{rivals}
+
+For EACH numbered rival, judge its relationship to the PRIMARY:
+- "exclusive":  the two CANNOT both be true — mutually-exclusive ALTERNATIVES \
+(e.g. opposite direction of the same effect, or incompatible competing mechanisms \
+for the same outcome).
+- "compatible": the two CAN both be true at once — different, co-existing claims \
+about the same entities (e.g. distinct non-conflicting mechanisms, or effects on \
+different aspects).
+
+Only "exclusive" rivals are true alternatives to the PRIMARY. When unsure, answer \
+"compatible" — do not call two claims exclusive unless they genuinely conflict.
+
+Respond with ONLY JSON:
+{{"judgments": [{{"index": <1-based rival number>, "relation": "exclusive"|"compatible"}}]}}"""
+
+_EXCLUSIVITY_JUDGE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "judgments": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "index": {"type": "integer"},
+                    "relation": {
+                        "type": "string",
+                        "enum": ["exclusive", "compatible"],
+                    },
+                },
+                "required": ["index", "relation"],
+            },
+        },
+    },
+    "required": ["judgments"],
+}
+
+
+# Rivals judged per LLM call. detect_competitors can return up to 200 rivals;
+# one call for all of them would overrun a fixed response budget and truncate
+# the JSON (codex). Chunk so each call's response stays bounded.
+_EXCLUSIVITY_CHUNK = 10
+
+
+@dataclass
+class _ExclusivityBudget:
+    """Per-grounding-pass cap on exclusivity-judge calls, SHARED across every
+    winner in the pass (codex). `remaining` is decremented per chunk call; at 0
+    the remaining rivals are conservatively retained (not superseded)."""
+    remaining: int
+
+
+# A supersession decision must see the WHOLE claim: a trailing condition or
+# scope restriction is exactly what can make two apparently-opposing claims
+# compatible. Descriptions are short in practice (live max 564, avg 335) so send
+# them in full; a pathologically long claim (winner or rival) is conservatively
+# NOT judged — an oversized rival survives, an oversized winner supersedes none.
+_EXCL_MAX_DESC = 4000
+
+
+async def _exclusivity_judge_call(
+    backends: list[str], model: str, winner_desc, chunk: list[dict],
+) -> set[int] | None:
+    """One LLM call judging a BOUNDED chunk of rivals. Returns the exclusive ids
+    in the chunk, or None on error. Response budget scales with the chunk size
+    so the JSON is never truncated."""
+    winner_text = str(winner_desc or "")
+    if len(winner_text) > _EXCL_MAX_DESC:
+        # Can't see the winner's full claim → supersede none of its rivals.
+        return set()
+    # Only judge rivals whose full claim fits; oversized rivals are omitted and
+    # therefore never end up in the exclusive set (they survive).
+    fit = [c for c in chunk
+           if len(str(c.get("description") or "")) <= _EXCL_MAX_DESC]
+    if not fit:
+        return set()
+    rivals = "\n".join(
+        f"{i}. {str(c.get('description') or '')}"
+        for i, c in enumerate(fit, 1)
+    )
+    prompt = _EXCLUSIVITY_JUDGE_PROMPT.format(winner=winner_text, rivals=rivals)
+    try:
+        async with httpx.AsyncClient() as client:
+            async with viz_llm("hypothesis", REGION_PARIETAL, model=model):
+                resp = await client.post(
+                    f"{backends[0]}/chat/completions",
+                    json={
+                        "model": model,
+                        "messages": [{"role": "user", "content": prompt}],
+                        "temperature": 0.1,
+                        # ~24 tokens per rival's JSON judgment + wrapper.
+                        "max_tokens": 64 + len(chunk) * 24,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": {
+                                "name": "hypothesis_exclusivity_judgment",
+                                "schema": _EXCLUSIVITY_JUDGE_SCHEMA,
+                            },
+                        },
+                    },
+                    timeout=60.0,
+                )
+                resp.raise_for_status()
+                await viz_record_usage(resp.json().get("usage"), model=model)
+        content = resp.json()["choices"][0]["message"].get("content", "").strip()
+        if content.startswith("```"):
+            content = content.strip("`")
+            if content.startswith("json"):
+                content = content[4:]
+        judgments = json.loads(content).get("judgments") or []
+    except Exception as e:
+        log.warning("  Hypothesis LLM exclusivity judge failed: %s", e)
+        return None
+    by_index = {i: c["id"] for i, c in enumerate(fit, 1)}
+    exclusive: set[int] = set()
+    for j in judgments:
+        try:
+            idx = int(j.get("index"))
+        except (TypeError, ValueError):
+            continue
+        cid = by_index.get(idx)
+        if cid is not None and str(j.get("relation") or "").lower() == "exclusive":
+            exclusive.add(cid)
+    return exclusive
+
+
+async def _llm_judge_exclusivity(
+    backends: list[str], model: str, winner_desc, competitors: list[dict],
+    *, budget: "_ExclusivityBudget | None" = None,
+) -> set[int] | None:
+    """Ask the LLM which competitors are MUTUALLY EXCLUSIVE with the winning
+    hypothesis (T014). `competitors` is a list of dicts with 'id' + 'description'.
+
+    Judges in bounded chunks and unions the exclusive ids (compatible/unsure
+    rivals omitted so they survive). A chunk that errors contributes nothing —
+    its rivals survive (conservative). `budget`, when given, is the per-pass call
+    cap shared across winners: once exhausted, remaining chunks are skipped and
+    their rivals conservatively retained. Returns None only when nothing could be
+    judged at all (no backend, no budget, or EVERY attempted chunk errored),
+    which the caller treats as 'no positive exclusivity evidence' → supersede
+    nothing. Empty competitor list → empty set."""
+    if not competitors:
+        return set()
+    if not backends or not model:
+        return None
+    exclusive: set[int] = set()
+    any_ok = False
+    for start in range(0, len(competitors), _EXCLUSIVITY_CHUNK):
+        if budget is not None:
+            if budget.remaining <= 0:
+                break  # per-pass cap hit → remaining rivals survive (conservative)
+            budget.remaining -= 1
+        chunk = competitors[start:start + _EXCLUSIVITY_CHUNK]
+        result = await _exclusivity_judge_call(backends, model, winner_desc, chunk)
+        if result is None:
+            continue  # chunk failed → its rivals survive (conservative)
+        any_ok = True
+        exclusive |= result
+    return exclusive if any_ok else None
 
 
 def _supports_is_false(metadata) -> bool:
@@ -2080,28 +2306,52 @@ async def _check_edge_appearance(
     # re-observation) is one independent attribution. Keying on source id (not
     # edge id) also lets a later, genuinely-new observation add evidence while
     # the cross-cycle dedupe (seen_ids) still blocks double-counting.
+    # Partition PER EDGE (the query can return a mix when expected_edge_type is
+    # omitted). Attribution PRESENCE (any source ref, any tier) is detected
+    # before filtering to usable ltm ids — an edge carrying non-ltm attribution
+    # (e.g. tier 'stm') is attributed-but-non-qualifying, NOT a bare appearance.
     src_ids: set[int] = set()
+    any_bare = False
     for e in edges:
-        for ref in _parse_source_ids(e["source_ids"]):
-            if not isinstance(ref, dict):
-                continue
-            sid = ref.get("id")
-            if isinstance(sid, int) and ref.get("tier", "ltm") == "ltm":
-                src_ids.add(sid)
-    src_ids -= seen_ids
-    if not src_ids:
+        refs = _parse_source_ids(e["source_ids"])
+        if not refs:
+            any_bare = True
+            continue
+        for ref in refs:
+            if isinstance(ref, dict):
+                sid = ref.get("id")
+                if isinstance(sid, int) and ref.get("tier", "ltm") == "ltm":
+                    src_ids.add(sid)
+
+    # Attributed edges → count INDEPENDENT source observations: distinct source
+    # LTM ids, minus already-counted, recorded AFTER the hypothesis (grounding-
+    # contract cutoff) and not self-authored (T009). This is what lets a
+    # repeatedly-observed edge accumulate toward the threshold.
+    fresh = src_ids - seen_ids
+    if fresh:
+        fresh = await _independent_source_ids(
+            pool, fresh, _naive(row["created_at"]))
+    ids = sorted(fresh)
+
+    # Bare edges (no attribution at all — ~59% of the live graph) → their
+    # APPEARANCE is one confirmation this pass (the edge query already enforced
+    # the predicted type, post-hypothesis recency, and still-held/valid_until).
+    # Bounded to ONE regardless of how many bare edges match, and recording NO
+    # evidence id — edge ids must never enter the LTM-id evidence_ids namespace
+    # (migration 037 removed exactly that mixing; a numeric collision would drop
+    # a real LTM source or mis-join in self_confirmation_stats). With no id to
+    # dedupe on, the appearance contributes one per grounding sweep, so a bare
+    # edge grounds only after the threshold's worth of sweeps re-confirm it
+    # holds — never from a single pass, never gameable by one old edge.
+    bare_conf = 1 if any_bare else 0
+
+    total = len(ids) + bare_conf
+    if total == 0:
         return 0, 0, []
-    # Keep only sources recorded AFTER the hypothesis (grounding-contract date
-    # cutoff, as the LTM paths do) and — when enabled — not self-authored
-    # hypothesis restatements (T009).
-    src_ids = await _independent_source_ids(
-        pool, src_ids, _naive(row["created_at"]))
-    if not src_ids:
-        return 0, 0, []
-    ids = sorted(src_ids)
+    # evidence_ids carries ONLY the qualifying LTM source ids (never edge ids).
     if polarity == "refutes":
-        return 0, len(ids), ids
-    return len(ids), 0, ids
+        return 0, total, ids
+    return total, 0, ids
 
 
 async def _check_via_fuzzy_fallback(
@@ -4374,6 +4624,10 @@ async def mark_competitors(
 async def supersede_competitors(
     pool: asyncpg.Pool,
     winning_hypothesis_id: int,
+    *,
+    vllm_backends: list[str] | None = None,
+    vllm_model: str | None = None,
+    exclusivity_budget: "_ExclusivityBudget | None" = None,
 ) -> int:
     """When a hypothesis is grounded, mark its competitors superseded.
 
@@ -4382,6 +4636,16 @@ async def supersede_competitors(
     id, and an evaluated_at timestamp. Returns the count of
     superseded rows.
 
+    T014: competition is detected from path-node overlap + same type, which also
+    catches COMPATIBLE claims over the same nodes ("A improves B's speed" vs "A
+    improves B's reliability"). Those are not alternatives — superseding one
+    silently deleted the other true claim. So (when
+    hypothesis_supersession_requires_exclusivity, default on) supersede ONLY the
+    competitors an LLM judges MUTUALLY EXCLUSIVE with the winner. Without a
+    positive exclusivity verdict (LLM disabled / unavailable / errored) the
+    fallback is CONSERVATIVE — supersede nothing — so a compatible claim is never
+    destroyed blindly. Set the flag off to restore the pre-T014 supersede-all.
+
     Superseded hypotheses do NOT get LTD on their path edges — we
     don't know they're wrong, they just lost to a better explanation.
     They're filtered out of hit_rate denominators in Stage B's
@@ -4389,7 +4653,7 @@ async def supersede_competitors(
     """
     try:
         row = await pool.fetchrow(
-            "SELECT competes_with FROM symbol_hypotheses WHERE id = $1",
+            "SELECT description, competes_with FROM symbol_hypotheses WHERE id = $1",
             winning_hypothesis_id,
         )
     except Exception:
@@ -4405,6 +4669,37 @@ async def supersede_competitors(
     else:
         competitor_ids = raw
     if not competitor_ids:
+        return 0
+
+    # Only speculative competitors are supersedable; fetch their claims for the
+    # exclusivity judgement.
+    try:
+        comp_rows = await pool.fetch(
+            "SELECT id, description FROM symbol_hypotheses "
+            "WHERE id = ANY($1::bigint[]) AND status = 'speculative'",
+            list(competitor_ids),
+        )
+    except Exception:
+        return 0
+    if not comp_rows:
+        return 0
+
+    to_supersede = [r["id"] for r in comp_rows]
+    if config.settings.hypothesis_supersession_requires_exclusivity:
+        # T014: destroy only genuine alternatives. `None` (no LLM / error) and
+        # an empty verdict both leave `exclusive` falsy → supersede nothing.
+        backends = vllm_backends or config.settings.vllm_backends
+        model = vllm_model or config.settings.vllm_model
+        exclusive = None
+        if backends and model:
+            exclusive = await _llm_judge_exclusivity(
+                list(backends), model, row["description"],
+                [{"id": r["id"], "description": r["description"]} for r in comp_rows],
+                budget=exclusivity_budget,
+            )
+        to_supersede = [cid for cid in to_supersede
+                        if exclusive and cid in exclusive]
+    if not to_supersede:
         return 0
 
     try:
@@ -4423,7 +4718,7 @@ async def supersede_competitors(
               AND status = 'speculative'
             RETURNING id
             """,
-            winning_hypothesis_id, list(competitor_ids),
+            winning_hypothesis_id, list(to_supersede),
         )
     except Exception as e:
         log.debug("supersession update failed for winner #%d: %s",

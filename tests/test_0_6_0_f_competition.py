@@ -196,10 +196,15 @@ class TestSupersedeCompetitors:
         assert result == 0
 
     @pytest.mark.asyncio
-    async def test_supersedes_listed_competitors(self):
+    async def test_supersedes_listed_competitors(self, monkeypatch):
+        # Mechanics test: exercise the pre-T014 supersede-all path (flag off).
+        # The T014 exclusivity gate (default-on) is covered in
+        # test_hypothesis_competition.py.
+        monkeypatch.setattr(
+            config.settings, "hypothesis_supersession_requires_exclusivity", False)
         pool = MagicMock()
         pool.fetchrow = AsyncMock(return_value={
-            "competes_with": [10, 20, 30],
+            "description": "winner", "competes_with": [10, 20, 30],
         })
         # supersede_competitors now uses `UPDATE ... RETURNING id` so it can
         # ledger exactly the rows it moved (passing the whole competes_with
@@ -219,13 +224,15 @@ class TestSupersedeCompetitors:
         assert "RETURNING id" in sql
 
     @pytest.mark.asyncio
-    async def test_only_speculative_competitors_superseded(self):
+    async def test_only_speculative_competitors_superseded(self, monkeypatch):
         """Already-grounded or already-disputed competitors are left
         alone — supersession is a status transition for ambiguous
         states, not a rewrite of resolved beliefs."""
+        monkeypatch.setattr(
+            config.settings, "hypothesis_supersession_requires_exclusivity", False)
         pool = MagicMock()
         pool.fetchrow = AsyncMock(return_value={
-            "competes_with": [10, 20],
+            "description": "winner", "competes_with": [10, 20],
         })
         pool.fetch = AsyncMock(return_value=[{"id": 10}])
         pool.execute = AsyncMock(return_value="INSERT 0 1")

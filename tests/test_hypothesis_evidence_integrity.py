@@ -347,6 +347,72 @@ class TestEdgeAppearanceSourceCount:
         assert (c, r, ids) == (0, 0, [])
 
     @pytest.mark.asyncio
+    async def test_bare_edge_counts_appearance_with_no_id(self, monkeypatch):
+        """An edge with NO source attributions (~59% of the live graph) confirms
+        via its appearance — one observation, but recording NO evidence id (edge
+        ids must not enter the LTM-id namespace; migration 037). It therefore
+        contributes 1 per grounding sweep and is not id-deduped."""
+        monkeypatch.setattr(
+            config.settings, "hypothesis_grounding_exclude_self_authored", True)
+        pool = EdgePool(edges=[{"id": 5, "source_ids": []}])
+        c, r, ids = await hypothesis._check_edge_appearance(
+            pool, {"created_at": "2026-06-01"}, _edge_predicate(), "confirms", set())
+        assert (c, r, ids) == (1, 0, []), "appearance counts 1 but records no id"
+        # A non-empty seen set does NOT suppress it (no id-based dedupe): the
+        # appearance re-counts each sweep, so it grounds after threshold sweeps.
+        c2, r2, ids2 = await hypothesis._check_edge_appearance(
+            pool, {"created_at": "2026-06-01"}, _edge_predicate(), "confirms", {5, 700})
+        assert (c2, r2, ids2) == (1, 0, [])
+
+    @pytest.mark.asyncio
+    async def test_non_ltm_attribution_is_not_bare(self, monkeypatch):
+        """An edge whose attribution is present but non-ltm (e.g. tier 'stm') is
+        attributed-but-non-qualifying → 0, NOT a bare appearance."""
+        monkeypatch.setattr(
+            config.settings, "hypothesis_grounding_exclude_self_authored", True)
+        pool = EdgePool(edges=[{"id": 9, "source_ids": [{"tier": "stm", "id": 20}]}])
+        c, r, ids = await hypothesis._check_edge_appearance(
+            pool, {"created_at": "2026-06-01"}, _edge_predicate(), "confirms", set())
+        assert (c, r, ids) == (0, 0, [])
+
+    @pytest.mark.asyncio
+    async def test_bare_and_attributed_edges_both_count(self, monkeypatch):
+        """A mixed result set (bare edge + attributed edge) counts BOTH — the
+        source-based and appearance-based rules are applied per edge, not gated
+        on the whole set (codex)."""
+        monkeypatch.setattr(
+            config.settings, "hypothesis_grounding_exclude_self_authored", True)
+        pool = EdgePool(edges=[_edge(1, [700]), {"id": 2, "source_ids": []}])
+        c, r, ids = await hypothesis._check_edge_appearance(
+            pool, {"created_at": "2026-06-01"}, _edge_predicate(), "confirms", set())
+        assert c == 2 and ids == [700], "1 independent source + 1 bare appearance"
+
+    @pytest.mark.asyncio
+    async def test_bare_not_suppressed_by_unqualified_attributed(self, monkeypatch):
+        """A bare edge co-returned with an attributed-but-unqualified (stm) edge
+        must still contribute its appearance (codex repro: alone (1,0,[]), but
+        was wrongly (0,0,[]) alongside an stm edge)."""
+        monkeypatch.setattr(
+            config.settings, "hypothesis_grounding_exclude_self_authored", True)
+        pool = EdgePool(edges=[{"id": 1, "source_ids": []},
+                               {"id": 2, "source_ids": [{"tier": "stm", "id": 42}]}])
+        c, r, ids = await hypothesis._check_edge_appearance(
+            pool, {"created_at": "2026-06-01"}, _edge_predicate(), "confirms", set())
+        assert (c, r, ids) == (1, 0, [])
+
+    @pytest.mark.asyncio
+    async def test_predating_only_sources_do_not_ground(self, monkeypatch):
+        """An edge whose ONLY attributions are pre-hypothesis / self-authored
+        (none qualify) counts nothing — the backlog/re-extraction case must not
+        instantly ground. It must NOT fall through to the bare-edge appearance."""
+        monkeypatch.setattr(
+            config.settings, "hypothesis_grounding_exclude_self_authored", True)
+        pool = EdgePool(edges=[_edge(1, [700, 701, 702])], independent_ids=set())
+        c, r, ids = await hypothesis._check_edge_appearance(
+            pool, {"created_at": "2026-06-01"}, _edge_predicate(), "confirms", set())
+        assert (c, r, ids) == (0, 0, [])
+
+    @pytest.mark.asyncio
     async def test_edge_source_lookup_applies_post_hypothesis_cutoff(self, monkeypatch):
         """Codex round 4: the edge-source lookup must date-gate on the
         hypothesis created_at, so old memories under a freshly-minted edge can't

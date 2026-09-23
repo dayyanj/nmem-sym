@@ -59,6 +59,10 @@ class _CapturingPool:
         if "DISTINCT edge_type" in sql:
             # Non-empty, or unfalsifiable_predicate_rate never runs its query.
             return [{"edge_type": "causes"}]
+        if "SELECT id, description" in sql:
+            # supersede_competitors' speculative-competitor fetch (T014); must be
+            # non-empty or it returns before its UPDATE ... RETURNING id.
+            return [{"id": 2, "description": "d2"}, {"id": 3, "description": "d3"}]
         if "RETURNING id" in sql:
             return [{"id": 1}]
         return []
@@ -66,8 +70,9 @@ class _CapturingPool:
     async def fetchrow(self, sql, *args):
         self.sql.append((sql, args))
         if "competes_with" in sql:
-            # Non-empty, or supersede_competitors returns before its UPDATE.
-            return {"competes_with": [2, 3]}
+            # Non-empty (with description for the T014 gate), or
+            # supersede_competitors returns before its UPDATE.
+            return {"description": "winner", "competes_with": [2, 3]}
         return None
 
     async def fetchval(self, sql, *args):
@@ -86,7 +91,16 @@ async def _capture_all() -> list[tuple[str, tuple]]:
     await H.ledger_rates(pool)
     await H.record_verdicts_bulk(pool, [1, 2], "grounded")
     await H.update_hypothesis_status(pool, 1, "grounded")
-    await H.supersede_competitors(pool, 1)  # its UPDATE ... RETURNING id
+    # T014: with the default exclusivity gate on and no LLM in this harness,
+    # supersede_competitors would conservatively supersede nothing and never
+    # issue its UPDATE. Exercise the pre-T014 supersede-all path so the UPDATE
+    # SQL is still captured and validated.
+    _prev = H.config.settings.hypothesis_supersession_requires_exclusivity
+    H.config.settings.hypothesis_supersession_requires_exclusivity = False
+    try:
+        await H.supersede_competitors(pool, 1)  # its UPDATE ... RETURNING id
+    finally:
+        H.config.settings.hypothesis_supersession_requires_exclusivity = _prev
     await H.learning_yield_rate(pool, window_hours=48)
     return pool.sql
 
@@ -103,6 +117,7 @@ _MUST_CAPTURE = [
     "DISTINCT ON (hypothesis_id)",             # the precedence collapse
     "INSERT INTO symbol_hypothesis_verdicts",  # record_verdicts_bulk
     "UPDATE symbol_hypotheses",                # update_hypothesis_status
+    "SELECT id, description",                   # supersede_competitors' comp fetch (T014)
     "RETURNING id",                            # supersede_competitors
     "verdict IN ('grounded', 'disputed')",     # learning_yield_since (Phase 0.1)
     "nongradable",                             # ledger_rates gradable accounting
