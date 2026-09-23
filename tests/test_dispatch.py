@@ -28,10 +28,15 @@ class DispatchFakePool:
         self._seq = 0            # hands out a unique lease token (delivered_at) per claim
 
     async def fetch(self, sql, *args):
-        self.last_fetch_sql = " ".join(sql.split())
-        # mirror the real WHERE: only pending, and never a request_action (delivered via delegation)
+        self.last_fetch_sql = s = " ".join(sql.split())
+        # mirror the real WHERE: only pending, never a request_action, and honour the speech-act
+        # exclusion clauses (relate / ask) so include_relate/include_ask are tested through the query.
         pend = [r for r in self.rows if r["status"] == "pending"
                 and (r.get("speech_act") or "tell") != "request_action"]
+        if "IS DISTINCT FROM 'relate'" in s:
+            pend = [r for r in pend if (r.get("speech_act") or "tell") != "relate"]
+        if "IS DISTINCT FROM 'ask'" in s:
+            pend = [r for r in pend if (r.get("speech_act") or "tell") != "ask"]
         limit = args[1] if len(args) > 1 else None   # dispatch: $2 is always the LIMIT
         return pend[:limit] if limit is not None else pend
 
@@ -555,3 +560,31 @@ async def test_stale_lease_reclaimed_and_redelivered():
     out = await dispatch_pending(pool, deliver, embedder=_E())
     assert len(out) == 1 and len(calls) == 1           # reclaimed → delivered
     assert pool.rows[0]["status"] == "delivered"
+
+
+# ── T087: include_ask filters sessionless ASKs in the query (no starvation) ──
+
+@pytest.mark.asyncio
+async def test_include_ask_false_excludes_asks_from_the_query():
+    """A caller with no session id (include_ask=False) must not even FETCH asks — they're filtered
+    before the LIMIT so an undeliverable-ask batch can't starve deliverable tells behind them."""
+    recipients.register_recipient(Recipient(id="dj", interests=["verify"], interrupt_cost=0.0))
+    recipients.set_present("dj", True)
+    pool = DispatchFakePool([_row(rid=1, speech_act="ask"), _row(rid=2, speech_act="tell")])
+    deliver, calls = _collector()
+    out = await dispatch_pending(pool, deliver, embedder=_E(), include_ask=False)
+    got = {u["id"] for u in out}
+    assert got == {2}                                # only the tell delivered; the ask never fetched
+    assert "IS DISTINCT FROM 'ask'" in pool.last_fetch_sql
+    assert pool.rows[0]["status"] == "pending"       # ask untouched (still available with a session)
+
+
+@pytest.mark.asyncio
+async def test_include_ask_true_default_delivers_asks():
+    recipients.register_recipient(Recipient(id="dj", interests=["verify"], interrupt_cost=0.0))
+    recipients.set_present("dj", True)
+    pool = DispatchFakePool([_row(rid=1, speech_act="ask")])
+    deliver, calls = _collector()
+    out = await dispatch_pending(pool, deliver, embedder=_E())   # include_ask defaults True
+    assert {u["id"] for u in out} == {1}
+    assert "IS DISTINCT FROM 'ask'" not in pool.last_fetch_sql

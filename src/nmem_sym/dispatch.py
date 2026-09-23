@@ -94,6 +94,7 @@ async def dispatch_pending(
     addressee: str | None = None,
     exclude_ids: list | None = None,
     include_relate: bool = False,
+    include_ask: bool = True,
 ) -> list[dict]:
     """Consider pending utterances for delivery NOW and deliver the ones worth it.
 
@@ -151,6 +152,10 @@ async def dispatch_pending(
     # into the conversation instead; it must then reciprocate the delivered relate (record_comms_response)
     # so the social drive discharges. request_action stays excluded always (it's the delegation queue).
     relate_clause = "" if include_relate else "AND p.speech_act IS DISTINCT FROM 'relate'"
+    # An ASK needs a stable conversation identity to correlate its answer; a caller with none opts OUT
+    # (include_ask=False) so ASKs are filtered IN THE QUERY (before the LIMIT), not rejected per-row
+    # after — otherwise a batch of undeliverable ASKs would starve deliverable TELLs behind them.
+    ask_clause = "" if include_ask else "AND p.speech_act IS DISTINCT FROM 'ask'"
     # Filter to ONE addressee IN THE QUERY, before the LIMIT — so a caller delivering for a specific
     # present recipient gets a batch of THAT recipient's notes, not a batch of some other recipient's
     # (or unaddressed) rows that the per-row check then discards, leaving eligible notes unfetched.
@@ -190,6 +195,7 @@ async def dispatch_pending(
             WHERE p.status = 'pending'
               AND p.speech_act IS DISTINCT FROM 'request_action'
               {relate_clause}
+              {ask_clause}
               {addr_clause}
               {excl_clause}
             ORDER BY {order_sql}
