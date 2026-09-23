@@ -160,7 +160,7 @@ class TestMechanismDowngrade:
                  "confidence": 0.8},
             ]
         })
-        triples, _ = await extract.extract_triples_llm(
+        triples, _, _ = await extract.extract_triples_llm(
             client, "x", 1, "http://fake/v1",
             edge_types=config.DEFAULT_EDGE_TYPES,
         )
@@ -180,7 +180,7 @@ class TestMechanismDowngrade:
                  "mechanism": "direct receptor binding"},
             ]
         })
-        triples, _ = await extract.extract_triples_llm(
+        triples, _, _ = await extract.extract_triples_llm(
             client, "x", 1, "http://fake/v1",
             edge_types=config.DEFAULT_EDGE_TYPES,
         )
@@ -203,7 +203,7 @@ class TestMechanismDowngrade:
                  "confidence": 0.9},
             ]
         })
-        triples, _ = await extract.extract_triples_llm(
+        triples, _, _ = await extract.extract_triples_llm(
             client, "x", 1, "http://fake/v1",
             edge_types=config.DEFAULT_EDGE_TYPES,
         )
@@ -223,7 +223,7 @@ class TestMechanismDowngrade:
                  "mechanism": "   "},  # whitespace-only
             ]
         })
-        triples, _ = await extract.extract_triples_llm(
+        triples, _, _ = await extract.extract_triples_llm(
             client, "x", 1, "http://fake/v1",
             edge_types=config.DEFAULT_EDGE_TYPES,
         )
@@ -354,10 +354,11 @@ class TestLLMFailurePath:
             client, "x", 1, "http://fake/v1",
             edge_types=config.DEFAULT_EDGE_TYPES,
         )
-        # Must be tuple-unpackable into (triples, rejected)
-        triples, rejected = result
+        # Must be tuple-unpackable into (triples, rejected, ok); ok=False on a hard failure (T020)
+        triples, rejected, ok = result
         assert triples == []
         assert rejected == []
+        assert ok is False
 
 
 # ──────────────────────────────────────────────────────────────
@@ -385,7 +386,7 @@ class TestSubstrateDistribution:
         from nmem_sym import extract
 
         async with httpx.AsyncClient() as client:
-            triples, _ = await extract.extract_triples_llm(
+            triples, _, _ = await extract.extract_triples_llm(
                 client,
                 content=MECHANISM_RICH_TEXT,
                 ltm_id=999,
@@ -417,7 +418,7 @@ class TestSubstrateDistribution:
         from nmem_sym import extract
 
         async with httpx.AsyncClient() as client:
-            triples, _ = await extract.extract_triples_llm(
+            triples, _, _ = await extract.extract_triples_llm(
                 client,
                 content=MECHANISM_RICH_TEXT,
                 ltm_id=998,

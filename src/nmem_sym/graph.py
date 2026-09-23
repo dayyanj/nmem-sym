@@ -93,6 +93,44 @@ async def upsert_node(
     return row["id"]
 
 
+async def add_node_source(
+    pool: asyncpg.Pool,
+    node_id: int,
+    source_ltm_id: int,
+    agent_id: str | None = None,
+) -> None:
+    """Record that a NEW source memory mentions an already-known node (T021).
+
+    upsert_node credits provenance (groundedness += 1, source_ids append) only when it actually
+    runs — but the extraction loop caches existing nodes and skips upsert_node on a cache hit, so a
+    frequently-mentioned entity kept original-source-only provenance and its groundedness never grew.
+    This is the cache-hit counterpart: bump groundedness and append the source ref, WITHOUT an
+    embedding (the node already exists, and ON CONFLICT never updates the embedding anyway).
+
+    IDEMPOTENT per source memory (codex): the update only fires when THIS ltm source isn't already
+    in source_ids. The run loop's `credited` set dedups WITHIN one run, but `extract(entry_ids=[id])`
+    deliberately bypasses the extraction-log skip, so a node can be re-visited across runs — without
+    this guard, re-extraction would manufacture groundedness. The `@>` containment test matches on
+    {tier,id} (ignoring the agent field), so groundedness stays "# of distinct source memories
+    mentioning this node", matching upsert_node's once-per-source semantics."""
+    source_ref = {"tier": "ltm", "id": source_ltm_id}
+    if agent_id:
+        source_ref["agent"] = agent_id
+    await pool.execute(
+        """
+        UPDATE symbol_nodes
+        SET groundedness = groundedness + 1,
+            source_ids = source_ids || $2::jsonb,
+            updated_at = NOW()
+        WHERE id = $1
+          AND NOT (source_ids @> $3::jsonb)
+        """,
+        node_id,
+        json.dumps([source_ref]),
+        json.dumps([{"tier": "ltm", "id": source_ltm_id}]),
+    )
+
+
 async def upsert_edge(
     pool: asyncpg.Pool,
     source_id: int,

@@ -283,7 +283,7 @@ class TestEnvGating:
         called = {"pass2": 0}
 
         async def fake_extract(client, content, ltm_id, backend_url, **kwargs):
-            return [_make_triple()], []
+            return [_make_triple()], [], True   # T020: (triples, rejected, ok)
 
         async def fake_pass2(*args, **kwargs):
             called["pass2"] += 1
@@ -293,7 +293,7 @@ class TestEnvGating:
         monkeypatch.setattr(extract, "pass2_enrich_triples", fake_pass2)
 
         entry = {"id": 1, "agent_id": "test", "content": "x", "key": "k"}
-        triples, rejected = await extract._extract_one(
+        triples, rejected, ok = await extract._extract_one(
             MagicMock(), entry, "http://fake/v1", 1, 1,
             edge_types=config.DEFAULT_EDGE_TYPES, domain=None, model=None,
         )
@@ -309,7 +309,7 @@ class TestEnvGating:
         called = {"pass2": 0}
 
         async def fake_extract(client, content, ltm_id, backend_url, **kwargs):
-            return [_make_triple()], []
+            return [_make_triple()], [], True   # T020: (triples, rejected, ok)
 
         async def fake_pass2(client, content, ltm_id, triples, backend_url, **kwargs):
             called["pass2"] += 1
@@ -321,7 +321,7 @@ class TestEnvGating:
         monkeypatch.setattr(extract, "pass2_enrich_triples", fake_pass2)
 
         entry = {"id": 1, "agent_id": "test", "content": "x", "key": "k"}
-        triples, rejected = await extract._extract_one(
+        triples, rejected, ok = await extract._extract_one(
             MagicMock(), entry, "http://fake/v1", 1, 1,
             edge_types=config.DEFAULT_EDGE_TYPES, domain=None, model=None,
         )

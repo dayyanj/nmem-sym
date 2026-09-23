@@ -109,7 +109,7 @@ class TestCallSiteUsesConfig:
             return resp
         client.post = fake_post
 
-        triples, rejected = await extract_triples_llm(
+        triples, rejected, _ = await extract_triples_llm(
             client=client, ltm_id=1, content="test content",
             edge_types={"causes"}, backend_url="http://x", model="m",
             domain=None,

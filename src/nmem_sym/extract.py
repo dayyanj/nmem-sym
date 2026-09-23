@@ -23,7 +23,7 @@ import asyncpg
 import httpx
 
 from nmem_sym import config
-from nmem_sym.graph import normalize_label, upsert_edge, upsert_node, update_firing_thresholds, graph_stats
+from nmem_sym.graph import normalize_label, upsert_edge, upsert_node, add_node_source, update_firing_thresholds, graph_stats
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
@@ -536,7 +536,7 @@ async def extract_triples_llm(
     edge_types: set[str] | None = None,
     domain: str | None = None,
     model: str | None = None,
-) -> tuple[list[Triple], list[dict]]:
+) -> tuple[list[Triple], list[dict], bool]:
     """Call LLM to extract triples from a memory entry.
 
     Args:
@@ -545,9 +545,11 @@ async def extract_triples_llm(
         model: Model name for the vLLM backend.
 
     Returns:
-        (accepted_triples, rejected_proposals). Rejected proposals are raw dicts
+        (accepted_triples, rejected_proposals, ok). Rejected proposals are raw dicts
         carrying the full triple payload so the caller can persist them for later
-        promotion without losing the subject/object/confidence context.
+        promotion without losing the subject/object/confidence context. `ok` is False
+        when ANY chunk hard-failed (T020) — the run loop then leaves the source memory
+        un-logged so it's re-attempted, instead of permanently skipping it on a transient outage.
 
     0.7.0 Stage B: when EXTRACT_MULTI_TURN_ENABLED is set AND content
     exceeds EXTRACT_CHUNK_THRESHOLD_CHARS, the content is chunked on
@@ -574,6 +576,9 @@ async def extract_triples_llm(
         )
         all_triples: list[Triple] = []
         all_rejected: list[dict] = []
+        # T020: track whether EVERY chunk succeeded. A single hard-failed (or unhandled-exception)
+        # chunk makes the whole entry's extraction incomplete → don't mark it extracted → retry.
+        all_ok = True
         for i, chunk in enumerate(chunks):
             # Belt-and-suspenders around the codex P2 fix in
             # _extract_from_prompt: even if a future edit to
@@ -583,26 +588,29 @@ async def extract_triples_llm(
             # chunk's triples but keeps the loop moving.
             try:
                 prompt = _build_extraction_prompt(chunk, types, domain)
-                chunk_triples, chunk_rejected = await _extract_from_prompt(
+                chunk_triples, chunk_rejected, chunk_ok = await _extract_from_prompt(
                     client, prompt, ltm_id, backend_url, model, types,
                     chunk_index=i, chunk_count=len(chunks),
                 )
                 all_triples.extend(chunk_triples)
                 all_rejected.extend(chunk_rejected)
+                if not chunk_ok:
+                    all_ok = False
             except Exception:
                 log.warning(
                     "  Unhandled failure in chunk %d/%d for entry %d — "
                     "chunk dropped, continuing with remaining chunks",
                     i + 1, len(chunks), ltm_id, exc_info=True,
                 )
+                all_ok = False
                 continue
         log.info(
-            "  Multi-turn extraction complete for entry %d: %d triples, %d rejected across %d chunks",
-            ltm_id, len(all_triples), len(all_rejected), len(chunks),
+            "  Multi-turn extraction complete for entry %d: %d triples, %d rejected across %d chunks (ok=%s)",
+            ltm_id, len(all_triples), len(all_rejected), len(chunks), all_ok,
         )
-        return all_triples, all_rejected
+        return all_triples, all_rejected, all_ok
 
-    # Single-shot path (unchanged behaviour).
+    # Single-shot path (unchanged behaviour; _extract_from_prompt now carries the ok flag).
     prompt = _build_extraction_prompt(content, types, domain)
     return await _extract_from_prompt(
         client, prompt, ltm_id, backend_url, model, types,
@@ -620,13 +628,17 @@ async def _extract_from_prompt(
     *,
     chunk_index: int = 0,
     chunk_count: int = 1,
-) -> tuple[list[Triple], list[dict]]:
+) -> tuple[list[Triple], list[dict], bool]:
     """Fire the LLM, parse the JSON response, validate triples.
 
     Extracted from extract_triples_llm for 0.7.0 Stage B so multi-turn
-    can invoke it per chunk. Failures return (empty, empty) so callers
+    can invoke it per chunk. Failures return ([], [], ok=False) so callers
     (the multi-turn dispatch above) can degrade one chunk without
     losing the whole extraction.
+
+    Returns (triples, rejected, ok). `ok` is False ONLY on a hard failure (LLM call raised, JSON
+    parse failed, or valid-JSON-of-wrong-shape) — the T020 signal that lets the run loop tell a
+    transient failure (retry the source memory) from a genuine empty (mark it extracted, ok=True).
 
     The chunk_index / chunk_count parameters are logged for
     traceability on multi-turn extractions; on single-shot they
@@ -683,7 +695,9 @@ async def _extract_from_prompt(
         # 0.7.0 Stage B: per-chunk failure isolation — returning empty
         # here means the multi-turn caller loses this chunk's triples
         # but keeps everything else.
-        return [], []
+        # T020: ok=False — this is a TRANSIENT failure (LLM outage/timeout), NOT a genuine empty.
+        # The caller must NOT mark the source memory extracted, so it's re-attempted next sweep.
+        return [], [], False
 
     elapsed = time.monotonic() - t0
     msg = resp.json()["choices"][0]["message"]
@@ -701,7 +715,8 @@ async def _extract_from_prompt(
     except json.JSONDecodeError as e:
         log.error(f"  JSON parse failed for {chunk_label}: {e}")
         log.error(f"  Raw response: {raw[:500]}")
-        return [], []
+        # T020: ok=False — a malformed/truncated response is a failure, not a genuine empty. Retry.
+        return [], [], False
 
     # Codex P2 (0.7.0 Stage B): validate the top-level shape. A
     # truncated/buggy model can produce valid JSON that isn't the dict
@@ -715,7 +730,8 @@ async def _extract_from_prompt(
             "got %s. Raw response: %s",
             chunk_label, type(data).__name__, raw[:500],
         )
-        return [], []
+        # T020: ok=False — valid JSON of the wrong shape is a failure, not a genuine empty. Retry.
+        return [], [], False
 
     triples = []
     rejected: list[dict] = []
@@ -786,7 +802,9 @@ async def _extract_from_prompt(
             log.warning(f"  Malformed triple in {chunk_label}: {e}")
             continue
 
-    return triples, rejected
+    # T020: ok=True — the LLM answered and parsed. An empty `triples` here is a GENUINE empty
+    # (the memory had nothing extractable), so the caller SHOULD mark it extracted (not retry).
+    return triples, rejected, True
 
 
 async def pass2_enrich_triples(
@@ -931,6 +949,54 @@ async def pass2_enrich_triples(
     return upgraded
 
 
+def _build_node_cache(existing) -> tuple[dict[str, int], int]:
+    """Build the extraction node-id cache from all symbol_nodes rows (T022).
+
+    A LIVE node owns its (normalized_label:node_type) key. Archived (merged-away) nodes are excluded
+    so new facts never attach to a dead node — activation filters `WHERE NOT archived`, so an edge
+    into an archived node is silently invisible (knowledge lost). For a key claimed by NO live node,
+    a re-mentioned merged entity is resolved to its live SURVIVOR via metadata.merged_into (the
+    pointer merge_nodes stamps), following the chain to a live node — so the fact lands on the
+    survivor, not a resurrected duplicate. A legacy merge without the pointer leaves the key unclaimed
+    → a later cache miss makes a fresh live node (still activation-visible, just un-deduped until
+    re-clustered). Returns (node_cache, aliases_resolved). Pure — unit-testable without a DB.
+
+    Each row must expose: id, normalized_label, node_type, archived, merged_into (int survivor id or
+    None). `merged_into` is read from metadata->>'merged_into' by the caller's SELECT.
+    """
+    by_id = {r["id"]: r for r in existing}
+
+    def _resolve_live(nid):
+        """Follow merged_into from an archived node to a LIVE survivor (cycle/steps-guarded)."""
+        seen: set[int] = set()
+        while nid is not None and nid in by_id and nid not in seen:
+            seen.add(nid)
+            r = by_id[nid]
+            if not r["archived"]:
+                return nid
+            nid = r["merged_into"]
+        return None
+
+    node_cache: dict[str, int] = {}
+    alias_survivor: dict[str, int] = {}   # (label:type) of a merged-away node → its survivor id
+    for row in existing:
+        key = f"{row['normalized_label']}:{row['node_type']}"
+        if not row["archived"]:
+            node_cache[key] = row["id"]          # a live node always wins its key
+        elif row["merged_into"] is not None:
+            alias_survivor.setdefault(key, row["merged_into"])
+
+    aliases_resolved = 0
+    for key, survivor_id in alias_survivor.items():
+        if key in node_cache:                    # a live node already claims it → no alias needed
+            continue
+        live = _resolve_live(survivor_id)
+        if live is not None:
+            node_cache[key] = live
+            aliases_resolved += 1
+    return node_cache, aliases_resolved
+
+
 async def run_extraction(
     db_dsn: str | None = None,
     limit: int = 10,
@@ -994,11 +1060,20 @@ async def run_extraction(
     log.info(f"Entries: {len(entries)}, Backends: {len(backend_list)} (round-robin)")
     log.info(f"Edge types: {len(types)} ({len(types - config.DEFAULT_EDGE_TYPES)} domain-specific)")
 
-    # Pre-load node cache
-    node_cache: dict[str, int] = {}
-    existing = await pool.fetch("SELECT id, normalized_label, node_type FROM symbol_nodes")
-    for row in existing:
-        node_cache[f"{row['normalized_label']}:{row['node_type']}"] = row["id"]
+    # Pre-load node cache. T022: exclude archived (merged-away) nodes so new facts never attach to a
+    # dead node — activation reads filter `WHERE NOT archived`, so an edge into an archived node is
+    # silently invisible (knowledge lost). A LIVE node owns its (label:type) key. For a key with no
+    # live node, resolve a re-mentioned merged entity to its SURVIVOR via metadata.merged_into (the
+    # pointer merge_nodes stamps), following the chain to a live node — so the fact lands on the
+    # survivor instead of resurrecting a duplicate. Legacy merges without the pointer fall back to a
+    # cache miss → a fresh live node (still visible to activation, just un-deduped until re-clustered).
+    existing = await pool.fetch(
+        "SELECT id, normalized_label, node_type, archived, "
+        "(metadata->>'merged_into')::bigint AS merged_into FROM symbol_nodes"
+    )
+    node_cache, aliases_resolved = _build_node_cache(existing)
+    if aliases_resolved:
+        log.info("  Node cache: %d merged-away label(s) alias-resolved to a live survivor", aliases_resolved)
 
     total_triples = 0
     total_nodes = 0
@@ -1030,7 +1105,7 @@ async def run_extraction(
                     log.error(f"  Failed for entry {entry['id']}: {result}")
                     continue
 
-                triples_result, rejected_result = result
+                triples_result, rejected_result, extract_ok = result
                 # Drop the agent's own goal/pursuit self-references from BOTH the accepted triples AND
                 # the rejected edge-type proposals — not domain knowledge, and their near-identical
                 # embeddings drive a self-referential curiosity echo. Filtering the proposals too
@@ -1040,28 +1115,55 @@ async def run_extraction(
                 rejected_result = [r for r in rejected_result if not _proposal_is_self_ref(r)]
                 total_self_ref_filtered += _n0 - len(triples_result) - len(rejected_result)
 
+                # T020/codex: DO NOT commit an INCOMPLETE extraction. A hard failure in any chunk
+                # (extract_ok=False) means this memory will be re-extracted next sweep (it stays
+                # un-logged) — so persisting the surviving chunks' nodes/edges NOW would let each
+                # retry re-increment groundedness, re-append source_ids, and re-run upsert_edge from
+                # the SAME source memory, manufacturing false support. Skip ALL persistence (nodes,
+                # edges, proposals, and the log row) and re-attempt the whole entry cleanly. The
+                # accepted cost of retry-until-success (the chosen strategy): a memory with a
+                # PERMANENTLY failing chunk (e.g. its response always exceeds the token limit) is
+                # re-attempted every sweep and, being oldest-first, can hold a batch slot — a
+                # bounded-retry/attempt-cap would trade a schema column to cap that. See tracker T020.
+                if not extract_ok:
+                    log.warning(
+                        "  Entry %d extraction incomplete (transient failure) — not persisting; "
+                        "will re-attempt next sweep (retry-until-success)", entry["id"],
+                    )
+                    continue
+
                 if rejected_result:
                     await _record_proposals(pool, entry["id"], domain, rejected_result)
 
                 agent = entry.get("agent_id")
+                # T021: credit each node's provenance from THIS source memory exactly once. A cache
+                # MISS routes through upsert_node (which credits on insert/conflict); a cache HIT
+                # previously skipped crediting entirely, freezing an existing node's groundedness/
+                # source_ids at its first source. Dedup per entry so a node mentioned by two triples
+                # in the same memory still counts as one source (matches upsert_node's semantics).
+                credited: set[int] = set()
+
+                async def _resolve_endpoint(label: str, node_type: str, cache_key: str) -> tuple[int, bool]:
+                    if cache_key not in node_cache:
+                        emb = embedder.embed(label)
+                        nid = await upsert_node(pool, label, node_type, emb, entry["id"], agent)
+                        node_cache[cache_key] = nid
+                        credited.add(nid)          # upsert_node already recorded this source
+                        return nid, True
+                    nid = node_cache[cache_key]
+                    if nid not in credited:
+                        # T021: existing/cached node re-mentioned by a new source memory — record it.
+                        await add_node_source(pool, nid, entry["id"], agent)
+                        credited.add(nid)
+                    return nid, False
+
                 for t in triples_result:
                     cache_key_s = f"{normalize_label(t.subject_label)}:{t.subject_type}"
                     cache_key_o = f"{normalize_label(t.object_label)}:{t.object_type}"
 
-                    if cache_key_s not in node_cache:
-                        emb = embedder.embed(t.subject_label)
-                        nid = await upsert_node(pool, t.subject_label, t.subject_type, emb, entry["id"], agent)
-                        node_cache[cache_key_s] = nid
-                        total_nodes += 1
-
-                    if cache_key_o not in node_cache:
-                        emb = embedder.embed(t.object_label)
-                        nid = await upsert_node(pool, t.object_label, t.object_type, emb, entry["id"], agent)
-                        node_cache[cache_key_o] = nid
-                        total_nodes += 1
-
-                    src_id = node_cache[cache_key_s]
-                    tgt_id = node_cache[cache_key_o]
+                    src_id, s_new = await _resolve_endpoint(t.subject_label, t.subject_type, cache_key_s)
+                    tgt_id, o_new = await _resolve_endpoint(t.object_label, t.object_type, cache_key_o)
+                    total_nodes += int(s_new) + int(o_new)
 
                     # Build causal metadata if present
                     edge_meta = None
@@ -1127,7 +1229,11 @@ async def run_extraction(
                     })
                 total_triples += len(triples_result)
 
-                # Record extraction attempt so this entry is skipped in future runs
+                # T020: mark the entry extracted. We only reach here when extract_ok (a hard failure
+                # `continue`d above without persisting), so this records a COMPLETE extraction — a
+                # transient failure never writes the log row, so the sweep's `WHERE NOT EXISTS (...
+                # extraction_log ...)` re-attempts it instead of skipping it forever. A genuine empty
+                # (ok=True, 0 triples) IS logged (nothing to extract ≠ failure).
                 await pool.execute(
                     """INSERT INTO symbol_extraction_log (ltm_id, triples_found)
                        VALUES ($1, $2)
@@ -1181,12 +1287,15 @@ async def _record_proposals(
 
 
 async def _extract_one(client, entry, backend_url, index, total, *, edge_types, domain, model):
-    """Extract triples from one entry. Returns (triples, rejected_proposals)."""
+    """Extract triples from one entry. Returns (triples, rejected_proposals, ok).
+
+    `ok` is False when the underlying extraction hard-failed (T020) so the run loop leaves the
+    source memory un-logged for a re-attempt instead of permanently skipping it."""
     host = backend_url.split("//")[1].split("/")[0]
     log.info(f"\n--- Entry {index}/{total}: #{entry['id']} ({entry.get('agent_id', '?')}) → {host} ---")
     log.info(f"  Key: {entry.get('key', '?')}")
 
-    triples, rejected = await extract_triples_llm(
+    triples, rejected, ok = await extract_triples_llm(
         client, entry["content"], entry["id"], backend_url,
         edge_types=edge_types, domain=domain, model=model,
     )
@@ -1203,7 +1312,7 @@ async def _extract_one(client, entry, backend_url, index, total, *, edge_types, 
     log.info(f"  Extracted {len(triples)} triples, {len(rejected)} proposals")
     for t in triples:
         log.info(f"    [{t.subject_label}] --{t.edge_type}--> [{t.object_label}] (conf={t.confidence:.2f})")
-    return triples, rejected
+    return triples, rejected, ok
 
 
 def main():

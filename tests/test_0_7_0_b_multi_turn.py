@@ -172,7 +172,7 @@ class TestMultiTurnDispatch:
         huge_content = "\n\n".join([f"Paragraph {i}." for i in range(50)])
         assert len(huge_content) > 100
 
-        triples, rejected = await extract.extract_triples_llm(
+        triples, rejected, _ = await extract.extract_triples_llm(
             client=client, content=huge_content, ltm_id=1,
             backend_url="http://x", edge_types={"causes"}, model="m",
         )
@@ -230,7 +230,7 @@ class TestMultiTurnDispatch:
                            "confidence": 0.9, "mechanism": "chunk3 mechanism"}]},
         ])
 
-        triples, rejected = await extract.extract_triples_llm(
+        triples, rejected, _ = await extract.extract_triples_llm(
             client=client, content=content, ltm_id=1,
             backend_url="http://x", edge_types={"causes"}, model="m",
         )
@@ -275,7 +275,7 @@ class TestMultiTurnDispatch:
         client = MagicMock()
         client.post = fake_post
 
-        triples, rejected = await extract.extract_triples_llm(
+        triples, rejected, ok = await extract.extract_triples_llm(
             client=client, content=content, ltm_id=1,
             backend_url="http://x", edge_types={"causes"}, model="m",
         )
@@ -285,6 +285,9 @@ class TestMultiTurnDispatch:
             "triples must be returned"
         )
         assert call_count["n"] >= 2
+        # T020: but a failed chunk DID make the aggregate incomplete → ok=False so the run
+        # loop won't mark the source memory extracted (it retries for the dropped chunk).
+        assert ok is False
 
     @pytest.mark.asyncio
     async def test_malformed_json_shape_per_chunk_isolated(self, monkeypatch):
@@ -328,7 +331,7 @@ class TestMultiTurnDispatch:
         client = MagicMock()
         client.post = fake_post
 
-        triples, rejected = await extract.extract_triples_llm(
+        triples, rejected, ok = await extract.extract_triples_llm(
             client=client, content=content, ltm_id=42,
             backend_url="http://x", edge_types={"causes"}, model="m",
         )
@@ -341,6 +344,8 @@ class TestMultiTurnDispatch:
         # And we DID try every chunk (the bad one didn't short-circuit
         # subsequent iterations)
         assert call_count["n"] >= 3
+        # T020: the malformed chunk marks the aggregate incomplete → ok=False (retry, don't skip).
+        assert ok is False
 
     @pytest.mark.asyncio
     async def test_rejected_proposals_combined_across_chunks(self, monkeypatch):
@@ -373,7 +378,7 @@ class TestMultiTurnDispatch:
         client = MagicMock()
         client.post = fake_post
 
-        triples, rejected = await extract.extract_triples_llm(
+        triples, rejected, _ = await extract.extract_triples_llm(
             client=client, content=content, ltm_id=1,
             backend_url="http://x", edge_types={"causes"}, model="m",
         )
