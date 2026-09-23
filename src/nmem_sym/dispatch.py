@@ -78,6 +78,7 @@ async def dispatch_pending(
     order_by: str = "fifo",
     addressee: str | None = None,
     exclude_ids: list | None = None,
+    include_relate: bool = False,
 ) -> list[dict]:
     """Consider pending utterances for delivery NOW and deliver the ones worth it.
 
@@ -130,6 +131,11 @@ async def dispatch_pending(
     # then recency. The clause is a fixed allow-listed string (never interpolated input).
     order_sql = ("ctx_sim DESC NULLS LAST, p.magnitude * p.relevance DESC, p.created_at ASC"
                  if order_by == "relevance" else "p.created_at")
+    # RELATE (companion social outreach) is excluded by default — it's delivered by the host CommsLoop
+    # over voice. A chat host with no voice CommsLoop opts IN (include_relate=True) to surface a relate
+    # into the conversation instead; it must then reciprocate the delivered relate (record_comms_response)
+    # so the social drive discharges. request_action stays excluded always (it's the delegation queue).
+    relate_clause = "" if include_relate else "AND p.speech_act IS DISTINCT FROM 'relate'"
     # Filter to ONE addressee IN THE QUERY, before the LIMIT — so a caller delivering for a specific
     # present recipient gets a batch of THAT recipient's notes, not a batch of some other recipient's
     # (or unaddressed) rows that the per-row check then discards, leaving eligible notes unfetched.
@@ -155,7 +161,7 @@ async def dispatch_pending(
             {join_sql}
             WHERE p.status = 'pending'
               AND p.speech_act IS DISTINCT FROM 'request_action'
-              AND p.speech_act IS DISTINCT FROM 'relate'
+              {relate_clause}
               {addr_clause}
               {excl_clause}
             ORDER BY {order_sql}
@@ -208,6 +214,7 @@ async def dispatch_pending(
         utterance = {
             "id": row["id"], "text": text, "valence": row["valence"],
             "source": row["source"], "action_type": row["action_type"],
+            "speech_act": row["speech_act"],   # so a host can reciprocate a delivered relate
             "magnitude": float(row["magnitude"]), "relevance": float(row["relevance"]),
             "ctx_sim": round(ctx_sim, 4) if ctx_sim is not None else None,
             "comms_value": round(comms_factor, 4),
