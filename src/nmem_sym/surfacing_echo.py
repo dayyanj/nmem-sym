@@ -110,7 +110,8 @@ async def attribute_used_ids(
             WHERE outcome IS NOT NULL
               AND credited_at IS NULL
               AND produced_answer <> ''
-              AND used_ids = '[]'::jsonb
+              AND attributed_at IS NULL
+              AND hypothesis_ids <> '[]'::jsonb   -- activation-only rows can't be attributed; credit handles them
             ORDER BY surfaced_at
             LIMIT $1
             """,
@@ -145,6 +146,12 @@ async def attribute_used_ids(
                     "SELECT id, description FROM symbol_hypotheses WHERE id = ANY($1)", hyp_ids)
                 hyps = [(int(h["id"]), h["description"] or "") for h in hrows]
                 if not hyps:
+                    # The surfaced hypotheses were archived/deleted — attribution is impossible.
+                    # Terminally stamp the row (nothing used) so credit gives it a light refresh and
+                    # it leaves the queue, instead of sitting pending forever and blocking the batch.
+                    await pool.execute(
+                        "UPDATE symbol_surfacing_ledger "
+                        "SET used_ids = '[]'::jsonb, attributed_at = NOW() WHERE id = $1", r["id"])
                     stats["skipped"] += 1
                     continue
                 used = await _attribute_one(client, backend, model, hyps, r["produced_answer"])
@@ -153,8 +160,12 @@ async def attribute_used_ids(
                     continue
                 # Guard against hallucinated ids: keep only genuinely-surfaced ones.
                 valid = sorted(set(used) & set(hyp_ids))
+                # Stamp attributed_at even when `valid` is empty ("nothing used") — that marks the row
+                # DONE so credit_surfacing gives it only a light refresh, not full credit (T048), and
+                # so this pass never re-attributes it.
                 await pool.execute(
-                    "UPDATE symbol_surfacing_ledger SET used_ids = $2::jsonb WHERE id = $1",
+                    "UPDATE symbol_surfacing_ledger "
+                    "SET used_ids = $2::jsonb, attributed_at = NOW() WHERE id = $1",
                     r["id"], json.dumps(valid),
                 )
                 stats["attributed"] += 1
