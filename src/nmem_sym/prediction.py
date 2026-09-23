@@ -1051,23 +1051,37 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
         # Back-reference so the bridge's drive-verify path can ground a specific overdue
         # prediction directly (targeted, cheap) instead of firing a whole dreamstate.
         bridge._prediction_plugin = self
+        # Grounding is the RETROSPECTIVE read-side pass — it resolves predictions already made
+        # against observed outcomes (and feeds the drive-verify path). It always runs; it does not
+        # generate new predictions. Confounder detection is analysis OVER grounding results, so it
+        # rides with grounding too.
         bridge.register_post_dreamstate(
             "prediction_ground", self._dreamstate_ground,
-        )
-        bridge.register_post_dreamstate(
-            "prediction_explore", self._dreamstate_explore,
-            depends_on="prediction_ground",
-        )
-        bridge.register_post_dreamstate(
-            "prediction_imagine", self._dreamstate_imagine,
-            depends_on="prediction_explore",
         )
         bridge.register_post_dreamstate(
             "prediction_confounders", self._dreamstate_detect_confounders,
             depends_on="prediction_ground",
         )
-        log.info("Prediction plugin: registered dreamstate hooks "
-                 "(ground → explore → imagine → confounders)")
+        # Explore + imagine GENERATE new predictions during dreamstate — gated by dreamstate_enabled
+        # (config.settings.prediction_dreamstate_enabled, default True). Before T100 this flag was
+        # inert (the generation hooks registered unconditionally); honor it HERE so both wiring paths
+        # that call register_dreamstate — AgentRuntime._wire_prediction and mcp_integration — respect
+        # it. Off = keep grounding (resolve outstanding predictions) but stop background generation.
+        # imagine depends_on explore, so the two are gated together (no dangling dependency when off).
+        if self._config.dreamstate_enabled:
+            bridge.register_post_dreamstate(
+                "prediction_explore", self._dreamstate_explore,
+                depends_on="prediction_ground",
+            )
+            bridge.register_post_dreamstate(
+                "prediction_imagine", self._dreamstate_imagine,
+                depends_on="prediction_explore",
+            )
+            log.info("Prediction plugin: registered dreamstate hooks "
+                     "(ground → explore → imagine + confounders)")
+        else:
+            log.info("Prediction plugin: registered grounding + confounders only "
+                     "(prediction_dreamstate_enabled=False — background generation off)")
 
     async def _dreamstate_ground(self) -> GroundingStats:
         """Ground previous predictions against observed outcomes.

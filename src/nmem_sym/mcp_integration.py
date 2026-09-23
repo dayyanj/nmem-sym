@@ -251,6 +251,35 @@ async def wire_into_mcp(
             disabled_reason=f"SymbolBridge wiring failed: {e}",
         )
 
+    # Step 4b: prediction grounding (T100). initialize_plugins() auto-wires the plugins in
+    # SymbolBridge._PLUGIN_REGISTRY — INCLUDING GoalPlugin, whose dreamstate hook already drives
+    # goal-lifecycle here — but NOT PredictionPlugin (it needs a PredictionConfig, so it isn't in
+    # the bare `plugin_cls(graph)` registry). AgentRuntime wires it explicitly via _wire_prediction,
+    # so a bare MCP deploy silently lost prediction grounding while the AgentRuntime host had it.
+    # Wire it here too: the MCP server starts the consolidation loop (server.py, NMEM_START_
+    # CONSOLIDATION default-on), so this registered dreamstate hook fires on the same nightly cycle.
+    # Fail-open — a grounding-wiring failure must not take down the MCP wiring (mirrors the contract).
+    prediction_on = False
+    if config.settings.prediction_enabled:
+        try:
+            from nmem_sym import PredictionConfig, PredictionPlugin
+            pred = PredictionPlugin(graph=graph, config=PredictionConfig(
+                llm_reasoning_enabled=config.settings.prediction_llm_reasoning_enabled,
+                grounding_llm_enabled=config.settings.prediction_grounding_llm_enabled,
+                llm_reasoning_timeout_ms=config.settings.prediction_llm_reasoning_timeout_ms,
+                min_confidence_to_store=config.settings.prediction_min_confidence_to_store,
+            ))
+            await pred.setup()                 # idempotent CREATE TABLE IF NOT EXISTS (symbol_predictions)
+            pred.register_dreamstate(bridge)
+            prediction_on = True
+            log.info("nmem-sym MCP: PredictionPlugin wired into dreamstate")
+        except Exception:
+            log.warning(
+                "nmem-sym MCP: PredictionPlugin init failed (non-fatal); "
+                "predictions will not be grounded on this deploy",
+                exc_info=True,
+            )
+
     # Step 5: drive tick loop (only when drives are enabled)
     drive_task: asyncio.Task | None = None
     if config.settings.drives_enabled:
@@ -300,10 +329,22 @@ async def wire_into_mcp(
         log.exception("MCP tool registration failed; autonomous wiring intact")
 
     log.info(
-        "nmem-sym MCP wiring complete: %d tools registered, drives=%s, dsn=%s",
+        "nmem-sym MCP wiring complete: %d tools registered, drives=%s, prediction=%s, dsn=%s",
         len(tools_registered),
         "yes" if drive_task else "no",
+        "yes" if prediction_on else "no",
         _mask_dsn(dsn),
+    )
+    # T100: name what an MCP-only deploy does NOT get, so the reduced loop set is never silent.
+    # Dreamstate-driven cognition (clustering, curiosity, goal-lifecycle, prediction grounding) runs
+    # via the MCP server's consolidation loop. The loops below need an AgentRuntime host to supply a
+    # dependency the MCP server has no equivalent for, so they legitimately stay off here:
+    #   pursuit           — needs host hands (build_executor) + a proposal builder
+    #   comms             — needs a host ChannelSink to deliver on
+    #   continuity/metacog provider — populate/feed mem.wake() + a host lever nothing here consumes
+    log.info(
+        "nmem-sym MCP wiring: pursuit / comms / continuity+metacog providers are NOT wired "
+        "(they require an AgentRuntime host); dreamstate cognition + prediction grounding are active"
     )
     return state
 

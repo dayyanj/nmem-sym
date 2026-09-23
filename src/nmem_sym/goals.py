@@ -153,6 +153,35 @@ PLAN_ABANDON_OK = ("plan_state NOT IN "
                    "'executing', 'planned')")
 
 
+# ── Goal-lifecycle driver self-guard (T100) ─────────────────
+# B-ii D2 shipped the goal-lifecycle behind TWO switches in TWO config surfaces that must flip
+# together: agent_core `goal_lifecycle.loop_enabled` (starts the external _lifecycle_loop) and
+# nmem-sym `goal_lifecycle_external` (stands the dreamstate-embedded copy down). config_writer
+# pairs them, but a HAND-maintained deploy can set one without the other → both drivers run and
+# double-tick the monotonic impasse_cycles counter (goals escalate/abandon at 2×). This flag makes
+# the coupling self-healing: run_goal_lifecycle marks it the first time the EXTERNAL driver actually
+# ticks in this process, and the dreamstate-embedded lifecycle (_dreamstate_goals + the dreamstate
+# orphaned-goal reap) then defers REGARDLESS of the env flag — so exactly one driver ever ticks.
+# The env flag remains an explicit fast-path (stands the dreamstate copy down from cycle 0, before
+# the external loop's first tick; _lifecycle_loop is tick-first so that window is sub-second anyway).
+_external_lifecycle_active: bool = False
+
+
+def mark_external_lifecycle_active() -> None:
+    """Record that an EXTERNAL per-agent driver (agent_core `_lifecycle_loop` → bridge.run_goal_lifecycle
+    → run_goal_lifecycle) owns the goal-lifecycle in THIS process. Called on every external tick so the
+    dreamstate-embedded copy defers to it (see the self-guard note above). Process-local by design: a
+    shared-world hive runs one process per agent, each marking its own flag."""
+    global _external_lifecycle_active
+    _external_lifecycle_active = True
+
+
+def external_lifecycle_active() -> bool:
+    """True once an external run_goal_lifecycle has ticked in this process — the dreamstate-embedded
+    lifecycle checks this (alongside the goal_lifecycle_external env flag) to avoid a double-tick."""
+    return _external_lifecycle_active
+
+
 # ── Data types ──────────────────────────────────────────────
 
 @dataclass
@@ -1378,6 +1407,10 @@ async def run_goal_lifecycle(pool, graph, *, owner_agent: str | None = None,
     NOTE (§23.10): this changes the impasse-tick increment rule — tick-parity with the old
     dreamstate set is DELIBERATELY RETIRED (it was the whole point); tests assert the new rule at
     both this site and the legacy `_dreamstate_goals` tick."""
+    # T100 self-guard: this process now has an EXTERNAL lifecycle driver, so the dreamstate-embedded
+    # copy MUST stand down (else double-tick) — mark it BEFORE any work so even a first tick that
+    # raises still suppresses the dreamstate copy from here on.
+    mark_external_lifecycle_active()
     planning = config.settings.goal_planning_enabled
     # 1. reap this agent's orphaned/resolved verify goals FIRST (as Step 9b did, pre-tick).
     #    Bounded EXACTLY as pre-D2 Step 9b was (dreamstate.py: try/except around the reap): a reap
@@ -1550,8 +1583,12 @@ class GoalPlugin:
         — the impasse-tick is a monotonic counter, so double-running double-increments it. Default
         (goal_lifecycle_external=False) keeps today's behavior; a non-agent_core consumer (e.g. a bespoke host)
         or a loop-off process never sets the flag and is unchanged.
+
+        T100: also defer when an external run_goal_lifecycle has actually ticked in this process
+        (external_lifecycle_active) — self-heals a hand-deploy that started the external loop but
+        forgot NMEM_SYM_GOAL_LIFECYCLE_EXTERNAL, which would otherwise double-tick impasse_cycles.
         """
-        if config.settings.goal_lifecycle_external:
+        if config.settings.goal_lifecycle_external or external_lifecycle_active():
             return
         pool = self._graph.pool
         t0 = time.monotonic()

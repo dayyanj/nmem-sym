@@ -1144,7 +1144,11 @@ class DreamstateScheduler:
         # so the goal pool doesn't accumulate stale goals an actuator would thrash on.
         # B-ii D2: skipped when an external per-agent driver owns goal-lifecycle (run_goal_lifecycle
         # reaps owner-scoped); default False = today's dreamstate-embedded reap.
-        if not config.settings.goal_lifecycle_external:
+        # T100: also skip once an external run_goal_lifecycle has ticked in this process (self-guard,
+        # regardless of the env flag) — the external driver reaps, so a dreamstate reap would be a
+        # redundant second pass that could resolve a goal out from under the external tick's ordering.
+        from nmem_sym.goals import external_lifecycle_active
+        if not (config.settings.goal_lifecycle_external or external_lifecycle_active()):
             try:
                 from nmem_sym.goals import reap_orphaned_drive_goals
                 await reap_orphaned_drive_goals(self._pool)
