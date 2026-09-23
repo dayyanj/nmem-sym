@@ -1693,6 +1693,112 @@ def _supports_is_false(metadata) -> bool:
     return isinstance(metadata, dict) and metadata.get("supports") is False
 
 
+# ── T009: exclude self-authored evidence ──────────────────────────────────────
+# Every stored hypothesis is dual-written into the journal (entry_type
+# 'hypothesis') and core consolidation promotes those into
+# nmem_long_term_memory carrying source_journal_id. Without a provenance
+# filter a hypothesis's own restated claim comes back as its "confirmation" —
+# grounding on itself. This SQL fragment excludes any LTM row whose originating
+# journal entry is a hypothesis. Reused verbatim across every LTM evidence
+# fetch (all reference the bare table `nmem_long_term_memory`, so the
+# correlated subquery binds without an alias).
+_SELF_AUTHORED_EXCLUSION_SQL = (
+    " AND NOT EXISTS ("
+    "SELECT 1 FROM nmem_journal_entries j "
+    "WHERE j.id = nmem_long_term_memory.source_journal_id "
+    "AND j.entry_type = 'hypothesis')"
+)
+
+
+def _self_authored_clause() -> str:
+    """The self-authored exclusion clause, or '' when disabled (restoring the
+    exact pre-T009 SQL). Read fresh per call so the flag can be toggled live."""
+    if config.settings.hypothesis_grounding_exclude_self_authored:
+        return _SELF_AUTHORED_EXCLUSION_SQL
+    return ""
+
+
+def _foreign_annotation_clause(param_idx: int) -> str:
+    """SQL that excludes targeted annotations for OTHER hypotheses BEFORE the
+    LIMIT (T011, codex round 2). Filtering foreign rows only in Python — after
+    the SQL LIMIT — let a burst of high-similarity annotations for a competing
+    hypothesis fill the top-K and push this hypothesis's genuine evidence below
+    the cutoff, starving grounding permanently (fair rotation refetches the same
+    top-K). ${param_idx} binds the current hypothesis id (compared as text).
+
+    Keeps: untagged rows (NULL metadata or no hypothesis_id key) and annotations
+    for THIS hypothesis. Drops: annotations whose hypothesis_id differs."""
+    return (
+        f" AND NOT (metadata IS NOT NULL AND metadata ? 'hypothesis_id' "
+        f"AND metadata->>'hypothesis_id' <> ${param_idx}::text)"
+    )
+
+
+def _annotation_is_foreign(metadata, hypothesis_id) -> bool:
+    """T011: True when an LTM row is a targeted evidence annotation
+    (observe_hypothesis_evidence writes metadata.hypothesis_id) for a
+    DIFFERENT hypothesis than the one being evaluated.
+
+    Such a row's explicit supports polarity is meaningful only to its named
+    hypothesis; before this guard, a refutation tagged for hypothesis 999
+    refuted any topically-similar hypothesis the similarity search surfaced
+    (e.g. refuting "X lowers Y" also disputed the correct competitor "X raises
+    Y"). Targeted annotations are private to their hypothesis — foreign ones
+    are skipped entirely (neither confirm nor refute). Untagged observations
+    (metadata has no hypothesis_id) are unaffected."""
+    if isinstance(metadata, str):
+        try:
+            metadata = json.loads(metadata)
+        except Exception:
+            return False
+    if not isinstance(metadata, dict):
+        return False
+    hid = metadata.get("hypothesis_id")
+    return hid is not None and hid != hypothesis_id
+
+
+def _parse_source_ids(raw) -> list:
+    """Coerce an edge's source_ids JSONB into a list of source-ref dicts."""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return []
+    return raw if isinstance(raw, list) else []
+
+
+async def _independent_source_ids(pool, ids: set[int], after) -> set[int]:
+    """Filter a set of edge-attesting source LTM ids to those that count as
+    independent grounding evidence: real LTM rows recorded AFTER the hypothesis
+    (`after` = its created_at) — the same post-hypothesis cutoff every LTM
+    grounding path applies, so an edge minted now from OLD memories (backlog /
+    re-extraction) can't instantly ground a hypothesis with pre-existing
+    observations (codex round 4) — and, when enabled, not self-authored
+    hypothesis restatements (T009). Returns the empty set for empty input."""
+    if not ids:
+        return ids
+    # The date cutoff is the grounding contract and always applies; the
+    # self-authored exclusion is flag-gated.
+    excl = ""
+    if config.settings.hypothesis_grounding_exclude_self_authored:
+        excl = (
+            " AND NOT EXISTS ("
+            "SELECT 1 FROM nmem_journal_entries j "
+            "WHERE j.id = l.source_journal_id "
+            "AND j.entry_type = 'hypothesis')"
+        )
+    rows = await pool.fetch(
+        f"""
+        SELECT l.id
+        FROM nmem_long_term_memory l
+        WHERE l.id = ANY($1::bigint[])
+          AND l.created_at > $2{excl}
+        """,
+        list(ids), after,
+    )
+    return {r["id"] for r in rows}
+
+
 async def _check_via_predicate(
     pool, embedder, row, predicate: dict, sim: float, seen_ids: set[int],
     llm_ctx: "_LLMGroundingBudget | None" = None,
@@ -1745,28 +1851,38 @@ async def _check_ltm_observation(
     if not query_text:
         return 0, 0, []
     emb = embedder.embed(query_text)
+    # T009: drop the agent's own hypothesis restatements from every evidence
+    # fetch below (see _self_authored_clause). '' when disabled → prior SQL.
+    excl = _self_authored_clause()
 
     # ── Tier 1: LLM judge (enhancement #1/#2) ──
     if llm_ctx is not None and llm_ctx.remaining > 0:
         try:
             candidates = await pool.fetch(
-                """
+                f"""
                 SELECT id, content, metadata,
                        1 - (embedding <=> $1::vector) AS similarity
                 FROM nmem_long_term_memory
                 WHERE created_at > $2
                   AND embedding IS NOT NULL
-                  AND 1 - (embedding <=> $1::vector) > $3
+                  AND 1 - (embedding <=> $1::vector) > $3{excl}{_foreign_annotation_clause(4)}
                 ORDER BY similarity DESC
                 LIMIT 6
                 """,
                 json.dumps(emb), _naive(row["created_at"]),
                 config.settings.hypothesis_grounding_llm_candidate_similarity,
+                str(row["id"]),  # $4 is ::text (asyncpg binds by declared type)
             )
         except Exception as e:
             log.warning("  LLM-grounding candidate fetch failed: %s", e)
             candidates = []
-        candidates = [c for c in candidates if c["id"] not in seen_ids]
+        # Drop already-counted rows (cross-cycle dedupe) and T011 foreign
+        # annotations (targeted evidence for a different hypothesis).
+        candidates = [
+            c for c in candidates
+            if c["id"] not in seen_ids
+            and not _annotation_is_foreign(c["metadata"], row["id"])
+        ]
         if candidates:
             # Spend one budget unit whether or not the judge succeeds — a
             # failing model shouldn't be retried against every row in the pass.
@@ -1797,14 +1913,14 @@ async def _check_ltm_observation(
         FROM nmem_long_term_memory
         WHERE created_at > $2
           AND embedding IS NOT NULL
-          AND 1 - (embedding <=> $1::vector) > {sim}
+          AND 1 - (embedding <=> $1::vector) > {sim}{excl}{_foreign_annotation_clause(3)}
         ORDER BY similarity DESC
         LIMIT 10
         """,
         # nmem_long_term_memory.created_at is naive (TIMESTAMP); this row's
         # created_at is aware (symbol_* is TIMESTAMPTZ). Strip tz so asyncpg
         # doesn't reject a naive-vs-aware comparison. (nmem's 0.9.2 bug class.)
-        json.dumps(emb), _naive(row["created_at"]),
+        json.dumps(emb), _naive(row["created_at"]), str(row["id"]),
     )
 
     confirming_ids: list[int] = []
@@ -1821,6 +1937,11 @@ async def _check_ltm_observation(
                 metadata = json.loads(metadata)
             except Exception:
                 metadata = {}
+        # T011: a targeted annotation for a DIFFERENT hypothesis is private to
+        # that hypothesis — skip it entirely (its supports polarity must not
+        # bleed onto this topically-similar one).
+        if _annotation_is_foreign(metadata, row["id"]):
+            continue
         if isinstance(metadata, dict) and metadata.get("supports") is False:
             # Explicit refutation tag — always counts as refuting
             # regardless of predicate polarity.
@@ -1850,14 +1971,14 @@ async def _check_ltm_observation(
             r_emb = embedder.embed(refute_query)
             r_matches = await pool.fetch(
                 f"""
-                SELECT id FROM nmem_long_term_memory
+                SELECT id, metadata FROM nmem_long_term_memory
                 WHERE created_at > $2
                   AND embedding IS NOT NULL
-                  AND 1 - (embedding <=> $1::vector) > {sim}
+                  AND 1 - (embedding <=> $1::vector) > {sim}{excl}{_foreign_annotation_clause(3)}
                 ORDER BY 1 - (embedding <=> $1::vector) DESC
                 LIMIT 10
                 """,
-                json.dumps(r_emb), _naive(row["created_at"]),
+                json.dumps(r_emb), _naive(row["created_at"]), str(row["id"]),
             )
             for m in r_matches:
                 # Never let one observation count on both sides: a row already
@@ -1865,6 +1986,12 @@ async def _check_ltm_observation(
                 # applies across cycles.
                 if (m["id"] in seen_ids or m["id"] in confirming_ids
                         or m["id"] in refuting_ids):
+                    continue
+                # T011 (codex): the same ownership filter as the embedding tier.
+                # Without it a foreign annotation skipped above re-enters here —
+                # this SELECT is the refuting side, so a targeted annotation for
+                # another hypothesis would DISPUTE this one. Foreign → skip.
+                if _annotation_is_foreign(m["metadata"], row["id"]):
                     continue
                 refuting_ids.append(m["id"])
         except Exception as e:  # noqa: BLE001 — a failed refute search must not
@@ -1888,6 +2015,12 @@ async def _check_edge_appearance(
     means the appearance confirms; polarity='refutes' means appearance
     refutes (rare — would only happen for hypotheses of the form "X
     and Y will NOT be directly connected").
+
+    T010: evidence is the count of INDEPENDENT source observations attesting
+    the matched edge (distinct source LTM ids in `source_ids`), NOT the number
+    of edge rows. The unique index makes an exact-type edge a single row, so
+    counting edges topped out at 1 and could never reach the N=3 threshold; a
+    correctly, repeatedly observed relationship stayed speculative forever.
 
     Codex P2 (0.6.0 final): the query also filters by the predicted
     edge_type when the predicate provides one. Without this filter,
@@ -1916,7 +2049,7 @@ async def _check_edge_appearance(
 
     edges = await pool.fetch(
         """
-        SELECT e.id
+        SELECT e.id, e.source_ids
         FROM symbol_edges e
         JOIN symbol_nodes a ON e.source_id = a.id
         JOIN symbol_nodes b ON e.target_id = b.id
@@ -1932,17 +2065,43 @@ async def _check_edge_appearance(
           -- unbounded, which is the existing convention.
           AND (e.valid_from IS NULL OR e.valid_from <= NOW())
           AND (e.valid_until IS NULL OR e.valid_until > NOW())
-        LIMIT 3
+        LIMIT 10
         """,
         anchor_a, anchor_b, row["created_at"], edge_types,
     )
-    # Codex P1 dedupe — exclude edge IDs already counted.
-    edge_ids = [e["id"] for e in edges if e["id"] not in seen_ids]
-    if not edge_ids:
+    if not edges:
         return 0, 0, []
+    # T010: the unique index (source_id, target_id, edge_type) means an exact
+    # edge is a SINGLE row, so counting edge IDs tops out at 1 and can never
+    # reach the N=3 evidence threshold — a correctly, repeatedly observed
+    # relationship stayed speculative forever. Count the INDEPENDENT source
+    # observations that attest the edge instead: each distinct source LTM id in
+    # the edge's `source_ids` (accumulated by graph.upsert_edge on every
+    # re-observation) is one independent attribution. Keying on source id (not
+    # edge id) also lets a later, genuinely-new observation add evidence while
+    # the cross-cycle dedupe (seen_ids) still blocks double-counting.
+    src_ids: set[int] = set()
+    for e in edges:
+        for ref in _parse_source_ids(e["source_ids"]):
+            if not isinstance(ref, dict):
+                continue
+            sid = ref.get("id")
+            if isinstance(sid, int) and ref.get("tier", "ltm") == "ltm":
+                src_ids.add(sid)
+    src_ids -= seen_ids
+    if not src_ids:
+        return 0, 0, []
+    # Keep only sources recorded AFTER the hypothesis (grounding-contract date
+    # cutoff, as the LTM paths do) and — when enabled — not self-authored
+    # hypothesis restatements (T009).
+    src_ids = await _independent_source_ids(
+        pool, src_ids, _naive(row["created_at"]))
+    if not src_ids:
+        return 0, 0, []
+    ids = sorted(src_ids)
     if polarity == "refutes":
-        return 0, len(edge_ids), edge_ids
-    return len(edge_ids), 0, edge_ids
+        return 0, len(ids), ids
+    return len(ids), 0, ids
 
 
 async def _check_via_fuzzy_fallback(
@@ -1958,6 +2117,10 @@ async def _check_via_fuzzy_fallback(
     if not description:
         return 0, 0, []
     emb = embedder.embed(description)
+    # T009: the fuzzy fallback matches on the hypothesis's OWN description, so
+    # its own journal→LTM restatement is the highest-similarity "confirmation".
+    # Excluding self-authored rows here is the most important of the four fetches.
+    excl = _self_authored_clause()
 
     matches = await pool.fetch(
         f"""
@@ -1969,12 +2132,12 @@ async def _check_via_fuzzy_fallback(
           AND NOT (
               metadata IS NOT NULL
               AND metadata @> '{{"supports": false}}'::jsonb
-          )
+          ){excl}{_foreign_annotation_clause(3)}
         ORDER BY 1 - (embedding <=> $2::vector) DESC
         LIMIT 3
         """,
         # Strip tz: naive LTM.created_at vs aware symbol_* created_at (see above).
-        _naive(row["created_at"]), json.dumps(emb),
+        _naive(row["created_at"]), json.dumps(emb), str(row["id"]),
     )
     if not matches:
         return 0, 0, []
