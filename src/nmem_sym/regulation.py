@@ -105,8 +105,15 @@ class Regulator:
     """
 
     def __init__(self):
-        self._last_action: RegulationAction | None = None
-        self._last_action_tick: int = 0
+        # The recorded action awaiting effectiveness scoring, and the tick it was taken on.
+        # T005: this is a DEDICATED slot, held until its EFFECTIVENESS_LOOKBACK window elapses
+        # (then scored + freed) — NOT overwritten by each tick's new action. The old code reset
+        # `_last_action`/`_last_action_tick` to the current tick on EVERY call, so the measured
+        # age was always 1 (< LOOKBACK=5) and `_score_previous` never fired: 114k rows recorded,
+        # 0 ever scored on michelle. Single slot = we score one action per matured window (a
+        # sampled, un-confounded measurement) rather than tracking overlapping windows.
+        self._pending: RegulationAction | None = None
+        self._pending_tick: int = 0
         self._tick_counter: int = 0
         self._suppress_until: int = 0  # tick counter for suppress duration
 
@@ -136,13 +143,17 @@ class Regulator:
         """
         self._tick_counter += 1
 
-        # Score previous regulation if enough time has passed
+        # Score the PENDING action once its lookback window has fully elapsed, then free the
+        # slot so the next action can be tracked. (Pre-T005 the age was measured against a tick
+        # reset every call → always 1, never >= LOOKBACK → nothing ever scored.) Scoring runs
+        # regardless of the current category — a strategy that calmed the agent is exactly the
+        # improvement we want to credit.
         if (
-            self._last_action is not None
-            and self._last_action.strategy != "none"
-            and (self._tick_counter - self._last_action_tick) >= EFFECTIVENESS_LOOKBACK
+            self._pending is not None
+            and (self._tick_counter - self._pending_tick) >= EFFECTIVENESS_LOOKBACK
         ):
             await self._score_previous(emotion, pool)
+            self._pending = None
 
         # Handle active suppress — continue dampening each tick
         if self._suppress_until > self._tick_counter:
@@ -158,12 +169,13 @@ class Regulator:
             emotion.category in CALM_CATEGORIES
             and emotion.intensity < 0.3
         ):
-            self._last_action = RegulationAction(
+            # A 'none' tick is not a scorable action and must NOT disturb a maturing pending
+            # action (pre-T005 it clobbered `_last_action`, so any calm tick during the window
+            # silently cancelled that action's scoring). Leave `_pending` intact.
+            return RegulationAction(
                 strategy="none",
                 state_before=emotion.as_dict(),
             )
-            self._last_action_tick = self._tick_counter
-            return self._last_action
 
         # Select strategy
         strategy = await self._select_strategy(emotion, pool)
@@ -183,9 +195,12 @@ class Regulator:
         if strategy != "none" and config.settings.emotion_regulation_learning:
             record_id = await self._record_action(action, emotion, pool)
             action.record_id = record_id
-
-        self._last_action = action
-        self._last_action_tick = self._tick_counter
+            # Begin a scoring window ONLY when the slot is free — don't clobber a still-maturing
+            # action (the T005 bug). The prior action keeps its full LOOKBACK window; this one is
+            # tracked once that one has scored and freed the slot.
+            if record_id is not None and self._pending is None:
+                self._pending = action
+                self._pending_tick = self._tick_counter
 
         if strategy != "none":
             await viz_emit("emotion.regulation", {
@@ -326,11 +341,14 @@ class Regulator:
     async def _score_previous(
         self, current_emotion: AppraisalResult, pool,
     ) -> None:
-        """Score the effectiveness of the previous regulation action."""
-        if self._last_action is None or self._last_action.record_id is None:
+        """Score the effectiveness of the pending regulation action (its lookback window has
+        elapsed). Compares the current emotional state to the state captured when the strategy
+        was applied and writes effectiveness + an LTP/LTD nudge onto its regulation_history row,
+        which `_select_strategy` then reads to prefer strategies that have worked."""
+        if self._pending is None or self._pending.record_id is None:
             return
 
-        before = self._last_action.state_before
+        before = self._pending.state_before
         # Effectiveness: did valence improve? Did arousal move toward 0.5?
         valence_diff = current_emotion.valence - before.get('valence', 0.0)
         arousal_target_diff = (
@@ -353,7 +371,7 @@ class Regulator:
                     effectiveness = $3
                 WHERE id = $1
             """,
-                self._last_action.record_id,
+                self._pending.record_id,
                 json.dumps(current_emotion.as_dict()),
                 effectiveness,
             )
@@ -364,13 +382,13 @@ class Regulator:
                     UPDATE regulation_history
                     SET ltp_score = ltp_score + 0.1
                     WHERE id = $1
-                """, self._last_action.record_id)
+                """, self._pending.record_id)
             elif effectiveness < -0.1:
                 await pool.execute("""
                     UPDATE regulation_history
                     SET ltd_score = ltd_score + 0.1
                     WHERE id = $1
-                """, self._last_action.record_id)
+                """, self._pending.record_id)
 
         except Exception as e:
             log.warning("Regulation scoring failed: %s", e)
