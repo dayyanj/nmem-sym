@@ -228,7 +228,8 @@ async def resolve_goal_scope_node(pool, embedding, parent_scope_node_id: int | N
     return None                                       # young/ambiguous graph → coarse-only
 
 
-async def _find_duplicate_goal(pool, objective: str, embedding, owner_agent) -> int | None:
+async def _find_duplicate_goal(pool, objective: str, embedding, owner_agent,
+                               dedup_principal: str = "") -> int | None:
     """The id of an existing goal already covering `objective` for this owner, or None.
 
     Two passes, cheapest first:
@@ -257,11 +258,17 @@ async def _find_duplicate_goal(pool, objective: str, embedding, owner_agent) -> 
             (status = ANY($2::text[])
              OR ($3 > 0 AND updated_at > NOW() - make_interval(hours => $3)))
         """
+        # Recipient isolation ($5): a goal carrying an authenticated `principal` (a chat commitment made
+        # TO a specific person) dedups ONLY against goals for that SAME principal — else two different
+        # users' similar requests would merge and the report-back would route to whoever reinforced last,
+        # silently dropping the other. Empty principal (the default / drive goals) → no filter, so this is
+        # byte-identical for every non-chat goal.
+        prin = """ AND ($5 = '' OR source_ref->>'principal' IS NOT DISTINCT FROM $5) """
         row = await pool.fetchrow(
             f"""SELECT id FROM symbol_goals
-                 WHERE ($1 = '' OR owner_agent = $1) AND objective = $4 AND {alive}
+                 WHERE ($1 = '' OR owner_agent = $1) AND objective = $4 AND {alive}{prin}
                  ORDER BY id DESC LIMIT 1""",
-            owner, list(ACTIVE_STATUSES), cooldown, objective)
+            owner, list(ACTIVE_STATUSES), cooldown, objective, dedup_principal)
         if row is not None:
             return int(row["id"])
         if embedding is None or sim >= 1.0:
@@ -269,9 +276,9 @@ async def _find_duplicate_goal(pool, objective: str, embedding, owner_agent) -> 
         row = await pool.fetchrow(
             f"""SELECT id, 1 - (objective_embedding <=> $4::vector) AS similarity
                  FROM symbol_goals
-                 WHERE ($1 = '' OR owner_agent = $1) AND objective_embedding IS NOT NULL AND {alive}
+                 WHERE ($1 = '' OR owner_agent = $1) AND objective_embedding IS NOT NULL AND {alive}{prin}
                  ORDER BY objective_embedding <=> $4::vector ASC LIMIT 1""",
-            owner, list(ACTIVE_STATUSES), cooldown, json.dumps(embedding))
+            owner, list(ACTIVE_STATUSES), cooldown, json.dumps(embedding), dedup_principal)
         if row is not None and float(row["similarity"]) >= sim:
             return int(row["id"])
     except Exception as e:  # noqa: BLE001 — a dedup miss costs a row; a raise costs every goal
@@ -350,7 +357,8 @@ async def create_goal(
     # runaway ran THROUGH the failed state (167 of those 208 were 'failed' and re-derived anyway),
     # so deduping only against open goals would not have stopped it.
     if config.settings.goal_dedup_enabled:
-        existing = await _find_duplicate_goal(pool, objective, embedding, owner_agent)
+        existing = await _find_duplicate_goal(pool, objective, embedding, owner_agent,
+                                              dedup_principal=str(sref.get("principal") or ""))
         if existing is not None:
             log.info("goal dedup: %r already covered by goal #%d — not minting",
                      objective[:70], existing)
