@@ -42,7 +42,10 @@ class ActivationParams:
     min_seed_similarity: float = config.MIN_SEED_SIMILARITY
     threshold_scale: float = 1.0  # multiplier on firing_threshold (<1 = more permissive)
     edge_type_filter: frozenset[str] | None = None  # restrict traversal to these edge types
-    interventional: bool = False  # do-operator: cut incoming edges to seed nodes (Pearl's do(X))
+    interventional: bool = False  # abductive heuristic: drop seeds that are causal targets of other
+    #   seeds from the frontier (cleaner candidate-cause list for _run_abductive). NOT Pearl's do(X).
+    do_operator: bool = False     # T018: TRUE Pearl do(X) for predict_causal(mode="do") — seed ONLY
+    #   the intervention node (closest to the query) so effects = its causal descendants alone.
     # T032: traverse edges BACKWARD (along incoming edges) instead of forward. With a causal
     # edge filter this walks from an effect to its UPSTREAM CAUSES — i.e. the prerequisites of a
     # goal, not its downstream consequences. Default False = every existing caller is byte-identical.
@@ -307,10 +310,10 @@ async def spread_activation(
     # T032: reverse traversal walks incoming edges (effect→cause) instead of outgoing.
     edge_fetcher = get_incoming_edges if p.reverse else get_outgoing_edges
 
-    # do-operator (Pearl): remove seeds that are targets of other seeds.
-    # This severs incoming causal edges to the intervention node, preventing
-    # confounders (common causes) from propagating through the intervention.
-    # (Inapplicable to reverse traversal, whose whole purpose is to follow those incoming edges.)
+    # Abductive heuristic (interventional, NOT Pearl do): remove seeds that are causal targets of
+    # other seeds from the frontier — a cleaner candidate-cause list for _run_abductive's LLM. Kept
+    # as-is for that caller; predict_causal's true do() is the do_operator branch below. (Inapplicable
+    # to reverse traversal, whose whole purpose is to follow incoming edges.)
     if p.interventional and not p.reverse and len(activated) > 1:
         seed_ids = list(activated.keys())
         confounded = await pool.fetch(
@@ -321,7 +324,43 @@ async def spread_activation(
         confounded_ids = {r["target_id"] for r in confounded}
         if confounded_ids:
             frontier = [sid for sid in frontier if sid not in confounded_ids]
-            log.info("  do-operator: removed %d confounded seeds from frontier", len(confounded_ids))
+            log.info("  interventional: removed %d confounded seeds from frontier", len(confounded_ids))
+
+    # T018/PRED-003 — TRUE Pearl do(X): "what does X cause?" is answered by the causal DESCENDANTS of
+    # the SINGLE intervention node, so seed ONLY that node and let the (causal-filtered, via
+    # p.edge_type_filter) forward traversal find its effects. Because no other seed propagates, every
+    # confounding leak is structurally impossible: a confounder (a causal ancestor of X) or any node
+    # not caused by X is not a descendant of X → absent (no U→W backdoor credited to X); a mediator M
+    # is reached ONLY via X→… — correct causal path, firing-threshold gated, never re-rooted through a
+    # sibling seed Z→M. The intervention = the node closest to the query by RAW cosine, queried
+    # DIRECTLY (so find_seed_nodes' groundedness-weighted top_k truncation can't move the anchor, and
+    # salience/groundedness gains can't reorder it). (Pre-T018 removed the causal TARGET seeds instead
+    # — dropping the intervention's OWN effects.) Inapplicable to reverse traversal.
+    if p.do_operator and not p.reverse:
+        iv = await pool.fetchrow(
+            """SELECT id, label, node_type, salience,
+                      1 - (embedding <=> $1::vector) AS similarity
+               FROM symbol_nodes
+               WHERE NOT archived AND embedding IS NOT NULL
+               ORDER BY embedding <=> $1::vector
+               LIMIT 1""",
+            json.dumps(query_embedding),
+        )
+        # Respect the same relevance cutoff as ordinary seeding: if nothing clears
+        # min_seed_similarity there is no node the action is actually ABOUT, so do() has no
+        # intervention → empty (never fabricate effects for an unrelated anchor).
+        if iv is not None and iv["similarity"] >= p.min_seed_similarity:
+            node = ActivatedNode(
+                id=iv["id"], label=iv["label"], node_type=iv["node_type"],
+                activation=iv["similarity"] * iv["salience"], hop=0, path=[iv["id"]],
+            )
+            activated = {iv["id"]: node}
+            seed_nodes = [node]
+            frontier = [iv["id"]]
+            log.info("  do-operator: intervention = node %d (%s) — effects = its causal descendants",
+                     iv["id"], iv["label"])
+        else:
+            activated, seed_nodes, frontier = {}, [], []
 
     for hop in range(1, p.max_hops + 1):
         elapsed_ms = (time.monotonic() - t0) * 1000

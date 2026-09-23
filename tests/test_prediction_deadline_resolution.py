@@ -119,3 +119,31 @@ async def test_within_grace_stays_pending_when_on(plugin):
     pid = await _insert(conn, created_ago="2 hours", expected_offset="-2 hours")
     await p.ground_predictions(prediction_ids=[pid])
     assert await _status(conn, pid) == "pending"
+
+
+async def test_eligible_row_not_starved_by_older_not_yet_eligible(plugin):
+    """PRED-002 batch fairness: the LIMIT-100 grounding batch must prioritise ACTUAL resolution
+    eligibility, not raw age. 100 OLDER rows that are within grace (deadline passed only 2h ago,
+    < 6h grace → not eligible) must NOT crowd out a newer already-eligible row (deadline passed 8h
+    ago). Pre-fix the oldest-first order filled the batch with the un-resolvable rows and the
+    eligible one was never checked."""
+    p, conn = plugin
+    config.settings.prediction_deadline_resolution = True
+    for _ in range(100):                                   # older, but inside the 6h grace → NOT eligible
+        await _insert(conn, created_ago="50 hours", expected_offset="-2 hours")
+    eligible = await _insert(conn, created_ago="30 hours", expected_offset="-8 hours")   # past grace
+    await p.ground_predictions()                           # non-targeted scheduled pass, LIMIT 100
+    assert await _status(conn, eligible) == "expired"      # prioritised into the batch and resolved
+
+
+async def test_old_row_with_future_deadline_stays_pending(plugin):
+    """T017/PRED-002: a prediction OLDER than the created_at TTL (60h > 48h) but whose explicit
+    deadline is still in the FUTURE must NOT resolve — the created_at age arm is guarded
+    `expected_by IS NULL`, so a slow effect is never penalised before its own expected time.
+    Pre-fix the un-guarded OR fired the age arm and this expired at 60h despite 36h remaining."""
+    p, conn = plugin
+    config.settings.prediction_deadline_resolution = True
+    pid = await _insert(conn, created_ago="60 hours", expected_offset="36 hours")
+    st = await p.ground_predictions(prediction_ids=[pid])
+    assert await _status(conn, pid) == "pending"      # deadline not yet passed → stays pending
+    assert st.expired == 0 and st.refuted == 0

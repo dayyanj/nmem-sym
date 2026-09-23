@@ -772,7 +772,7 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
             timeout_ms=self._config.params.timeout_ms,
             threshold_scale=self._config.params.threshold_scale,
             edge_type_filter=CAUSAL_EDGE_TYPES,
-            interventional=interventional,
+            do_operator=interventional,      # T018: mode="do" → true Pearl do(X) isolation
         )
 
         result = await self.predict(
@@ -1454,9 +1454,26 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
         stats = GroundingStats()
 
         try:
+            # T017/PRED-002 batch fairness: now that a future-deadline row is preserved past its
+            # created_at TTL (it must not resolve early), it would otherwise sort oldest-first and
+            # monopolise every LIMIT-100 pass, starving newer already-eligible predictions.
+            # Prioritise rows by ACTUAL resolution eligibility — the SAME flag- and grace-aware
+            # expression the resolution gate uses below (deadline passed + grace, or deadline-less &
+            # TTL-aged; flag off → TTL only) — so the eligible backlog always drains first and
+            # neither future-deadline, within-grace, nor younger deadline-less rows can starve it.
+            # Not-yet-eligible rows still fill leftover slots (confirm-checked, never resolved early).
+            grace_h = config.settings.prediction_deadline_grace_hours
+            _dl = config.settings.prediction_deadline_resolution
             if prediction_ids:
+                if _dl:
+                    _elig = ("((expected_by IS NOT NULL AND expected_by < NOW() - make_interval(hours => $2))"
+                             " OR (expected_by IS NULL AND created_at < NOW() - make_interval(hours => $3)))")
+                    _params = [prediction_ids, grace_h, max_age]
+                else:
+                    _elig = "(created_at < NOW() - make_interval(hours => $2))"
+                    _params = [prediction_ids, max_age]
                 predictions = await self.pool.fetch(
-                    """
+                    f"""
                     SELECT id, action_description, outcome_label, outcome_node_id,
                            causal_chain, causal_path_edges, created_at
                     FROM symbol_predictions
@@ -1465,22 +1482,31 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                            OR created_at < NOW() - INTERVAL '24 hours')
                     ORDER BY (id = ANY($1::bigint[])) DESC,
                              array_position($1::bigint[], id),
+                             {_elig} DESC,
                              created_at ASC
                     LIMIT 100
                     """,
-                    prediction_ids,
+                    *_params,
                 )
             else:
+                if _dl:
+                    _elig = ("((expected_by IS NOT NULL AND expected_by < NOW() - make_interval(hours => $1))"
+                             " OR (expected_by IS NULL AND created_at < NOW() - make_interval(hours => $2)))")
+                    _params = [grace_h, max_age]
+                else:
+                    _elig = "(created_at < NOW() - make_interval(hours => $1))"
+                    _params = [max_age]
                 predictions = await self.pool.fetch(
-                    """
+                    f"""
                     SELECT id, action_description, outcome_label, outcome_node_id,
                            causal_chain, causal_path_edges, created_at
                     FROM symbol_predictions
                     WHERE status = 'pending'
                       AND created_at < NOW() - INTERVAL '24 hours'
-                    ORDER BY created_at ASC
+                    ORDER BY {_elig} DESC, created_at ASC
                     LIMIT 100
                     """,
+                    *_params,
                 )
         except Exception as e:
             log.warning("Failed to fetch pending predictions: %s", e)
@@ -1500,6 +1526,11 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                 # Left None until resolved so we can fall back to embedding-only
                 # grounding when LLM grounding is off OR the LLM judge fails.
                 confirming = None
+                # T016: the LLM judge's tri-state verdict, hoisted so the refute-vs-expire branch
+                # below can honour an explicit "refuted" (authoritative → LTD) and treat "unknown"
+                # as a genuine non-resolution. None = judge off / no candidates / error → the branch
+                # falls back to the embedding action-mention heuristic.
+                verdict = None
                 if self._config.grounding_llm_enabled:
                     # Gather broader candidate memories (abstract predicted
                     # outcome labels rarely clear the strict embedding gate) and
@@ -1520,7 +1551,6 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                         _naive(pred["created_at"]),
                         config.settings.prediction_grounding_llm_candidate_similarity,
                     )
-                    verdict = None
                     if candidates:
                         verdict = await self._llm_judge_grounding(
                             pred["action_description"], pred["outcome_label"],
@@ -1603,11 +1633,18 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                     # concern undischargeable). created_at TTL stays as the fallback for deadline-less
                     # predictions. Same refute-vs-expire branch below either way.
                     if config.settings.prediction_deadline_resolution:
+                        # T017/PRED-002: a prediction WITH a deadline resolves on `expected_by`
+                        # (+ grace) — the created_at TTL arm must be guarded `expected_by IS NULL`
+                        # so it applies ONLY to deadline-less rows. Without the guard the OR fired
+                        # the age arm regardless of the deadline, so a slow effect due at 96h could
+                        # expire/LTD at created_at+max_age (e.g. 49h) — penalised before its own
+                        # expected time.
                         age_check = await self.pool.fetchval(
                             """
                             SELECT (expected_by IS NOT NULL
                                     AND expected_by < NOW() - make_interval(hours => $1))
-                                OR created_at < NOW() - make_interval(hours => $2)
+                                OR (expected_by IS NULL
+                                    AND created_at < NOW() - make_interval(hours => $2))
                             FROM symbol_predictions WHERE id = $3
                             """,
                             config.settings.prediction_deadline_grace_hours,
@@ -1624,24 +1661,36 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                             pred["id"],
                         )
                     if age_check:
-                        # Check for contradicting evidence before expiring
-                        # If LTM entries exist about the action but NOT the
-                        # predicted outcome, that's a refutation signal
-                        action_emb = embedder.embed(pred["action_description"])
-                        action_mentioned = await self.pool.fetchval(
-                            """
-                            SELECT COUNT(*) FROM nmem_long_term_memory
-                            WHERE created_at > $2
-                              AND embedding IS NOT NULL
-                              AND 1 - (embedding <=> $1::vector) > 0.6
-                            """,
-                            json.dumps(action_emb),
-                            # naive LTM.created_at vs aware pred.created_at → strip tz.
-                            _naive(pred["created_at"]),
-                        )
+                        # Refute vs expire. T016/PRED-001: an explicit LLM "refuted" is
+                        # AUTHORITATIVE — the judge saw the action happen and the predicted outcome
+                        # NOT occur (or the opposite) → refute + LTD. Pre-fix this verdict was
+                        # discarded and re-derived from action-embedding-similarity + age, usually
+                        # landing as `expired` with NO negative learning. An "unknown" verdict is a
+                        # genuine non-resolution → expire; we do NOT let the weak action-mention
+                        # heuristic manufacture a refutation from a mere topical mention (the inverse
+                        # PRED-001 failure). Only when the judge did NOT decide (verdict is None:
+                        # grounding-LLM off / no candidates / judge error) do we fall back to that
+                        # embedding signal.
+                        should_refute = False
+                        if verdict == "refuted":
+                            should_refute = True
+                        elif verdict is None:
+                            # Fallback heuristic: LTM mentions the action but not the outcome.
+                            action_emb = embedder.embed(pred["action_description"])
+                            action_mentioned = await self.pool.fetchval(
+                                """
+                                SELECT COUNT(*) FROM nmem_long_term_memory
+                                WHERE created_at > $2
+                                  AND embedding IS NOT NULL
+                                  AND 1 - (embedding <=> $1::vector) > 0.6
+                                """,
+                                json.dumps(action_emb),
+                                # naive LTM.created_at vs aware pred.created_at → strip tz.
+                                _naive(pred["created_at"]),
+                            )
+                            should_refute = bool(action_mentioned and action_mentioned > 0)
 
-                        if action_mentioned and action_mentioned > 0:
-                            # Action was observed but outcome didn't happen → refute
+                        if should_refute:
                             await self.pool.execute(
                                 """
                                 UPDATE symbol_predictions
@@ -1667,9 +1716,10 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                             )
 
                             log.info(
-                                "Prediction #%d refuted: %s (action observed, "
-                                "outcome absent)",
+                                "Prediction #%d refuted: %s (%s)",
                                 pred["id"], pred["outcome_label"],
+                                "LLM judge" if verdict == "refuted"
+                                else "action observed, outcome absent",
                             )
 
                             # 0.6.0 Stage C: emit prediction.failed so the
@@ -1686,7 +1736,7 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                                 "action_description": pred["action_description"],
                             })
                         else:
-                            # No evidence either way → expire
+                            # Unknown judgment, or no fallback evidence → expire
                             await self.pool.execute(
                                 """
                                 UPDATE symbol_predictions
