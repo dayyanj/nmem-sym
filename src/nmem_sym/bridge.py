@@ -4009,7 +4009,7 @@ class SymbolBridge:
             stakes = context.get("stakes", 0.5)
             ctx = metacog.ControlContext(
                 agent_id=context.get("agent_id") or self.effective_owner(),
-                scope_node_id=context.get("scope_node_id"),
+                scope_node_id=await self._resolve_control_scope(context),
                 task=context.get("task", ""),
                 stakes=0.5 if stakes is None else float(stakes),
                 deadline=context.get("deadline"),
@@ -4040,7 +4040,10 @@ class SymbolBridge:
             stakes = context.get("stakes", 0.5)
             ctx = metacog.ControlContext(
                 agent_id=context.get("agent_id") or self.effective_owner(),
-                scope_node_id=context.get("scope_node_id"),
+                # Same scope resolution as the production path so the RCT's full-controller arm
+                # exercises the SAME scoped-competence signal production now reads — else the eval
+                # baseline omits it (codex P2). A competence_override arm still supplies its own.
+                scope_node_id=await self._resolve_control_scope(context),
                 task=context.get("task", ""),
                 stakes=0.5 if stakes is None else float(stakes),
                 deadline=context.get("deadline"),
@@ -4480,6 +4483,58 @@ class SymbolBridge:
             return await self._follow_merged_node(int(node_id))
         except Exception as e:  # noqa: BLE001
             log.debug("_resolve_goal_scope failed (fail-open): %s", e)
+            return None
+
+    async def _resolve_control_scope(self, context: dict) -> int | None:
+        """T008 (close the read loop — §12.x "Piece 3"): resolve the LEARNED scope node a metacog
+        decision is about, so gather_signals can look up self_capability_scoped (written every
+        outcome, read by nothing until now). Precedence, symmetric with the WRITE anchor so the
+        read lands on the same node the write accrued onto: explicit host scope > the goal's
+        anchored node (goal_id → source_ref, merge-followed) > the decision's task text (embed →
+        dominant learned node via the same find_seed_nodes primitive + maturity gate goal creation
+        uses). Gated by metacog_scope_source_enabled; fail-open → None = coarse-only (byte-identical
+        to pre-T008). Shared by the production and eval-arm control paths."""
+        scope_node_id = context.get("scope_node_id")
+        if scope_node_id is not None:
+            return scope_node_id
+        if not getattr(config.settings, "metacog_scope_source_enabled", False):
+            return None
+        gid = context.get("goal_id")
+        if gid is not None:
+            scope_node_id = await self._resolve_goal_scope(gid)
+        if scope_node_id is None and context.get("task"):
+            scope_node_id = await self._resolve_scope_from_text(context["task"])
+        return scope_node_id
+
+    async def _resolve_scope_from_text(self, text: str) -> int | None:
+        """§12.x "Piece 3": resolve the dominant LEARNED node a decision's task text is about,
+        for the scoped-competence READ (T008). Mirrors goal-creation anchoring exactly — embed
+        the text, then ``resolve_goal_scope_node`` (find_seed_nodes + the entity/concept maturity
+        gate ``metacog_scope_min_score``), then follow merges so the read lands on the same
+        surviving node the write accrues onto. On a young/ambiguous graph nothing clears the gate
+        → None (coarse-only; never fabricate a scope). Fail-open → None."""
+        try:
+            if not text:
+                return None
+            # Offload the sync encoder to a worker thread — this runs on the per-request
+            # (chat-turn) hot path, so a blocking embed would stall the event loop and every
+            # concurrent request/background task (codex P2). Fall back to a direct embed only
+            # if the graph has no aembed (older/mocked graph), still fail-open.
+            aembed = getattr(self._graph, "aembed", None)
+            if aembed is not None:
+                emb = await aembed(text)
+            else:
+                embedder = getattr(self._graph, "_embedder", None) or getattr(self._graph, "embedder", None)
+                if embedder is None:
+                    return None
+                emb = embedder.embed(text)
+            from .goals import resolve_goal_scope_node
+            scope = await resolve_goal_scope_node(self._graph.pool, emb)
+            if not scope or not scope.get("scope_node_id"):
+                return None
+            return await self._follow_merged_node(int(scope["scope_node_id"]))
+        except Exception as e:  # noqa: BLE001
+            log.debug("_resolve_scope_from_text failed (fail-open): %s", e)
             return None
 
     async def _follow_merged_node(self, node_id: int, _hops: int = 0) -> int | None:

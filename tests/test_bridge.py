@@ -1399,6 +1399,108 @@ class TestAmbientActivationCanary:
         assert d is None and m == {}
 
 
+# ── T008: control_recommendations resolves the scope node so the scoped-competence READ fires ──
+class TestControlRecScopeWiring:
+    """T008 (close the read loop): control_recommendations must thread a scope_node_id into the
+    ControlContext so gather_signals actually reads self_capability_scoped. Precedence: explicit
+    host scope > goal's anchored node (goal_id) > the decision's task text; gated by
+    metacog_scope_source_enabled; fail-open."""
+
+    def _active(self, monkeypatch):
+        monkeypatch.setattr(sym_config.settings, "metacog_enabled", True, raising=False)
+        monkeypatch.setattr(sym_config.settings, "metacog_recommend_mode", "active", raising=False)
+        monkeypatch.setattr(sym_config.settings, "metacog_scope_source_enabled", True, raising=False)
+
+    def _spy_directive(self, monkeypatch):
+        spy = AsyncMock(return_value=_ok_directive())
+        monkeypatch.setattr(_metacog, "directive_for", spy)
+        return spy
+
+    async def _run(self, bridge, context):
+        ctx = dict(context); ctx.setdefault("actuators", ["reasoning_effort"])
+        await bridge.control_recommendations(ctx)
+
+    @pytest.mark.asyncio
+    async def test_explicit_scope_wins(self, monkeypatch):
+        self._active(monkeypatch)
+        spy = self._spy_directive(monkeypatch)
+        bridge = SymbolBridge(make_mock_graph())
+        goal_res = AsyncMock(return_value=111); text_res = AsyncMock(return_value=222)
+        monkeypatch.setattr(bridge, "_resolve_goal_scope", goal_res)
+        monkeypatch.setattr(bridge, "_resolve_scope_from_text", text_res)
+        await self._run(bridge, {"scope_node_id": 7, "goal_id": 5, "task": "x"})
+        assert spy.call_args.args[1].scope_node_id == 7
+        goal_res.assert_not_awaited(); text_res.assert_not_awaited()   # explicit short-circuits
+
+    @pytest.mark.asyncio
+    async def test_goal_id_beats_text(self, monkeypatch):
+        self._active(monkeypatch)
+        spy = self._spy_directive(monkeypatch)
+        bridge = SymbolBridge(make_mock_graph())
+        monkeypatch.setattr(bridge, "_resolve_goal_scope", AsyncMock(return_value=111))
+        text_res = AsyncMock(return_value=222)
+        monkeypatch.setattr(bridge, "_resolve_scope_from_text", text_res)
+        await self._run(bridge, {"goal_id": 5, "task": "x"})
+        assert spy.call_args.args[1].scope_node_id == 111
+        text_res.assert_not_awaited()                                  # goal anchor found → no text fallback
+
+    @pytest.mark.asyncio
+    async def test_text_fallback_when_no_goal(self, monkeypatch):
+        self._active(monkeypatch)
+        spy = self._spy_directive(monkeypatch)
+        bridge = SymbolBridge(make_mock_graph())
+        monkeypatch.setattr(bridge, "_resolve_goal_scope", AsyncMock(return_value=None))
+        monkeypatch.setattr(bridge, "_resolve_scope_from_text", AsyncMock(return_value=222))
+        await self._run(bridge, {"task": "how do I x"})
+        assert spy.call_args.args[1].scope_node_id == 222              # chat turn (no goal) → task-text seed
+
+    @pytest.mark.asyncio
+    async def test_scope_source_off_no_resolution(self, monkeypatch):
+        self._active(monkeypatch)
+        monkeypatch.setattr(sym_config.settings, "metacog_scope_source_enabled", False, raising=False)
+        spy = self._spy_directive(monkeypatch)
+        bridge = SymbolBridge(make_mock_graph())
+        text_res = AsyncMock(return_value=222)
+        monkeypatch.setattr(bridge, "_resolve_scope_from_text", text_res)
+        await self._run(bridge, {"task": "x"})
+        assert spy.call_args.args[1].scope_node_id is None
+        text_res.assert_not_awaited()                                  # flag off → coarse-only, no embed
+
+    @pytest.mark.asyncio
+    async def test_arm_path_shares_scope_resolution(self, monkeypatch):
+        """The eval-arm path resolves scope identically to production, so the full-controller
+        arm exercises the same scoped-competence signal (codex P2 — no eval/prod divergence)."""
+        self._active(monkeypatch)
+        monkeypatch.setattr(sym_config.settings, "metacog_eval_enabled", True, raising=False)
+        seen = {}
+
+        async def _arm(pool, ctx, arm, **kw):
+            seen["scope"] = ctx.scope_node_id
+            return SimpleNamespace(recs={}, audit=None)
+        monkeypatch.setattr(_metacog, "arm_recommendations", _arm)
+        bridge = SymbolBridge(make_mock_graph())
+        monkeypatch.setattr(bridge, "_resolve_scope_from_text", AsyncMock(return_value=222))
+        monkeypatch.setattr(bridge, "_resolve_goal_scope", AsyncMock(return_value=None))
+        await self._run(bridge, {"task": "how do I x", "arm": "on"})
+        assert seen["scope"] == 222
+
+    @pytest.mark.asyncio
+    async def test_resolve_scope_from_text_seeds_and_follows_merge(self, monkeypatch):
+        """The text resolver embeds, resolves via the shared goal-scope primitive, and follows
+        a node merge so the READ lands on the same survivor the WRITE accrues onto."""
+        graph = make_mock_graph()
+        graph._embedder = MagicMock(); graph._embedder.embed = MagicMock(return_value=[0.1, 0.2])
+        bridge = SymbolBridge(graph)
+        import nmem_sym.goals as _goals
+        monkeypatch.setattr(_goals, "resolve_goal_scope_node",
+                            AsyncMock(return_value={"scope_node_id": 7, "scope_label": "spwig"}))
+        monkeypatch.setattr(bridge, "_follow_merged_node", AsyncMock(return_value=9))   # 7 merged → 9
+        assert await bridge._resolve_scope_from_text("about spwig") == 9
+        # no confident node → None (coarse-only, never fabricate)
+        monkeypatch.setattr(_goals, "resolve_goal_scope_node", AsyncMock(return_value=None))
+        assert await bridge._resolve_scope_from_text("noise") is None
+
+
 # ── §12.x: organic graph-anchored scope (node anchor + eligibility + idempotency + merge) ──
 import nmem_sym.activation as _sym_activation
 from nmem_sym.goals import resolve_goal_scope_node
