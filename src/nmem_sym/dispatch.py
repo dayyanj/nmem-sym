@@ -31,6 +31,21 @@ log = logging.getLogger(__name__)
 DeliverFn = Callable[[dict, Recipient], Awaitable[bool]]
 
 
+async def _release_lease(pool, utterance_id, lease_ts) -> None:
+    """T085: release an in-flight delivery LEASE back to 'pending' after a failed delivery. Fenced by
+    the lease timestamp (``delivered_at`` at claim time is the ownership token) so an EXPIRED
+    dispatcher whose row a later dispatch already reclaimed and re-leased can't clobber that fresh
+    lease — the token won't match. Best-effort — if it fails, the stale-lease sweep reclaims it."""
+    try:
+        await pool.execute(
+            "UPDATE symbol_pending_utterances SET status = 'pending', delivered_at = NULL "
+            "WHERE id = $1 AND status = 'delivering' AND delivered_at = $2",
+            utterance_id, lease_ts,
+        )
+    except Exception as e:
+        log.warning("dispatch_pending: release lease failed for #%s: %s", utterance_id, e)
+
+
 def _row_substance(row) -> dict:
     """Parse the row's stored `substance` JSONB → dict (asyncpg may hand it back as a JSON str
     or an already-decoded dict, depending on codec). Anything unexpected → {}."""
@@ -150,6 +165,19 @@ async def dispatch_pending(
     if exclude_ids:
         params.append([int(i) for i in exclude_ids])
         excl_clause = f" AND p.id <> ALL(${len(params)}::bigint[])"
+    # T085: reclaim EXPIRED in-flight leases first — a dispatch cancelled/killed mid-send leaves its
+    # row 'delivering'; revert those older than the lease back to 'pending' so they retry (and become
+    # visible to the fetch below). The lease is generous (longer than any compose+send), so a
+    # genuinely in-flight concurrent delivery is never stolen. Best-effort; never blocks dispatch.
+    try:
+        await pool.execute(
+            "UPDATE symbol_pending_utterances SET status = 'pending', delivered_at = NULL "
+            "WHERE status = 'delivering' "
+            "AND delivered_at < NOW() - make_interval(secs => $1)",
+            float(config.settings.pending_utterance_delivery_lease_seconds),
+        )
+    except Exception as e:
+        log.debug("dispatch_pending: stale-lease sweep failed (non-fatal): %s", e)
     try:
         rows = await pool.fetch(
             f"""
@@ -220,23 +248,55 @@ async def dispatch_pending(
             "comms_value": round(comms_factor, 4),
             "worth": round(worth, 4), "addressee": addressee,
         }
+        # CLAIM (T085): atomically LEASE the row BEFORE delivering — a compare-and-swap
+        # pending→'delivering' in one statement. Both delivery lanes now route through here, so an
+        # unclaimed read-then-deliver-then-mark would let a concurrent dispatch (or a retry after a
+        # mark-failure) send the SAME utterance twice — duplicate outreach that also pollutes response
+        # attribution + learned comms value. RETURNING id is NULL when the row is no longer 'pending'
+        # (someone else already claimed it) → skip WITHOUT delivering. It is a LEASE, not a terminal
+        # 'delivered', so an interrupted send (task cancellation / process death) is RECOVERABLE: the
+        # row stays 'delivering' and the stale-lease sweep above reclaims it to 'pending' — never
+        # permanently lost. Claim as late as possible (after the worth/present/compose gates).
         try:
-            ok = await deliver(utterance, recipient)
-        except Exception as e:
-            log.warning("dispatch_pending: deliver raised for #%s: %s", row["id"], e)
-            ok = False
-        if not ok:
-            continue  # leave pending; try again next opportune moment
-
-        try:
-            await pool.execute(
+            lease = await pool.fetchrow(
                 "UPDATE symbol_pending_utterances "
-                "SET status = 'delivered', delivered_at = NOW() WHERE id = $1",
+                "SET status = 'delivering', delivered_at = NOW() "
+                "WHERE id = $1 AND status = 'pending' RETURNING delivered_at",
                 row["id"],
             )
         except Exception as e:
+            log.warning("dispatch_pending: claim failed for #%s: %s", row["id"], e)
+            continue
+        if lease is None:
+            continue  # lost the race — another dispatcher owns this utterance
+        lease_ts = lease["delivered_at"]   # ownership token: our exact lease timestamp
+
+        try:
+            ok = await deliver(utterance, recipient)
+        except Exception as e:
+            # A normal delivery error → RELEASE the lease now so it retries promptly. NOTE: a
+            # CancelledError is NOT caught here (it is not an Exception) — the lease is deliberately
+            # left in place and the stale-lease sweep reclaims it, so a cancelled send is never
+            # treated as terminally delivered (codex).
+            log.warning("dispatch_pending: deliver raised for #%s: %s", row["id"], e)
+            await _release_lease(pool, row["id"], lease_ts)
+            continue
+        if not ok:
+            await _release_lease(pool, row["id"], lease_ts)   # channel refused → retry later
+            continue
+        # Delivered — commit the lease to terminal 'delivered', fenced to OUR lease token so an
+        # expired dispatcher can't complete a row a later dispatch already reclaimed and re-leased.
+        try:
+            await pool.execute(
+                "UPDATE symbol_pending_utterances "
+                "SET status = 'delivered', delivered_at = NOW() "
+                "WHERE id = $1 AND status = 'delivering' AND delivered_at = $2",
+                row["id"], lease_ts,
+            )
+        except Exception as e:
+            # Sent, but the terminal mark failed: the lease will expire and the row reverts to
+            # 'pending' and MAY re-deliver. Rare (post-send DB failure); the lease bounds the window.
             log.warning("dispatch_pending: mark-delivered failed for #%s: %s", row["id"], e)
-            # Delivered but not marked — surface it; do not re-deliver blindly next call.
         delivered.append(utterance)
         await viz_emit("utterance.delivered", {
             "id": row["id"], "text": text, "addressee": addressee,

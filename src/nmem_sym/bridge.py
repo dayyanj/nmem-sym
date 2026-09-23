@@ -6454,7 +6454,7 @@ class SymbolBridge:
         try:
             dup = await self._graph.pool.fetchval(
                 "SELECT 1 FROM symbol_pending_utterances WHERE speech_act='relate' "
-                "AND status IN ('pending','delivered') "
+                "AND status IN ('pending','delivering','delivered') "   # incl. in-flight lease (T085)
                 "AND substance->>'thread_id' = $1 LIMIT 1", str(tid))
         except Exception:                          # a lookup hiccup must not block a genuine relate
             dup = None
@@ -6675,7 +6675,7 @@ class SymbolBridge:
         try:
             dup = await self._graph.pool.fetchval(
                 "SELECT 1 FROM symbol_pending_utterances WHERE speech_act='ask' "
-                "AND status IN ('pending','delivered') "
+                "AND status IN ('pending','delivering','delivered') "   # incl. in-flight lease (T085)
                 "AND substance->>'curiosity_signal_id' = $1 LIMIT 1", str(sid))
         except Exception:                          # a lookup hiccup must not block a genuine ask
             dup = None

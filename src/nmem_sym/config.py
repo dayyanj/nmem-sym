@@ -476,6 +476,7 @@ class SymSettings(BaseSettings):
     pending_utterance_comms_value_min_samples: int = Field(default=3, description="Responses required before the comms-value factor engages.")
     pending_utterance_comms_value_min: float = Field(default=0.5, description="Lower clamp for the comms-value factor.")
     pending_utterance_comms_value_max: float = Field(default=1.5, description="Upper clamp for the comms-value factor.")
+    pending_utterance_delivery_lease_seconds: float = Field(default=120.0, description="T085: how long a dispatch's in-flight delivery LEASE holds before a later dispatch reclaims it. Claiming an utterance moves it 'pending'→'delivering' (a lease, not a terminal 'delivered') BEFORE the external send, so a concurrent dispatch can't send it twice; on success it commits to 'delivered', on failure it releases to 'pending'. If the dispatch is cancelled or the process dies mid-send the row is left 'delivering' and reclaimed to 'pending' by the next dispatch's stale-lease sweep — never permanently lost. Set generously LONGER than any compose+send so a genuinely in-flight concurrent delivery is never stolen.")
 
     # ── Recall drive ─────────────────────────────────────────
     recall_drive_enabled: bool = Field(default=True, description="A 'recall' drive that asks the connected nmem to proactively surface memory/skills.")

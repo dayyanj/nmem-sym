@@ -25,6 +25,7 @@ class DispatchFakePool:
     def __init__(self, rows):
         self.rows = rows
         self.last_fetch_sql = ""
+        self._seq = 0            # hands out a unique lease token (delivered_at) per claim
 
     async def fetch(self, sql, *args):
         self.last_fetch_sql = " ".join(sql.split())
@@ -34,12 +35,49 @@ class DispatchFakePool:
         limit = args[1] if len(args) > 1 else None   # dispatch: $2 is always the LIMIT
         return pend[:limit] if limit is not None else pend
 
+    def _get(self, rid):
+        for r in self.rows:
+            if r["id"] == rid:
+                return r
+        return None
+
+    async def fetchrow(self, sql, *args):
+        # T085 CAS claim: pending -> delivering (a lease), RETURNING delivered_at (the lease token).
+        if "SET status = 'delivering'" in sql and "status = 'pending'" in sql:
+            r = self._get(args[0])
+            if r is not None and r["status"] == "pending":
+                self._seq += 1
+                r["status"] = "delivering"
+                r["delivered_at"] = self._seq     # unique lease token
+                r["_stale"] = False               # fresh lease
+                return {"delivered_at": self._seq}
+            return None
+        return None
+
     async def execute(self, sql, *args):
-        if "status = 'delivered'" in sql:
-            rid = args[0]
+        s = " ".join(sql.split())
+        # stale-lease sweep (no id arg): reclaim expired 'delivering' leases → pending. Tests flag a
+        # row _stale=True to simulate an expired lease (a fresh claim sets _stale=False).
+        if "status = 'delivering'" in s and "delivered_at <" in s:
             for r in self.rows:
-                if r["id"] == rid:
-                    r["status"] = "delivered"
+                if r["status"] == "delivering" and r.get("_stale"):
+                    r["status"] = "pending"
+                    r["delivered_at"] = None
+            return
+        r = self._get(args[0])
+        if r is None:
+            return
+        # Token-fenced ops (WHERE ... AND delivered_at = $2): only the lease OWNER may act.
+        if "delivered_at = $2" in s:
+            if r["status"] != "delivering" or r.get("delivered_at") != args[1]:
+                return  # ownership mismatch → no-op (fences an expired dispatcher vs a replacement)
+            if "SET status = 'delivered'" in s:
+                self._seq += 1
+                r["status"] = "delivered"
+                r["delivered_at"] = self._seq
+            elif "SET status = 'pending'" in s:
+                r["status"] = "pending"
+                r["delivered_at"] = None
 
 
 def _row(rid=1, magnitude=0.9, relevance=1.0, addressee="dj", status="pending",
@@ -430,3 +468,90 @@ async def test_only_most_relevant_present_recipient_gets_it():
     out = await dispatch_pending(pool, deliver)
     assert len(out) == 1
     assert calls[0][1].id == "dj"
+
+
+# ── T085: claim/lease prevents duplicate delivery ────────────────
+
+@pytest.mark.asyncio
+async def test_claim_prevents_double_delivery_under_race():
+    """T085: if a concurrent dispatch claims the row between our fetch and our compare-and-swap,
+    the CAS returns nothing and we do NOT deliver — no duplicate outreach."""
+    recipients.register_recipient(Recipient(id="dj", interests=["verify"], interrupt_cost=0.0))
+    recipients.set_present("dj", True)
+
+    class _RacePool(DispatchFakePool):
+        async def fetch(self, sql, *args):
+            rows = await super().fetch(sql, *args)
+            for r in self.rows:                      # a concurrent dispatcher claims it post-read
+                if r["status"] == "pending":
+                    r["status"] = "delivered"
+            return rows
+
+    pool = _RacePool([_row()])
+    deliver, calls = _collector()
+    out = await dispatch_pending(pool, deliver, embedder=_E())
+    assert out == [] and calls == []                 # lost the race → skipped, nothing sent twice
+    assert pool.rows[0]["status"] == "delivered"     # the racer's claim stands
+
+
+@pytest.mark.asyncio
+async def test_failed_delivery_releases_lease_back_to_pending():
+    """T085: a delivery that fails AFTER the claim releases the lease back to 'pending' so it
+    retries — never silently dropped as delivered."""
+    recipients.register_recipient(Recipient(id="dj", interests=["verify"], interrupt_cost=0.0))
+    recipients.set_present("dj", True)
+    pool = DispatchFakePool([_row()])
+
+    async def deliver_fail(u, r):
+        assert pool.rows[0]["status"] == "delivering"  # LEASED (not terminal) before the send
+        return False
+
+    out = await dispatch_pending(pool, deliver_fail, embedder=_E())
+    assert out == []
+    assert pool.rows[0]["status"] == "pending"         # lease released for retry
+
+
+@pytest.mark.asyncio
+async def test_cancellation_leaves_recoverable_lease():
+    """T085 (codex): if the send is CANCELLED mid-flight, the row is left 'delivering' (a recoverable
+    lease) — NOT terminally 'delivered' — so it is never permanently lost; a later sweep reclaims it."""
+    import asyncio
+    recipients.register_recipient(Recipient(id="dj", interests=["verify"], interrupt_cost=0.0))
+    recipients.set_present("dj", True)
+    pool = DispatchFakePool([_row()])
+
+    async def deliver_cancel(u, r):
+        raise asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        await dispatch_pending(pool, deliver_cancel, embedder=_E())
+    assert pool.rows[0]["status"] == "delivering"      # lease held, recoverable (not lost, not sent)
+
+
+@pytest.mark.asyncio
+async def test_release_lease_is_token_fenced():
+    """T085 (codex): an EXPIRED dispatcher's release must NOT clobber the fresh lease a replacement
+    dispatcher took after reclaiming the row — the release is fenced by the lease token."""
+    from nmem_sym.dispatch import _release_lease
+    pool = DispatchFakePool([_row(status="delivering")])
+    pool.rows[0]["delivered_at"] = 99                # the replacement (B)'s current lease token
+    await _release_lease(pool, 1, 42)                # A's STALE token → must be a no-op
+    assert pool.rows[0]["status"] == "delivering"    # B's lease intact
+    assert pool.rows[0]["delivered_at"] == 99
+    await _release_lease(pool, 1, 99)                # the true owner releases
+    assert pool.rows[0]["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_stale_lease_reclaimed_and_redelivered():
+    """T085: an expired in-flight lease (a crashed/cancelled prior dispatch) is reclaimed to 'pending'
+    by the sweep at the next dispatch and then delivered."""
+    recipients.register_recipient(Recipient(id="dj", interests=["verify"], interrupt_cost=0.0))
+    recipients.set_present("dj", True)
+    stale = _row(status="delivering")
+    stale["_stale"] = True                              # simulate an expired lease
+    pool = DispatchFakePool([stale])
+    deliver, calls = _collector()
+    out = await dispatch_pending(pool, deliver, embedder=_E())
+    assert len(out) == 1 and len(calls) == 1           # reclaimed → delivered
+    assert pool.rows[0]["status"] == "delivered"
