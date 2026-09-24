@@ -316,6 +316,13 @@ def _relate_prompt(payload: dict, template: str, substance: dict | None = None,
         prompt += "- keep it light and low-pressure; you are not close yet, so don't over-share or over-intimate\n"
     # Candor stance (§2.9, C4): affirmation↔honesty, clamped at the candor floor (never pure flattery, §3).
     prompt += f"- {_candor_band(sub.get('candor'))}\n"
+    # Phase 2 polish: the broader relationship (other recorded threads that matter to them) as light
+    # BACKGROUND, so the check-in sounds like it comes from someone who knows the whole person — NOT a
+    # list to recite. These are recorded, not invented, so they don't breach the honesty floor below.
+    rc = str(sub.get("relationship_context") or "").strip()
+    if rc:
+        prompt += ("- other things you know matter to them (background only — do NOT list these; keep "
+                   f"the focus on the one thing above): {rc[:300]}\n")
     ctx = (context or "").strip()
     if ctx:
         prompt += f"- it connects to what's going on right now: {ctx[:300]}\n"
@@ -554,7 +561,8 @@ def _request_substance(payload: dict) -> dict:
 # candor-vs-affirmation stance the composer clamps at the candor floor; `intimacy_level` is the current
 # closeness the composer gates disclosure on (its PACING/growth on mutual reciprocation is bridge-side).
 _RELATE_SUBSTANCE_FIELDS = ("person_ref", "recipient_name", "thread_id", "thread_summary",
-                            "persona", "warmth", "candor", "intimacy_level", "checkin", "attune_read_neg")
+                            "persona", "warmth", "candor", "intimacy_level", "checkin", "attune_read_neg",
+                            "relationship_context")
 
 
 def _relate_substance(payload: dict) -> dict:

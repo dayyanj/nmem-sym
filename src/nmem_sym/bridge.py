@@ -6824,6 +6824,23 @@ class SymbolBridge:
             "candor": temper.get("companion_candor_vs_affirmation"),
             "intimacy_level": float(rel.intimacy_level) if rel is not None else 0.0,
         }
+        # Phase 2 polish: carry the BROADER relationship — the person's OTHER open personal threads — so
+        # the outreach reads like it's from someone who knows the whole person, not just the one hook that
+        # fired. From `rel` already in scope (no extra read); gated with the relationship-surfacing switch;
+        # excludes the fired thread + task obligations; byte-identical when there's nothing else to add.
+        if config.settings.companion_relationship_in_prompt_enabled and rel is not None:
+            others = []
+            for _t in (rel.open_threads or []):
+                if not isinstance(_t, dict) or _t.get("status") != "open":
+                    continue
+                _tid = str(_t.get("id") or "")
+                if _tid == tid or _tid.startswith("commit:"):   # skip the fired thread + imposed tasks
+                    continue
+                _s = str(_t.get("summary") or "").strip()
+                if _s:
+                    others.append(_s)
+            if others:
+                payload["relationship_context"] = "; ".join(others[:3])
         # §13.6 generative: a `checkin:` thread is a care check-in prompted by a sustained affect decline
         # (not a remembered hook) → the composer uses a gentle, non-presumptuous framing. Set ONLY when
         # true, so an ordinary C2 relate's persisted substance is byte-identical to pre-§13 (review).
