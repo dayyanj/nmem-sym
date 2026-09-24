@@ -165,6 +165,12 @@ _DEFAULT_ON = {
     # outcomes. Default-on UNDER companion_attunement_enabled (default-OFF) → inert by default; kill
     # switch to freeze the brake at the configured sensitivity for everyone.
     "companion_attune_learning_enabled",
+    # Chat-injected intents pursuable (9ad8213): a first-person commitment/ask in conversation becomes
+    # a durable prioritised `external` goal via inject_goal so the drive loop pursues what was
+    # discussed. Intentionally default-ON and DECOUPLED from companion_mode — every agent should act
+    # on what it said; a mis-fire costs one deduped goal, not a breach. Set FALSE to keep chat out of
+    # the goal queue.
+    "chat_intent_goals_enabled",
 }
 
 
