@@ -171,6 +171,14 @@ _DEFAULT_ON = {
     # on what it said; a mis-fire costs one deduped goal, not a breach. Set FALSE to keep chat out of
     # the goal queue.
     "chat_intent_goals_enabled",
+    # "Feels mechanical" arc — GRADUATED default-on 2026-09-24 (validated live on michelle; founder call).
+    # Conversant proactive VOICE (general, not companion-gated): phrase pending utterances naturally from
+    # substance instead of a raw telemetry template; both inert unless a pending-utterance producer mints,
+    # fail-open.
+    "pending_utterance_llm_phrasing", "pending_utterance_compose_at_delivery",
+    # Living interlocutor thread (companion): READ a grounded per-person block into the reply + WRITE what
+    # the person shares into their Relationship. Inert unless companion_mode is on; detached + fail-open.
+    "companion_live_threads_enabled", "companion_relationship_in_prompt_enabled",
 }
 
 

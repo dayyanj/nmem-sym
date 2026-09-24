@@ -311,8 +311,10 @@ def test_row_substance_parsing():
 
 
 @pytest.mark.asyncio
-async def test_compose_off_delivers_stored_text():
-    # Flag off (default) → the mint-time candidate text is delivered verbatim (byte-identical).
+async def test_compose_off_delivers_stored_text(monkeypatch):
+    # Flag off → the mint-time candidate text is delivered verbatim (byte-identical). (compose_at_delivery
+    # graduated default-on 2026-09-24, so this off-path test sets it off explicitly, not by default.)
+    monkeypatch.setattr(sym_config.settings, "pending_utterance_compose_at_delivery", False)
     recipients.register_recipient(Recipient(id="dj", interests=["verify"], interrupt_cost=0.5))
     recipients.set_present("dj", True)
     pool = DispatchFakePool([_row()])
