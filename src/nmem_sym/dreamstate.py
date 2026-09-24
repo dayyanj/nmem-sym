@@ -807,9 +807,10 @@ class DreamstateScheduler:
         budget = await compute_budget(self._pool)
         stats.targets_budget = budget
         if budget == 0:
-            log.info("Dreamstate cycle %d: empty graph, skipping", cycle_number)
-            stats.duration_seconds = time.monotonic() - t0
-            return stats
+            # T041: even a (near-)empty graph runs the maintenance tail. It's all no-ops there, but
+            # keeps finalization/telemetry uniform and still prunes/reaps any stale prior-state rows.
+            log.info("Dreamstate cycle %d: empty graph — maintenance passes only", cycle_number)
+            return await self._finish_cycle(stats, cycle_number, t0, explored=False)
 
         effective_budget = max(1, int(budget * self._budget_multiplier))
         log.info("Dreamstate cycle %d: budget=%d (base=%d, multiplier=%.2f)",
@@ -826,10 +827,14 @@ class DreamstateScheduler:
             targets = []
 
         if not targets:
-            log.info("Dreamstate cycle %d: no valid targets", cycle_number)
-            stats.duration_seconds = time.monotonic() - t0
-            self._update_diminishing_returns(stats)
-            return stats
+            # T041: no exploration targets does NOT mean nothing to do. The exploration-INDEPENDENT
+            # maintenance passes (surfacing outcome-credit, salience decay, hypothesis grounding, TTL
+            # retention, orphaned-goal reap) reinforce/maintain the graph from PRIOR work and must
+            # still run — else on a young/low-groundedness graph (which routinely has no fresh targets)
+            # completed-work feedback never lands and learning stalls. Skip only exploration.
+            log.info("Dreamstate cycle %d: no exploration targets — running maintenance passes only",
+                     cycle_number)
+            return await self._finish_cycle(stats, cycle_number, t0, explored=False)
 
         # Step 3: Explore from each target
         for t in targets:
@@ -1035,6 +1040,30 @@ class DreamstateScheduler:
         except Exception as e:
             log.warning("  Hebbian pass failed: %s", e)
 
+        # Steps 3-7 (exploration) done — hand off to the shared maintenance + finalization tail.
+        return await self._finish_cycle(stats, cycle_number, t0, explored=True)
+
+    async def _finish_cycle(
+        self, stats: DreamstateStats, cycle_number: int, t0: float, *, explored: bool,
+    ) -> DreamstateStats:
+        """Exploration-INDEPENDENT maintenance + finalization for one dreamstate cycle (T041).
+
+        These passes — salience decay, surfacing outcome-credit, hypothesis auto-grounding + temporal
+        verdicts, TTL retention, and orphaned-goal reap — reinforce/maintain the graph from PRIOR work,
+        not from this cycle's exploration, so they MUST run every cycle INCLUDING cycles that found no
+        exploration targets (or an empty graph). Before T041 they sat inline after Step 7, so the
+        no-targets / zero-budget early-returns skipped them and, on a young/low-groundedness graph,
+        completed-work feedback never landed and learning stalled. Called from all three exit paths of
+        _run_cycle so the tail runs exactly once per cycle.
+
+        `explored` = did this cycle actually run exploration (Steps 3-7)? It gates the
+        `dreamstate.complete` drive-relief emit (codex): that event is not just telemetry — the drive
+        registry maps it to coherence/novelty/uncertainty RELIEF (i.e. "I did an exploration cycle").
+        A maintenance-only cycle (no targets / empty graph) must NOT grant that exploration relief, or
+        the agent suppresses pressure for further work without having explored anything. Maintenance
+        passes emit their OWN targeted drive events (e.g. grounding → hypothesis.confirmed) when they
+        actually do work, so real maintenance feedback is unaffected. Preserves pre-T041 behavior,
+        where the no-targets early-return emitted no completion relief."""
         # Step 8: Salience decay
         try:
             stats.salience_decayed = await decay_salience(self._pool)
@@ -1171,13 +1200,18 @@ class DreamstateScheduler:
             await drive_emit('plasticity.hebbian', {
                 'count': stats.hebbian_shortcuts_created,
             })
-        await drive_emit('dreamstate.complete', {
-            'cycle': cycle_number,
-            'hypotheses': stats.hypotheses_stored,
-            'holes_bridged': stats.holes_bridged,
-            'hebbian': stats.hebbian_shortcuts_created,
-            'duration_s': stats.duration_seconds,
-        })
+        # codex/T041: `dreamstate.complete` grants EXPLORATION drive relief (coherence/novelty/
+        # uncertainty ↓). Only emit it when this cycle actually explored — a maintenance-only cycle
+        # must not suppress the pressure to go explore. (hypothesis/hebbian emits above are already
+        # 0-gated, so a maintenance-only cycle is silent there too.)
+        if explored:
+            await drive_emit('dreamstate.complete', {
+                'cycle': cycle_number,
+                'hypotheses': stats.hypotheses_stored,
+                'holes_bridged': stats.holes_bridged,
+                'hebbian': stats.hebbian_shortcuts_created,
+                'duration_s': stats.duration_seconds,
+            })
 
         log.info(
             "Dreamstate cycle %d complete: %d targets, %d nodes reached, "
