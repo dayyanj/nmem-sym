@@ -1658,3 +1658,40 @@ class TestScopeSource:
         assert await merge_scoped_capability(pool, 5, 5) is False            # same node → no-op
         assert await merge_scoped_capability(pool, 5, 9) is True             # atomic fold+delete (1 CTE)
         assert pool.execute.await_count == 1
+
+
+# ── T027: bridge → consolidation read seam ────────────────────────────────────
+
+class TestConsolidatedPatternSeam:
+    @pytest.mark.asyncio
+    async def test_lookup_is_owner_scoped_and_maps_row(self, monkeypatch):
+        monkeypatch.setattr(sym_config.settings, "consolidation_enabled", True)
+        b = SymbolBridge(make_mock_graph())
+        b._agent_id = "michelle"
+        row = {"situation_key": "search|7", "action_type": "search", "goal_id": 7,
+               "kind": "failure", "success_count": 1, "failure_count": 5,
+               "mean_task_success": 0.12, "episodes_seen": 6, "description": "d"}
+        captured = {}
+        async def fake_fetchrow(sql, *args):
+            captured["args"] = args
+            return row
+        b._graph.pool.fetchrow = fake_fetchrow
+        pat = await b.consolidated_pattern("search", 7)
+        assert pat is not None and pat.kind == "failure" and pat.failure_count == 5
+        assert captured["args"][0] == "michelle"          # agent_id = effective_owner (owner-scoped)
+        assert captured["args"][1] == "search|7"          # situation_key
+
+    @pytest.mark.asyncio
+    async def test_no_graph_returns_none(self):
+        b = SymbolBridge(make_mock_graph())
+        b._graph = None
+        assert await b.consolidated_pattern("search", 7) is None
+
+    @pytest.mark.asyncio
+    async def test_lookup_error_is_fail_open(self, monkeypatch):
+        monkeypatch.setattr(sym_config.settings, "consolidation_enabled", True)
+        b = SymbolBridge(make_mock_graph())
+        async def boom(*a, **k):
+            raise RuntimeError("db down")
+        b._graph.pool.fetchrow = boom
+        assert await b.consolidated_pattern("search", 7) is None   # never raises into the proposer

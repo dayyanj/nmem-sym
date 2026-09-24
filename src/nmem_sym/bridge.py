@@ -1518,6 +1518,22 @@ class SymbolBridge:
         return await self._drives.discharge(
             drive_name, outcome_strength=outcome_strength, concern_key=concern_key, diffuse=diffuse)
 
+    async def consolidated_pattern(self, action_type: str, goal_id: int | None):
+        """T027: the distilled track record for a ``(action_type, goal)`` situation — the READ side
+        of the nightly consolidation ledger (``symbol_consolidated_patterns``), owner-scoped, for a
+        proposer to consult BEFORE acting so it can steer away from a strategy that keeps failing (or
+        reuse one that works). Returns a ``consolidation.Pattern`` or ``None`` (no graph / disabled /
+        no record / error). Best-effort — never raises into the proposal path."""
+        if self._graph is None:
+            return None
+        try:
+            from nmem_sym.consolidation import lookup_pattern
+            return await lookup_pattern(
+                self._graph.pool, action_type, goal_id, agent_id=self.effective_owner())
+        except Exception as e:  # noqa: BLE001
+            log.debug("consolidated_pattern lookup failed for (%s, %s): %s", action_type, goal_id, e)
+            return None
+
     def seed_recall(self, query: str, *, ref: dict | None = None,
                     pressure: float | None = None) -> bool:
         """Host-facing recall pressure source: seed a target-bearing recall concern
