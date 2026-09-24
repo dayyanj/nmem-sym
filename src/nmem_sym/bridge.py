@@ -2844,7 +2844,15 @@ class SymbolBridge:
             ref = row["target_ref"]
             if isinstance(ref, str):
                 ref = json.loads(ref)
-            away = max(0.0, now - float(row["last_reinforced"]))
+            # T040: away-time is the DOWNTIME since the pressure was persisted (pressure_saved_at),
+            # not since last_reinforced — the stored pressure already reflects all in-session decay up
+            # to the flush, so decaying from last_reinforced double-counts the pre-flush span and
+            # over-erases concerns on a frequently-restarting agent. Legacy rows (written before this
+            # column) carry NULL → fall back to last_reinforced for one boot until the next flush.
+            saved_at = row["pressure_saved_at"]
+            if saved_at is None:
+                saved_at = row["last_reinforced"]
+            away = max(0.0, now - float(saved_at))
             if store.is_durable_drive(row["drive"]):
                 # A7: a DURABLE guilt obligation does NOT decay — it ferments (rises). So do NOT
                 # subtract away-decay (that would let repeated restarts knock a fermented obligation
@@ -2896,6 +2904,18 @@ class SymbolBridge:
         pool = self._graph.pool
         store = drives.concerns
         owner = self.effective_owner()
+        # T040: the wall-clock instant each concern's pressure was last CURRENT — persisted so a
+        # restart reload decays only the real elapsed span (now − saved_at). This is computed
+        # PER-CONCERN below as max(decay_wall, last_reinforced):
+        #  • `decay_wall` = the last tick's concern decay. Concern pressure decays only in the drive
+        #    tick — it stops between ticks and while an inline handler runs (catching up next tick) —
+        #    so the flush (which runs AFTER the tick+handlers) is NOT the pressure's "as of" time;
+        #    subtracting the owed span avoids under-counting the handler gap on reload (codex R3).
+        #  • but a concern CREATED/reinforced DURING that handler (after the decay) is current as of
+        #    its OWN last_reinforced, not the earlier decay — backdating it to decay_wall would
+        #    over-decay (and delete) a brand-new concern on an immediate reload (codex R4). Its
+        #    last_reinforced (wall-clock) is the later, correct baseline.
+        decay_wall = _time.time() - drives.seconds_since_concern_decay()
         try:
             for r in store.serialize_native():
                 # ON CONFLICT (owner_agent, key) — T055: the identity is now composite (migration
@@ -2907,20 +2927,22 @@ class SymbolBridge:
                     INSERT INTO symbol_concerns
                         (key, drive, target_kind, target_ref, description,
                          pressure, times_reinforced, times_acted, created_at,
-                         last_reinforced, activation_hint, owner_agent)
-                    VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7,$8,$9,$10,$11,$12)
+                         last_reinforced, activation_hint, owner_agent, pressure_saved_at)
+                    VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7,$8,$9,$10,$11,$12,$13)
                     ON CONFLICT (owner_agent, key) DO UPDATE SET
                         pressure = EXCLUDED.pressure,
                         times_reinforced = EXCLUDED.times_reinforced,
                         times_acted = EXCLUDED.times_acted,
                         description = EXCLUDED.description,
                         last_reinforced = EXCLUDED.last_reinforced,
-                        activation_hint = EXCLUDED.activation_hint
+                        activation_hint = EXCLUDED.activation_hint,
+                        pressure_saved_at = EXCLUDED.pressure_saved_at
                     """,
                     r["key"], r["drive"], r["target_kind"], json.dumps(r["target_ref"]),
                     r["description"], r["pressure"], r["times_reinforced"],
                     r["times_acted"], r["created_at"], r["last_reinforced"],
                     r["activation_hint"], owner,
+                    max(decay_wall, float(r["last_reinforced"])),   # T040: per-concern "as of" wall-clock
                 )
             # Prune rows for concerns that have since resolved/decayed away — owner-scoped
             # (T055): the old unscoped SELECT+DELETE meant this agent's flush wiped EVERY other

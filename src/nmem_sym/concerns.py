@@ -50,9 +50,24 @@ CREATE TABLE IF NOT EXISTS symbol_concerns (
     -- the column must be declared here too; on existing DBs `IF NOT EXISTS` skips this
     -- CREATE entirely (017 already added the column). Nullable in the declaration (isolated-
     -- agent convention), but promoted to NOT NULL below when it joins the composite primary key.
-    owner_agent      TEXT
+    owner_agent      TEXT,
+    -- T040: wall-clock epoch at which `pressure` was last persisted (the flush moment). Load uses it
+    -- to apply ONLY the downtime decay (now − pressure_saved_at); the stored pressure already
+    -- reflects all in-session decay up to the flush. Kept in lockstep with migration 042. Nullable:
+    -- legacy rows written before this column fall back to last_reinforced on load (pre-T040 behaviour
+    -- for one boot, until the next flush stamps it).
+    pressure_saved_at DOUBLE PRECISION
 );
 CREATE INDEX IF NOT EXISTS idx_symbol_concerns_drive ON symbol_concerns (drive);
+
+-- T040: upgrade an EXISTING table on the lazy path too (codex). When the migration runner is
+-- unavailable, SymbolGraph._run_migrations() SKIPS migration 042, and the CREATE above no-ops on an
+-- existing table — so the column would be missing and concern load/flush would raise on
+-- `pressure_saved_at`. This idempotent ALTER (mirroring the composite-PK DO-block below, which runs
+-- on every concern-load) adds it independent of the migration runner. A fresh DB already has it from
+-- the CREATE; an existing DB with the migration runner gets it from migration 042 — this covers the
+-- third path (existing DB, no migration runner).
+ALTER TABLE IF EXISTS symbol_concerns ADD COLUMN IF NOT EXISTS pressure_saved_at DOUBLE PRECISION;
 
 -- T055: composite ownership key. This table was born PRIMARY KEY (key) alone, so on a shared/
 -- hive graph two agents' identical concern keys collided and the flush's ON CONFLICT (key)
@@ -366,7 +381,11 @@ class ConcernStore:
             if c.drive in self._drive_decay_overrides or c.drive in self._slow_decay_overrides:
                 continue
             c.pressure = max(0.0, c.pressure * factor)
-            if c.pressure <= self._floor and not c.acting:
+            # §10/R5 (T038): a CONTRACT concern is governed ONLY by its contract's authorized
+            # settlement/backoff — it must not be silently evicted by an emotion-suppression scale,
+            # exactly as `resolve` refuses unauthorized removal and `_enforce_cap` skips it. Its
+            # pressure may drop, but the row survives until the contract machinery settles it.
+            if c.pressure <= self._floor and not c.acting and not c.is_contract:
                 drained.append(key)
         for key in drained:
             self._concerns.pop(key, None)
@@ -534,7 +553,10 @@ class ConcernStore:
                     c.pressure = self._floor + 1e-6
                 continue
             c.decay(dt, self.decay_rate_for(c.drive))   # normal concerns decay/evict as before
-            if c.pressure <= self._floor and not c.acting:
+            # §10/R5 (T038): a CONTRACT concern is not decay-evictable — only its contract's
+            # authorized settlement/backoff may remove it (mirrors `resolve`/`_enforce_cap`). It
+            # still decays in pressure, but the row persists until the contract settles it.
+            if c.pressure <= self._floor and not c.acting and not c.is_contract:
                 drained.append(key)
         for key in drained:
             self._concerns.pop(key, None)

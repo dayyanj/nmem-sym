@@ -389,6 +389,12 @@ class DriveAccumulator:
         for _name, _drive in self.drives.items():
             _drive.passive_rate = PASSIVE_PRESSURES.get(_name, 0.0)
         self._last_settle: float = 0.0
+        # T040: monotonic stamp of the moment concern pressure was last decayed to current (in tick()
+        # or settle_all()). Persistence converts it to a wall-clock "pressure as of" instant so a
+        # restart reload decays only the true elapsed span — NOT the flush moment, which can be a
+        # whole inline-handler later than the tick's decay (concern pressure stops decaying while a
+        # handler runs and only catches up on the next tick). 0 = never decayed.
+        self._last_concern_decay: float = 0.0
         self._wake_mode: str = _sym_cfg.settings.drives_wake_mode
         self._clock = time.monotonic     # injectable (tests / host clock control)
         self._pressure_event = asyncio.Event()   # event-mode: set to wake the loop early
@@ -975,6 +981,7 @@ class DriveAccumulator:
         # Decay object-bound concerns too — unreinforced problems fade away.
         if self.concerns is not None:
             self.concerns.decay_all(dt)
+            self._last_concern_decay = self._clock()   # T040: pressure is now current as of here
 
         # A6: the deliberative relief engine picks the action that genuinely discharges each
         # pressure (reconcile / seek-info / verify …) instead of the static DRIVE_ACTIONS map.
@@ -1519,6 +1526,17 @@ class DriveAccumulator:
 
     # ── Pressure-driven heartbeat (event-mode wake) ───────────
 
+    def seconds_since_concern_decay(self) -> float:
+        """Wall-seconds of decay NOT yet folded into concern pressure — the gap between the last
+        concern `decay_all` (in tick()/settle_all) and now. Concern pressure stops decaying between
+        ticks (and while an inline intent handler runs), catching up on the next tick; this is that
+        owed span. Persistence subtracts it from the flush wall-clock so `pressure_saved_at` marks
+        the instant the pressure was actually current — a restart reload then applies the owed decay
+        (T040/codex). 0 if concerns were never decayed."""
+        if self._last_concern_decay <= 0.0:
+            return 0.0
+        return max(0.0, self._clock() - self._last_concern_decay)
+
     def settle_all(self, now: float) -> None:
         """Fold elapsed drift into every drive + the concern store, lazily, up to ``now``
         — the event-mode counterpart to a timer tick's drift step (idempotent for a
@@ -1529,6 +1547,8 @@ class DriveAccumulator:
             elapsed = now - self._last_settle
             if elapsed > 0.0:
                 self.concerns.decay_all(elapsed)
+        if self.concerns is not None:
+            self._last_concern_decay = now             # T040: pressure current as of `now`
         self._last_settle = now
 
     async def evaluate(self, now: float, allow_fire: bool = True) -> list["Intent"]:

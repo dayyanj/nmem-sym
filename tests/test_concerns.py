@@ -112,6 +112,32 @@ def test_contract_concern_isolated_from_legacy_paths():
     assert s.get(c.key) is None
 
 
+def test_scale_all_preserves_contract_concern():
+    """§10/R5 (T038): emotion-suppression scale_all must not silently evict a contract concern at
+    the floor — only its contract's authorized settlement may remove it (mirrors relieve/_enforce_cap).
+    An ordinary concern at the same pressure is still evicted."""
+    s = _store(floor=0.05)
+    c = s.reinforce("recall", "recall_query", {"q": "x"}, 0.72, "x", 3.0)
+    c.is_contract = True
+    n = s.reinforce("recall", "recall_query", {"q": "y"}, 0.72, "y", 3.0)   # ordinary
+    s.scale_all(0.001)                            # both driven far below the floor
+    assert s.get(c.key) is not None               # contract concern preserved (not evicted)
+    assert s.get(c.key).pressure < 0.05           # ...but its pressure WAS dampened (row survives)
+    assert s.get(n.key) is None                   # ordinary concern evicted at floor
+
+
+def test_decay_all_preserves_contract_concern():
+    """§10/R5 (T038): normal decay-to-floor must not evict a contract concern either — its contract
+    governs removal. An ordinary concern at the same pressure IS decay-evicted."""
+    s = _store(floor=0.05, decay=0.5)
+    c = s.reinforce("recall", "recall_query", {"q": "x"}, 0.2, "x", 3.0)
+    c.is_contract = True
+    n = s.reinforce("recall", "recall_query", {"q": "y"}, 0.2, "y", 3.0)   # ordinary
+    s.decay_all(dt=1.0)                            # 0.2 − 0.5 → below floor for both
+    assert s.get(c.key) is not None               # contract concern not decay-evicted
+    assert s.get(n.key) is None                   # ordinary concern decay-evicted
+
+
 def test_mirror_marks_contract_before_cap():
     """§10/R5 (codex): mirror() sets is_contract BEFORE the contract-immune _enforce_cap, so a new
     contract concern added to an already-full contract bucket isn't evicted before it's flagged."""

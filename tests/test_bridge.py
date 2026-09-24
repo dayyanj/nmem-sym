@@ -97,6 +97,7 @@ class FakePool:
                 "times_reinforced": args[6], "times_acted": args[7],
                 "created_at": args[8], "last_reinforced": args[9],
                 "activation_hint": args[10], "owner_agent": owner,
+                "pressure_saved_at": args[12],   # T040: flush-moment snapshot
             }
             return
         if s.startswith("delete from symbol_concerns"):

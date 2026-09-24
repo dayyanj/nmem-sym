@@ -1,0 +1,16 @@
+-- 042: record WHEN a concern's persisted pressure was written, so restart applies only downtime
+-- decay (T040).
+--
+-- The concern-load path decayed a rehydrated concern by (now − last_reinforced). But the persisted
+-- `pressure` already reflects every in-session decay up to the flush moment (decay_all runs each
+-- tick), so subtracting from last_reinforced DOUBLE-COUNTS the span between last_reinforced and the
+-- flush — a frequently-restarting agent erased still-actionable concerns faster than wall-clock
+-- warranted. Stamp the flush moment here; load then applies only (now − pressure_saved_at), the true
+-- downtime. NULL for rows written before this column → load falls back to last_reinforced (pre-T040
+-- behaviour) until the next flush stamps them. Kept in lockstep with CONCERNS_TABLE_SQL.
+--
+-- `ALTER TABLE IF EXISTS` (mirrors migration 017): symbol_concerns is created LAZILY by
+-- CONCERNS_TABLE_SQL on the concern-load path, not by a migration, so on a fresh DB it does not
+-- exist yet at migration time — this no-ops, and the lazy CREATE then declares the column itself.
+-- On an existing DB the table is present and the column is added here.
+ALTER TABLE IF EXISTS symbol_concerns ADD COLUMN IF NOT EXISTS pressure_saved_at DOUBLE PRECISION;
