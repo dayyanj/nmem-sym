@@ -6,7 +6,8 @@ close A5 -> achievement -> A2. Mock-pool house style (see test_utility_plasticit
 import pytest
 
 import nmem_sym.goals as goals_mod
-from nmem_sym.goals import get_actionable_goals, mark_goal_pursuing, reap_orphaned_drive_goals
+from nmem_sym.goals import (get_actionable_goals, get_goals_for_principal, mark_goal_pursuing,
+                            reap_orphaned_drive_goals)
 
 
 class _Pool:
@@ -130,3 +131,25 @@ async def test_reap_skips_goals_without_prediction_id(monkeypatch):
     monkeypatch.setattr(goals_mod, "resolve_goal", fake_resolve)
     n = await reap_orphaned_drive_goals(_ReapPool(goals, {}))
     assert n == 0 and calls == []
+
+
+# ── get_goals_for_principal — the read behind the chat "working on" strip (Phase B) ─────────────
+@pytest.mark.asyncio
+async def test_get_goals_for_principal_scopes_by_principal_and_shows_open():
+    rows = [_row(1, 0.9, {"origin": "chat", "principal": "Dayyan"}, status="pursuing"),
+            _row(2, 0.4, {"origin": "chat", "principal": "Dayyan"}, status="active")]
+    pool = _Pool(fetch_ret=rows)
+    got = await get_goals_for_principal(pool, "Dayyan", owner_agent="michelle", limit=8)
+    assert [g.id for g in got] == [1, 2]
+    sql, args = pool.fetch_calls[0]
+    assert "source_ref->>'principal' = $1" in sql              # strictly principal-scoped
+    assert "status IN ('pending', 'active', 'decomposed', 'pursuing')" in sql   # OPEN incl in-flight
+    assert args == ("Dayyan", "michelle", 8)
+
+
+@pytest.mark.asyncio
+async def test_get_goals_for_principal_empty_principal_never_queries():
+    """No principal → [] WITHOUT a query, so it can never fall through to the unscoped/drive rows."""
+    pool = _Pool(fetch_ret=[_row(1, 0.9, {"principal": "X"})])
+    got = await get_goals_for_principal(pool, "", owner_agent="michelle")
+    assert got == [] and pool.fetch_calls == []

@@ -1289,6 +1289,45 @@ async def get_actionable_goals(
     ]
 
 
+async def get_goals_for_principal(
+    pool, principal: str, *, owner_agent: str | None = None, limit: int = 8,
+) -> list[Goal]:
+    """OPEN goals a specific person asked for — a READ-ONLY 'what I'm working on for you' view.
+
+    Strictly scoped to ``source_ref->>'principal' = principal`` (the authenticated login stamped on a
+    chat commitment at ``inject_goal``), so one person's turn can NEVER surface another person's
+    commitments. Includes 'pursuing' (unlike the actuation query) because the point here is to SHOW
+    in-flight work, not to claim it. Drive-internal goals (no principal) are excluded — this is the
+    per-person steering surface, not the agent's whole autonomous backlog. Ranked priority DESC,
+    then FIFO. Empty ``principal`` → []  (never returns the un-scoped/drive rows)."""
+    if not principal:
+        return []
+    rows = await pool.fetch(f"""
+        SELECT id, objective, priority, status, parent_id, depth, progress,
+               impasse_cycles, impasse_type, procedure_ids, source_type, source_ref
+        FROM symbol_goals
+        WHERE status IN {ACTIVE_STATUSES}
+          AND source_ref->>'principal' = $1
+          AND ($2::text IS NULL OR owner_agent = $2)
+        ORDER BY priority DESC, created_at ASC
+        LIMIT $3
+    """, principal, owner_agent, limit)
+    return [
+        Goal(
+            id=r["id"], objective=r["objective"], priority=r["priority"],
+            status=r["status"], parent_id=r["parent_id"], depth=r["depth"],
+            progress=r["progress"], impasse_cycles=r["impasse_cycles"],
+            impasse_type=r["impasse_type"],
+            procedure_ids=json.loads(r["procedure_ids"])
+                if isinstance(r["procedure_ids"], str) else r["procedure_ids"],
+            source_type=r["source_type"],
+            source_ref=json.loads(r["source_ref"])
+                if isinstance(r["source_ref"], str) else r["source_ref"],
+        )
+        for r in rows
+    ]
+
+
 _DISPATCH_PLAN_STATES = {
     "dispatchable": ("none", "executing"),   # legacy drive pursuit (default — byte-identical)
     "planned": ("planned", "executing"),     # G2-integration planned pursuit (§30.1)
