@@ -4346,7 +4346,12 @@ class SymbolBridge:
                     SET outcome = $2,
                         outcome_source = $3,
                         produced_answer = CASE WHEN $4 <> '' THEN $4 ELSE produced_answer END,
-                        metadata = jsonb_set(metadata, '{goal_id}', to_jsonb($5::bigint), true)
+                        -- T047: goal_id is NULL for a chat/conversation turn. jsonb_set(...,
+                        -- to_jsonb(NULL::bigint), ...) would return SQL NULL and violate the ledger's
+                        -- metadata NOT NULL constraint (silently failing the whole grade), so only
+                        -- stamp goal_id when it's present; a goal-less turn leaves metadata untouched.
+                        metadata = CASE WHEN $5::bigint IS NULL THEN metadata
+                                        ELSE jsonb_set(metadata, '{goal_id}', to_jsonb($5::bigint), true) END
                     WHERE turn_id = $1 AND outcome IS NULL
                     """,
                     turn_id, float(outcome), source, answer, goal_id,
