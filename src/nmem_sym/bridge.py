@@ -1902,13 +1902,16 @@ class SymbolBridge:
         import hashlib
         return self._SOFT_THREAD_PREFIX + hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
 
-    async def _extract_soft_matters(self, person_label: str, content: str) -> list[dict]:
-        """LLM-extract the SOFT 'things that matter' from a person's recalled content — interests,
-        ongoing situations, preferences worth returning to (NOT formal promises: those are P1's
-        commitments). Returns ``[{"summary": str, "salience": float0..1}]`` (raw 0..1 salience; the
-        caller scales it under the ceiling). Mirrors ``_enrich_goal_objective``'s vllm_backends httpx +
-        json_schema pattern. Returns [] on no backend / bad reply / any error (fail-open — a soft
-        producer never raises into the tick)."""
+    async def _extract_soft_matters(self, person_label: str, content: str,
+                                    *, source: str = "notes") -> list[dict]:
+        """LLM-extract the SOFT 'things that matter' from a person's content — interests, ongoing
+        situations, preferences worth returning to (NOT formal promises: those are P1's commitments).
+        ``source`` frames where ``content`` came from: 'notes' = the companion's recalled dossiers (the
+        periodic P2 producer); 'turn' = what the person JUST said in a live chat turn (the live writer).
+        Returns ``[{"summary": str, "salience": float0..1}]`` (raw 0..1 salience; the caller scales it
+        under the ceiling). Mirrors ``_enrich_goal_objective``'s vllm_backends httpx + json_schema
+        pattern. Returns [] on no backend / bad reply / any error (fail-open — never raises into a tick
+        or a turn)."""
         import json
         import httpx
         backends = self._graph.vllm_backends or config.settings.vllm_backends
@@ -1916,8 +1919,12 @@ class SymbolBridge:
         if not backends or not content.strip():
             return []
         cap = max(1, int(config.settings.companion_soft_threads_per_person))
+        lead = ("You read what ONE person just said to you in conversation" if source == "turn"
+                else "You read a companion's private notes about ONE person")
+        content_label = (f"What {person_label} just said" if source == "turn"
+                         else f"Notes about {person_label}")
         system = (
-            "You read a companion's private notes about ONE person and surface the things that MATTER "
+            f"{lead} and surface the things that MATTER "
             "to that person and are worth gently returning to later — ongoing situations, interests, "
             "hopes, worries, preferences. NOT explicit promises or tasks the companion owes them (those "
             "are tracked separately). Each item is a short, warm, specific noun phrase from the person's "
@@ -1925,7 +1932,7 @@ class SymbolBridge:
             "reminder to the companion. Only genuine, evidenced matters — invent nothing. Salience 0..1 "
             "= how much it seems to matter to them.")
         user = (
-            f"Notes about {person_label}:\n{content[:6000]}\n\n"
+            f"{content_label}:\n{content[:6000]}\n\n"
             f"List up to {cap} things that matter to them, most significant first. "
             "If nothing genuinely stands out, return an empty list.")
         schema = {
@@ -3284,6 +3291,127 @@ class SymbolBridge:
         except Exception:  # noqa: BLE001 — bookkeeping must never disturb a conversation
             log.warning("note_self_undertaking failed for %r", person_ref[:40], exc_info=True)
             return None
+
+    async def relationship_brief(self, *, person_ref: str, max_threads: int = 4) -> dict | None:
+        """READ seam (Phase 2 — living interlocutor thread): a grounded, human-facing snapshot of THIS
+        agent's relationship with one person, for the chat composer to reference so a reply picks up the
+        shared thread (not only the agent's own work). Returns
+        ``{name, intimacy_level, threads:[summaries], warmth, candor, checkin}`` or None (disabled / no
+        row / nothing recorded to say). Reads ONLY recorded state — NO inference, NO LLM. One indexed DB
+        read. Gated companion_mode + companion_relationship_in_prompt_enabled; best-effort."""
+        if not (config.settings.companion_mode
+                and config.settings.companion_relationship_in_prompt_enabled):
+            return None
+        if self._graph is None or not person_ref or person_ref == self._GENERIC_REQUESTER:
+            return None
+        from nmem_sym import relationships
+        try:
+            rel = await relationships.get_relationship(
+                self._graph.pool, owner_agent=self.effective_owner(), person_ref=person_ref)
+        except Exception:  # noqa: BLE001
+            return None
+        if rel is None:
+            return None
+
+        def _sal(t):
+            try:
+                return float(t.get("salience"))
+            except (TypeError, ValueError):
+                return 0.0
+
+        # PERSONAL (non-task) OPEN threads only: matter:/undertook:/checkin: — EXCLUDE commit: (imposed
+        # obligations already surfaced by the task lane). Highest-salience first, capped.
+        personal = [t for t in (rel.open_threads or [])
+                    if isinstance(t, dict) and t.get("status") == "open"
+                    and not str(t.get("id") or "").startswith("commit:")]
+        personal.sort(key=_sal, reverse=True)
+        summaries = [str(t.get("summary") or "").strip()
+                     for t in personal[:max(1, int(max_threads))]
+                     if str(t.get("summary") or "").strip()]
+        if not summaries:
+            return None                          # nothing recorded to reference → no block
+        temper = rel.temperament or {}
+        return {
+            "name": person_ref.split(":", 1)[1] if ":" in person_ref else person_ref,
+            "intimacy_level": float(rel.intimacy_level or 0.0),
+            "threads": summaries,
+            "warmth": temper.get("companion_warmth_intensity"),
+            "candor": temper.get("companion_candor_vs_affirmation"),
+            "checkin": any(str(t.get("id") or "").startswith("checkin:") for t in personal),
+        }
+
+    async def note_personal_threads_from_turn(self, *, person_ref: str, person_message: str) -> int:
+        """WRITE seam (Phase 2 — the LIVE soft-thread writer): distil what the person cares about from
+        what they JUST said and note it as low-salience ``matter:`` open_threads on their Relationship —
+        the SAME extractor / namespace / prune as the periodic P2 producer (`_sync_soft_threads_for_person`),
+        but driven by the live turn so her sense of the person stays current instead of hours-laggy. Cue
+        pre-filter (skip trivially short) + per-person cooldown so not every message pays an LLM call.
+        Returns the number of threads noted. Gated companion_mode + companion_live_threads_enabled;
+        fail-open — never raises into a turn."""
+        if not (config.settings.companion_mode
+                and config.settings.companion_live_threads_enabled):
+            return 0
+        if self._graph is None or not person_ref or person_ref == self._GENERIC_REQUESTER:
+            return 0
+        msg = (person_message or "").strip()
+        if len(msg) < 24:                        # too short to hold a genuine 'thing that matters'
+            return 0
+        import time as _time
+        now = _time.monotonic()
+        if not hasattr(self, "_last_live_thread_sync"):
+            self._last_live_thread_sync = {}
+        from nmem_sym import relationships
+        pool = self._graph.pool
+        owner = self.effective_owner()
+        # Canonicalise so the cooldown key + the write key agree with the periodic producer's (person:<id>).
+        try:
+            person_ref = await relationships.canonical_person_ref(pool, owner_agent=owner, ref=person_ref)
+        except Exception:  # noqa: BLE001
+            pass
+        interval = float(config.settings.companion_live_thread_min_interval)
+        if now - self._last_live_thread_sync.get(person_ref, 0.0) < interval:
+            return 0                             # per-person cooldown → don't fire an LLM this soon
+        self._last_live_thread_sync[person_ref] = now
+        if len(self._last_live_thread_sync) > 256:   # bound the map against one-off-principal churn
+            self._last_live_thread_sync = {person_ref: now}
+        try:
+            ceiling = max(0.0, min(1.0, float(config.settings.companion_soft_thread_salience_ceiling)))
+        except (TypeError, ValueError):
+            ceiling = 0.4
+        if ceiling <= 0.0:
+            return 0
+        cap = max(1, int(config.settings.companion_soft_threads_per_person))
+        label = person_ref.split(":", 1)[1] if ":" in person_ref else person_ref
+        matters = await self._extract_soft_matters(label, msg, source="turn")
+        if not matters:
+            return 0
+        # No-reopen guard (P2 parity): a matter the person already engaged (status 'addressed') isn't reopened.
+        try:
+            cur = await relationships.get_relationship(pool, owner_agent=owner, person_ref=person_ref)
+        except Exception:  # noqa: BLE001
+            cur = None
+        addressed = {str(t.get("id")) for t in (getattr(cur, "open_threads", None) or [])
+                     if isinstance(t, dict) and t.get("status") == "addressed"}
+        noted = 0
+        for m in matters:
+            salience = round(ceiling * m["salience"], 4)
+            if salience <= 0.0:
+                continue
+            tid = self._soft_thread_id(person_ref, m["summary"])
+            if tid in addressed:
+                continue                         # already engaged → don't reopen (P2 no-reopen parity)
+            try:
+                await relationships.note_thread(
+                    pool, owner_agent=owner, person_ref=person_ref, summary=m["summary"],
+                    salience=salience, due_at=None, thread_id=tid)
+                noted += 1
+            except Exception:  # noqa: BLE001
+                log.debug("live soft-thread note failed (non-fatal)", exc_info=True)
+        try:
+            await self._prune_soft_threads(pool, owner, person_ref, cap)   # bound the JSONB like P2
+        except Exception:  # noqa: BLE001
+            pass
+        return noted
 
     async def record_person_alias(self, *, person_ref, alias_ref, source: str = "") -> bool:
         """PUBLIC seam (relational self, Phase 6-A — dossier convergence): record that two
