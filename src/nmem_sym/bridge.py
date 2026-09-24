@@ -1166,7 +1166,12 @@ class SymbolBridge:
         now = datetime.now(timezone.utc)
         if outcome_strength > 0:
             try:
-                await self.discharge_drive("social", outcome_strength)
+                # T051/codex: (a) above already resolved THIS thread's concern; relieve social's
+                # DIFFUSE (passive-drift) pressure by the score without a concern-selecting discharge
+                # — a plain discharge would pick top(), a DIFFERENT still-open thread's concern, and
+                # settle/unguard it (and on this positive-drift drive the concern-resolve alone does
+                # not replace the score-based background relief that reciprocation earns).
+                await self.discharge_drive("social", outcome_strength, diffuse=True)
             except Exception as e:
                 log.warning("relate reciprocation: social discharge failed: %s", e)
             recovery = config.settings.companion_cost_recovery_rate
@@ -1476,7 +1481,8 @@ class SymbolBridge:
         return min(caps)
 
     async def discharge_drive(self, drive_name: str, outcome_strength: float = 1.0,
-                              *, concern_key: str | None = None) -> bool:
+                              *, concern_key: str | None = None, goal_id: int | None = None,
+                              diffuse: bool = False) -> bool:
         """Host-facing A1 honest discharge: report that the host performed the REAL
         outward work a drive was pressing for (e.g. the host ran a real web_research for the
         integration/ground_sensory drive) so the drive discharges proportionally to what
@@ -1489,12 +1495,28 @@ class SymbolBridge:
         higher-pressure concern arriving for the same drive meanwhile. Omit it for the legacy
         top()-concern behaviour (which then leaves any in-flight guard to the acting-timeout).
 
+        T051: the host goal-pursuit path knows the completed GOAL id but not the concern. Pass
+        `goal_id` and (when concern_key isn't given) the concern the goal was minted for is
+        resolved from `symbol_goals.source_ref->>'target_key'` (set by create_goal_from_intent)
+        so a goal completion settles the RIGHT concern instead of top()'s current-highest.
+
+        `diffuse=True` relieves ONLY the drive's diffuse (passive-drift) scalar and never selects a
+        concern — for a caller that already settled its own concern and wants the background relief
+        without a concern-selecting discharge misdirecting it to an unrelated top() concern (the
+        warm-relate-reply social relief; T051/codex). It ignores concern_key/goal_id.
+
         No-op returning False if the drive system isn't running or the drive is unknown.
         See DriveAccumulator.discharge for the semantics (incl. concern-backed relief)."""
         if self._drives is None:
             return False
+        if not diffuse and concern_key is None and goal_id is not None and self._graph is not None:
+            try:
+                concern_key = await self._graph.pool.fetchval(
+                    "SELECT source_ref->>'target_key' FROM symbol_goals WHERE id = $1", goal_id)
+            except Exception as e:  # best-effort — fall back to top()-concern discharge
+                log.debug("discharge_drive: target_key lookup failed for goal %s: %s", goal_id, e)
         return await self._drives.discharge(
-            drive_name, outcome_strength=outcome_strength, concern_key=concern_key)
+            drive_name, outcome_strength=outcome_strength, concern_key=concern_key, diffuse=diffuse)
 
     def seed_recall(self, query: str, *, ref: dict | None = None,
                     pressure: float | None = None) -> bool:

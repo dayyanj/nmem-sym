@@ -650,7 +650,8 @@ class DriveAccumulator:
                 drive.pressure, drive.params.threshold)
 
     async def discharge(self, drive_name: str, outcome_strength: float = 1.0,
-                        amount: float | None = None, *, concern_key: str | None = None) -> bool:
+                        amount: float | None = None, *, concern_key: str | None = None,
+                        diffuse: bool = False) -> bool:
         """Host-facing A1 honest discharge: report that the host performed the REAL
         outward work a drive was pressing for (e.g. the host actually ran a web_research
         for the integration/ground_sensory drive), so the drive drops proportionally to
@@ -682,7 +683,15 @@ class DriveAccumulator:
         # same drive. Without a key, fall back to top() (legacy) but do NOT clear any guard blind:
         # clearing top()'s guard could release a DIFFERENT concern whose own action is still
         # running; that guard is left to the acting-timeout instead.
-        if concern_key is not None:
+        if diffuse:
+            # Relieve ONLY the drive's diffuse scalar, never a concern. The caller has already
+            # settled (or deliberately isn't settling) any specific concern and just wants the
+            # background relief — a concern-selecting discharge would otherwise misdirect it to
+            # top(), an UNRELATED concern (T051/codex): e.g. a warm relate reply resolves its OWN
+            # thread concern first, then relieves social's positive passive drift here without
+            # touching a sibling thread's still-open concern.
+            target_concern = None
+        elif concern_key is not None:
             # The host named the concern it completed. If it was ALREADY resolved (e.g. a
             # grounding event removed the link concern before this late/duplicate completion
             # arrived), do NOT fall through to a diffuse relieve() — that would discharge unrelated
