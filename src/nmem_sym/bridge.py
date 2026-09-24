@@ -1534,6 +1534,25 @@ class SymbolBridge:
             log.debug("consolidated_pattern lookup failed for (%s, %s): %s", action_type, goal_id, e)
             return None
 
+    async def execute_plan(self, goal_id: int, *, run_step, judge_effect) -> dict:
+        """T033/G2b host seam: walk ``goal_id``'s validated plan step-by-step instead of improvising
+        from the objective. ``run_step(step)`` / ``judge_effect(step, outcome)`` are host callbacks
+        (run the step's requirement via the executor; grade its expected effect). Returns the
+        :func:`plan_execution.walk_plan` result dict; ``planned=False`` (no graph / no runnable plan)
+        tells the caller to fall back to generic pursuit. Best-effort — never raises into pursuit."""
+        if self._graph is None:
+            return {"planned": False, "verified": False, "verdict": None, "progress": {}, "ran": 0}
+        try:
+            from nmem_sym import plan_execution as px
+            return await px.walk_plan(
+                self._graph.pool, goal_id, run_step=run_step, judge_effect=judge_effect)
+        except Exception as e:  # noqa: BLE001
+            # A crash mid-walk may have already run side-effecting steps. Report planned=True with a
+            # None verdict (DEFER) rather than planned=False, so the caller releases the goal to retry
+            # instead of re-improvising the WHOLE objective from scratch and redoing completed steps.
+            log.warning("execute_plan(%s) failed mid-walk — deferring: %s", goal_id, e)
+            return {"planned": True, "verified": False, "verdict": None, "progress": {}, "ran": 0}
+
     def seed_recall(self, query: str, *, ref: dict | None = None,
                     pressure: float | None = None) -> bool:
         """Host-facing recall pressure source: seed a target-bearing recall concern

@@ -12,7 +12,7 @@ import pytest_asyncio
 
 from nmem_sym.plan_execution import (
     advance_ready_steps, block_step, claim_step, complete_step, mark_plan_executing,
-    mark_plan_terminal, next_ready_step, plan_for_goal, plan_outcome, plan_progress,
+    mark_plan_terminal, next_ready_step, plan_for_goal, plan_outcome, plan_progress, walk_plan,
 )
 
 asyncpg = pytest.importorskip("asyncpg")
@@ -175,3 +175,125 @@ async def test_block_step_moves_active_to_blocked(plan):
     s0 = await next_ready_step(conn, pid)
     await block_step(conn, s0.id)
     assert await _state(conn, pid, 0) == "blocked"
+
+
+# ── DB: walk_plan orchestration (slice 2) ─────────────────────────────────────
+
+@requires_db
+@pytest.mark.asyncio
+async def test_walk_plan_runs_steps_in_order_and_marks_done(plan):
+    conn, goal_id, pid = plan
+    await _add_step(conn, pid, 0, [])
+    await _add_step(conn, pid, 1, [0])
+    ran = []
+    async def run_step(step):
+        ran.append(step.step_index)
+        return {"ok": True}
+    async def judge(step, outcome):
+        return "done" if outcome["ok"] else "failed"
+    result = await walk_plan(conn, goal_id, run_step=run_step, judge_effect=judge)
+    assert result["planned"] and result["verified"] and result["verdict"] == "done"
+    assert ran == [0, 1] and result["ran"] == 2      # sequenced in dependency order
+    assert await conn.fetchval("SELECT state FROM goal_plans WHERE id=$1", pid) == "done"
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_walk_plan_failed_step_blocks_chain_and_fails_plan(plan):
+    conn, goal_id, pid = plan
+    await _add_step(conn, pid, 0, [])
+    await _add_step(conn, pid, 1, [0])
+    async def run_step(step):
+        return {"ok": step.step_index != 0}          # step 0 fails
+    async def judge(step, outcome):
+        return "done" if outcome["ok"] else "failed"
+    result = await walk_plan(conn, goal_id, run_step=run_step, judge_effect=judge)
+    assert result["planned"] and not result["verified"] and result["verdict"] == "failed"
+    assert result["ran"] == 1                          # step 1 never ran (dep failed → blocked)
+    assert await _state(conn, pid, 1) == "blocked"
+    assert await conn.fetchval("SELECT state FROM goal_plans WHERE id=$1", pid) == "failed"
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_walk_plan_step_exception_is_a_step_failure_not_a_crash(plan):
+    conn, goal_id, pid = plan
+    await _add_step(conn, pid, 0, [])
+    async def run_step(step):
+        raise RuntimeError("executor blew up")
+    async def judge(step, outcome):
+        return "done"
+    result = await walk_plan(conn, goal_id, run_step=run_step, judge_effect=judge)  # must not raise
+    assert result["planned"] and not result["verified"]
+    assert await _state(conn, pid, 0) == "failed"
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_walk_plan_infra_step_defers_without_failing(plan):
+    # a step the executor CAN'T run (infra) is handed back to ready and the walk stops — NOT failed,
+    # the plan stays runnable (verdict None) so pursuit retries next cycle.
+    conn, goal_id, pid = plan
+    await _add_step(conn, pid, 0, [])
+    await _add_step(conn, pid, 1, [0])
+    async def run_step(step):
+        return {}
+    async def judge(step, outcome):
+        return "infra"                                 # sandbox down for step 0
+    result = await walk_plan(conn, goal_id, run_step=run_step, judge_effect=judge)
+    assert result["planned"] and result["verdict"] is None    # runnable → caller DEFERS
+    assert not result["verified"]
+    assert await _state(conn, pid, 0) == "ready"       # handed back, not failed
+    assert await _state(conn, pid, 1) == "pending"     # dependent NOT blocked
+    assert await conn.fetchval("SELECT state FROM goal_plans WHERE id=$1", pid) == "executing"  # not terminal
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_walk_plan_no_plan_returns_planned_false(plan):
+    conn, _goal, _pid = plan
+    other = await conn.fetchval("INSERT INTO symbol_goals (objective) VALUES ('no plan') RETURNING id")
+    try:
+        calls = []
+        async def run_step(step):
+            calls.append(step)
+            return {}
+        async def judge(step, outcome):
+            return "done"
+        result = await walk_plan(conn, other, run_step=run_step, judge_effect=judge)
+        assert result["planned"] is False and calls == []   # no walk when there's no plan
+    finally:
+        await conn.execute("DELETE FROM symbol_goals WHERE id=$1", other)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_walk_plan_recovers_a_stranded_running_step(plan):
+    # a step left 'running' by a prior crashed walk is reset to ready and re-run on the next walk
+    conn, goal_id, pid = plan
+    await _add_step(conn, pid, 0, [])
+    await conn.execute("UPDATE goal_plan_steps SET state='running' WHERE plan_id=$1", pid)
+    ran = []
+    async def run_step(step):
+        ran.append(step.step_index)
+        return {"ok": True}
+    async def judge(step, outcome):
+        return "done" if outcome["ok"] else "failed"
+    result = await walk_plan(conn, goal_id, run_step=run_step, judge_effect=judge)
+    assert ran == [0] and result["verified"]           # recovered + ran + finished
+    assert await _state(conn, pid, 0) == "done"
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_walk_plan_cancel_mid_step_leaves_step_ready_not_running(plan):
+    import asyncio as _aio
+    conn, goal_id, pid = plan
+    await _add_step(conn, pid, 0, [])
+    async def run_step(step):
+        raise _aio.CancelledError()
+    async def judge(step, outcome):
+        return "done"
+    with pytest.raises(_aio.CancelledError):            # cancellation MUST propagate
+        await walk_plan(conn, goal_id, run_step=run_step, judge_effect=judge)
+    assert await _state(conn, pid, 0) == "ready"        # handed back, not stranded 'running'

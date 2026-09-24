@@ -1695,3 +1695,28 @@ class TestConsolidatedPatternSeam:
             raise RuntimeError("db down")
         b._graph.pool.fetchrow = boom
         assert await b.consolidated_pattern("search", 7) is None   # never raises into the proposer
+
+
+class TestExecutePlanSeam:
+    @pytest.mark.asyncio
+    async def test_no_graph_returns_planned_false(self):
+        b = SymbolBridge(make_mock_graph())
+        b._graph = None
+        async def rs(s): return None
+        async def je(s, o): return "done"
+        r = await b.execute_plan(7, run_step=rs, judge_effect=je)
+        assert r["planned"] is False                     # no cognition → caller improvises
+
+    @pytest.mark.asyncio
+    async def test_walk_crash_defers_instead_of_planned_false(self, monkeypatch):
+        # a mid-walk crash must DEFER (planned True, verdict None), NOT planned=False — else the
+        # caller re-improvises the whole objective and redoes already-run steps.
+        import nmem_sym.plan_execution as px
+        async def boom(*a, **k):
+            raise RuntimeError("walk exploded mid-flight")
+        monkeypatch.setattr(px, "walk_plan", boom)
+        b = SymbolBridge(make_mock_graph())
+        async def rs(s): return None
+        async def je(s, o): return "done"
+        r = await b.execute_plan(7, run_step=rs, judge_effect=je)
+        assert r["planned"] is True and r["verdict"] is None   # → PlanStepExecutor defers (infra)

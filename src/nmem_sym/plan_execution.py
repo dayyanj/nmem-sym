@@ -24,6 +24,7 @@ State machines:
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from dataclasses import dataclass
@@ -232,3 +233,100 @@ async def mark_plan_terminal(pool, plan_id: int, *, ok: bool) -> None:
             plan_id, "done" if ok else "failed")
     except Exception as e:  # noqa: BLE001
         log.debug("mark_plan_terminal(%s, ok=%s) failed: %s", plan_id, ok, e)
+
+
+# A plan has ≤ goal_plan_max_steps steps; the walk consumes one ready step per iteration, so this
+# cap only backstops a degenerate never-terminalizing step (defensive) — well above any real plan.
+_MAX_STEPS_PER_WALK = 64
+
+
+async def reset_running_step(pool, step_id: int) -> None:
+    """Hand one ``running`` step back to ``ready`` (a walk was cancelled mid-step). Best-effort; runs
+    during cancellation cleanup, so it must not raise."""
+    try:
+        await pool.execute(
+            "UPDATE goal_plan_steps SET state = 'ready', updated_at = NOW() "
+            "WHERE id = $1 AND state = 'running'", step_id)
+    except Exception as e:  # noqa: BLE001
+        log.debug("reset_running_step(%s) failed: %s", step_id, e)
+
+
+async def recover_stranded_steps(pool, plan_id: int) -> None:
+    """Reset any ``running`` step back to ``ready`` so a plan can resume after a walk was killed
+    mid-step (process crash, hard cancel). Pursuit serialises access to a goal's plan (GoalPursuit
+    claims the goal atomically before executing, and a walk runs its steps sequentially), so at the
+    START of a walk no step is *legitimately* running — a ``running`` row is a leftover from a walk
+    that died before it could complete the step. Without this, a stranded step is never re-selected
+    (``next_ready_step`` only takes ``ready``) and ``plan_outcome`` stays ``None`` forever."""
+    try:
+        await pool.execute(
+            "UPDATE goal_plan_steps SET state = 'ready', updated_at = NOW() "
+            "WHERE plan_id = $1 AND state = 'running'", plan_id)
+    except Exception as e:  # noqa: BLE001
+        log.debug("recover_stranded_steps(%s) failed: %s", plan_id, e)
+
+
+async def walk_plan(pool, goal_id: int, *, run_step, judge_effect) -> dict:
+    """G2b orchestration (LLM-per-step): walk ``goal_id``'s validated plan, running each ready step
+    and grading it, advancing the step + plan state machines accordingly.
+
+    ``run_step(step)`` (host callback) runs the step's requirement via the executor and returns an
+    opaque outcome; ``judge_effect(step, outcome)`` (host callback) classifies it as one of:
+      * ``"done"``  — the expected effect was achieved → step ``done``;
+      * ``"failed"``— it ran but did not achieve → step ``failed`` (dependents block);
+      * ``"infra"`` — the executor could not run it at all (sandbox down/busy/disabled) → the step is
+        handed BACK to ``ready`` and the walk STOPS, leaving the plan runnable so pursuit retries it
+        next cycle (NOT a failure — it must not burn the goal's attempt budget or block dependents).
+    A callback that raises is a step FAILURE (not a plan crash); a cancellation resets the step and
+    propagates.
+
+    Returns ``{planned, verified, verdict, progress, ran}``. ``planned=False`` (goal has no runnable
+    plan) tells the caller to fall back to generic objective pursuit. A ``None`` verdict means the
+    plan is still runnable (an infra deferral, or the walk cap hit mid-flight) — the caller should
+    DEFER, not fail. The plan is terminalized only on a real verdict; otherwise it stays
+    ``executing`` to resume. Best-effort — the step functions are individually fail-open."""
+    plan_id = await plan_for_goal(pool, goal_id)
+    if plan_id is None:
+        return {"planned": False, "verified": False, "verdict": None, "progress": {}, "ran": 0}
+    await recover_stranded_steps(pool, plan_id)     # resume a step a prior crashed/cancelled walk left
+    await mark_plan_executing(pool, plan_id)
+    ran = 0
+    for _ in range(_MAX_STEPS_PER_WALK):
+        await advance_ready_steps(pool, plan_id)
+        step = await next_ready_step(pool, plan_id)
+        if step is None:
+            break                                   # complete, blocked, or waiting on in-flight deps
+        if not await claim_step(pool, step.id):
+            continue                                # a concurrent walker took it; re-select
+        ran += 1
+        try:
+            outcome = await run_step(step)
+            status = await judge_effect(step, outcome)   # "done" | "failed" | "infra"
+        except asyncio.CancelledError:
+            # Shutdown mid-step: hand the claimed step back to 'ready' so the next walk resumes it,
+            # then propagate the cancel (CancelledError is a BaseException — it must NOT be swallowed
+            # by the `except Exception` below, and the step must not be left stranded 'running').
+            await reset_running_step(pool, step.id)
+            raise
+        except Exception as e:  # noqa: BLE001 — a crashing step is a step failure, not a plan crash
+            log.warning("walk_plan: step %s (%s) run/judge raised: %s", step.id, step.actuator, e)
+            status = "failed"
+        if status == "infra":
+            # The executor couldn't run this step (e.g. the sandbox is down/busy) — NOT a failure.
+            # Hand it back to 'ready' and STOP the walk; the plan stays runnable (a ready step ⇒
+            # verdict None), so the caller DEFERS and pursuit retries next cycle without charging a
+            # failure or blocking the step's dependents.
+            await reset_running_step(pool, step.id)
+            log.info("walk_plan: goal %s step %s deferred (infra) — resuming next cycle",
+                     goal_id, step.id)
+            break
+        await complete_step(pool, step.id, ok=(status == "done"))
+    else:
+        log.warning("walk_plan: goal %s plan %s hit the %d-step walk cap",
+                    goal_id, plan_id, _MAX_STEPS_PER_WALK)
+    progress = await plan_progress(pool, plan_id)
+    verdict = plan_outcome(progress)
+    if verdict is not None:
+        await mark_plan_terminal(pool, plan_id, ok=(verdict == "done"))
+    return {"planned": True, "verified": verdict == "done", "verdict": verdict,
+            "progress": progress, "ran": ran}
