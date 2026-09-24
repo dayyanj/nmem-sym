@@ -176,7 +176,8 @@ _SUBSTANCE_PROMPT_FIELDS = (
     ("outcome_status", "outcome"),
     ("attempted_strategy", "what you tried"),
     ("lessons", "the lesson"),
-    ("goal_id", "the goal it was for (id)"),
+    # NB: goal_id is deliberately NOT fed to the phrasing prompt — an internal id is meaningless to a
+    # person and the model would repeat it ("the goal 1209 …"). The substance above is what to convey.
 )
 
 
@@ -337,32 +338,36 @@ def _phrasing_prompt(payload: dict, template: str, substance: dict | None = None
                               context=context, recipient_name=recipient_name)
     facts = _substance_facts(substance)
     who = (recipient_name or "").strip()
+    valence = payload.get("valence", "") or "notably"
     prompt = (
-        "You are an AI agent telling "
+        "You are an AI agent mentioning to "
         f"{('your colleague ' + who) if who else 'a colleague'}, in ONE brief natural sentence, "
-        "about something that just surprised you while working. First person, casual, no preamble, "
-        "no quotes. Facts:\n"
-        f"- what: {payload.get('action_type', '') or 'an action'} for "
-        f"{payload.get('source', '') or 'something'}\n"
-        f"- it went {payload.get('valence', '') or 'notably'} versus what you'd learned to expect "
-        f"(expected ~{_f(payload.get('predicted')):.2f}, got ~{_f(payload.get('actual')):.2f})\n"
+        "something you noticed while working that's worth sharing. First person, casual, warm, no "
+        "preamble, no quotes.\n"
     )
     if facts:
-        prompt += facts + "\n"
+        prompt += "What to convey (this is the real content — talk about THIS):\n" + facts + "\n"
+    else:
+        # No hydrated substance: there's nothing concrete to share but the raw signal — keep it to a
+        # vague, honest human line (the delivery floor / judge will usually drop these anyway).
+        prompt += (f"You have nothing concrete to report — just that one of your own tasks turned out "
+                   f"{valence} than you expected.\n")
+    # The internal signal (drive/source/scores) is a GAUGE for you, never content. State it once, under
+    # an explicit do-not-mention, so the model can weight how notable this is without repeating it.
+    prompt += (f"(For your own sense of how notable this is — do NOT mention any of this: an internal "
+               f"'{payload.get('action_type', '') or 'action'}' signal for "
+               f"'{payload.get('source', '') or 'something'}' came out ~{_f(payload.get('actual')):.2f} "
+               f"versus an expected ~{_f(payload.get('predicted')):.2f}.)\n")
     ctx = (context or "").strip()
     if ctx:
         # Delivery-time (2b): situate the remark in what's being discussed right now, so it lands
         # as an opportune "by the way" rather than an out-of-nowhere interjection.
-        prompt += f"- you're saying this now because it connects to the current topic: {ctx[:300]}\n"
-    prompt += f'A plain version: "{template}"\n'
-    # When we have real substance, steer AWAY from the raw numbers toward what happened/why it
-    # matters to the listener; with no substance, a faithful rephrase is all we can do.
-    tie = ", tying it to the current topic," if ctx else ""
-    if facts:
-        prompt += (f"Convey what actually happened and why it matters (not the raw numbers){tie} "
-                   "in one natural sentence:")
-    else:
-        prompt += f"Rephrase it naturally{tie} in one sentence:"
+        prompt += f"- share it now because it connects to what's being discussed: {ctx[:300]}\n"
+    prompt += (
+        "Rules: speak ONLY about what you learned or did and why it might matter to them. NEVER mention "
+        "your internal drives, goals by id or number, task or metric names, prediction/reward scores, or "
+        "status markers — the person neither knows nor cares about your machinery. Rephrase only; invent "
+        "nothing. " + ("Tie it to the current topic. " if ctx else "") + "One natural sentence:")
     return prompt
 
 
