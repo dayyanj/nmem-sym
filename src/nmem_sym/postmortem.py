@@ -265,6 +265,10 @@ async def distill_failures(
                     # This ENRICHES the row the outcome path already recorded for this situation —
                     # don't double-count the occurrence (codex P2).
                     bump_seen=False,
+                    # T037: mark this an explicit DISTILLED write so the upsert's episode-time guard
+                    # applies the lesson (a post-mortem may legitimately leave recovery_action empty,
+                    # so recovery text can't be the discriminator — codex).
+                    distilled=True,
                     agent_id=agent_id)
                 if ok:
                     written += 1

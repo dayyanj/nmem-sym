@@ -55,6 +55,19 @@ ALTER TABLE symbol_failures ADD COLUMN IF NOT EXISTS episode_id    BIGINT;
 -- failure_class (retry_differently | workaround | capability_gap | abandon | respect_policy).
 -- RECORDED but NOT acted on until Phase B.2 (goal mutation, separately gated). Additive.
 ALTER TABLE symbol_failures ADD COLUMN IF NOT EXISTS remedy        TEXT NOT NULL DEFAULT '';
+-- T037: sticky "this row carries a distilled lesson" marker — set once a distilled write lands and
+-- never cleared. The upsert's episode-time guard needs to tell an UNDISTILLED row from a distilled
+-- lesson that happens to lack an episode_id (both would otherwise read episode_id IS NULL), so a raw
+-- recurrence can't refresh reason_failed over distilled advice (codex).
+ALTER TABLE symbol_failures ADD COLUMN IF NOT EXISTS distilled     BOOLEAN NOT NULL DEFAULT FALSE;
+-- Backfill the marker for lessons distilled BEFORE this column existed (codex): pre-change, ONLY the
+-- post-mortem path ever wrote episode_id / recovery_action / preventative_rule / failure_class /
+-- remedy, so any row carrying one of those is a distilled lesson and must keep its protection.
+-- Idempotent (WHERE NOT distilled) and a no-op on a fresh table.
+UPDATE symbol_failures SET distilled = TRUE
+ WHERE NOT distilled
+   AND (episode_id IS NOT NULL OR recovery_action <> '' OR preventative_rule <> ''
+        OR failure_class <> '' OR remedy <> '');
 """
 
 # Preserve a previously-distilled recovery_action / preventative_rule when a plain
@@ -63,35 +76,67 @@ _UPSERT_SQL = """
 INSERT INTO symbol_failures
     (agent_id, situation_key, action_type, goal_id, failure_signature,
      signature_embedding, attempted_strategy, reason_failed, recovery_action,
-     preventative_rule, failure_class, episode_id, remedy, seen_count, updated_at)
-VALUES ($1, $2, $3, $4, $5, $6::vector, $7, $8, $9, $10, $11, $12, $13, 1, NOW())
+     preventative_rule, failure_class, episode_id, remedy, seen_count, updated_at, distilled)
+VALUES ($1, $2, $3, $4, $5, $6::vector, $7, $8, $9, $10, $11, $12, $13, 1, NOW(), $15)
 -- $14 = seen-count increment on CONFLICT: 1 for a real recurrence (raw outcome path), 0 when
 -- Stage A merely ENRICHES the row the outcome path already counted (no double-count, codex P2).
 ON CONFLICT (agent_id, situation_key) DO UPDATE SET
-    failure_signature   = EXCLUDED.failure_signature,
-    signature_embedding = EXCLUDED.signature_embedding,
-    attempted_strategy  = EXCLUDED.attempted_strategy,
-    -- Preserve a DISTILLED root cause against a later RAW re-failure: if the stored row
-    -- was distilled (has a recovery_action) and this update is raw (supplies none), keep
-    -- the distilled reason; otherwise take the incoming reason (a fresh distillation, or a
-    -- raw refresh of a not-yet-distilled row). Mirrors the recovery/preventative preserve.
-    reason_failed       = CASE WHEN symbol_failures.recovery_action <> ''
-                                AND EXCLUDED.recovery_action = ''
-                               THEN symbol_failures.reason_failed
-                               ELSE EXCLUDED.reason_failed END,
-    recovery_action     = CASE WHEN EXCLUDED.recovery_action <> ''
-                               THEN EXCLUDED.recovery_action
-                               ELSE symbol_failures.recovery_action END,
-    preventative_rule   = CASE WHEN EXCLUDED.preventative_rule <> ''
-                               THEN EXCLUDED.preventative_rule
-                               ELSE symbol_failures.preventative_rule END,
-    failure_class       = CASE WHEN EXCLUDED.failure_class <> ''
-                               THEN EXCLUDED.failure_class
-                               ELSE symbol_failures.failure_class END,
-    episode_id          = COALESCE(EXCLUDED.episode_id, symbol_failures.episode_id),
-    remedy              = CASE WHEN EXCLUDED.remedy <> ''
-                               THEN EXCLUDED.remedy
-                               ELSE symbol_failures.remedy END,
+    -- T037/FAIL-001. Undistilled failures are distilled NEWEST-first (postmortem.py: ORDER BY
+    -- created_at DESC), but the upsert overwrote the lesson unconditionally, so the OLDER episode's
+    -- distillation — applied LAST — clobbered the newer lesson. Guard every lesson field on the
+    -- incoming distillation being newer-or-first. symbol_episodes.id is BIGSERIAL → a higher
+    -- episode_id == a later failure. $15 is an EXPLICIT "this is a distilled write" flag from the
+    -- caller (NOT inferred from recovery_action, which an accepted post-mortem may legitimately leave
+    -- empty — codex). Inlined into every clause below, two conditions drive the whole block:
+    --   recency := EXCLUDED.episode_id IS NOT NULL                      -- incoming must carry an episode
+    --              AND (symbol_failures.episode_id IS NULL              -- ...and stored is unstamped
+    --                   OR EXCLUDED.episode_id >= symbol_failures.episode_id).  -- ...or incoming is newer.
+    --              stored-NULL and incoming-NULL handled SEPARATELY: an episode-backed distillation MAY
+    --              replace an unstamped lesson, but an incoming distillation WITHOUT an episode can't be
+    --              verified newer, so it never overrides an episode-backed lesson (codex).
+    --   apply_lesson  = $15 AND (NOT symbol_failures.distilled OR recency). "distilled" is a STICKY
+    --                   marker (set on the first distilled write; backfilled for pre-existing lessons in
+    --                   the schema DDL) — NOT `episode_id IS NULL` — so a distilled lesson that lacks an
+    --                   episode is still protected from a raw recurrence.
+    --   stale_distill = $15 AND stored is distilled AND NOT recency. Its episode's
+    --                   signature/embedding/strategy must NOT be written either, or retrieval would
+    --                   surface the retained (newer) lesson via the OLDER failure's embedding + wrong
+    --                   attempted_strategy (codex).
+    -- A RAW recurrence ($15 = FALSE) is a real new occurrence: it refreshes the retrieval metadata +
+    -- bumps seen_count, refreshes reason ONLY while the row is still undistilled, and never touches the
+    -- lesson or episode_id. `distilled` is sticky (OR $15) so a later raw write can't un-distil the row.
+    failure_signature   = CASE WHEN $15 AND symbol_failures.distilled
+                                AND NOT (EXCLUDED.episode_id IS NOT NULL AND (symbol_failures.episode_id IS NULL OR EXCLUDED.episode_id >= symbol_failures.episode_id))
+                               THEN symbol_failures.failure_signature ELSE EXCLUDED.failure_signature END,
+    signature_embedding = CASE WHEN $15 AND symbol_failures.distilled
+                                AND NOT (EXCLUDED.episode_id IS NOT NULL AND (symbol_failures.episode_id IS NULL OR EXCLUDED.episode_id >= symbol_failures.episode_id))
+                               THEN symbol_failures.signature_embedding ELSE EXCLUDED.signature_embedding END,
+    attempted_strategy  = CASE WHEN $15 AND symbol_failures.distilled
+                                AND NOT (EXCLUDED.episode_id IS NOT NULL AND (symbol_failures.episode_id IS NULL OR EXCLUDED.episode_id >= symbol_failures.episode_id))
+                               THEN symbol_failures.attempted_strategy ELSE EXCLUDED.attempted_strategy END,
+    reason_failed       = CASE
+        WHEN $15
+             AND (NOT symbol_failures.distilled OR (EXCLUDED.episode_id IS NOT NULL AND (symbol_failures.episode_id IS NULL OR EXCLUDED.episode_id >= symbol_failures.episode_id)))
+            THEN EXCLUDED.reason_failed                                          -- newer/first distillation
+        WHEN NOT $15 AND NOT symbol_failures.distilled AND EXCLUDED.reason_failed <> ''
+            THEN EXCLUDED.reason_failed                                          -- raw refresh of a not-yet-distilled row
+        ELSE symbol_failures.reason_failed END,
+    recovery_action     = CASE WHEN $15
+             AND (NOT symbol_failures.distilled OR (EXCLUDED.episode_id IS NOT NULL AND (symbol_failures.episode_id IS NULL OR EXCLUDED.episode_id >= symbol_failures.episode_id)))
+            THEN EXCLUDED.recovery_action ELSE symbol_failures.recovery_action END,
+    preventative_rule   = CASE WHEN $15
+             AND (NOT symbol_failures.distilled OR (EXCLUDED.episode_id IS NOT NULL AND (symbol_failures.episode_id IS NULL OR EXCLUDED.episode_id >= symbol_failures.episode_id)))
+            THEN EXCLUDED.preventative_rule ELSE symbol_failures.preventative_rule END,
+    failure_class       = CASE WHEN $15
+             AND (NOT symbol_failures.distilled OR (EXCLUDED.episode_id IS NOT NULL AND (symbol_failures.episode_id IS NULL OR EXCLUDED.episode_id >= symbol_failures.episode_id)))
+            THEN EXCLUDED.failure_class ELSE symbol_failures.failure_class END,
+    remedy              = CASE WHEN $15
+             AND (NOT symbol_failures.distilled OR (EXCLUDED.episode_id IS NOT NULL AND (symbol_failures.episode_id IS NULL OR EXCLUDED.episode_id >= symbol_failures.episode_id)))
+            THEN EXCLUDED.remedy ELSE symbol_failures.remedy END,
+    episode_id          = CASE WHEN $15
+             AND (NOT symbol_failures.distilled OR (EXCLUDED.episode_id IS NOT NULL AND (symbol_failures.episode_id IS NULL OR EXCLUDED.episode_id >= symbol_failures.episode_id)))
+            THEN EXCLUDED.episode_id ELSE symbol_failures.episode_id END,
+    distilled           = symbol_failures.distilled OR $15,
     seen_count          = symbol_failures.seen_count + $14,
     updated_at          = NOW()
 """
@@ -184,13 +229,21 @@ async def record_failure(
     episode_id: int | None = None,
     remedy: str = "",
     bump_seen: bool = True,
+    distilled: bool = False,
     agent_id: str = "",
 ) -> bool:
     """Distil one failure into ``symbol_failures`` (one row per situation; a recurrence
     bumps ``seen_count`` and refreshes the signature/reason while PRESERVING any
     previously-distilled recovery_action/preventative_rule). ``failure_signature`` is
     embedded for analogical retrieval. No-op (returns False) unless
-    ``FAILURE_MEMORY_ENABLED``; best-effort — never raises into the outcome path."""
+    ``FAILURE_MEMORY_ENABLED``; best-effort — never raises into the outcome path.
+
+    ``distilled`` (T037): pass True from the post-mortem (Stage A) path — it declares this write
+    carries a distilled LESSON, so the upsert's episode-time guard applies it (newest episode wins)
+    and refreshes the retrieval metadata to match. The raw outcome path leaves it False: it only
+    refreshes the signature + bumps seen_count and never overwrites a distilled lesson. It is an
+    EXPLICIT flag rather than inferred from ``recovery_action`` because an accepted post-mortem may
+    legitimately return an empty recovery_action (codex)."""
     if not getattr(config.settings, "failure_memory_enabled", False):
         return False
     if not failure_signature:
@@ -203,7 +256,7 @@ async def record_failure(
             _UPSERT_SQL, agent_id, _situation_key(action_type, goal_id), action_type,
             goal_id, failure_signature, emb, attempted_strategy or action_type,
             reason_failed, recovery_action, preventative_rule, failure_class, episode_id,
-            remedy, 1 if bump_seen else 0)
+            remedy, 1 if bump_seen else 0, distilled)
         return True
     except Exception as e:  # noqa: BLE001 — a failed failure-write must never break acting
         log.debug("record_failure failed (non-fatal): %s", e)

@@ -148,20 +148,32 @@ async def normalize_owner_scope(pool, owner: str) -> dict:
     # under-reported (postmortem distillation writes seen_count=1 with bump_seen=False, so the raw
     # '' row is the one carrying the true recurrence count). Then drop the originals.
     try:
+        # Guarantee the current symbol_failures schema (the `distilled` column + its backfill, and the
+        # other lazily-added columns this move references) exists BEFORE the fold. Owner normalization
+        # can run before any failure-memory op on an upgraded DB; without this the INSERT would fail on
+        # the missing column, the move would be skipped, and the once-per-process guard would not retry
+        # it until a restart (codex). Idempotent + cached (_table_ready).
+        from nmem_sym.failures import _ensure_table as _ensure_failures_table
+        await _ensure_failures_table(pool)
         await pool.execute(
             """
             INSERT INTO symbol_failures
                   (agent_id, situation_key, action_type, goal_id, failure_signature,
                    signature_embedding, attempted_strategy, reason_failed, recovery_action,
                    preventative_rule, failure_class, episode_id, remedy, seen_count,
-                   created_at, updated_at)
+                   created_at, updated_at, distilled)
             SELECT $1, situation_key, action_type, goal_id, failure_signature,
                    signature_embedding, attempted_strategy, reason_failed, recovery_action,
                    preventative_rule, failure_class, episode_id, remedy, seen_count,
-                   created_at, updated_at
+                   created_at, updated_at, distilled
             FROM symbol_failures
             WHERE agent_id = '' OR agent_id IS NULL
             ON CONFLICT (agent_id, situation_key)
+            -- The non-colliding move (INSERT) carries the T037 `distilled` marker in the column list
+            -- above, so a moved distilled lesson keeps its protection. On a COLLISION the policy is
+            -- "the owner row wins its fields" — so leave its `distilled` marker UNTOUCHED (tied to the
+            -- lesson we're keeping). OR-ing the incoming marker in would flag the retained (possibly
+            -- raw) fields as distilled without copying the lesson, wrongly freezing a raw error (codex).
             DO UPDATE SET seen_count = GREATEST(symbol_failures.seen_count, EXCLUDED.seen_count)
             """, owner)
         deleted = await pool.execute(
