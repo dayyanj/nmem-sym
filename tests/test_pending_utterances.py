@@ -326,13 +326,18 @@ def test_phrasing_prompt_includes_substance_facts():
     assert "what actually happened: 3 edges contradicted" in prompt
     assert "the lesson: check schema" in prompt
     assert "attempted_strategy" not in prompt         # empty dropped
-    assert "what actually happened and why it matters" in prompt   # substance-steered instruction
+    # Substance-forward, machinery-HIDDEN instruction (the conversant-voice rewrite: convey what matters
+    # to the person, never the drive/goal/metric names).
+    assert "why it might matter to them" in prompt
+    assert "NEVER mention your internal drives" in prompt
 
 
 def test_phrasing_prompt_falls_back_without_substance():
     from nmem_sym.pending import _phrasing_prompt
     prompt = _phrasing_prompt(_payload(), "a plain version", None)
-    assert "Rephrase it naturally in one sentence:" in prompt   # telemetry-only instruction
+    # No substance → a natural, non-telemetry line (not the old "rephrase the raw template").
+    assert "nothing concrete to report" in prompt
+    assert "One natural sentence:" in prompt
 
 
 @pytest.mark.asyncio
