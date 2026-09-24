@@ -219,21 +219,20 @@ async def promote_patterns(
                                         instance_count, confidence, last_matched, instance_ids)
             VALUES ($1, $2::jsonb, $3::jsonb, $4, $5, $6, NOW(), $7::jsonb)
             ON CONFLICT (edge_pattern, role_types) WHERE status = 'active'
+            -- T029/STRUCT-001: RECOMPUTE support from THIS cycle's matches instead of accumulating.
+            -- extract_patterns re-scans the newest 500 hypotheses/predictions every cycle, so it
+            -- re-finds the same instances; the old `instance_count + $5` therefore inflated support
+            -- nightly with no new evidence (and the confidence weighted-average drifted with it), and
+            -- a refuted instance that fell out of the window never subtracted. $5/$6/$7 are the
+            -- current-cycle distinct match count / mean confidence / instance sample — replacing with
+            -- them makes support track CURRENT corroboration: re-finding the same set is a no-op, and
+            -- instances that stop matching drop off. (A pattern that falls below schema_min_instances
+            -- is simply not re-mined as a candidate, so its last support stands until it recurs.)
             DO UPDATE SET
-                instance_count = symbol_schemas.instance_count + $5,
-                confidence = (
-                    symbol_schemas.confidence * symbol_schemas.instance_count + $6 * $5
-                ) / GREATEST(symbol_schemas.instance_count + $5, 1),
+                instance_count = $5,
+                confidence = $6,
                 last_matched = NOW(),
-                instance_ids = (
-                    SELECT COALESCE(jsonb_agg(DISTINCT elem), '[]'::jsonb)
-                    FROM (
-                        SELECT jsonb_array_elements(symbol_schemas.instance_ids) AS elem
-                        UNION
-                        SELECT jsonb_array_elements($7::jsonb) AS elem
-                    ) sub
-                    LIMIT 100
-                ),
+                instance_ids = $7::jsonb,
                 updated_at = NOW()
             RETURNING id, instance_count
         """,
