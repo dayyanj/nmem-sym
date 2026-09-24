@@ -1016,10 +1016,17 @@ class SymbolGraph:
         """
         metadata = {"hypothesis_id": hypothesis_id, "supports": bool(supports)}
         if mem is not None:
+            # T057: go through mem.ltm.save so the write emits `ltm.saved` and the entry participates
+            # in normal consolidation + graph extraction (the raw fallback below bypasses that event).
+            # `agent_id` is REQUIRED by core LTMTier.save (this omitted it → TypeError → the mem-path
+            # threw); `record_type='evidence'` matches the fallback; `metadata` now round-trips (core
+            # T057 gave save() a metadata param backed by the nmem_long_term_memory.metadata column).
             entry = await mem.ltm.save(
+                agent_id=memory_agent_id(),
                 content=evidence_description,
                 key=f"hypothesis_{hypothesis_id}_evidence",
                 category="hypothesis_evidence",
+                record_type="evidence",
                 metadata=metadata,
             )
             return entry["id"] if isinstance(entry, dict) else entry.id
