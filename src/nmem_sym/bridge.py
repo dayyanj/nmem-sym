@@ -2320,6 +2320,10 @@ class SymbolBridge:
         # doesn't reset a mature agent to newborn setpoints (inert unless the schedule is on).
         await self._safe("maturity_load", self._maybe_load_maturity())
 
+        # Chronos (Phase 1): rehydrate the agent's temporal anchors once (age/awake/consolidation), so
+        # the temporal organism keeps advancing across restarts. Inert unless chronos_enabled.
+        await self._safe("chronos_load", self._maybe_load_temporal())
+
         # §10/R4: refresh the recall-backoff eligibility projection out-of-band (here, async), so
         # the synchronous seed_recall pump can consult it without touching the DB. One indexed query
         # per tick; fail-open. Inert unless the contract flag is on.
@@ -2458,6 +2462,9 @@ class SymbolBridge:
 
         # §7.3b: persist the developmental-maturity signals on the same debounced cadence.
         await self._safe("maturity_flush", self._maybe_flush_maturity())
+
+        # Chronos: persist the temporal anchors on the same debounced cadence (self-throttled).
+        await self._safe("chronos_flush", self._maybe_flush_temporal())
 
         # Emotional processing (if enabled)
         if self._emotion:
@@ -2846,6 +2853,31 @@ class SymbolBridge:
                 json.dumps(snap["discharge_ewma"]), now)
         except Exception as e:  # noqa: BLE001
             log.debug("Maturity flush failed: %s", e)
+
+    async def _maybe_load_temporal(self) -> None:
+        """Chronos (Phase 1): rehydrate the agent's durable temporal anchors once — age / awake /
+        last-consolidation — into a per-agent ``Chronos`` held on the bridge. Constructs lazily under
+        the canonical owner (so it runs after owner_normalize) and stamps THIS process's activation.
+        Gated on ``chronos_enabled``; fail-open (a no-DB agent silently has no temporal self)."""
+        if not config.settings.chronos_enabled or getattr(self, "_chronos", None) is not None:
+            return
+        try:
+            from nmem_sym.chronos import Chronos
+            self._chronos = Chronos(self.effective_owner())
+            await self._chronos.ensure_loaded(self._graph.pool)
+        except Exception as e:  # noqa: BLE001 — the temporal organism is additive; never break the tick
+            log.debug("chronos load failed: %s", e)
+            self._chronos = None
+
+    async def _maybe_flush_temporal(self) -> None:
+        """Chronos: debounced persist of the temporal anchors (self-throttled). Fail-open."""
+        ch = getattr(self, "_chronos", None)
+        if ch is None:
+            return
+        try:
+            await ch.flush(self._graph.pool)
+        except Exception as e:  # noqa: BLE001
+            log.debug("chronos flush failed: %s", e)
 
     async def _maybe_load_concerns(self) -> None:
         """Rehydrate persisted native concerns once, with away-time decay and
@@ -4015,6 +4047,19 @@ class SymbolBridge:
                 self._graph.pool, owner_agent=self.effective_owner())
         except Exception as e:
             log.debug("continuity_inputs: relational self_role failed: %s", e)
+
+        # Chronos (Phase 1): the durable temporal-clock readout (age / awake / since-consolidation).
+        # Lazily loads here too, so a wake read BEFORE the first drive tick — or on a drives-off agent —
+        # still gets a temporal self. The host adds wall/local time, circadian phase, and the
+        # interaction clock from its own `now` + checkpoint. Inert unless chronos_enabled; fail-open.
+        if config.settings.chronos_enabled:
+            try:
+                await self._maybe_load_temporal()
+                ch = getattr(self, "_chronos", None)
+                if ch is not None:
+                    out["temporal_self"] = ch.temporal_self_inputs()
+            except Exception as e:  # noqa: BLE001
+                log.debug("continuity_inputs: temporal self failed: %s", e)
 
         return out
 
@@ -7134,6 +7179,14 @@ class SymbolBridge:
             log.info("Drive dreamstate (targeted): %s", target.get('description'))
         self._stats.dreamstate_runs += 1
         self._stats.last_dreamstate_at = datetime.now(timezone.utc)
+        # Chronos: mark the consolidation clock (time-since-dream). Phase 2 reads this to drive a
+        # consolidation_pressure; Phase 1 surfaces it in the TEMPORAL SELF readout. Fail-open.
+        _ch = getattr(self, "_chronos", None)
+        if _ch is not None:
+            try:
+                _ch.note_consolidation()
+            except Exception:  # noqa: BLE001
+                pass
         stats = await self._graph.dreamstate_once()
         log.info(
             "Bridge dreamstate: %d hypotheses, %d holes bridged, %d hebbian, %.1fs",
