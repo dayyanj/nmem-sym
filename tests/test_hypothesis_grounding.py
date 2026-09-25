@@ -671,6 +671,47 @@ class TestLLMJudgedGrounding:
         assert stats.confirmed == 0
 
     @pytest.mark.asyncio
+    async def test_llm_branch_still_searches_refute_when(self, monkeypatch):
+        """T059: on the LLM-judge branch the dedicated refute_when counterexample
+        search must still run. The judge only ever sees candidates fetched by the
+        watch_for embedding, so a refuting observation with a DIFFERENT embedding
+        would never be searched if the judge branch returned early. Here the judge
+        returns confirms only (no refutes); Tier 3 must independently contribute
+        the refuting id."""
+        monkeypatch.setattr(config.settings, "hypothesis_grounding_llm_enabled", True)
+
+        async def judge(budget, *, hypothesis, watch_for, candidates):
+            # The judge, seeing only watch_for-similar rows, confirms 700 and
+            # calls the counterexample irrelevant — it never flags a refute.
+            return [700], []
+        monkeypatch.setattr(hypothesis, "_llm_judge_hypothesis_evidence", judge)
+
+        async def fake_ltp(pool_arg, edge_ids, strength=None):
+            pass
+        import nmem_sym.plasticity as plasticity
+        monkeypatch.setattr(plasticity, "apply_ltp", fake_ltp)
+
+        row = self._pred_row()
+        row["test_predicate"]["refute_when"] = "metformin raised glucose"
+        row["test_predicate"]["refute_query_hint"] = "metformin raised glucose"
+        pool = FakePool()
+        pool.pending_rows = [row]
+        # 700 is the confirming row the judge sees; 999 is the counterexample the
+        # judge did not flag — only the refute_when search surfaces it as refuting.
+        pool.ltm_matches = [
+            {"id": 700, "content": "glucose fell", "metadata": None},
+            {"id": 999, "content": "glucose rose after metformin", "metadata": None},
+        ]
+        stats = await hypothesis.auto_ground_hypotheses(
+            pool, self._embedder(),
+            vllm_backends=["http://b"], vllm_model="m",
+        )
+        # Pre-fix (early return on the judge branch) this was 0; the refute_when
+        # search never ran on the default LLM path.
+        assert stats.accumulated_refuting == 1
+        assert stats.accumulated_confirming == 1
+
+    @pytest.mark.asyncio
     async def test_budget_caps_llm_calls_per_pass(self, monkeypatch):
         """#2: at most hypothesis_grounding_llm_max_per_cycle judge calls; the
         rest fall through to embedding-only."""

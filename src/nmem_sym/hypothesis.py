@@ -2237,6 +2237,15 @@ async def _check_ltm_observation(
     # fetch below (see _self_authored_clause). '' when disabled → prior SQL.
     excl = _self_authored_clause()
 
+    # Confirming/refuting partitions accumulate across the tiers below. Tier 1
+    # (LLM judge) may fill them; otherwise Tier 2 (embedding partition) does.
+    # Tier 3 (the dedicated refute_when search) then runs on TOP of whichever
+    # ran — it is the ONLY channel that discovers disputes (T059), so it must
+    # never be short-circuited by the confirming tier that happened to run.
+    confirming_ids: list[int] = []
+    refuting_ids: list[int] = []
+    llm_judged = False
+
     # ── Tier 1: LLM judge (enhancement #1/#2) ──
     if llm_ctx is not None and llm_ctx.remaining > 0:
         try:
@@ -2276,62 +2285,58 @@ async def _check_ltm_observation(
                 candidates=candidates,
             )
             if judged is not None:
+                # The judge's confirms/refutes partition stands for this pass;
+                # Tier 2 is skipped, but Tier 3 (refute_when) still runs below.
                 confirming_ids, refuting_ids = judged
-                # Same per-pass cap as the embedding path so one batch can't
-                # over-shoot the threshold in a single cycle.
-                confirming_ids = confirming_ids[:3]
-                refuting_ids = refuting_ids[:3]
-                return (len(confirming_ids), len(refuting_ids),
-                        confirming_ids + refuting_ids)
+                llm_judged = True
             # judged is None → LLM error; fall through to embedding-only.
 
     # ── Tier 2: embedding-only (default + fallback) ──
-    # Confirming/refuting partition runs in one query — fetch matches,
-    # then partition by metadata.supports flag.
-    matches = await pool.fetch(
-        f"""
-        SELECT id, content, metadata,
-               1 - (embedding <=> $1::vector) AS similarity
-        FROM nmem_long_term_memory
-        WHERE created_at > $2
-          AND embedding IS NOT NULL
-          AND 1 - (embedding <=> $1::vector) > {sim}{excl}{_foreign_annotation_clause(3)}
-        ORDER BY similarity DESC
-        LIMIT 10
-        """,
-        # nmem_long_term_memory.created_at is naive (TIMESTAMP); this row's
-        # created_at is aware (symbol_* is TIMESTAMPTZ). Strip tz so asyncpg
-        # doesn't reject a naive-vs-aware comparison. (nmem's 0.9.2 bug class.)
-        json.dumps(emb), _naive(row["created_at"]), str(row["id"]),
-    )
-
-    confirming_ids: list[int] = []
-    refuting_ids: list[int] = []
-    for m in matches:
-        # Codex P1 dedupe — skip evidence we already counted on a
-        # previous cycle. Without this, the same LTM row would
-        # accumulate +1 each pass and trip the threshold falsely.
-        if m["id"] in seen_ids:
-            continue
-        metadata = m["metadata"] or {}
-        if isinstance(metadata, str):
-            try:
-                metadata = json.loads(metadata)
-            except Exception:
-                metadata = {}
-        # T011: a targeted annotation for a DIFFERENT hypothesis is private to
-        # that hypothesis — skip it entirely (its supports polarity must not
-        # bleed onto this topically-similar one).
-        if _annotation_is_foreign(metadata, row["id"]):
-            continue
-        if isinstance(metadata, dict) and metadata.get("supports") is False:
-            # Explicit refutation tag — always counts as refuting
-            # regardless of predicate polarity.
-            refuting_ids.append(m["id"])
-        elif polarity == "refutes":
-            refuting_ids.append(m["id"])
-        else:
-            confirming_ids.append(m["id"])
+    # Only when the LLM judge did NOT classify this pass — otherwise its
+    # confirms/refutes partition already stands and re-partitioning the same
+    # rows by the coarse cosine gate would double-count them.
+    if not llm_judged:
+        matches = await pool.fetch(
+            f"""
+            SELECT id, content, metadata,
+                   1 - (embedding <=> $1::vector) AS similarity
+            FROM nmem_long_term_memory
+            WHERE created_at > $2
+              AND embedding IS NOT NULL
+              AND 1 - (embedding <=> $1::vector) > {sim}{excl}{_foreign_annotation_clause(3)}
+            ORDER BY similarity DESC
+            LIMIT 10
+            """,
+            # nmem_long_term_memory.created_at is naive (TIMESTAMP); this row's
+            # created_at is aware (symbol_* is TIMESTAMPTZ). Strip tz so asyncpg
+            # doesn't reject a naive-vs-aware comparison. (nmem's 0.9.2 bug class.)
+            json.dumps(emb), _naive(row["created_at"]), str(row["id"]),
+        )
+        for m in matches:
+            # Codex P1 dedupe — skip evidence we already counted on a
+            # previous cycle. Without this, the same LTM row would
+            # accumulate +1 each pass and trip the threshold falsely.
+            if m["id"] in seen_ids:
+                continue
+            metadata = m["metadata"] or {}
+            if isinstance(metadata, str):
+                try:
+                    metadata = json.loads(metadata)
+                except Exception:
+                    metadata = {}
+            # T011: a targeted annotation for a DIFFERENT hypothesis is private
+            # to that hypothesis — skip it entirely (its supports polarity must
+            # not bleed onto this topically-similar one).
+            if _annotation_is_foreign(metadata, row["id"]):
+                continue
+            if isinstance(metadata, dict) and metadata.get("supports") is False:
+                # Explicit refutation tag — always counts as refuting
+                # regardless of predicate polarity.
+                refuting_ids.append(m["id"])
+            elif polarity == "refutes":
+                refuting_ids.append(m["id"])
+            else:
+                confirming_ids.append(m["id"])
 
     # ── Tier 3: search for the REFUTING observation in its own right ──
     #
@@ -2343,9 +2348,12 @@ async def _check_ltm_observation(
     # contradicting — an accident, not a test.
     #
     # `refute_when` is a different observation, so it needs its own embedding and
-    # its own search. Runs on the embedding tier regardless of whether the LLM
-    # judge ran, because a missing LLM budget must not silently remove the only
-    # channel through which the agent can discover it was wrong.
+    # its own search. Runs after WHICHEVER confirming tier ran — Tier 1 (LLM
+    # judge) and Tier 2 (embedding) both fall through to here (T059). The LLM
+    # judge only ever sees candidates fetched by the `watch_for` embedding, so
+    # without this a judge-confirmed belief would never have its counterexample
+    # searched — the confirming tier must not silently remove the only channel
+    # through which the agent can discover it was wrong.
     refute_query = (predicate.get("refute_query_hint")
                     or predicate.get("refute_when") or "")
     if refute_query:
