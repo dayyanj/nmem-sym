@@ -130,6 +130,32 @@ def test_temporal_self_inputs_includes_phase2_when_interval_given():
     assert "exploration" in full["oscillators"]
 
 
+def test_effective_consolidation_interval_bounded_by_reflection(monkeypatch):
+    ch = Chronos("a")
+    base = 64800.0
+    # force reflection to its extremes by stubbing the oscillator value
+    monkeypatch.setattr(ch, "oscillator_value", lambda name, now=None: 1.0)   # reflection-peak
+    assert ch.effective_consolidation_interval(base, now=0) == pytest.approx(base * 0.7)  # shorter
+    monkeypatch.setattr(ch, "oscillator_value", lambda name, now=None: -1.0)  # reflection-trough
+    assert ch.effective_consolidation_interval(base, now=0) == pytest.approx(base * 1.3)  # longer
+    monkeypatch.setattr(ch, "oscillator_value", lambda name, now=None: 0.0)
+    assert ch.effective_consolidation_interval(base, now=0) == pytest.approx(base)          # neutral
+
+
+def test_novelty_passive_factor_bounded_and_directional(monkeypatch):
+    ch = Chronos("a")
+    base = 0.002
+    monkeypatch.setattr(ch, "oscillator_value", lambda name, now=None: 1.0)   # exploration-peak
+    hi = ch.novelty_passive_factor(base, now=0, household_active=1.0)          # + active household
+    lo_ch = Chronos("b")
+    monkeypatch.setattr(lo_ch, "oscillator_value", lambda name, now=None: -1.0)  # exploration-trough
+    lo = lo_ch.novelty_passive_factor(base, now=0, household_active=0.0)       # + quiet household
+    assert hi > base and lo < base                     # more exploratory hot, conservative cold
+    assert base * 0.5 <= lo and hi <= base * 1.6       # clamped both ends
+    # no household data → household term drops out (no crash, still exploration-driven)
+    assert ch.novelty_passive_factor(base, now=0, household_active=None) > base
+
+
 @pytest.mark.asyncio
 async def test_flush_debounces_and_forces():
     ch = Chronos("x")

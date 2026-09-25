@@ -456,6 +456,12 @@ class SymSettings(BaseSettings):
     # the agent anticipates them ("they'll appear soon") and notices deviations ("unusual"), surfaced in
     # the boot-state readout. Sensing only — it does NOT itself send a proactive message. Default OFF.
     chronos_expectations_enabled: bool = Field(default=False, description="Learn each person's arrival rhythm (chat turns) and surface anticipation (expected-soon / unusual-absence / off-schedule) in the TEMPORAL SELF readout. Requires chronos_enabled.")
+    # Phase 4b: gentle oscillator→behaviour coupling. Reflection oscillator modulates the consolidation
+    # interval; exploration oscillator + the learned household-active signal modulate the NOVELTY drive's
+    # passive accumulation (more exploratory at exploration-peak / when the household is active, more
+    # conservative in their quiet hours). Bounded, never touches arbitration ranking, always subordinate
+    # to a direct request (shapes AUTONOMOUS drive pressure only). Default OFF (behaviour).
+    chronos_behaviour_enabled: bool = Field(default=False, description="Let the temporal oscillators + learned household rhythm gently bias autonomous behaviour: reflection→consolidation cadence, exploration+household→novelty accumulation. Bounded; requires chronos_enabled + drives; a direct request always wins.")
 
     # ── Outcome surprise (endogenous prediction-error) ───────
     outcome_surprise_enabled: bool = Field(default=False, description="Appraise each action outcome against a per-key EWMA and emit outcome.surprising events.")

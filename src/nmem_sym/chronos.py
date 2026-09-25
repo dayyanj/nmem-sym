@@ -205,6 +205,45 @@ class Chronos:
             out[name] = {"value": round(v, 3), "phase": _phase_word(v, s)}
         return out
 
+    # ── Phase 4b: gentle behaviour coupling (oscillators → what the agent does) ──────────────────
+    def oscillator_value(self, name: str, now: float | None = None) -> float:
+        """Raw value of oscillator ``name`` at ``now`` (sin, [-1,1]), with its persisted phase offset.
+        0.0 for an unknown oscillator. The behaviour couplings read this to bias autonomous tendency."""
+        now = now if now is not None else time.time()
+        if name not in OSCILLATORS:
+            return 0.0
+        phases = self.oscillator_phases if isinstance(self.oscillator_phases, dict) else {}
+        try:
+            offset = float(phases.get(name, 0.0) or 0.0)
+        except (TypeError, ValueError):
+            offset = 0.0
+        v, _ = _oscillator(name, now, offset)
+        return v
+
+    def effective_consolidation_interval(self, base_interval: float, now: float | None = None,
+                                         *, k_reflection: float = 0.3) -> float:
+        """Reflection oscillator modulates the consolidation interval: at reflection-peak the interval
+        SHORTENS (pressure builds faster → she consolidates/reflects more on that phase of the cycle),
+        and lengthens at the reflection trough. Bounded to ±k so it can never runaway or stall."""
+        now = now if now is not None else time.time()
+        refl = self.oscillator_value("reflection", now)           # [-1, 1]
+        factor = max(1.0 - k_reflection, min(1.0 + k_reflection, 1.0 - k_reflection * refl))
+        return base_interval * factor
+
+    def novelty_passive_factor(self, base_rate: float, now: float | None = None,
+                               *, household_active: float | None = None,
+                               k_explore: float = 0.4, k_household: float = 0.3) -> float:
+        """The bounded multiplier for the NOVELTY drive's passive accumulation: MORE exploratory at the
+        exploration oscillator's peak (endogenous rhythm) and when the household is active (entrained to
+        the human's real rhythm via the learned arrival distribution); more CONSERVATIVE in their quiet
+        hours. ``household_active`` is p(now-hour) in [0,1] or None. Factor clamped to [0.5, 1.6] so the
+        rate can never explode or fall to zero. Returns ``base_rate * factor``."""
+        now = now if now is not None else time.time()
+        expl = self.oscillator_value("exploration", now)          # [-1, 1]
+        ha_term = ((household_active - 0.5) * 2.0) if household_active is not None else 0.0   # [-1, 1]
+        factor = max(0.5, min(1.6, 1.0 + k_explore * expl + k_household * ha_term))
+        return base_rate * factor
+
     def temporal_self_inputs(self, now: float | None = None, *,
                              consolidation_interval_s: float | None = None) -> dict:
         """The durable clock readout for the boot snapshot's TEMPORAL SELF block — elapsed spans only

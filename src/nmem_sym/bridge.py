@@ -2324,6 +2324,11 @@ class SymbolBridge:
         # the temporal organism keeps advancing across restarts. Inert unless chronos_enabled.
         await self._safe("chronos_load", self._maybe_load_temporal())
 
+        # Chronos (Phase 4b): gentle oscillator→behaviour coupling — bias the novelty drive's passive
+        # accumulation by the exploration rhythm + learned household activity. BEFORE arbitration so the
+        # modulated rate applies this tick. Inert unless chronos_behaviour_enabled.
+        await self._safe("chronos_behaviour", self._apply_temporal_behaviour())
+
         # §10/R4: refresh the recall-backoff eligibility projection out-of-band (here, async), so
         # the synchronous seed_recall pump can consult it without touching the DB. One indexed query
         # per tick; fail-open. Inert unless the contract flag is on.
@@ -2882,6 +2887,40 @@ class SymbolBridge:
             await ch.flush(self._graph.pool)
         except Exception as e:  # noqa: BLE001
             log.debug("chronos flush failed: %s", e)
+
+    async def _apply_temporal_behaviour(self) -> None:
+        """Chronos Phase 4b: gentle, bounded oscillator→behaviour coupling — the endogenous rhythms +
+        the learned household rhythm bias AUTONOMOUS tendency. Modulates the NOVELTY drive's passive
+        accumulation (more exploratory at the exploration-oscillator peak / when the household is active;
+        conservative in their quiet hours). Never touches arbitration ranking; the factor is clamped so
+        the rate can't explode or vanish; a direct request always wins (this only shapes background drive
+        pressure). The reflection→consolidation coupling is applied in _maybe_dreamstate_on_time. Runs
+        each tick before arbitration; gated on chronos_behaviour_enabled; fail-open."""
+        ch = getattr(self, "_chronos", None)
+        drives = self._drives
+        if ch is None or drives is None or not config.settings.chronos_behaviour_enabled:
+            return
+        try:
+            import time as _t
+            now = _t.time()
+            # Refresh the learned household-active signal on a slow cadence (it's a DB read, not per-tick).
+            mono = _t.monotonic()
+            if mono - getattr(self, "_household_active_at", 0.0) > 300.0:
+                self._household_active_at = mono
+                try:
+                    from nmem_sym import temporal_expectations as te
+                    self._household_active = await te.household_activity_level(
+                        self._graph.pool, self.effective_owner(), now)
+                except Exception:  # noqa: BLE001
+                    self._household_active = None
+            novelty = drives.drives.get("novelty")
+            if novelty is not None:
+                from nmem_sym.drives import PASSIVE_PRESSURES
+                base = PASSIVE_PRESSURES.get("novelty", 0.0)
+                novelty.passive_rate = ch.novelty_passive_factor(
+                    base, now, household_active=getattr(self, "_household_active", None))
+        except Exception as e:  # noqa: BLE001 — behaviour coupling is additive; never break the tick
+            log.debug("chronos behaviour coupling failed: %s", e)
 
     async def record_human_arrival(self, principal: str, occurred_at: float | None = None) -> None:
         """Chronos Phase 3: record that a person interacted NOW — the arrival signal the temporal-
@@ -7210,6 +7249,10 @@ class SymbolBridge:
         import time as _t
         interval = config.settings.chronos_consolidation_interval_s
         now = _t.time()
+        # Phase 4b: the reflection oscillator gently shortens/lengthens the interval (reflection-peak →
+        # consolidate/reflect sooner). Bounded ±k; only when behaviour coupling is on.
+        if config.settings.chronos_behaviour_enabled:
+            interval = ch.effective_consolidation_interval(interval, now)
         if not ch.consolidation_due(now, interval):
             return
         mono = _t.monotonic()

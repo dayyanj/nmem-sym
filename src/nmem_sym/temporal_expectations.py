@@ -132,6 +132,34 @@ async def top_person(pool, owner_agent: str) -> str | None:
     return row["counterpart_ref"] if row is not None else None
 
 
+async def household_activity_level(pool, owner_agent: str, now: float | None = None) -> float | None:
+    """p(now's LOCAL hour) for the agent's primary human — the "household is active right now" signal in
+    [0,1], learned from real arrivals (the zeitgeber). The Phase-4b behaviour coupling uses it to be more
+    exploratory during the human's usual active hours and conservative in their quiet hours. None when
+    there isn't enough data. Read-only; fail-open."""
+    now = now if now is not None else datetime.now(timezone.utc).timestamp()
+    person = await top_person(pool, owner_agent)
+    if not person:
+        return None
+    try:
+        await pool.execute(TEMPORAL_EXPECTATIONS_TABLE_SQL)
+        row = await pool.fetchrow(
+            "SELECT buckets, days_active FROM symbol_temporal_expectations "
+            "WHERE owner_agent = $1 AND counterpart_ref = $2", owner_agent, person)
+    except Exception as e:  # noqa: BLE001
+        log.debug("household_activity_level failed: %s", e)
+        return None
+    if row is None:
+        return None
+    days_active = int(row["days_active"] or 0)
+    if days_active < _MIN_DAYS_FOR_ANTICIPATION:
+        return None
+    b = row["buckets"]
+    buckets = (json.loads(b) if isinstance(b, str) else b) or {}
+    probs = _probabilities(buckets, days_active)
+    return probs.get(_local(now)[0], 0.0)
+
+
 async def anticipation(pool, owner_agent: str, counterpart_ref: str,
                        now: float | None = None) -> dict | None:
     """Read the CURRENT moment against a person's learned rhythm. Returns None when there isn't enough
