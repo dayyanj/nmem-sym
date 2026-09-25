@@ -227,6 +227,48 @@ async def test_diffuse_verify_honest_zero_no_dreamstate(monkeypatch):
     dreamstate_spy.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_diffuse_infogain_verify_tests_the_selected_claim(monkeypatch):
+    """T062: a diffuse info-gain verify must not just FEED explanations for the chosen
+    discriminating hypothesis — it must TEST it. When grounding commits a verdict the diffuse
+    verify discharges (1.0); the abductive feed still runs first (feed + test)."""
+    monkeypatch.setattr(sym_config.settings, "hypothesis_posterior_enabled", True)
+    monkeypatch.setattr("nmem_sym.hypothesis.select_discriminating_experiment",
+                        AsyncMock(return_value=42))
+    ground = AsyncMock(return_value=HypothesisGroundingStats(checked=1, confirmed=1))
+    monkeypatch.setattr("nmem_sym.hypothesis.auto_ground_hypotheses", ground)
+    bridge = _uncertainty_bridge(monkeypatch)
+    trig = AsyncMock()
+    bridge._trigger_abductive_for_disputed = trig
+
+    result = await bridge._do_verification(None)
+
+    assert result == 1.0                                          # real verdict → honest discharge
+    trig.assert_awaited_once()                                    # FEED still runs
+    assert trig.await_args.args[0] == {"hypothesis_id": 42}
+    ground.assert_awaited_once()                                  # and the selected claim is TESTED
+    assert ground.await_args.kwargs["hypothesis_ids"] == [42]
+
+
+@pytest.mark.asyncio
+async def test_diffuse_infogain_verify_honest_zero_without_verdict(monkeypatch):
+    """T062: the selected claim is tested but grounding commits no transition → honest 0.0
+    (diffuse pressure persists), and the claim was actually grounded (not merely fed)."""
+    monkeypatch.setattr(sym_config.settings, "hypothesis_posterior_enabled", True)
+    monkeypatch.setattr("nmem_sym.hypothesis.select_discriminating_experiment",
+                        AsyncMock(return_value=7))
+    ground = AsyncMock(return_value=HypothesisGroundingStats(checked=1, skipped_no_evidence=1))
+    monkeypatch.setattr("nmem_sym.hypothesis.auto_ground_hypotheses", ground)
+    bridge = _uncertainty_bridge(monkeypatch)
+    bridge._trigger_abductive_for_disputed = AsyncMock()
+
+    result = await bridge._do_verification(None)
+
+    assert result == 0.0
+    ground.assert_awaited_once()
+    assert ground.await_args.kwargs["hypothesis_ids"] == [7]
+
+
 # ── BACKOFF (Law 5) — no-verdict accrues futility + suspends the target ───────
 
 @pytest.mark.asyncio

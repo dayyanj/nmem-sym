@@ -6459,13 +6459,35 @@ class SymbolBridge:
                          "most-discriminating experiment among competing sets", chosen)
                 self._stats.verifications_run += 1
                 self._stats.last_verification_at = datetime.now(timezone.utc)
-                # The abductive rechallenge FEEDS candidate explanations (LLM generation); it is not
-                # itself a source-state transition, so a DIFFUSE verify that only generated must
-                # honest-0 (Law 6) — discharge is re-earned when the resulting hypotheses ground.
-                # (Targeted verify carries a concern whose grounding verdict discharges; this diffuse
-                # path has no bound target to resolve.)
+                # FEED: the abductive rechallenge generates candidate explanations (LLM generation);
+                # it is not itself a source-state transition, so it never discharges on its own (Law 6).
                 await self._trigger_abductive_for_disputed({'hypothesis_id': chosen})
-                return 0.0
+                # T062: TEST the selected claim. select_discriminating_experiment picked the
+                # front-runner of the least-discriminated competing set precisely so verifying IT
+                # yields the most information (confirming collapses the set; refuting redistributes
+                # it) — but the diffuse path used to only FEED and never actually run the experiment,
+                # so the chosen claim stayed unevaluated while compute went to more alternatives.
+                # Run the deterministic grounding watcher on `chosen` (age-bypassed, LLM-judged if
+                # enabled). A committed verdict is a real source-state transition → honest discharge
+                # (Law 1); no verdict → honest 0.0 (the diffuse pressure persists, re-earned when the
+                # claim later grounds). No bound concern to resolve on the diffuse path.
+                try:
+                    from .hypothesis import auto_ground_hypotheses
+                    from .drive_events import drive_emit
+                    embedder = getattr(self._graph, "_embedder", None)
+                    stats = await auto_ground_hypotheses(
+                        pool, embedder, event_emitter=drive_emit,
+                        hypothesis_ids=[int(chosen)],
+                        vllm_backends=getattr(self._graph, "vllm_backends", None),
+                        vllm_model=getattr(self._graph, "vllm_model", None))
+                    if (stats.confirmed + stats.disputed) > 0:
+                        log.info("Drive verify (info-gain): hypothesis #%s reached a verdict "
+                                 "(grounded %d, disputed %d)", chosen, stats.confirmed, stats.disputed)
+                        return 1.0
+                    return 0.0
+                except Exception as e:  # noqa: BLE001 — a verify must never crash the drive loop
+                    log.warning("Drive verify (info-gain) grounding #%s failed: %s", chosen, e)
+                    return 0.0
 
         count = await pool.fetchval("""
             SELECT count(*) FROM symbol_hypotheses
