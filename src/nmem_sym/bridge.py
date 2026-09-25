@@ -2489,6 +2489,10 @@ class SymbolBridge:
         # runs post-arbitration. No-op when dream_node_backlog == 0 or growth is below threshold.
         await self._safe("dreamstate_backlog", self._maybe_dreamstate_on_growth())
 
+        # Chronos (Phase 2): consolidation from accumulated time-pressure (inert unless the behaviour
+        # flag is on). Placed beside the growth trigger — both are post-arbitration dreamstate paths.
+        await self._safe("dreamstate_on_time", self._maybe_dreamstate_on_time())
+
         return intents
 
     async def _audit_damped_stamps(self) -> None:
@@ -4057,7 +4061,8 @@ class SymbolBridge:
                 await self._maybe_load_temporal()
                 ch = getattr(self, "_chronos", None)
                 if ch is not None:
-                    out["temporal_self"] = ch.temporal_self_inputs()
+                    out["temporal_self"] = ch.temporal_self_inputs(
+                        consolidation_interval_s=config.settings.chronos_consolidation_interval_s)
             except Exception as e:  # noqa: BLE001
                 log.debug("continuity_inputs: temporal self failed: %s", e)
 
@@ -7163,6 +7168,31 @@ class SymbolBridge:
         if current - self._last_dream_node_count >= threshold:
             await self._do_dreamstate()   # resets _last_dream_node_count on completion
 
+    async def _maybe_dreamstate_on_time(self) -> None:
+        """Chronos (Phase 2): consolidation from ACCUMULATED PRESSURE, not a schedule. When the
+        consolidation pressure (time since the last dream) reaches its interval, run a dreamstate —
+        the same entry the coherence drive and the midnight cron use. ``_do_dreamstate`` stamps
+        ``note_consolidation`` (before the work), which discharges the pressure so this fires ONCE and
+        resets. An in-process cooldown bounds re-attempts if the keeper gate skips the run (a shared-
+        graph contributor never dreams, so its pressure would otherwise re-trigger every tick).
+        Default OFF (behaviour); the midnight cron remains a backstop until this is proven."""
+        ch = getattr(self, "_chronos", None)
+        if ch is None or not config.settings.chronos_consolidation_enabled:
+            return
+        import time as _t
+        interval = config.settings.chronos_consolidation_interval_s
+        now = _t.time()
+        if not ch.consolidation_due(now, interval):
+            return
+        mono = _t.monotonic()
+        if mono - getattr(self, "_last_time_dream_mono", 0.0) < min(interval, 3600.0):
+            return   # bound re-attempts (keeper-skipped / slow path) to at most hourly
+        self._last_time_dream_mono = mono
+        base = ch._consolidation_baseline() or now
+        log.info("Chronos: consolidation pressure reached threshold (%.1fh since last) → dreamstate",
+                 (now - base) / 3600.0)
+        await self._do_dreamstate()
+
     async def _do_dreamstate(self, target: dict | None = None) -> int | None:
         # B-ii: a contributor never runs dreamstate on the shared graph — this also catches the
         # DRIVE-triggered paths (_handle_drive_intent / verify) that call here directly, past the
@@ -7185,6 +7215,10 @@ class SymbolBridge:
         if _ch is not None:
             try:
                 _ch.note_consolidation()
+                # Make the consolidation event durable IMMEDIATELY (force past the debounce): a
+                # completed dream is a real, infrequent (~18h) landmark — it should survive a crash in
+                # the next 60s rather than replaying pressure from the next activation.
+                await _ch.flush(self._graph.pool, force=True)
             except Exception:  # noqa: BLE001
                 pass
         stats = await self._graph.dreamstate_once()

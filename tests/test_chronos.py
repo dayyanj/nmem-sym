@@ -88,6 +88,48 @@ async def test_ensure_loaded_is_idempotent():
     assert ch.activation_at == first_activation
 
 
+def test_consolidation_pressure_rises_and_discharges():
+    ch = Chronos("a")
+    ch.activation_at = 1000.0          # no consolidation yet → baseline is activation
+    interval = 18 * 3600
+    assert ch.consolidation_pressure(1000.0, interval) == 0.0
+    assert ch.consolidation_pressure(1000.0 + 9 * 3600, interval) == pytest.approx(0.5)
+    assert ch.consolidation_pressure(1000.0 + 18 * 3600, interval) == 1.0
+    assert ch.consolidation_pressure(1000.0 + 40 * 3600, interval) == 1.0     # clamped
+    assert ch.consolidation_due(1000.0 + 18 * 3600, interval) is True
+    assert ch.consolidation_due(1000.0 + 17 * 3600, interval) is False
+    # a consolidation discharges the pressure (baseline moves to the dream time)
+    ch.note_consolidation(when=1000.0 + 18 * 3600)
+    assert ch.consolidation_pressure(1000.0 + 18 * 3600, interval) == 0.0
+
+
+def test_consolidation_baseline_prefers_last_consolidation():
+    ch = Chronos("a")
+    ch.activation_at = 1000.0
+    assert ch._consolidation_baseline() == 1000.0          # falls back to activation
+    ch.last_consolidation_at = 5000.0
+    assert ch._consolidation_baseline() == 5000.0          # real consolidation wins
+
+
+def test_oscillators_surface_slow_rhythms_with_phase_words():
+    ch = Chronos("a")
+    osc = ch.oscillators(now=1_790_000_000.0)
+    assert set(osc.keys()) == {"exploration", "reflection"}
+    for v in osc.values():
+        assert -1.0 <= v["value"] <= 1.0
+        assert v["phase"] in {"peak", "rising", "waning", "low"}
+
+
+def test_temporal_self_inputs_includes_phase2_when_interval_given():
+    ch = Chronos("a")
+    ch.identity_began_at, ch.activation_at = 100.0, 1000.0
+    base = ch.temporal_self_inputs(now=1000.0 + 9 * 3600)          # no interval → phase-1 only
+    assert "consolidation_pressure" not in base and "oscillators" not in base
+    full = ch.temporal_self_inputs(now=1000.0 + 9 * 3600, consolidation_interval_s=18 * 3600)
+    assert full["consolidation_pressure"] == pytest.approx(0.5)
+    assert "exploration" in full["oscillators"]
+
+
 @pytest.mark.asyncio
 async def test_flush_debounces_and_forces():
     ch = Chronos("x")

@@ -1,7 +1,7 @@
 # The Temporal Organism — an endogenous "biological clock" for agents
 
-> Status: **Phase 1 SHIPPED** (the clocks; `chronos.py`, migration 043). Phases 2–4 designed here,
-> not yet built. Founder brief 2026-09-25.
+> Status: **Phases 1–2 SHIPPED** — P1 the clocks (`chronos.py`, migration 043); P2 consolidation-from-
+> pressure + oscillators (sensing). Phases 3–4 designed here, not yet built. Founder brief 2026-09-25.
 
 ## Thesis
 Reading the clock (`current_time`, the prompt's grounding line) makes time **metadata**. We want time
@@ -70,12 +70,18 @@ Sensing-only (no behaviour change). Also structurally hardens date-grounding: "n
 become first-class persisted state, not a value the LLM must remember to fetch. Flag
 `NMEM_SYM_CHRONOS_ENABLED`. *Verified live: the row round-trips a restart — age continuous, awake resets.*
 
-### Phase 2 — pressure-based consolidation + oscillators
-A `consolidation_pressure` drive accumulates with time-since-`last_consolidation_at` → crosses
-threshold → proposes `memory_consolidation` via the existing drive→intent→`_do_dreamstate` path
-(mirror `coherence`→dreamstate), **retiring the midnight cron** (`dreamstate.py` `_loop`). Add the
-oscillators (persist phase in `oscillator_phases`; advance across downtime from `saved_at`). Coupling
-to behaviour stays light here.
+### Phase 2 — pressure-based consolidation + oscillators (SHIPPED)
+`Chronos.consolidation_pressure(now, interval)` rises in [0,1] with time-since-`last_consolidation_at`
+(baseline falls back to `activation_at` so a fresh boot waits an interval). When it reaches 1.0,
+`bridge._maybe_dreamstate_on_time` (a tick sibling of `_maybe_dreamstate_on_growth`, cooldown-bounded)
+fires `_do_dreamstate` — the same entry the coherence drive + cron use — which stamps
+`note_consolidation` (immediate force-flush) so the pressure discharges + persists. So consolidation
+arises from accumulated NEED, not a schedule; the midnight cron stays a **backstop** (retire once
+proven). Flag `chronos_consolidation_enabled` (default OFF, behaviour) + `chronos_consolidation_interval_s`
+(18h). **Oscillators** (`sin(2π·φ)`, wall-anchored + persisted offset) surfaced as slow rhythms
+(exploration 3.7d, reflection 11d) in the readout — sensing only (they bias behaviour in P4). *Verified
+live: the pressure trigger fired a dreamstate (log), the reset persisted (round-trip), and the readout
+shows "memory consolidation fresh; rhythms: exploration peak, reflection low".*
 
 ### Phase 3 — temporal expectations + entrainment
 A learner over `symbol_interaction_events` builds per-(principal, time-bucket) **arrival

@@ -447,6 +447,11 @@ class SymSettings(BaseSettings):
 
     # ── Chronos: endogenous temporal state ("biological clock", Phase 1 — the clocks) ───────
     chronos_enabled: bool = Field(default=False, description="Persist the agent's temporal anchors (age / awake / last-consolidation) in symbol_temporal_state and surface a TEMPORAL SELF block in the wake snapshot. A dynamical state outside the LLM that survives restarts. Phase 1 (clocks) is sensing-only; oscillators/expectations/behaviour are later phases.")
+    # Phase 2: consolidation-from-pressure. When a rising consolidation pressure (time since last dream)
+    # crosses threshold, propose a dreamstate via the same _do_dreamstate the coherence drive uses —
+    # so consolidation arises from accumulated need, not a midnight schedule. Default OFF (behaviour).
+    chronos_consolidation_enabled: bool = Field(default=False, description="When consolidation pressure (time since last dream) reaches the interval, trigger a dreamstate. Retires the midnight cron once proven; the cron stays as a backstop. Requires chronos_enabled + drives.")
+    chronos_consolidation_interval_s: float = Field(default=64800.0, description="Seconds of no consolidation at which consolidation pressure reaches 1.0 (due). Default 18h.")
 
     # ── Outcome surprise (endogenous prediction-error) ───────
     outcome_surprise_enabled: bool = Field(default=False, description="Appraise each action outcome against a per-key EWMA and emit outcome.surprising events.")

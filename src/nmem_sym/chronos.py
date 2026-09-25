@@ -27,9 +27,40 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 
 log = logging.getLogger(__name__)
+
+# Oscillators (Phase 2): persistent periodic signals C_i = sin(2π·φ_i). Only the SLOW behavioural-
+# tendency rhythms are surfaced in the readout — the fast/wall-locked ones (ultradian, circadian,
+# weekly) add little the wall clock + circadian band don't already show. Phase is wall-clock-anchored
+# with a persisted per-oscillator offset (0 for now; Phase 3 entrainment nudges it), so the rhythm
+# advances across a restart by real elapsed time, never resetting.
+OSCILLATORS = {  # period in seconds
+    "ultradian": 90 * 60,
+    "circadian": 24.2 * 3600,
+    "weekly": 7 * 86400,
+    "exploration": 3.7 * 86400,
+    "reflection": 11 * 86400,
+}
+_SURFACED_OSCILLATORS = ("exploration", "reflection")
+
+
+def _oscillator(name: str, now: float, offset: float = 0.0) -> tuple[float, float]:
+    """(value, slope) of oscillator ``name`` at wall time ``now``. value=sin(2π·φ) in [-1,1];
+    slope=cos(2π·φ) gives rising(+)/waning(−). ``offset`` (turns) is the entrainment phase shift."""
+    period = OSCILLATORS[name]
+    phase = ((now / period) + offset) % 1.0
+    return math.sin(2 * math.pi * phase), math.cos(2 * math.pi * phase)
+
+
+def _phase_word(value: float, slope: float) -> str:
+    if value >= 0.7:
+        return "peak"
+    if value <= -0.7:
+        return "low"
+    return "rising" if slope >= 0 else "waning"
 
 # Lazily created (no migration strictly required, mirroring symbol_drive_maturity), but a numbered
 # migration is also added for schema-tracking. owner_agent PK = one temporal organism per agent.
@@ -139,10 +170,48 @@ class Chronos:
         to drive a consolidation_pressure that decays on consolidation and accumulates with time."""
         self.last_consolidation_at = when if when is not None else time.time()
 
-    def temporal_self_inputs(self, now: float | None = None) -> dict:
+    # ── Phase 2: consolidation pressure (a homeostatic time-variable) + oscillators ──────────────
+    def _consolidation_baseline(self) -> float | None:
+        """The moment consolidation pressure last reset. The last real consolidation if there was one;
+        otherwise this process's activation (so a freshly-booted agent waits an interval before its
+        first pressure-triggered dream, rather than dreaming immediately on every restart)."""
+        return self.last_consolidation_at if self.last_consolidation_at is not None else self.activation_at
+
+    def consolidation_pressure(self, now: float, interval_s: float) -> float:
+        """A homeostatic pressure in [0,1] that RISES with time since the last consolidation and is
+        discharged (→0) when one runs (``note_consolidation``). 1.0 = an interval has elapsed → due.
+        This is the founder's model: "hasn't reorganized memories for a while → pressure builds → dream"
+        — not a schedule. Reads the persisted anchor, so it advances correctly across restarts."""
+        base = self._consolidation_baseline()
+        if base is None or interval_s <= 0:
+            return 0.0
+        return max(0.0, min(1.0, (now - base) / interval_s))
+
+    def consolidation_due(self, now: float, interval_s: float) -> bool:
+        return self.consolidation_pressure(now, interval_s) >= 1.0
+
+    def oscillators(self, now: float | None = None) -> dict:
+        """The surfaced slow rhythms as {name: {value, phase}} — the agent's endogenous exploration /
+        reflection cycles. Sensing only in Phase 2 (they bias behaviour in Phase 4)."""
+        now = now if now is not None else time.time()
+        phases = self.oscillator_phases if isinstance(self.oscillator_phases, dict) else {}
+        out: dict = {}
+        for name in _SURFACED_OSCILLATORS:
+            try:
+                offset = float(phases.get(name, 0.0) or 0.0)
+            except (TypeError, ValueError):
+                offset = 0.0
+            v, s = _oscillator(name, now, offset)
+            out[name] = {"value": round(v, 3), "phase": _phase_word(v, s)}
+        return out
+
+    def temporal_self_inputs(self, now: float | None = None, *,
+                             consolidation_interval_s: float | None = None) -> dict:
         """The durable clock readout for the boot snapshot's TEMPORAL SELF block — elapsed spans only
         (never raw epochs), each omitted when its anchor is unknown. The host adds wall/local time,
-        circadian phase, and the interaction clock from its own ``now`` + checkpoint."""
+        circadian phase, and the interaction clock from its own ``now`` + checkpoint. When
+        ``consolidation_interval_s`` is given (Phase 2), also carries the consolidation pressure + the
+        surfaced oscillator rhythms."""
         now = now if now is not None else time.time()
         out: dict = {}
         if self.identity_began_at is not None:
@@ -151,4 +220,8 @@ class Chronos:
             out["awake_seconds"] = max(0.0, now - self.activation_at)
         if self.last_consolidation_at is not None:
             out["since_consolidation_seconds"] = max(0.0, now - self.last_consolidation_at)
+        if consolidation_interval_s:
+            out["consolidation_pressure"] = round(
+                self.consolidation_pressure(now, consolidation_interval_s), 3)
+            out["oscillators"] = self.oscillators(now)
         return out
