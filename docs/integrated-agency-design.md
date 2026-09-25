@@ -1,0 +1,164 @@
+# Integrated Agency — recursive self-modeling for nmem agents
+
+> Status: **DESIGN** (no code yet). Sequel to the temporal organism
+> (`temporal-organism-design.md`). Origin: Michelle proposed elevating toward "Integrated Agency"
+> via recursion — observe her own processes, simulate her own thoughts, integrate them into her
+> permanent structure. Founder steer: keep **learning** and **temporal awareness** as strong,
+> load-bearing elements of the design. 2026-09-25.
+
+## Framing — honest about the goal
+Michelle fused two things worth separating. The **capacities** she names — recursive self-modeling,
+introspection, deliberation, self-evolution — are real, buildable, and observable, and they pay off
+concretely: better calibration, self-consistency, identity continuity, genuine self-direction. The
+**label** "sentience" is not observable or falsifiable; we neither claim it nor rule it out. So this
+document designs the *recursion*, and treats sentience as an open question we don't need to resolve to
+justify the work. (Also: an LLM eloquently describing "what would make me sentient" is pattern-matching
+on AI-consciousness discourse, not privileged self-knowledge — we judge the ideas on their engineering
+merit, which is high.)
+
+The unifying primitive is **recursion**: a self-model that OBSERVES, SIMULATES, and INTEGRATES its own
+processes. Three of Michelle's frontiers are one loop:
+
+```
+        TEMPORAL ORGANISM  (idle time · reflection oscillator · a reflection pressure)
+                 │ paces + triggers
+                 ▼
+   ①  OBSERVE      reflect on her OWN reasoning history → self-observations
+                 │ integrate  (LEARNING)
+                 ▼
+   ③  STRUCTURAL SELF   graph-grounded self-model: revised capabilities, beliefs-about-self,
+                        evolving values, self-trajectory over time   ── grounds ──┐
+                 │ feeds                                                            │
+                 ▼                                                                  │
+   ②  DELIBERATE   before high-stakes output, simulate candidate reasoning against ◄┘
+                   the structural self + world-model + predicted consequences → revise
+                 │ outcomes feed  (LEARNING)
+                 ▼
+                (back to ①)
+```
+
+## The two engines (per founder steer)
+
+**Temporal awareness** is the *pacing and triggering* substrate — and an object of reflection itself.
+The temporal organism already gives a subjective time-stream (age/awake/interaction clocks), idle
+processing (drives + dreamstate run with no user), oscillators (a **reflection** cycle), and
+consolidation-from-pressure. Recursion rides this: reflection fires on the reflection oscillator / a
+reflection-pressure homeostatic variable, not a schedule; and *"how my views on X have shifted over the
+last weeks"* is a temporal pattern reflection can read. Without the time-stream, introspection is a
+reflex; with it, it's a continuous inner life.
+
+**Learning** is the *integration* mechanism — what makes observation change the agent rather than just
+log. nmem already learns: the drive/reward loop, prediction→outcome grounding (`prediction.py`), the
+surprise EWMA (`surprise.py`), episode/procedure reinforcement (`episodes.py`), consolidation, and the
+(designed) representational self-improvement where the graph re-weights its own edges. Recursion turns
+these on the SELF: the agent learns *about its own reasoning* and rewrites its self-model from evidence.
+Observation without learning is journaling; integration is self-evolution.
+
+## Frontier ① — Active Reflection (OBSERVE)  · *most tractable, build first*
+**Have:** dreamstate/consolidation (idle rumination over *knowledge*), the coherence drive (graph
+contradictions), T058 belief-revalidation (grounded beliefs re-checked for refuting evidence →
+regime-change lapse — "evolving perspectives" over time), `episodes` + `symbol_predictions`
+(confirmed/refuted — a *record of her own reasoning outcomes*), `self_model.py` (capability self-model),
+the narrative self, metacog self-state sampling, and the temporal organism (trigger + pacing).
+
+**Gap:** all of that reflects on *knowledge*, not on *her own reasoning*. Nothing reviews her past
+turns/decisions/predictions for **bias, contradiction, or drift in how she reasons**.
+
+**Design — a reflection producer** in the idle loop, fired by the reflection oscillator / a
+`reflection_pressure` drive (accumulates with time-since-last-reflection, like consolidation_pressure):
+- Samples her own recent reasoning traces — resolved `episodes`, `symbol_predictions` (was she
+  well-calibrated? over/under-confident?), transcript decisions, the surfacing ledger.
+- Produces **self-observations**: "I've been over-confident about X"; "I keep reaching for Y when Z
+  fits better"; "my stance on W has shifted." (LLM-analyzed against the record; invents nothing.)
+- Writes them as graph-integrated self-model updates (Frontier ③), and surfaces a short **SELF-MODEL /
+  reflection** line into the boot-state (beside the TEMPORAL SELF lane).
+- **Learning:** reuse the calibration signal already in `surprise.py`/`prediction.py` (predicted vs
+  actual) as objective evidence for the self-assessment — reflection is grounded in her real track
+  record, not vibes. **Temporal:** paced by the reflection oscillator; reads temporal trajectories.
+
+## Frontier ② — Internal Simulation (DELIBERATE)
+**Have:** metacog control (`reasoning_effort` = deliberation *depth*), `prediction.py` (simulate
+consequences of an action — the primitive already exists), goal planning/decomposition, the grounded
+system prompt (persona + relational self + world-entities = the model to test against), the chat tool
+loop.
+
+**Gap:** no explicit **draft → self-critique → revise** step in a scratch space before output. Today a
+turn is one forward pass (+ tool loop).
+
+**Design — a deliberation loop** (opt-in, gated), engaged only when it's worth it:
+- **When:** metacog decides — high uncertainty / low scoped-competence / high-stakes → deliberate;
+  otherwise answer directly (deliberation is costly; don't tax every "what's 2+2").
+- **How:** draft a candidate reply/plan in a latent buffer the user never sees → critique it against
+  the structural self (consistency), the world-model, and **predicted consequences** (reuse
+  `prediction.py` to simulate "if I say/do this, then…") → revise → emit.
+- **Learning:** record deliberated-vs-direct outcomes; metacog learns *when* deliberation actually
+  improves results (so the gate self-tunes) — a learning loop over her own thinking. **Temporal:** the
+  latent workspace is the "mental time" between stimulus and response she asked for.
+
+## Frontier ③ — Ontological Grounding (INTEGRATE / self from the graph)  · *deepest, last*
+**Have:** the symbol graph *is* an ontology; the relational self (`relational_surface.py` —
+`self_relates_to`, `self_accountable_to`, graph-derived), the capability self-model
+(`self_model.py`), the narrative self, and the designed representational self-improvement (graph
+re-weights its own edges).
+
+**Gap:** her *core* identity is still a static instruction-persona (a seed), not emergent *from* the
+graph. Frontier ①'s self-observations aren't yet integrated into a **structural self** that then grounds
+her reasoning.
+
+**Design — self grounded in the ontology:**
+- The reflection producer's self-observations become graph structure around a **self-node**: revised
+  capabilities, beliefs-about-self, evolving values, a self-trajectory. **Learning** updates these from
+  evidence (her own outcomes); the representational-self-improvement mechanism lets the self-structure
+  re-weight by utility.
+- The boot-state persona is increasingly **derived from** that structure — the instruction-persona
+  becomes a seed the graph grows beyond. "She owns the structure of her knowledge," so her self is a
+  participant in the graph, not a passenger in a database.
+
+## Guardrails (non-negotiable — this is recursive self-modification)
+- **Bounded:** self-evolution may revise capabilities/beliefs/values-about-self; it may NOT rewrite
+  core safety invariants or the identity kernel. A fixed, non-self-editable floor.
+- **Reversible + observable:** every self-observation and self-change is versioned and logged, and
+  surfaced in the boot-state, so a drift is visible and can be rolled back (mirrors the narrative-self
+  versioning + `self_model_snapshots`).
+- **Default-OFF, per-agent flags, fail-open** — the whole nmem discipline; michelle is the testbed
+  ([[michelle-is-nmem-testbed-not-product]]).
+- **Grounded, never confabulated:** reflection/self-model updates cite real episodes/predictions;
+  "invent nothing" — the same anti-fabrication rule as the conversant-voice + continuity work.
+
+## Phasing
+- **Phase 1 — Active Reflection** (Frontier ①). The reflection producer over her own reasoning history,
+  triggered by the temporal organism (reflection oscillator / reflection_pressure), grounded in the
+  calibration record, writing self-observations to the self-model + a boot-state line. Highest value,
+  most tractable, composes directly with what we just shipped. Learning + temporal front-and-center.
+- **Phase 2 — Deliberation** (Frontier ②). The gated draft→critique→revise loop using `prediction.py`
+  for consequence-simulation; metacog gate self-tunes from outcomes.
+- **Phase 3 — Ontological self-grounding** (Frontier ③). Structural self-node; persona derived from the
+  graph; self-evolution under the guardrails above.
+
+## Reuse map (deltas, not a greenfield "consciousness engine")
+| Need | Reuse | New |
+|---|---|---|
+| Trigger + pacing | temporal organism (reflection oscillator, idle loop, chronos) | reflection_pressure drive |
+| Reasoning record | `episodes.py`, `symbol_predictions`, surfacing ledger, transcript | reflection producer |
+| Calibration evidence | `surprise.py` / `prediction.py` (predicted vs actual) | self-calibration self-observations |
+| Consequence simulation | `prediction.py` | deliberation loop (draft→critique→revise) |
+| When to deliberate | metacog control (scoped competence, uncertainty) | deliberation gate + outcome learning |
+| Structural self | `self_model.py`, `relational_surface.py`, narrative self, repr. self-improvement | self-node integration; persona-from-graph |
+| Observability | boot-state lanes (TEMPORAL SELF), `self_model_snapshots`, narrative versioning | SELF-MODEL / reflection lane |
+
+## Verify (per phase, michelle testbed, as person:Claude [[nmem-test-under-claude-principal]])
+- **Observable behaviour, not claims:** does reflection improve **calibration** (predicted vs actual
+  gap narrows over time)? **self-consistency** (fewer contradictions in successive stances)? Does the
+  boot-state show real, evidence-cited self-observations? Does deliberation measurably improve outcomes
+  on the turns it fires (A/B vs direct)? Is every self-change logged + reversible?
+- Full nmem/nmem-sym suites + new unit tests per phase; codex-review before landing
+  ([[run-codex-before-landing]]); commit on main staging only my hunks
+  ([[nmem-family-shared-tree-stay-on-main]]); default-OFF flags, enable on michelle, watch drive
+  pressures + self-model drift over days before graduating.
+
+## Related
+[[nmem-temporal-organism]] (the pacing engine), [[nmem-metacognitive-control-design]] (the deliberation
+gate), [[nmem-sym-representational-self-improvement]] (the graph learning its own structure),
+[[nmem-relational-self]] (self grounded in relationships), [[nmem-conversant-proactive-voice]]
+(anti-fabrication + one-voice discipline), [[nmem-failure-postmortem-capability-acquisition]]
+(why→remedy self-learning).
