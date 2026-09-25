@@ -319,9 +319,13 @@ async def run_retention(pool) -> dict:
         "status = 'speculative' AND created_at < NOW() - make_interval(days => $1)",
         [config.settings.retention_speculative_ttl_days], b,
     )
+    # 'unfalsified' (D4 give-up terminal, T063) rides this bucket: like disputed/superseded
+    # it is a terminal, non-grounded outcome with no ongoing value, so it ages out on the same
+    # (shorter-than-grounded) TTL rather than accumulating without bound.
     counts["hyp_superseded"] = await _delete_batched(
         pool, "symbol_hypotheses",
-        "status IN ('superseded', 'disputed') AND created_at < NOW() - make_interval(days => $1)",
+        "status IN ('superseded', 'disputed', 'unfalsified') "
+        "AND created_at < NOW() - make_interval(days => $1)",
         [config.settings.retention_superseded_ttl_days], b,
     )
     counts["hyp_grounded"] = await _delete_batched(

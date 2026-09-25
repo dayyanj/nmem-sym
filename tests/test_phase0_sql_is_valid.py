@@ -1075,6 +1075,42 @@ async def test_a_genuine_external_goal_assessment_is_never_archived():
 
 
 
+async def test_unfalsified_hypotheses_are_reaped_by_retention():
+    """T063: activating the D4 give-up terminal state means hypotheses now enter
+    `status='unfalsified'` live. Retention must reap them (they rode NO prune bucket
+    before), on the superseded/disputed TTL — a terminal non-grounded outcome. A
+    fresh unfalsified row inside the TTL survives; a grounded row of the same age is
+    untouched (it has its own, longer TTL)."""
+    from nmem_sym import dreamstate as DS, config
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+        ttl = int(config.settings.retention_superseded_ttl_days)
+
+        async def add(hid, status, age_days):
+            await conn.execute(
+                "INSERT INTO symbol_hypotheses (id,description,path_nodes,hypothesis_type,"
+                "surprise_level,status,created_at) VALUES "
+                "($1,$2,'[1,2]'::jsonb,'path_bridge','moderate',$3,"
+                " NOW() - make_interval(days => $4))",
+                hid, f"h{hid}", status, age_days)
+
+        await add(1, "unfalsified", ttl + 5)   # old give-up → must be reaped
+        await add(2, "unfalsified", 0)          # fresh give-up → must survive the TTL
+        await add(3, "grounded", ttl + 5)       # old but grounded → longer TTL, survives
+
+        counts = await DS.run_retention(_Pool(conn))
+
+        assert counts.get("hyp_superseded", 0) >= 1, "the unfalsified bucket deleted nothing"
+        alive = set(await conn.fetch("SELECT id FROM symbol_hypotheses"))
+        alive_ids = {r["id"] for r in alive}
+        assert 1 not in alive_ids, "an old unfalsified hypothesis was not reaped → unbounded growth"
+        assert 2 in alive_ids, "a fresh unfalsified hypothesis was reaped inside its TTL"
+        assert 3 in alive_ids, "a grounded hypothesis was reaped on the shorter superseded TTL"
+    finally:
+        await conn.close()
+
 
 # ── Structural-identity back-fill ───────────────────────────────────────────
 

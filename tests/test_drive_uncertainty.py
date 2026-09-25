@@ -370,12 +370,22 @@ async def test_below_the_limit_is_ordinary_backoff(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_zero_never_gives_up(monkeypatch):
-    """0 is the default and must reproduce today's behaviour exactly."""
+    """0 (explicit opt-out) must reproduce the pre-T063 behaviour exactly: retry forever."""
     b = _giveup_bridge(monkeypatch, attempts_recorded=999, limit=0)
     b._graph.pool.execute = AsyncMock(return_value="UPDATE 1")
     c = _mint(b, "speculation", {"hypothesis_id": 7})
     await _verify_speculation(b, monkeypatch)
     assert b._drives.concerns.get(c.key) is not None
+
+
+def test_default_giveup_is_ten(monkeypatch):
+    """T063: the shipped default turns the terminal state ON at the conservative end of the
+    audit's ~5-10 range. Locking it so a future edit can't silently regress to 0 (never)."""
+    for var in ("NMEM_SYM_UNCERTAINTY_GIVEUP_ATTEMPTS",):
+        monkeypatch.delenv(var, raising=False)
+    import importlib
+    importlib.reload(sym_config)
+    assert sym_config.settings.uncertainty_giveup_attempts == 10
 
 
 @pytest.mark.asyncio

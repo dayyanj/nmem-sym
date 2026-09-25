@@ -146,7 +146,7 @@ async def _memory_hypothesis_list(
 ) -> str:
     """Retrieve hypotheses ordered by created_at DESC. Filter by
     status ('speculative' | 'grounded' | 'disputed' | 'superseded'
-    | 'archived') and/or hypothesis_type."""
+    | 'unfalsified' | 'archived') and/or hypothesis_type."""
     if not state or not state.enabled or state.graph is None:
         return _dumps({"hypotheses": [], "reason": "nmem-sym not wired"})
     limit = max(1, min(int(limit or 10), 100))
@@ -458,7 +458,7 @@ def register(mcp_server: Any, state: Any) -> list[str]:
 
         Args:
             status: Filter by status: 'speculative' | 'grounded' | 'disputed'
-                | 'superseded' | 'archived'.
+                | 'superseded' | 'unfalsified' | 'archived'.
             hypothesis_type: Filter by shape: 'path_bridge' | 'abductive' |
                 'mechanistic' | 'counterfactual' | 'exception' |
                 'analogical_completion'.
