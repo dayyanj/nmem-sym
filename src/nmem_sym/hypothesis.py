@@ -1146,6 +1146,111 @@ async def lapse_hypotheses_no_longer_holding(pool, *, embedder=None,
     return out
 
 
+async def revalidate_grounded_beliefs(
+    pool, embedder, *, similarity: float | None = None,
+    vllm_backends: list[str] | None = None, vllm_model: str | None = None,
+) -> dict:
+    """Re-check GROUNDED-current *persistent* beliefs for FRESH refuting evidence (T058).
+
+    A grounded belief is never re-examined by auto_ground_hypotheses (speculative-only), so its
+    ``evidence_refuting`` is frozen and ``lapse_hypotheses_no_longer_holding`` — which fires only on
+    a grounded row with ``evidence_refuting >= hypothesis_refutation_threshold`` — can never trigger
+    (zero ``lapsed_regime_change`` closures ever). This closes that loop: it runs the SAME evidence
+    check to accumulate new refuting (and confirming) evidence on grounded-current beliefs, then
+    leaves the terminal decision to the lapse sweep.
+
+    ACCUMULATE-ONLY by design: it never transitions status and never applies plasticity. Grounding
+    already applied LTP; a lapse is not a refutation (the belief held when formed), so applying LTD
+    would punish edges for having been RIGHT. Only ``persistent`` beliefs are re-checked — a
+    ``point`` claim asserted a single occurrence that cannot stop having happened, matching the
+    lapse sweep's own guard. Fair-rotation ordered (``last_grounding_check_at``); per-cycle LIMIT;
+    the LLM judge is used when enabled, with its own per-pass budget. Fail-open per row.
+    """
+    sim = (similarity if similarity is not None
+           else config.settings.hypothesis_grounding_similarity)
+    stats = {"checked": 0, "refuting_added": 0}
+
+    llm_ctx: "_LLMGroundingBudget | None" = None
+    backends = vllm_backends or config.settings.vllm_backends
+    model = vllm_model or config.settings.vllm_model
+    if config.settings.hypothesis_grounding_llm_enabled and backends and model:
+        llm_ctx = _LLMGroundingBudget(
+            backends=list(backends), model=model,
+            remaining=config.settings.hypothesis_grounding_llm_max_per_cycle,
+        )
+
+    _cols = ("id, description, path_edges, path_nodes, created_at, test_predicate, "
+             "evidence_confirming, evidence_refuting, evidence_ids, hypothesis_type")
+    try:
+        held = await pool.fetch(
+            f"""
+            SELECT {_cols}
+            FROM symbol_hypotheses
+            WHERE status = 'grounded' AND valid_until IS NULL
+            ORDER BY last_grounding_check_at ASC NULLS FIRST, created_at ASC
+            LIMIT $1
+            """,
+            config.settings.hypothesis_revalidate_max_per_cycle,
+        )
+    except Exception as e:  # noqa: BLE001 — a sweep must not break the cycle
+        log.debug("revalidate sweep unavailable: %s", e)
+        stats["unavailable"] = True
+        return stats
+
+    # Rows with nothing to accumulate get their fair-rotation stamp batched into ONE UPDATE at the
+    # end (mirrors auto_ground_hypotheses) so a 100-row pass doesn't issue 100 writes.
+    rotate_ids: list[int] = []
+    for row in held:
+        try:
+            predicate = _coerce_predicate(row["test_predicate"])
+            # Only persistent, predicate-driven beliefs can lapse; skip the rest.
+            if not predicate.get("kind") or predicate.get("temporal_scope") != "persistent":
+                rotate_ids.append(row["id"])
+                continue
+            stats["checked"] += 1
+            seen_ids = _coerce_id_set(row["evidence_ids"])
+            _confirming, refuting_count, new_evidence_ids = await _check_via_predicate(
+                pool, embedder, row, predicate, sim, seen_ids, llm_ctx=llm_ctx)
+            # Lapse is driven ONLY by refuting evidence. Ignore confirming entirely: a grounded
+            # belief re-confirming itself is a no-op, and a bare-edge appearance predicate returns a
+            # confirming hit EVERY pass (no id to dedup on) which would inflate evidence_confirming
+            # unboundedly and churn a write each cycle. So evidence_confirming stays frozen at its
+            # grounding value; only fresh refuting is accumulated.
+            if refuting_count == 0:
+                rotate_ids.append(row["id"])
+                continue
+            new_refuting = (row["evidence_refuting"] or 0) + refuting_count
+            new_score = (row["evidence_confirming"] or 0) - 0.5 * new_refuting
+            updated_seen_ids = sorted(set(seen_ids) | set(new_evidence_ids))
+            # Guard on still-grounded-current so a concurrent lapse/transition isn't clobbered.
+            # NO status change and NO plasticity here — the lapse sweep owns the terminal decision.
+            await pool.execute(
+                """
+                UPDATE symbol_hypotheses
+                SET evidence_refuting = $2, evidence_score = $3,
+                    evidence_ids = $4::jsonb, last_grounding_check_at = NOW()
+                WHERE id = $1 AND status = 'grounded' AND valid_until IS NULL
+                """,
+                row["id"], new_refuting, new_score, json.dumps(updated_seen_ids))
+            stats["refuting_added"] += refuting_count
+            log.info("  Belief #%d accrued %d fresh refuting (now %d/%d) — lapses if it crosses",
+                     row["id"], refuting_count, new_refuting,
+                     config.settings.hypothesis_refutation_threshold)
+        except Exception as e:  # noqa: BLE001
+            log.warning("revalidate_grounded_beliefs: row %s failed: %s",
+                        row.get("id") if hasattr(row, "get") else row["id"], e)
+            continue
+
+    if rotate_ids:
+        try:
+            await pool.execute(
+                "UPDATE symbol_hypotheses SET last_grounding_check_at = NOW() WHERE id = ANY($1)",
+                rotate_ids)
+        except Exception as e:  # noqa: BLE001
+            log.debug("revalidate rotation stamp failed: %s", e)
+    return stats
+
+
 async def update_hypothesis_status(
     pool: asyncpg.Pool,
     hypothesis_id: int,

@@ -1894,6 +1894,68 @@ async def test_silence_past_the_horizon_refutes_a_falsifiable_hypothesis():
         await conn.close()
 
 
+async def test_grounded_belief_revalidates_then_lapses():
+    """T058 end-to-end: revalidate_grounded_beliefs accrues FRESH refuting evidence on a
+    grounded-current persistent belief (accumulate-only — no status change, no plasticity), then
+    lapse_hypotheses_no_longer_holding closes it as a regime change. Previously structurally dead:
+    auto_ground_hypotheses only scanned speculative rows, so a grounded belief's evidence_refuting
+    was frozen and lapse could never fire. A `point` belief is left untouched (cannot lapse)."""
+    from unittest.mock import MagicMock, patch
+    from datetime import datetime, timedelta, timezone
+    from nmem_sym import config, hypothesis as H
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+        await conn.execute("DELETE FROM symbol_hypotheses")
+        thresh = int(config.settings.hypothesis_refutation_threshold)
+        was = datetime.now(timezone.utc) - timedelta(days=30)
+
+        persistent = await _hyp(
+            conn, desc="x persistently causes y", status='grounded',
+            predicate={"kind": "ltm_observation", "watch_for": "w", "refute_when": "r",
+                       "falsifiable": True, "temporal_scope": "persistent"},
+            refuting=thresh - 1, valid_from=was)
+        point = await _hyp(
+            conn, desc="x happened once", status='grounded',
+            predicate={"kind": "ltm_observation", "watch_for": "w", "refute_when": "r",
+                       "falsifiable": True, "temporal_scope": "point"},
+            refuting=thresh - 1, valid_from=was)
+
+        # One fresh refuting observation this pass — patched so the test doesn't depend on the LTM
+        # table / embedding search (those are covered by the grounding tests). The persistent-only
+        # guard means this must be called for `persistent` and NOT for `point`.
+        async def fake_check(pool, embedder, row, predicate, sim, seen_ids, llm_ctx=None):
+            return (0, 1, [90001])
+        with patch.object(H, "_check_via_predicate", fake_check):
+            stats = await H.revalidate_grounded_beliefs(_Pool(conn), MagicMock())
+
+        assert stats["checked"] == 1, "only the persistent belief should be re-checked"
+        assert stats["refuting_added"] == 1
+
+        r = await conn.fetchrow(
+            "SELECT evidence_refuting, status, valid_until FROM symbol_hypotheses WHERE id=$1",
+            persistent)
+        assert r["evidence_refuting"] == thresh, "revalidation must accrue the fresh refuting evidence"
+        assert r["status"] == "grounded" and r["valid_until"] is None, \
+            "revalidation is accumulate-only — it must NOT transition or lapse the belief itself"
+        # The point belief was skipped entirely — its evidence_refuting is untouched.
+        assert await conn.fetchval(
+            "SELECT evidence_refuting FROM symbol_hypotheses WHERE id=$1", point) == thresh - 1
+
+        # Now the existing lapse sweep converts the crossed belief — status stays grounded (not
+        # refuted, no LTD), the interval is closed, reason = regime change.
+        out = await H.lapse_hypotheses_no_longer_holding(_Pool(conn))
+        assert out["lapsed"] == 1
+        r2 = await conn.fetchrow(
+            "SELECT status, valid_until, closure_reason FROM symbol_hypotheses WHERE id=$1",
+            persistent)
+        assert r2["status"] == "grounded" and r2["valid_until"] is not None
+        assert r2["closure_reason"] == "lapsed_regime_change"
+    finally:
+        await conn.close()
+
+
 async def test_a_belief_that_stops_holding_lapses_rather_than_being_refuted():
     """The distinction a terminal status could not express.
 

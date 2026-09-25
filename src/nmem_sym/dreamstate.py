@@ -1159,10 +1159,20 @@ class DreamstateScheduler:
                 from nmem_sym.hypothesis import (
                     expire_hypotheses_past_horizon,
                     lapse_hypotheses_no_longer_holding,
+                    revalidate_grounded_beliefs,
                 )
                 horizon = await expire_hypotheses_past_horizon(
                     self._pool, event_emitter=drive_emit)
                 stats.hypotheses_disputed += horizon.get("expired", 0)
+                # T058: re-check grounded-current beliefs for FRESH refuting evidence FIRST, so a
+                # belief the world has moved past can accumulate enough to lapse in THIS cycle.
+                # Accumulate-only (no status change, no plasticity); the lapse sweep below converts
+                # the crossings. Without this, evidence_refuting on a grounded row is frozen and
+                # lapse can never fire (regime-change detection is structurally dead).
+                if config.settings.hypothesis_revalidate_grounded_enabled:
+                    await revalidate_grounded_beliefs(
+                        self._pool, self._embedder,
+                        vllm_backends=self._vllm_backends, vllm_model=self._vllm_model)
                 # Lapses are NOT counted as disputes. A belief that held and
                 # then stopped holding was not an error, and folding it into the
                 # dispute count would make the agent look wrong for having been
