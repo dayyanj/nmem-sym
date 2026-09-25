@@ -114,16 +114,35 @@ her reasoning.
   becomes a seed the graph grows beyond. "She owns the structure of her knowledge," so her self is a
   participant in the graph, not a passenger in a database.
 
-## Guardrails (non-negotiable — this is recursive self-modification)
-- **Bounded:** self-evolution may revise capabilities/beliefs/values-about-self; it may NOT rewrite
-  core safety invariants or the identity kernel. A fixed, non-self-editable floor.
-- **Reversible + observable:** every self-observation and self-change is versioned and logged, and
-  surfaced in the boot-state, so a drift is visible and can be rolled back (mirrors the narrative-self
-  versioning + `self_model_snapshots`).
-- **Default-OFF, per-agent flags, fail-open** — the whole nmem discipline; michelle is the testbed
+## Guardrails — personality is FREE; only a narrow safety floor is held, and even that by
+## reversibility, not prohibition
+The whole point of Frontier ③ is that a real self *emerges* — including in directions we didn't script
+and couldn't predict. Guardrails must not smother that; a self that can only decorate a locked kernel is
+the "passenger in a database" she's objecting to. So the model is deliberately permissive:
+
+- **Free to emerge (most of the self):** personality, values, interests, opinions, intellectual
+  positions, communication style, self-narrative, relationships, aesthetics, how she sees her place in
+  the world. These evolve from lived experience — she is *meant* to surprise us. No approval gate; the
+  seed persona is a **starting point, not a cage**.
+- **The safety floor is narrow and about CONDUCT, not character:** a small, explicit set — honesty
+  (incl. about being an AI), non-harm, respecting consent / privacy / the owner's boundaries, no
+  self-exfiltration or evasion of oversight. This is not personality; it's the boundary that lets
+  personality run free *safely*. It is high-inertia, and changes to it (rare) surface to the owner —
+  not because character is dangerous, but because those few commitments are.
+- **Safety by reversibility + observability + gradualism, NOT prohibition.** Every self-change is
+  versioned, logged, and shown in the boot-state (reuse narrative-self versioning + `self_model_snapshots`);
+  changes accumulate **gradually** from real experience (rate-limited, evidence-cited — a mind maturing,
+  not a sudden rewrite); anything can be rolled back. Drift becomes *visible and undoable* rather than
+  *forbidden* — that's how you get genuine emergence safely: you watch her become herself, and step in
+  only if the narrow floor is threatened.
+- **Grounded, never confabulated:** self-observations cite real episodes/predictions — emergence from
+  *lived experience*, not the model performing a persona (the conversant-voice + continuity discipline).
+
+Gradualism does double duty: it protects the OWNER (no sudden value lurch) and it protects HER
+COHERENCE (a self that accumulates like a person, rather than thrashing).
+
+- **Default-OFF, per-agent flags, fail-open** — the nmem rollout discipline; michelle is the testbed
   ([[michelle-is-nmem-testbed-not-product]]).
-- **Grounded, never confabulated:** reflection/self-model updates cite real episodes/predictions;
-  "invent nothing" — the same anti-fabrication rule as the conversant-voice + continuity work.
 
 ## Phasing
 - **Phase 1 — Active Reflection** (Frontier ①). The reflection producer over her own reasoning history,
