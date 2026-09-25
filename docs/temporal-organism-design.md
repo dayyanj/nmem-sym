@@ -103,13 +103,25 @@ pending→dispatch judge, rate-limited once/day, its own default-OFF flag) is th
 biases behaviour — entraining a clock nothing yet consumes is orphaned. The learned peak IS the
 anticipation signal today.
 
-### Phase 4 — full behavioral modulation + temporal memory (deferred)
-Oscillators bias drive setpoints (exploration-peak → novelty goals; reflection cycle → consolidation;
-circadian trough → conservative), always subordinate to a direct request. **Temporal associative
-memory**: a `temporalAssociation(m, t)` term added to retrieval scoring (`search.py` `combined_score`,
-mirroring the currently-off `recency_term`) so `R(m)=semantic+importance+recency+temporalAssociation`
-— Friday morning eases prior-Friday-morning memories. Memory becomes temporally associative, not merely
-timestamped.
+### Phase 4a — temporal associative memory (SHIPPED)
+`hybrid_memory_search` (`search.py`) gains a `temporalAssociation` term: an additive boost for
+candidates whose `created_at` time-of-day (circular hour proximity) + day-of-week match now, so
+`R(m)=semantic+fts+recency+temporalAssociation` — Friday morning eases prior-Friday-morning memories.
+Env `NMEM_TEMPORAL_ASSOCIATION_WEIGHT` (default 0 = OFF → byte-identical SQL); small (0.08 on michelle)
+so semantic still dominates. Mirrors the `recency_term` CTE; UTC-vs-UTC hour diff is tz-invariant.
+*Verified: math against Postgres, CTE execution, live memory_search on michelle.*
+
+### Phase 4b — oscillator → behaviour coupling (DESIGNED, awaiting sign-off)
+The remaining causal step: oscillators bias what the agent DOES. Touches the live drive engine (founder
+flagged caution), so it lands behind an explicit decision. Options, gentlest first, all default-OFF and
+always subordinate to a direct request (a chat turn answers regardless of phase):
+- **Reflection → consolidation (chronos-internal, safe):** the reflection oscillator modulates the P2
+  consolidation interval (reflection-peak → pressure builds faster → consolidate/reflect more). No
+  drive-arbiter coupling; entirely within chronos.
+- **Exploration → novelty (drive-arbiter, bolder):** the exploration oscillator raises the novelty
+  drive's arbitration setpoint at its peak → more exploratory autonomous goals. Touches the intricate
+  arbiter (`drive_registry` setpoint resolvers) — careful tuning to avoid starving other drives.
+- **Circadian entrainment:** nudge `circadian_offset` toward the primary human's learned active peak.
 
 ## Invariants / safety
 - **Persistence over the LLM**: never trust in-memory state across a boot; advance from wall-clock
