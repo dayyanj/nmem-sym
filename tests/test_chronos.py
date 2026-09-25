@@ -48,6 +48,18 @@ def test_note_consolidation_sets_anchor():
     assert ch.last_consolidation_at == 5000.0
 
 
+def test_reflection_pressure_rises_and_discharges():
+    ch = Chronos("a")
+    ch.activation_at = 1000.0                       # no reflection yet → baseline = activation
+    interval = 6 * 3600
+    assert ch.reflection_pressure(1000.0, interval) == 0.0
+    assert ch.reflection_pressure(1000.0 + 3 * 3600, interval) == pytest.approx(0.5)
+    assert ch.reflection_due(1000.0 + 6 * 3600, interval) is True
+    assert ch.reflection_due(1000.0 + 5 * 3600, interval) is False
+    ch.note_reflection(when=1000.0 + 6 * 3600)      # discharge
+    assert ch.reflection_pressure(1000.0 + 6 * 3600, interval) == 0.0
+
+
 @pytest.mark.asyncio
 async def test_fresh_agent_seeds_inception_and_activation():
     pool = _FakePool(state_row=None)         # brand-new agent, no persisted row
@@ -64,7 +76,7 @@ async def test_reload_preserves_inception_but_resets_awake():
     """The core biological-clock invariant across a restart: age keeps growing (inception from the DB
     is preserved), awake resets to this process's activation."""
     row = {"identity_began_at": 1000.0, "last_consolidation_at": 2000.0,
-           "oscillator_phases": {}, "circadian_offset": 0.0}
+           "last_reflection_at": None, "oscillator_phases": {}, "circadian_offset": 0.0}
     pool = _FakePool(state_row=row)
     ch = Chronos("mature")
     now0 = time.time()

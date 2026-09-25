@@ -470,6 +470,17 @@ class SymSettings(BaseSettings):
     # to a direct request (shapes AUTONOMOUS drive pressure only). Default OFF (behaviour).
     chronos_behaviour_enabled: bool = Field(default=False, description="Let the temporal oscillators + learned household rhythm gently bias autonomous behaviour: reflection→consolidation cadence, exploration+household→novelty accumulation. Bounded; requires chronos_enabled + drives; a direct request always wins.")
 
+    # ── Active Reflection (Integrated Agency, Phase 1) ───────
+    # The agent reflects on its OWN reasoning history (paced by a reflection pressure, time-since-last-
+    # reflection) and accumulates grounded self-observations. DAMPED: strength accumulates with
+    # corroboration (EWMA) and decays with time, integrating into the self only past a threshold — a
+    # one-off can't rewrite the self; a durable pattern does, gradually. Default OFF.
+    reflection_enabled: bool = Field(default=False, description="Reflect on own reasoning history during idle → grounded, corroboration-damped self-observations surfaced in the boot-state. Requires chronos_enabled + drives.")
+    reflection_interval_s: float = Field(default=21600.0, description="Seconds of no reflection at which reflection pressure reaches 1.0 (due). Default 6h.")
+    reflection_integrate_threshold: float = Field(default=0.5, description="Accumulated strength at which a self-observation becomes part of the self (surfaced). Below = 'forming'.")
+    reflection_evidence_alpha: float = Field(default=0.34, description="EWMA step per corroboration toward strength 1.0 (~2-3 corroborations to integrate). Damps single-shot writes.")
+    reflection_decay_tau_s: float = Field(default=604800.0, description="Decay time-constant for un-reinforced self-observations (default 7 days) — sparse observations fade, repeated ones persist.")
+
     # ── Outcome surprise (endogenous prediction-error) ───────
     outcome_surprise_enabled: bool = Field(default=False, description="Appraise each action outcome against a per-key EWMA and emit outcome.surprising events.")
     outcome_surprise_alpha: float = Field(default=0.3, description="EWMA smoothing for expectation + surprise-magnitude baselines.")

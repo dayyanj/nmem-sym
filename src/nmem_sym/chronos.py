@@ -70,11 +70,21 @@ TEMPORAL_STATE_TABLE_SQL = (
     " identity_began_at double precision,"       # wall epoch seconds; write-once (the age anchor)
     " activation_at double precision,"           # wall epoch; this process's boot (the awake anchor)
     " last_consolidation_at double precision,"   # wall epoch of the last dream/consolidation
+    " last_reflection_at double precision,"      # wall epoch of the last self-reflection (Active Reflection)
     " oscillator_phases jsonb NOT NULL DEFAULT '{}'::jsonb,"   # reserved: Phase 2 oscillators
     " circadian_offset double precision NOT NULL DEFAULT 0,"   # reserved: Phase 3 entrainment
     " saved_at double precision NOT NULL DEFAULT 0)")          # wall epoch of last flush (downtime advance)
 
 _FLUSH_INTERVAL_S = 60.0     # debounce persistence — the anchors barely change tick-to-tick
+
+
+async def _ensure_temporal_state(pool) -> None:
+    """Lazily ensure the table AND its columns. CREATE IF NOT EXISTS can't add a column to a table an
+    earlier version created, so also run the idempotent ALTER for last_reflection_at (the lazy-CREATE +
+    belt-and-braces ALTER idiom; migration schema-tracks it too)."""
+    await pool.execute(TEMPORAL_STATE_TABLE_SQL)
+    await pool.execute("ALTER TABLE IF EXISTS symbol_temporal_state "
+                       "ADD COLUMN IF NOT EXISTS last_reflection_at DOUBLE PRECISION")
 
 
 class Chronos:
@@ -86,10 +96,20 @@ class Chronos:
         self.identity_began_at: float | None = None      # set once, ever
         self.activation_at: float | None = None          # set each process boot
         self.last_consolidation_at: float | None = None
+        self.last_reflection_at: float | None = None     # Active Reflection anchor
         self.oscillator_phases: dict = {}                # reserved (Phase 2)
         self.circadian_offset: float = 0.0               # reserved (Phase 3)
         self._loaded = False
         self._last_flush_mono = 0.0
+        self._schema_ensured = False      # run CREATE/ALTER at most once per process (avoid a 60s ALTER lock)
+
+    async def _ensure_schema(self, pool) -> None:
+        """Ensure the table + columns ONCE per process. The ALTER (self-heal) takes an ACCESS EXCLUSIVE
+        lock, so running it every flush (60s) would serialize readers/writers — guard it."""
+        if self._schema_ensured:
+            return
+        await _ensure_temporal_state(pool)
+        self._schema_ensured = True
 
     async def ensure_loaded(self, pool) -> None:
         """Rehydrate the anchors once. Stamps THIS process's activation (awake resets per boot), and
@@ -103,9 +123,10 @@ class Chronos:
         self.activation_at = now
         row = None
         try:
-            await pool.execute(TEMPORAL_STATE_TABLE_SQL)
+            await self._ensure_schema(pool)
             row = await pool.fetchrow(
-                "SELECT identity_began_at, last_consolidation_at, oscillator_phases, circadian_offset "
+                "SELECT identity_began_at, last_consolidation_at, last_reflection_at, "
+                "oscillator_phases, circadian_offset "
                 "FROM symbol_temporal_state WHERE owner_agent = $1", self.owner)
         except Exception as e:  # noqa: BLE001 — a no-DB / setup failure just yields a fresh organism
             log.debug("chronos load failed: %s", e)
@@ -114,6 +135,8 @@ class Chronos:
             self.identity_began_at = float(row["identity_began_at"])
             lc = row["last_consolidation_at"]
             self.last_consolidation_at = float(lc) if lc is not None else None
+            lr = row["last_reflection_at"]
+            self.last_reflection_at = float(lr) if lr is not None else None
             ph = row["oscillator_phases"]
             self.oscillator_phases = (json.loads(ph) if isinstance(ph, str) else ph) or {}
             co = row["circadian_offset"]
@@ -147,21 +170,22 @@ class Chronos:
         self._last_flush_mono = mono
         now = time.time()
         try:
-            await pool.execute(TEMPORAL_STATE_TABLE_SQL)
+            await self._ensure_schema(pool)
             await pool.execute(
                 "INSERT INTO symbol_temporal_state"
                 " (owner_agent, identity_began_at, activation_at, last_consolidation_at,"
-                "  oscillator_phases, circadian_offset, saved_at)"
-                " VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7)"
+                "  last_reflection_at, oscillator_phases, circadian_offset, saved_at)"
+                " VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)"
                 " ON CONFLICT (owner_agent) DO UPDATE SET"
                 "  activation_at = EXCLUDED.activation_at,"
                 "  last_consolidation_at = EXCLUDED.last_consolidation_at,"
+                "  last_reflection_at = EXCLUDED.last_reflection_at,"
                 "  oscillator_phases = EXCLUDED.oscillator_phases,"
                 "  circadian_offset = EXCLUDED.circadian_offset,"
                 "  saved_at = EXCLUDED.saved_at",
                 self.owner, self.identity_began_at, self.activation_at,
-                self.last_consolidation_at, json.dumps(self.oscillator_phases),
-                self.circadian_offset, now)
+                self.last_consolidation_at, self.last_reflection_at,
+                json.dumps(self.oscillator_phases), self.circadian_offset, now)
         except Exception as e:  # noqa: BLE001
             log.debug("chronos flush failed: %s", e)
 
@@ -189,6 +213,29 @@ class Chronos:
 
     def consolidation_due(self, now: float, interval_s: float) -> bool:
         return self.consolidation_pressure(now, interval_s) >= 1.0
+
+    # ── Integrated Agency Phase 1: reflection pressure (time-since-last self-reflection) ─────────────
+    def note_reflection(self, when: float | None = None) -> None:
+        """Record that a self-reflection just ran (the next flush persists it) — discharges the
+        reflection pressure so the producer fires once per accumulated interval, not every tick."""
+        self.last_reflection_at = when if when is not None else time.time()
+
+    def _reflection_baseline(self) -> float | None:
+        """The moment reflection pressure last reset — the last real reflection, else this process's
+        activation (so a fresh boot waits an interval before its first reflection)."""
+        return self.last_reflection_at if self.last_reflection_at is not None else self.activation_at
+
+    def reflection_pressure(self, now: float, interval_s: float) -> float:
+        """A homeostatic pressure in [0,1] that RISES with time since the last self-reflection and is
+        discharged (→0) when one runs. 1.0 = due. Mirrors consolidation_pressure; persisted across
+        restarts. Paced by the temporal organism, not a schedule (design: Active Reflection)."""
+        base = self._reflection_baseline()
+        if base is None or interval_s <= 0:
+            return 0.0
+        return max(0.0, min(1.0, (now - base) / interval_s))
+
+    def reflection_due(self, now: float, interval_s: float) -> bool:
+        return self.reflection_pressure(now, interval_s) >= 1.0
 
     def oscillators(self, now: float | None = None) -> dict:
         """The surfaced slow rhythms as {name: {value, phase}} — the agent's endogenous exploration /
