@@ -458,6 +458,11 @@ class SymSettings(BaseSettings):
     # the agent anticipates them ("they'll appear soon") and notices deviations ("unusual"), surfaced in
     # the boot-state readout. Sensing only — it does NOT itself send a proactive message. Default OFF.
     chronos_expectations_enabled: bool = Field(default=False, description="Learn each person's arrival rhythm (chat turns) and surface anticipation (expected-soon / unusual-absence / off-schedule) in the TEMPORAL SELF readout. Requires chronos_enabled.")
+    # Opt-in proactive absence check-in: when a person who usually appears by now hasn't (a strong,
+    # well-learned miss), send ONE gentle "haven't heard from you" note via the proactive-push path.
+    # LLM-composed from the substance (not a template), rate-limited once/day/person. Default OFF —
+    # founder is sensitive to proactive-message frequency. Requires chronos_expectations_enabled.
+    chronos_absence_notice_enabled: bool = Field(default=False, description="Send a gentle once-a-day 'haven't heard from you' check-in when a person's usual arrival window is clearly missed. Proactive-push path; strong-deviation + rate-limit gated; LLM-composed from substance, never a template.")
     # Phase 4b: gentle oscillator→behaviour coupling. Reflection oscillator modulates the consolidation
     # interval; exploration oscillator + the learned household-active signal modulate the NOVELTY drive's
     # passive accumulation (more exploratory at exploration-peak / when the household is active, more

@@ -26,13 +26,6 @@ class _Pool:
     def __init__(self):
         self.rows: dict = {}
 
-    async def execute(self, sql, *args):
-        if "INSERT INTO symbol_temporal_expectations" in sql:
-            owner, cp, buckets_json, days_active, last_active_day, last_seen, _updated = args
-            self.rows[(owner, cp)] = {
-                "buckets": buckets_json, "days_active": days_active,
-                "last_active_day": last_active_day, "last_seen": last_seen}
-
     async def fetchrow(self, sql, *args):
         if "ORDER BY days_active DESC" in sql:                    # top_person
             owner = args[0]
@@ -46,11 +39,24 @@ class _Pool:
         if r is None:
             return None
         return {"buckets": r["buckets"], "days_active": r["days_active"],
-                "last_active_day": r.get("last_active_day"), "last_seen": r.get("last_seen")}
+                "last_active_day": r.get("last_active_day"), "last_seen": r.get("last_seen"),
+                "last_absence_notice_at": r.get("last_absence_notice_at")}
 
-    def seed(self, owner, cp, *, buckets, days_active, last_seen):
+    async def execute(self, sql, *args):
+        if "INSERT INTO symbol_temporal_expectations" in sql:
+            owner, cp, buckets_json, days_active, last_active_day, last_seen, _updated = args
+            self.rows[(owner, cp)] = {
+                "buckets": buckets_json, "days_active": days_active,
+                "last_active_day": last_active_day, "last_seen": last_seen}
+        elif "SET last_absence_notice_at" in sql:
+            owner, cp, when = args
+            if (owner, cp) in self.rows:
+                self.rows[(owner, cp)]["last_absence_notice_at"] = when
+
+    def seed(self, owner, cp, *, buckets, days_active, last_seen, last_absence_notice_at=None):
         self.rows[(owner, cp)] = {"buckets": json.dumps(buckets), "days_active": days_active,
-                                  "last_active_day": None, "last_seen": last_seen}
+                                  "last_active_day": None, "last_seen": last_seen,
+                                  "last_absence_notice_at": last_absence_notice_at}
 
 
 @pytest.mark.asyncio
@@ -100,6 +106,19 @@ async def test_off_schedule_late_when_here_outside_usual_hour():
               last_seen=_epoch(2026, 9, 25, 22))                     # here TODAY, but at 22:00 (late)
     ant = await te.anticipation(pool, "michelle", "person:Dayyan", now=_epoch(2026, 9, 25, 22))
     assert ant["off_schedule"] == "late" and ant["unusual_absence"] is False
+
+
+@pytest.mark.asyncio
+async def test_absence_notice_rate_limit_once_per_day():
+    pool = _Pool()
+    pool.seed("michelle", "person:Dayyan", buckets={"7": {"days": 6}}, days_active=6,
+              last_seen=_epoch(2026, 9, 23, 7))                       # last seen 2 days ago
+    ant = await te.anticipation(pool, "michelle", "person:Dayyan", now=_epoch(2026, 9, 25, 11))
+    assert ant["unusual_absence"] is True and ant["notified_today"] is False
+    # send one → stamp it → same day now reads notified_today (so the sweep won't re-fire)
+    await te.mark_absence_notice(pool, "michelle", "person:Dayyan", when=_epoch(2026, 9, 25, 11))
+    ant2 = await te.anticipation(pool, "michelle", "person:Dayyan", now=_epoch(2026, 9, 25, 12))
+    assert ant2["unusual_absence"] is True and ant2["notified_today"] is True
 
 
 @pytest.mark.asyncio

@@ -31,6 +31,7 @@ TEMPORAL_EXPECTATIONS_TABLE_SQL = (
     " days_active integer NOT NULL DEFAULT 0,"       # distinct local days with any interaction
     " last_active_day text,"                          # 'YYYY-MM-DD' of the most recent active day
     " last_seen double precision,"                    # wall epoch of the most recent interaction
+    " last_absence_notice_at double precision,"       # wall epoch we last sent an absence check-in (rate-limit)
     " updated_at double precision NOT NULL DEFAULT 0,"
     " PRIMARY KEY (owner_agent, counterpart_ref))")
 
@@ -175,8 +176,9 @@ async def anticipation(pool, owner_agent: str, counterpart_ref: str,
     try:
         await pool.execute(TEMPORAL_EXPECTATIONS_TABLE_SQL)
         row = await pool.fetchrow(
-            "SELECT buckets, days_active, last_seen FROM symbol_temporal_expectations "
-            "WHERE owner_agent = $1 AND counterpart_ref = $2", owner_agent, counterpart_ref)
+            "SELECT buckets, days_active, last_seen, last_absence_notice_at "
+            "FROM symbol_temporal_expectations WHERE owner_agent = $1 AND counterpart_ref = $2",
+            owner_agent, counterpart_ref)
     except Exception as e:  # noqa: BLE001
         log.debug("temporal_expectations anticipation failed: %s", e)
         return None
@@ -216,12 +218,30 @@ async def anticipation(pool, owner_agent: str, counterpart_ref: str,
             off_schedule = "early"
         elif arrival_hour > max(peak_hours):
             off_schedule = "late"
+    # Rate-limit guard for the opt-in absence check-in: have we already sent one today?
+    lan = row["last_absence_notice_at"]
+    notified_today = lan is not None and _local(float(lan))[1] == now_day
     return {
         "name": counterpart_ref.split(":", 1)[-1],
+        "counterpart_ref": counterpart_ref,
         "peak_hours": peak_hours,
         "last_seen_seconds": last_seen_seconds,
         "expected_soon": bool(expected_soon),
         "unusual_absence": bool(unusual_absence),
         "off_schedule": off_schedule,
         "usual_by_hour": (min(passed_windows) if passed_windows else (peak_hours[0] if peak_hours else None)),
+        "notified_today": bool(notified_today),
     }
+
+
+async def mark_absence_notice(pool, owner_agent: str, counterpart_ref: str,
+                              when: float | None = None) -> None:
+    """Stamp that an absence check-in was just sent (persistent once-a-day rate-limit). Fail-open."""
+    when = when if when is not None else datetime.now(timezone.utc).timestamp()
+    try:
+        await pool.execute(TEMPORAL_EXPECTATIONS_TABLE_SQL)
+        await pool.execute(
+            "UPDATE symbol_temporal_expectations SET last_absence_notice_at = $3 "
+            "WHERE owner_agent = $1 AND counterpart_ref = $2", owner_agent, counterpart_ref, when)
+    except Exception as e:  # noqa: BLE001
+        log.debug("mark_absence_notice failed: %s", e)
