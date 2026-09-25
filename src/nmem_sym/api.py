@@ -856,13 +856,15 @@ class SymbolGraph:
                 confirmation. Stored in confirmed_by.
         """
         from nmem_sym.plasticity import apply_ltp
+        # T061: guard on the status actually CHANGING so a repeated confirm is a no-op — RETURNING
+        # yields a row (→ LTP) only on the real transition, never re-strengthening the path each call.
         row = await self.pool.fetchrow(
             """
             UPDATE symbol_predictions
             SET status = 'confirmed',
                 confirmed_by = $2::jsonb,
                 resolved_at = NOW()
-            WHERE id = $1
+            WHERE id = $1 AND status IS DISTINCT FROM 'confirmed'
             RETURNING causal_path_edges
             """,
             prediction_id,
@@ -890,11 +892,12 @@ class SymbolGraph:
                 refutation.
         """
         from nmem_sym.plasticity import apply_ltd
+        # T061: guard on a real transition (idempotent) — a repeated refute must not re-weaken.
         row = await self.pool.fetchrow(
             """
             UPDATE symbol_predictions
             SET status = 'refuted', resolved_at = NOW()
-            WHERE id = $1
+            WHERE id = $1 AND status IS DISTINCT FROM 'refuted'
             RETURNING causal_path_edges
             """,
             prediction_id,
@@ -929,9 +932,13 @@ class SymbolGraph:
         """
         from nmem_sym.hypothesis import update_hypothesis_status
         from nmem_sym.plasticity import apply_ltp
-        await update_hypothesis_status(
+        # T061: apply LTP ONLY on a real transition into 'grounded' — a repeated confirm of an
+        # already-grounded hypothesis must not re-strengthen its path edges each call.
+        changed = await update_hypothesis_status(
             self.pool, hypothesis_id, "grounded", grounded_by=evidence,
         )
+        if not changed:
+            return
         row = await self.pool.fetchrow(
             "SELECT path_edges FROM symbol_hypotheses WHERE id = $1",
             hypothesis_id,
@@ -955,9 +962,12 @@ class SymbolGraph:
         """
         from nmem_sym.hypothesis import update_hypothesis_status
         from nmem_sym.plasticity import apply_ltd
-        await update_hypothesis_status(
+        # T061: apply LTD ONLY on a real transition into 'disputed' (idempotent per verdict).
+        changed = await update_hypothesis_status(
             self.pool, hypothesis_id, "disputed", grounded_by=evidence,
         )
+        if not changed:
+            return
         row = await self.pool.fetchrow(
             "SELECT path_edges FROM symbol_hypotheses WHERE id = $1",
             hypothesis_id,

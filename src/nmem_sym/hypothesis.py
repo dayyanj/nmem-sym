@@ -1191,6 +1191,13 @@ async def update_hypothesis_status(
                               THEN NOW() ELSE valid_from END
         WHERE id = $1
           AND ($5::text[] IS NULL OR status = ANY($5))
+          -- T061: only a REAL transition (status actually changes) counts as applied, so a repeated
+          -- grade of the same verdict is a no-op. Its LOAD-BEARING effect is gating the LTP/LTD in
+          -- api.confirm/refute_hypothesis (which apply plasticity only when this returns True) — else a
+          -- re-confirm re-strengthened the path edges each call, corrupting the learned weights. (The
+          -- verdict LEDGER was already idempotent via record_verdict's ON CONFLICT DO NOTHING, so this
+          -- guard isn't what dedups it.) A genuine regime change (grounded→disputed) still differs → applies.
+          AND status IS DISTINCT FROM $2
         """,
         hypothesis_id,
         status,

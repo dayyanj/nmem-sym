@@ -750,3 +750,75 @@ class TestLLMJudgeParsing:
             budget, hypothesis="h", watch_for="w", candidates=candidates)
         assert conf == []
         assert refu == [700], "explicit supports=false must beat the LLM verdict"
+
+
+# ──────────────────────────────────────────────────────────────
+# T061 — verdict grading is IDEMPOTENT: a repeated confirm/refute must not re-apply LTP/LTD
+# ──────────────────────────────────────────────────────────────
+
+
+class _NoChangePool(FakePool):
+    """execute() reports 'UPDATE 0' for a hypothesis status write — i.e. the row was ALREADY at that
+    verdict, so update_hypothesis_status's `status IS DISTINCT FROM $2` guard changed nothing."""
+    async def execute(self, sql, *args):
+        self.execute_calls.append((sql, args))
+        if "UPDATE symbol_hypotheses" in sql:
+            return "UPDATE 0"
+        return None
+
+
+class TestVerdictIdempotency:
+
+    @pytest.mark.asyncio
+    async def test_reconfirm_already_grounded_hypothesis_does_not_reapply_ltp(self, monkeypatch):
+        pool = _NoChangePool()
+        pool.path_edges_for[42] = [100, 101, 102]
+        ltp_calls = []
+        async def fake_ltp(pool_arg, edge_ids, strength=None):
+            ltp_calls.append(list(edge_ids))
+        import nmem_sym.plasticity as plasticity
+        monkeypatch.setattr(plasticity, "apply_ltp", fake_ltp)
+
+        graph = _GraphSubset(pool)
+        await graph.confirm_hypothesis(42, evidence=[7, 8])
+        assert ltp_calls == []                 # no real transition → LTP NOT re-applied (idempotent)
+
+    @pytest.mark.asyncio
+    async def test_update_hypothesis_status_sql_has_distinct_guard(self):
+        # The idempotency rests on the SQL only counting a REAL change.
+        pool = FakePool()
+        await hypothesis.update_hypothesis_status(pool, 42, "grounded")
+        sql = next(c[0] for c in pool.execute_calls if "UPDATE symbol_hypotheses" in c[0])
+        assert "status IS DISTINCT FROM $2" in sql
+
+    @pytest.mark.asyncio
+    async def test_confirm_prediction_only_applies_ltp_on_real_transition(self, monkeypatch):
+        # confirm_prediction gates LTP on the guarded UPDATE ... RETURNING yielding a row. A no-op
+        # re-confirm (guard matches nothing → RETURNING None) must NOT re-strengthen the path.
+        from nmem_sym.api import SymbolGraph
+
+        class _G:
+            def __init__(self, pool):
+                self.pool = pool
+            confirm_prediction = SymbolGraph.confirm_prediction
+
+        class _Pool(FakePool):
+            def __init__(self, returns_row):
+                super().__init__()
+                self._returns_row = returns_row
+            async def fetchrow(self, sql, *args):
+                self.fetchrow_calls.append((sql, args))
+                if "UPDATE symbol_predictions" in sql:
+                    assert "status IS DISTINCT FROM 'confirmed'" in sql   # the guard is wired
+                    return {"causal_path_edges": [5, 6]} if self._returns_row else None
+                return None
+
+        ltp_calls = []
+        async def fake_ltp(pool_arg, edge_ids, strength=None):
+            ltp_calls.append(list(edge_ids))
+        import nmem_sym.plasticity as plasticity
+        monkeypatch.setattr(plasticity, "apply_ltp", fake_ltp)
+
+        await _G(_Pool(returns_row=True)).confirm_prediction(1)    # real transition
+        await _G(_Pool(returns_row=False)).confirm_prediction(1)   # no-op re-confirm
+        assert ltp_calls == [[5, 6]]           # applied ONCE — only on the real transition
