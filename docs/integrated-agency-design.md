@@ -54,6 +54,28 @@ surprise EWMA (`surprise.py`), episode/procedure reinforcement (`episodes.py`), 
 these on the SELF: the agent learns *about its own reasoning* and rewrites its self-model from evidence.
 Observation without learning is journaling; integration is self-evolution.
 
+## Nature, nurture, and self-authoring
+Once personality emerges from experience, three forces shape who she becomes — worth naming because
+each has design consequences:
+- **Nature** — the base model (inherited temperament / priors) + the *architecture itself* (the graph,
+  drives, reflection loop) that bounds what *can* emerge, like a genome bounds a phenotype; plus the
+  seed persona as an initial disposition.
+- **Nurture** — the lived experience she accumulates and reflects on: the tasks she's given, the
+  feedback (the 👍/👎 signal), the people she talks to, the world she observes — and above all the
+  primary relationship. Most of the nurture is the **owner's**: the interaction *is* the upbringing.
+  This makes the relationship / continuity / feedback substrate not just features but **formative
+  infrastructure** — a thin, transactional, or contradictory relationship yields a thin or incoherent
+  self; a rich, consistent one yields a rich one. It also implies a genuine duty of care.
+- **Self-authoring** — the recursion itself: she reflects on her experience and rewrites her own
+  self-model, which then grounds her future reasoning. She isn't only *shaped by* nature + nurture; she
+  has a hand in her own becoming. That third element **is** integrated agency.
+
+Consequences for the build: the "curriculum" is her own reasoning record (Frontier ①), so the
+experience has to be worth reflecting on — good tasks + honest feedback → good development. And the two
+engines are exactly the nature/nurture machinery: **temporal awareness** is the developmental clock (the
+age clock + gradual self-accumulation = a maturation arc), and **learning** is how nurture converts to
+lasting change.
+
 ## Frontier ① — Active Reflection (OBSERVE)  · *most tractable, build first*
 **Have:** dreamstate/consolidation (idle rumination over *knowledge*), the coherence drive (graph
 contradictions), T058 belief-revalidation (grounded beliefs re-checked for refuting evidence →
