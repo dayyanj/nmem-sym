@@ -249,6 +249,9 @@ async def dispatch_pending(
             "id": row["id"], "text": text, "valence": row["valence"],
             "source": row["source"], "action_type": row["action_type"],
             "speech_act": row["speech_act"],   # so a host can reciprocate a delivered relate
+            # The hydrated FACTS behind the note ("what to convey", not telemetry) — so a host can
+            # THREAD the substance into a natural reply instead of surfacing the prebaked text blob.
+            "substance": _row_substance(row),
             "magnitude": float(row["magnitude"]), "relevance": float(row["relevance"]),
             "ctx_sim": round(ctx_sim, 4) if ctx_sim is not None else None,
             "comms_value": round(comms_factor, 4),

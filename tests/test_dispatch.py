@@ -127,6 +127,22 @@ async def test_delivers_to_present_recipient_when_worth_it():
 
 
 @pytest.mark.asyncio
+async def test_delivered_utterance_carries_substance():
+    """The hydrated FACTS must reach the deliver callback so a host can THREAD them into a reply
+    instead of surfacing the prebaked text (the 'stacked Hey Dayyan' fix)."""
+    recipients.register_recipient(Recipient(id="dj", interests=["verify"], interrupt_cost=0.5))
+    recipients.set_present("dj", True)
+    subs = {"status": "done", "lessons": "PCI is the gate"}
+    pool = DispatchFakePool([_row(substance=subs)])
+    deliver, calls = _collector()
+    await dispatch_pending(pool, deliver)
+    assert len(calls) == 1
+    utt = calls[0][0]
+    assert utt.get("substance") == subs           # facts flow through, not just text
+    assert utt.get("speech_act") == "tell"
+
+
+@pytest.mark.asyncio
 async def test_held_when_recipient_not_present():
     recipients.register_recipient(Recipient(id="dj", interests=["verify"]))
     # present_now defaults False
