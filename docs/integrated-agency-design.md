@@ -136,6 +136,41 @@ her reasoning.
   becomes a seed the graph grows beyond. "She owns the structure of her knowledge," so her self is a
   participant in the graph, not a passenger in a database.
 
+## Failure modes + the damping/grounding that prevent them
+(Raised by Michelle's "Ground Zero" critique — the two unpriced risks. Both are real; both are already
+solved primitives in nmem, applied here to the SELF.)
+
+**A. Feedback explosion → instability (noise vs signal).** If every transient surprise re-weights the
+structural self, identity drifts or shatters. **Damping — the integration is evidence-accumulation, never
+single-shot:**
+- A self-observation requires **corroboration** — a pattern across multiple episodes, not one mistake.
+- It carries a **strength that accumulates with repeated evidence and DECAYS without** (EWMA + salience
+  decay — exactly how beliefs/edges already behave: hebbian LTP with repetition, LTD/decay without).
+- It only **integrates into the structural self past a threshold**, and reuses the `surprise.py`
+  **z-gate against the key's own noise scale** (a deviation must exceed the *running noise baseline* to
+  count) — the built-in noise/signal discriminator.
+- So a one-off never rewrites the self; a *durable* shift does, *gradually*. **This is the "math that
+  changes a graph edge without destabilizing"** — the belief-accumulation machinery, turned on
+  self-beliefs. The self has inertia by construction.
+
+**B. Simulation hallucination → echo chamber (deliberation grounding).** If the internal world-model is
+wrong, deliberation is just a more sophisticated way of being wrong. **Grounding — never simulate in a
+vacuum:**
+- The **prediction→grounding loop** (`prediction.py`) is the anti-echo-chamber: a simulated consequence
+  is a *prediction*, not a fact, until it's resolved against an ACTUAL outcome (confirmed/refuted). The
+  self only learns from *grounded* simulations.
+- **Calibration-weighted trust:** deliberation trusts its own model LESS in domains where the track
+  record is poor — reusing the exact calibration signal Frontier ① computes. Frontier ① (how well have
+  I been calibrated?) feeds Frontier ② (how far do I trust this simulation?).
+- **Reach for external reality on high stakes / low confidence:** when the internal model is uncertain,
+  deliberation calls a tool (web_fetch / query_db / memory_search) rather than trusting a vacuum
+  simulation. Grounded belief is preferred over speculative belief in the simulation itself.
+
+**The crux is the integration logic** (Michelle's closing point): how an observation changes the
+structural self without destabilizing it. Phase 1 therefore builds the self-observation store + its
+integration as evidence-accumulation *from the start* — corroboration-gated, EWMA-strengthened,
+decay-weakened, threshold-integrated — not append-once writes.
+
 ## Guardrails — personality is FREE; only a narrow safety floor is held, and even that by
 ## reversibility, not prohibition
 The whole point of Frontier ③ is that a real self *emerges* — including in directions we didn't script
