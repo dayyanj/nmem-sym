@@ -1894,6 +1894,143 @@ async def test_silence_past_the_horizon_refutes_a_falsifiable_hypothesis():
         await conn.close()
 
 
+async def test_prediction_outcome_hypothesis_graded_by_linked_prediction():
+    """T060: a prediction_outcome hypothesis (previously a no-op that stayed speculative forever) is
+    graded by the resolution of predictions about the SAME nodes — linked by path_nodes overlap with
+    a prediction's outcome_node_id / causal_path_nodes. Confirmed = confirming, refuted = refuting,
+    polarity flips it, only post-formation resolutions count, and each prediction is deduped."""
+    import json
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import MagicMock
+    from nmem_sym import hypothesis as H
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+        await conn.execute("DELETE FROM symbol_predictions")
+        vec = str([0.0] * 384)
+
+        async def node(label):
+            return await conn.fetchval(
+                "INSERT INTO symbol_nodes (label, node_type, normalized_label, embedding) "
+                "VALUES ($1,'entity',lower($1),$2::vector) RETURNING id", label, vec)
+
+        n1, n2, other = await node("a"), await node("b"), await node("z")
+        formed = datetime.now(timezone.utc) - timedelta(days=5)
+
+        async def prediction(status, *, outcome=None, path=None, resolved_days_ago):
+            return await conn.fetchval(
+                "INSERT INTO symbol_predictions (action_description, outcome_label, outcome_type, "
+                "outcome_node_id, causal_path_nodes, activation_strength, path_reliability, "
+                "confidence, status, resolved_at) "
+                "VALUES ('act','out','effect',$1,$2::jsonb,0.5,0.5,0.5,$3,$4) RETURNING id",
+                outcome, json.dumps(path or []), status,
+                datetime.now(timezone.utc) - timedelta(days=resolved_days_ago))
+
+        p_conf = await prediction("confirmed", path=[n1], resolved_days_ago=1)   # overlap via causal path
+        p_ref = await prediction("refuted", outcome=n2, resolved_days_ago=1)      # overlap via outcome_node_id
+        p_other = await prediction("confirmed", outcome=other, resolved_days_ago=1)  # no overlap
+        p_stale = await prediction("confirmed", path=[n1], resolved_days_ago=10)   # resolved BEFORE formation
+
+        emb = MagicMock()
+
+        def row(nodes):
+            return {"id": 1, "path_nodes": nodes, "created_at": formed}
+
+        # Over n1+n2: sees the confirmed (confirming) and the refuted (refuting); excludes the
+        # non-overlapping one and the one resolved before the hypothesis formed.
+        c, r, ids = await H._check_via_predicate(
+            conn, emb, row([n1, n2]), {"kind": "prediction_outcome", "polarity": "confirms"}, 0.6, set())
+        assert c == 1 and r == 1, (c, r)
+        assert p_conf in ids and p_ref in ids
+        assert p_other not in ids and p_stale not in ids
+
+        # polarity='refutes' (negation hypothesis) flips: a CONFIRMED prediction now REFUTES it.
+        c2, r2, ids2 = await H._check_via_predicate(
+            conn, emb, row([n1]), {"kind": "prediction_outcome", "polarity": "refutes"}, 0.6, set())
+        assert c2 == 0 and r2 == 1 and p_conf in ids2
+
+        # Dedup: a prediction already counted (in seen_ids) is not re-counted.
+        c3, r3, ids3 = await H._check_via_predicate(
+            conn, emb, row([n1]), {"kind": "prediction_outcome", "polarity": "confirms"}, 0.6, {p_conf})
+        assert p_conf not in ids3 and c3 == 0
+    finally:
+        await conn.close()
+
+
+async def test_self_confirmation_stats_excludes_prediction_outcome_hypotheses():
+    """T060 collision guard: a grounded prediction_outcome hypothesis's evidence_ids hold PREDICTION
+    ids, not LTM ids. self_confirmation_stats joins evidence_ids to nmem_long_term_memory, so without
+    the exclusion a prediction id would spuriously match the unrelated LTM row of the same number and
+    pollute the Phase-1 acceptance metric. A normal ltm_observation hypothesis is still counted."""
+    import json
+    from nmem_sym import hypothesis as H
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+        await conn.execute("DELETE FROM symbol_hypotheses; DELETE FROM nmem_long_term_memory")
+        # An LTM row whose id (777) will be reused as BOTH a prediction id and a real LTM evidence id.
+        await conn.execute(
+            "INSERT INTO nmem_long_term_memory (id, source_journal_id, content) VALUES (777, 1, 'x')")
+
+        async def hyp(kind, evidence_ids):
+            await conn.execute(
+                "INSERT INTO symbol_hypotheses (description, path_nodes, test_predicate, status, "
+                "evidence_ids, created_at) VALUES ('h','[1]'::jsonb,$1::jsonb,'grounded',$2::jsonb,NOW())",
+                json.dumps({"kind": kind}), json.dumps(evidence_ids))
+
+        await hyp("prediction_outcome", [777])   # 777 = a prediction id → must NOT join to LTM 777
+        await hyp("ltm_observation", [777])      # 777 = a real LTM id → SHOULD be counted
+
+        out = await H.self_confirmation_stats(_Pool(conn))
+        assert out.get("evidence_rows") == 1, \
+            f"expected only the ltm_observation hypothesis counted, got {out}"
+    finally:
+        await conn.close()
+
+
+async def test_prediction_outcome_hypothesis_grounds_via_auto_ground():
+    """T060 integration: three confirmed predictions about a speculative prediction_outcome
+    hypothesis's nodes drive it to 'grounded' through the normal auto_ground_hypotheses machinery."""
+    import json
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import MagicMock
+    from nmem_sym import hypothesis as H, config
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+        await conn.execute("DELETE FROM symbol_predictions; DELETE FROM symbol_hypotheses")
+        vec = str([0.0] * 384)
+        n1 = await conn.fetchval(
+            "INSERT INTO symbol_nodes (label, node_type, normalized_label, embedding) "
+            "VALUES ('a','entity','a',$1::vector) RETURNING id", vec)
+        # Speculative prediction_outcome hypothesis inside the grounding age window (1d..7d old).
+        pred = {"kind": "prediction_outcome", "anchors": ["a", "b"], "polarity": "confirms",
+                "watch_for": "w", "temporal_scope": "persistent"}
+        hid = await conn.fetchval(
+            "INSERT INTO symbol_hypotheses (description, path_nodes, path_edges, novelty_score, "
+            "plausibility, confidence, status, test_predicate, created_at) "
+            "VALUES ('h',$1::jsonb,'[]'::jsonb,0.5,0.5,0.5,'speculative',$2::jsonb, "
+            " NOW() - interval '2 days') RETURNING id",
+            json.dumps([n1]), json.dumps(pred))
+        thr = int(config.settings.hypothesis_evidence_threshold)
+        for _ in range(thr):
+            await conn.execute(
+                "INSERT INTO symbol_predictions (action_description, outcome_label, outcome_type, "
+                "outcome_node_id, causal_path_nodes, activation_strength, path_reliability, "
+                "confidence, status, resolved_at) "
+                "VALUES ('act','out','effect',$1,'[]'::jsonb,0.5,0.5,0.5,'confirmed',NOW())", n1)
+
+        stats = await H.auto_ground_hypotheses(_Pool(conn), MagicMock())
+        assert stats.confirmed >= 1, "three confirmed predictions should ground the hypothesis"
+        assert await conn.fetchval(
+            "SELECT status FROM symbol_hypotheses WHERE id=$1", hid) == "grounded"
+    finally:
+        await conn.close()
+
+
 async def test_grounded_belief_revalidates_then_lapses():
     """T058 end-to-end: revalidate_grounded_beliefs accrues FRESH refuting evidence on a
     grounded-current persistent belief (accumulate-only — no status change, no plasticity), then

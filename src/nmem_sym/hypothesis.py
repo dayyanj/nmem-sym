@@ -2303,11 +2303,76 @@ async def _check_via_predicate(
     if kind == "edge_appearance":
         return await _check_edge_appearance(pool, row, predicate, polarity, seen_ids)
     if kind == "prediction_outcome":
-        # Stage C/D will wire this to the prediction plugin's grounding.
-        # For Stage B it's a no-op — return zero so the row stays
-        # speculative until the prediction plugin reports an outcome.
-        return 0, 0, []
+        return await _check_prediction_outcome(pool, row, predicate, polarity, seen_ids)
     return 0, 0, []
+
+
+async def _check_prediction_outcome(
+    pool, row, predicate: dict, polarity: str, seen_ids: set[int],
+) -> tuple[int, int, list[int]]:
+    """Grade a prediction_outcome hypothesis by the resolution of PREDICTIONS about the same causal
+    territory (T060). Previously a no-op, so these hypotheses stayed speculative forever.
+
+    LINK by node overlap: a symbol_prediction whose `outcome_node_id` or `causal_path_nodes`
+    intersects the hypothesis's `path_nodes` is "about" this hypothesis (the predicates carry no
+    prediction_id — the generator emits watch_for-style predicates with a node path). A CONFIRMED
+    prediction is confirming evidence; a REFUTED one is refuting — flipped when polarity='refutes'
+    (a hypothesis framed as a negation). Only predictions RESOLVED AFTER the hypothesis formed count
+    (a forward test, mirroring the LTM path's created_at filter), deduped by prediction id via
+    seen_ids so each prediction is counted once across cycles, and capped per pass like the others.
+
+    NB: for a prediction_outcome hypothesis, evidence_ids/seen_ids therefore hold PREDICTION ids —
+    this kind never uses the LTM-id path, so there is no id-space collision with ltm_observation.
+    """
+    raw_nodes = row["path_nodes"]
+    if isinstance(raw_nodes, str):
+        try:
+            raw_nodes = json.loads(raw_nodes)
+        except Exception:
+            raw_nodes = []
+    node_ids = [int(n) for n in (raw_nodes or []) if str(n).lstrip("-").isdigit()]
+    if not node_ids:
+        return 0, 0, []
+    try:
+        preds = await pool.fetch(
+            """
+            SELECT id, status
+            FROM symbol_predictions
+            WHERE status IN ('confirmed', 'refuted')
+              AND resolved_at IS NOT NULL
+              AND resolved_at > $2
+              AND (outcome_node_id = ANY($1::bigint[])
+                   OR EXISTS (
+                       -- Guard jsonb_typeof: jsonb_array_elements_text raises on a non-array value,
+                       -- which would fail the WHOLE query (caught, but then this hypothesis never
+                       -- grounds). causal_path_nodes is always an array in practice; be defensive.
+                       SELECT 1 FROM jsonb_array_elements_text(
+                           CASE WHEN jsonb_typeof(causal_path_nodes) = 'array'
+                                THEN causal_path_nodes ELSE '[]'::jsonb END) AS t(n)
+                       WHERE n ~ '^[0-9]+$' AND n::bigint = ANY($1::bigint[])))
+            ORDER BY resolved_at DESC
+            LIMIT 20
+            """,
+            node_ids, row["created_at"],
+        )
+    except Exception as e:  # noqa: BLE001 — a watcher failure must not break the pass
+        log.debug("  prediction_outcome check failed for #%s: %s", row["id"], e)
+        return 0, 0, []
+
+    confirming_ids: list[int] = []
+    refuting_ids: list[int] = []
+    for p in preds:
+        if p["id"] in seen_ids:
+            continue
+        confirmed = p["status"] == "confirmed"
+        # polarity flips the mapping: for a negation hypothesis a CONFIRMED prediction REFUTES it.
+        if confirmed != (polarity == "refutes"):
+            confirming_ids.append(p["id"])
+        else:
+            refuting_ids.append(p["id"])
+    confirming_ids = confirming_ids[:3]
+    refuting_ids = refuting_ids[:3]
+    return len(confirming_ids), len(refuting_ids), confirming_ids + refuting_ids
 
 
 async def _check_ltm_observation(
@@ -2890,6 +2955,11 @@ async def self_confirmation_stats(pool: asyncpg.Pool) -> dict:
                     WHERE (el #>> '{}') ~ '^-?[0-9]+$'
                 ) e
                 WHERE h.status = 'grounded'
+                  -- T060: a prediction_outcome hypothesis's evidence_ids hold symbol_predictions
+                  -- ids, NOT nmem_long_term_memory ids (an independent id space). Joining them to
+                  -- LTM below would spuriously match unrelated rows and pollute this acceptance
+                  -- metric, so exclude that kind — it has no LTM-backed evidence to attribute.
+                  AND h.test_predicate->>'kind' IS DISTINCT FROM 'prediction_outcome'
                   -- MUST be a CASE, not `jsonb_typeof(x)='array' AND
                   -- jsonb_array_length(x) > 0`.
                   --
