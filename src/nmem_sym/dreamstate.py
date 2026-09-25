@@ -1121,6 +1121,23 @@ class DreamstateScheduler:
             except Exception as e:
                 log.warning("  Analogy echo-back confirmation failed: %s", e)
 
+        # Step 8.4c (circuit breaker, Michelle's ask): proactively re-evaluate HELD edges against
+        # fresh high-similarity CONTRADICTING memory and NEUTRALISE (re-test) a held belief a
+        # confident contradiction hits — the active "valve" so a myelinated/high-weight edge that's
+        # been falsified doesn't linger until it happens to be traversed. Gated on
+        # edge_circuit_breaker_enabled; LLM-judged; fail-open.
+        if config.settings.edge_circuit_breaker_enabled:
+            try:
+                from nmem_sym.plasticity import revalidate_held_edges
+                cb = await revalidate_held_edges(
+                    self._pool, self._embedder,
+                    vllm_backends=self._vllm_backends, vllm_model=self._vllm_model)
+                if cb.get("neutralized"):
+                    log.info("  Circuit breaker: neutralised %d held edge(s) for re-test",
+                             cb["neutralized"])
+            except Exception as e:  # noqa: BLE001
+                log.warning("  Edge circuit breaker failed: %s", e)
+
         # Step 8.5 (0.5.4): Auto-ground pending hypotheses. Runs before
         # the TTL archival so newly-grounded hypotheses survive the
         # sweep. Looks for LTM evidence created after each pending

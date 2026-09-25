@@ -1894,6 +1894,80 @@ async def test_silence_past_the_horizon_refutes_a_falsifiable_hypothesis():
         await conn.close()
 
 
+async def test_circuit_breaker_neutralizes_held_edge_on_contradiction():
+    """Michelle's circuit breaker: a HELD edge (myelinated / high-weight) with >= min_contradictions
+    confident contradicting memories is NEUTRALISED for re-test — myelinated=FALSE, ltp/ltd=0,
+    weight=confidence. A non-held edge is never swept; below-threshold contradictions don't trip it."""
+    import json
+    from unittest.mock import MagicMock, AsyncMock, patch
+    from nmem_sym import plasticity as P, config
+
+    conn = await asyncpg.connect(_DSN)
+    old_min = config.settings.edge_circuit_breaker_min_contradictions
+    try:
+        await _fresh(conn)
+        await conn.execute("ALTER TABLE nmem_long_term_memory ADD COLUMN IF NOT EXISTS embedding vector(384)")
+        await conn.execute("DELETE FROM nmem_long_term_memory")
+        config.settings.edge_circuit_breaker_min_contradictions = 2
+        vec = str([0.1] * 384)
+        emb = MagicMock(); emb.embed = MagicMock(return_value=[0.1] * 384)
+
+        async def node(label):
+            return await conn.fetchval(
+                "INSERT INTO symbol_nodes (label, node_type, normalized_label, embedding) "
+                "VALUES ($1,'entity',lower($1),$2::vector) RETURNING id", label, vec)
+
+        s, t = await node("metformin"), await node("hypoglycemia")
+        held = await conn.fetchval(
+            "INSERT INTO symbol_edges (source_id, target_id, edge_type, weight, confidence, "
+            "groundedness, ltp_score, myelinated) VALUES ($1,$2,'causes',0.95,0.7,1,0.9,TRUE) RETURNING id", s, t)
+        s2, t2 = await node("aspirin"), await node("rash")
+        weak = await conn.fetchval(
+            "INSERT INTO symbol_edges (source_id, target_id, edge_type, weight, confidence, "
+            "groundedness, myelinated) VALUES ($1,$2,'causes',0.4,0.4,1,FALSE) RETURNING id", s2, t2)
+        for c in ("metformin does not cause hypoglycemia",
+                  "no association between metformin and hypoglycemia was found"):
+            await conn.execute(
+                "INSERT INTO nmem_long_term_memory (content, embedding) VALUES ($1,$2::vector)", c, vec)
+
+        async def judge_both(backends, model, relationship, candidates):
+            return [c["id"] for c in candidates]                # both memories contradict
+
+        with patch.object(P, "_judge_edge_contradictions", judge_both), \
+             patch.object(P, "viz_emit", AsyncMock()):
+            stats = await P.revalidate_held_edges(conn, emb, vllm_backends=["http://x"], vllm_model="m")
+
+        assert stats["neutralized"] == 1, stats
+        r = await conn.fetchrow(
+            "SELECT myelinated, ltp_score, ltd_score, weight, confidence, last_reeval_at "
+            "FROM symbol_edges WHERE id=$1", held)
+        assert r["myelinated"] is False and r["ltp_score"] == 0.0 and r["ltd_score"] == 0.0
+        assert r["weight"] == r["confidence"], "weight must reset to the extraction baseline"
+        assert r["last_reeval_at"] is not None
+        # The non-held edge is never swept.
+        assert await conn.fetchval("SELECT last_reeval_at FROM symbol_edges WHERE id=$1", weak) is None
+
+        # Below the min-contradiction bar → NOT neutralised, but rotation stamped.
+        await conn.execute(
+            "UPDATE symbol_edges SET myelinated=TRUE, ltp_score=0.9, weight=0.95, last_reeval_at=NULL "
+            "WHERE id=$1", held)
+
+        async def judge_one(backends, model, relationship, candidates):
+            return [candidates[0]["id"]]                        # only one contradiction (< 2)
+
+        with patch.object(P, "_judge_edge_contradictions", judge_one), \
+             patch.object(P, "viz_emit", AsyncMock()):
+            stats2 = await P.revalidate_held_edges(conn, emb, vllm_backends=["http://x"], vllm_model="m")
+        assert stats2["neutralized"] == 0
+        assert await conn.fetchval(
+            "SELECT myelinated FROM symbol_edges WHERE id=$1", held) is True   # untouched
+        assert await conn.fetchval(
+            "SELECT last_reeval_at FROM symbol_edges WHERE id=$1", held) is not None  # rotation stamped
+    finally:
+        config.settings.edge_circuit_breaker_min_contradictions = old_min
+        await conn.close()
+
+
 async def test_schema_gaps_mint_bounded_deduped_exploration_goals():
     """T069: mint_gap_goals turns schema gaps into owner-scoped `schema_gap` exploration goals,
     bounded per cycle, and deduped so a re-found gap does not re-mint (pre-T069 the gap list was

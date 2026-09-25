@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS symbol_edges (
 
     -- Lifecycle
     last_traversed  TIMESTAMPTZ,
+    last_reeval_at  TIMESTAMPTZ,                    -- circuit breaker: fair-rotation marker for the held-edge re-evaluation sweep (migration 049)
     traversal_count INTEGER NOT NULL DEFAULT 0,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
