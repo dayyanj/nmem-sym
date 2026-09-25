@@ -258,8 +258,38 @@ async def _score_weights(
 
 
 async def store_analogy(pool: asyncpg.Pool, candidate: AnalogyCandidate) -> int | None:
-    """Store a discovered analogy in the database."""
+    """Store a discovered analogy — IDEMPOTENT per (schema, source-set, target-set).
+
+    T067: analogy discovery is deterministic, so every pass re-found the SAME pairs; the prior
+    unconditional INSERT accumulated duplicate rows AND re-emitted ``analogy.found`` each time (a
+    spurious novelty signal that re-fires the drive on nothing new). We now coalesce on the node
+    SETS (order-independent — a re-discovery may enumerate the same nodes in a different order):
+    if a non-rejected analogy already covers this (schema, {source}, {target}), refresh its score and
+    return ``None`` (nothing NEW to announce) — the caller gates its viz emit + "found N analogies"
+    count on a truthy return, so this suppresses the re-announcement AND the over-count for a
+    re-discovery. Only a genuinely new pairing inserts, emits ``analogy.found``, and returns its id."""
     try:
+        src = sorted(candidate.source_nodes or [])
+        tgt = sorted(candidate.target_nodes or [])
+        # Existing non-rejected analogy for this schema whose node SETS match (JSONB order-insensitive
+        # containment both ways == set equality): refresh its score (the graph may have shifted) but
+        # do NOT re-announce it as novel.
+        existing = await pool.fetchrow(
+            """
+            SELECT id FROM symbol_analogies
+            WHERE schema_id = $1 AND status <> 'rejected'
+              AND source_nodes @> $2::jsonb AND source_nodes <@ $2::jsonb
+              AND target_nodes @> $3::jsonb AND target_nodes <@ $3::jsonb
+            ORDER BY id ASC LIMIT 1
+            """,
+            candidate.schema_id, json.dumps(src), json.dumps(tgt),
+        )
+        if existing:
+            await pool.execute(
+                "UPDATE symbol_analogies SET overall_score = $2 WHERE id = $1",
+                existing["id"], candidate.overall_score)
+            return None                  # re-seen → refresh score only; NOT novel (no emit, no count)
+
         row = await pool.fetchrow("""
             INSERT INTO symbol_analogies
                 (schema_id, source_nodes, source_edges, target_nodes, target_edges,
