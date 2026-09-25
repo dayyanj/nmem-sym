@@ -4051,7 +4051,7 @@ class SymbolBridge:
         """
         out: dict = {"self_model_summary": None, "drive_state_prose": None,
                      "active_goals": [], "relational_self_prose": None,
-                     "relational_self_role": None}
+                     "relational_self_role": None, "self_observations": []}
 
         # Ensure owner-scope is normalized before this (public, possibly pre-drive-tick)
         # owner-scoped read — so a drives-off agent, or a wake read before the first tick,
@@ -4089,6 +4089,18 @@ class SymbolBridge:
             out["drive_state_prose"] = self._drive_state_prose()
         except Exception as e:
             log.debug("continuity_inputs: drive prose failed: %s", e)
+
+        # Active-reflection self-model (Integrated Agency KI-3): the INTEGRATED, corroborated
+        # self-observations the agent has formed about its own reasoning, projected into the wake as
+        # PROVISIONAL hypotheses (capped, failure-kinds decayed faster, diversity-guarded — see
+        # self_model_for_boot). Owner-scoped, inert unless reflection_enabled, fail-open.
+        if config.settings.reflection_enabled:
+            try:
+                from nmem_sym import reflection
+                out["self_observations"] = await reflection.self_model_for_boot(
+                    self._graph.pool, self.effective_owner())
+            except Exception as e:  # noqa: BLE001
+                log.debug("continuity_inputs: self-observations read failed: %s", e)
 
         # Relational self as prose (narrative path, slice 2) — SITUATED on what the agent
         # has recently engaged (the wake "situation"), so the persona surfaces the

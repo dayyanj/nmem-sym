@@ -132,6 +132,73 @@ async def test_reflect_skips_a_thin_digest(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_boot_projection_caps_and_guards_identity_drift(monkeypatch):
+    # KI-3: the wake boot-state caps hypotheses and reserves a slot for a generative observation so a
+    # run of failures can't produce a pure-caution persona. Seed 4 integrated failure-kind + 1 strength.
+    pool = _Pool()
+    now = time.time()
+    obs = [("bias", "s1"), ("contradiction", "s2"), ("calibration", "s3"), ("drift", "s4"),
+           ("strength", "sg")]
+    for i, (kind, subj) in enumerate(obs):
+        pool.rows[("m", kind, subj)] = {
+            "strength": 0.9 - i * 0.01, "evidence_count": 3, "evidence_refs": "[]",
+            "status": "integrated", "last_reinforced": now, "observation": f"obs {subj}"}
+    boot = await refl.self_model_for_boot(pool, "m", cap=3)
+    assert len(boot) == 3                                     # hard cap honored
+    assert all(o["provisional"] is True for o in boot)        # framed as falsifiable, never fact
+    kinds = [o["kind"] for o in boot]
+    assert "strength" in kinds                                # generative slot reserved (drift guard)
+    assert sum(1 for k in kinds if k in refl._FAILURE_KINDS) <= 2   # at most cap-1 failure-kind
+
+
+@pytest.mark.asyncio
+async def test_boot_projection_cap1_still_reserves_the_generative_slot():
+    # Regression: at cap=1 the guard must still reserve the sole slot for a generative when one exists —
+    # a stronger failure observation must NOT seize the only wake slot (the "pure caution" outcome).
+    pool = _Pool()
+    now = time.time()
+    pool.rows[("m", "bias", "f")] = {"strength": 0.95, "evidence_count": 3, "evidence_refs": "[]",
+                                     "status": "integrated", "last_reinforced": now, "observation": "bias"}
+    pool.rows[("m", "strength", "g")] = {"strength": 0.80, "evidence_count": 3, "evidence_refs": "[]",
+                                         "status": "integrated", "last_reinforced": now, "observation": "str"}
+    boot = await refl.self_model_for_boot(pool, "m", cap=1)
+    assert len(boot) == 1 and boot[0]["kind"] == "strength"   # generative wins the sole slot, not the failure
+
+
+@pytest.mark.asyncio
+async def test_boot_projection_backfills_when_no_generative_exists():
+    # If ONLY failure-kind observations are integrated, the guard must not starve the boot-state — it
+    # backfills the reserved slot rather than surfacing fewer than the cap.
+    pool = _Pool()
+    now = time.time()
+    for i, subj in enumerate(("a", "b", "c", "d")):
+        pool.rows[("m", "bias", subj)] = {
+            "strength": 0.9 - i * 0.01, "evidence_count": 3, "evidence_refs": "[]",
+            "status": "integrated", "last_reinforced": now, "observation": f"bias {subj}"}
+    boot = await refl.self_model_for_boot(pool, "m", cap=3)
+    assert len(boot) == 3 and all(o["kind"] == "bias" for o in boot)
+
+
+@pytest.mark.asyncio
+async def test_boot_projection_failure_kinds_decay_faster(monkeypatch):
+    # A failure-kind and a generative observation at equal stored strength (0.9), both aged ~2 days: with
+    # the 3-day failure tau vs 7-day normal tau, the failure one falls below the integrate threshold
+    # (0.9·e^-2/3 ≈ 0.46) and drops out of the wake, while the generative one survives (0.9·e^-2/7 ≈ 0.68).
+    monkeypatch.setattr(config.settings, "reflection_decay_tau_s", 7 * 86400.0)
+    monkeypatch.setattr(config.settings, "reflection_failure_decay_tau_s", 3 * 86400.0)
+    monkeypatch.setattr(config.settings, "reflection_integrate_threshold", 0.5)
+    pool = _Pool()
+    aged = time.time() - 2 * 86400
+    for kind, subj in (("bias", "f"), ("strength", "g")):
+        pool.rows[("m", kind, subj)] = {
+            "strength": 0.9, "evidence_count": 3, "evidence_refs": "[]",
+            "status": "integrated", "last_reinforced": aged, "observation": f"{kind} {subj}"}
+    boot = await refl.self_model_for_boot(pool, "m", cap=3)
+    kinds = [o["kind"] for o in boot]
+    assert "strength" in kinds and "bias" not in kinds        # failure faded faster, generative persists
+
+
+@pytest.mark.asyncio
 async def test_invalid_input_is_rejected():
     pool = _Pool()
     assert await refl.record_self_observation(pool, "m", "nonsense_kind", "s", "o") is None

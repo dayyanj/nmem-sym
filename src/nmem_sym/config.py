@@ -480,6 +480,8 @@ class SymSettings(BaseSettings):
     reflection_integrate_threshold: float = Field(default=0.5, description="Accumulated strength at which a self-observation becomes part of the self (surfaced). Below = 'forming'.")
     reflection_evidence_alpha: float = Field(default=0.34, description="EWMA step per corroboration toward strength 1.0 (~2-3 corroborations to integrate). Damps single-shot writes.")
     reflection_decay_tau_s: float = Field(default=604800.0, description="Decay time-constant for un-reinforced self-observations (default 7 days) — sparse observations fade, repeated ones persist.")
+    reflection_failure_decay_tau_s: float = Field(default=259200.0, description="Faster boot-state decay (default 3 days) for FAILURE-derived self-observations (bias/contradiction/calibration/drift) — a bad session can't cage the waking persona for long (KI-3, Michelle's steer).")
+    reflection_boot_cap: int = Field(default=3, description="Hard cap on how many INTEGRATED self-observations enter the wake boot-state — 'cognitive headroom' for un-modeled experience (KI-3). At most cap-1 may be failure-kind (identity-drift guard).")
 
     # ── Outcome surprise (endogenous prediction-error) ───────
     outcome_surprise_enabled: bool = Field(default=False, description="Appraise each action outcome against a per-key EWMA and emit outcome.surprising events.")

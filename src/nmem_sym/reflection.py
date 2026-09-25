@@ -39,6 +39,10 @@ SELF_OBSERVATIONS_TABLE_SQL = (
     " PRIMARY KEY (owner_agent, kind, subject))")
 
 _VALID_KINDS = ("bias", "contradiction", "calibration", "drift", "strength", "value")
+# Failure-DERIVED kinds — observations born from a miss (miscalibration, a self-contradiction, a shifted
+# view). In the WAKE boot-state these decay faster and are capped (KI-3, Michelle's steer): a run of bad
+# predictions must not bake a permanently over-cautious, low-entropy persona ("trauma loop").
+_FAILURE_KINDS = ("bias", "contradiction", "calibration", "drift")
 
 # Live (decayed) strength in SQL, so the hot-path read ORDERs/filters by CURRENT strength — a row that
 # integrated once and faded must not win the window over a genuinely-live one (adversarial finding #1).
@@ -156,6 +160,81 @@ async def recent_self_observations(pool, owner_agent: str, *, limit: int = 5) ->
             out.append({"kind": r["kind"], "subject": r["subject"], "observation": r["observation"],
                         "strength": round(live, 3), "evidence_count": int(r["evidence_count"] or 0)})
     return out[:max(0, limit)]
+
+
+async def self_model_for_boot(pool, owner_agent: str, *, cap: int | None = None) -> list[dict]:
+    """The INTEGRATED self-observations projected into the WAKE boot-state (KI-3), shaped by Michelle's
+    steer so the waking self stays PLASTIC rather than caged:
+
+      * **Provisional, not factual** — every item carries ``provisional=True`` so the host frames it as a
+        self-model *hypothesis subject to immediate falsification*, not a settled truth.
+      * **Faster failure decay** — failure-derived kinds (``_FAILURE_KINDS``) are decayed against a shorter
+        tau here than generative ones, so a run of bad predictions fades from the wake quickly.
+      * **Hard cap** — at most ``cap`` (default ``reflection_boot_cap`` = 3) hypotheses reach the boot-
+        state, leaving cognitive headroom for un-modeled experience.
+      * **Identity-drift guard** — at most ``cap-1`` of the surfaced slots may be failure-kind, reserving a
+        slot for a generative (strength/value) self-observation when one exists, so the woken self is never
+        a pure catalogue of caution/risk-aversion.
+
+    The store keeps a single strength per row (the KI-1 semantics are unchanged); the differentiated decay
+    and diversity guard live ONLY in this read, i.e. they shape what the agent WAKES with, not what it
+    remembers. Read-only, fail-open → []."""
+    thresh = float(config.settings.reflection_integrate_threshold)
+    tau_norm = float(config.settings.reflection_decay_tau_s)
+    tau_fail = float(config.settings.reflection_failure_decay_tau_s)
+    if cap is None:
+        cap = int(config.settings.reflection_boot_cap)
+    cap = max(1, cap)
+    now = time.time()
+    try:
+        await _ensure_table(pool)
+        # Fetch a generous integrated window ordered by STORED strength (a heap-sort over the partial-index
+        # subset, not an index scan); the true (per-kind decayed) ranking + the diversity guard are applied
+        # in Python below. The table is pruned, so the integrated set per agent is small — the window is
+        # comfortably wider than any real integrated set, so the stored-vs-live ordering gap can't bite.
+        rows = await pool.fetch(
+            "SELECT kind, subject, observation, strength, last_reinforced, evidence_count FROM "
+            "symbol_self_observations WHERE owner_agent=$1 AND status='integrated' "
+            "ORDER BY strength DESC LIMIT 40", owner_agent)
+    except Exception as e:  # noqa: BLE001
+        log.debug("self_model_for_boot failed: %s", e)
+        return []
+    scored: list[dict] = []
+    for r in rows:
+        kind = r["kind"]
+        is_fail = kind in _FAILURE_KINDS
+        live = _decayed(float(r["strength"] or 0.0), r["last_reinforced"], now,
+                        tau_fail if is_fail else tau_norm)
+        if live >= thresh:                              # decay may have dropped it below integration
+            scored.append({"kind": kind, "subject": r["subject"], "observation": r["observation"],
+                           "strength": round(live, 3), "evidence_count": int(r["evidence_count"] or 0),
+                           "provisional": True, "_failure": is_fail})
+    scored.sort(key=lambda o: o["strength"], reverse=True)
+    # Diversity guard: take highest live-strength first, but hold failure-kind to at most cap-1 so a
+    # generative observation can claim a slot; if too few generative ones exist, backfill with the held
+    # failures so we never surface fewer than we could. NB max(0, cap-1) — NOT max(1, …): at cap=1 the
+    # guard must reserve the sole slot for a generative when one exists (a cap-1 clamp to 1 re-broke this).
+    fail_budget = max(0, cap - 1)
+    out: list[dict] = []
+    held_fail: list[dict] = []
+    for o in scored:
+        if len(out) >= cap:
+            break
+        if o["_failure"] and sum(1 for x in out if x["_failure"]) >= fail_budget:
+            held_fail.append(o)
+        else:
+            out.append(o)
+    for o in held_fail:                                 # backfill any slots the guard left open
+        if len(out) >= cap:
+            break
+        out.append(o)
+    # Surface generatives FIRST so the host's soft per-lane budget (which truncates last-line-first) can't
+    # silently drop the reserved generative and re-cautioning the set at the presentation layer. Stable
+    # sort preserves the strength-desc order within each group.
+    out.sort(key=lambda o: o["_failure"])
+    for o in out:
+        o.pop("_failure", None)
+    return out[:cap]
 
 
 # ── The producer: reflect on the agent's OWN reasoning history → drafted observations (KI-2) ──────
