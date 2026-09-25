@@ -40,6 +40,15 @@ _HIGH_P = 0.5                     # "usually appears in this hour" threshold
 _ABSENCE_MARGIN_HOURS = 2         # how far past a usual window before "unusual" fires
 
 
+async def _ensure_table(pool) -> None:
+    """Lazily ensure the table AND its columns. The plain CREATE IF NOT EXISTS can't add a column to a
+    table created by an earlier version, so also run the idempotent ALTER for last_absence_notice_at
+    (matches the concern pressure_saved_at idiom: lazy CREATE + belt-and-braces ALTER, migration 045)."""
+    await pool.execute(TEMPORAL_EXPECTATIONS_TABLE_SQL)
+    await pool.execute("ALTER TABLE IF EXISTS symbol_temporal_expectations "
+                       "ADD COLUMN IF NOT EXISTS last_absence_notice_at DOUBLE PRECISION")
+
+
 def _tzname() -> str:
     return (os.environ.get("NMEM_LOCAL_TIMEZONE") or "").strip() or "UTC"
 
@@ -65,7 +74,7 @@ async def record_arrival(pool, owner_agent: str, counterpart_ref: str, occurred_
         return
     hour, day = _local(occurred_at)
     try:
-        await pool.execute(TEMPORAL_EXPECTATIONS_TABLE_SQL)
+        await _ensure_table(pool)
         row = await pool.fetchrow(
             "SELECT buckets, days_active, last_active_day, last_seen FROM symbol_temporal_expectations "
             "WHERE owner_agent = $1 AND counterpart_ref = $2", owner_agent, counterpart_ref)
@@ -123,7 +132,7 @@ async def top_person(pool, owner_agent: str) -> str | None:
     """The person this agent has the most temporal evidence for — the primary human whose rhythm is
     worth anticipating in the owner-scoped readout. None when there's no data."""
     try:
-        await pool.execute(TEMPORAL_EXPECTATIONS_TABLE_SQL)
+        await _ensure_table(pool)
         row = await pool.fetchrow(
             "SELECT counterpart_ref FROM symbol_temporal_expectations WHERE owner_agent = $1 "
             "ORDER BY days_active DESC, last_seen DESC NULLS LAST LIMIT 1", owner_agent)
@@ -143,7 +152,7 @@ async def household_activity_level(pool, owner_agent: str, now: float | None = N
     if not person:
         return None
     try:
-        await pool.execute(TEMPORAL_EXPECTATIONS_TABLE_SQL)
+        await _ensure_table(pool)
         row = await pool.fetchrow(
             "SELECT buckets, days_active FROM symbol_temporal_expectations "
             "WHERE owner_agent = $1 AND counterpart_ref = $2", owner_agent, person)
@@ -174,7 +183,7 @@ async def anticipation(pool, owner_agent: str, counterpart_ref: str,
     """
     now = now if now is not None else datetime.now(timezone.utc).timestamp()
     try:
-        await pool.execute(TEMPORAL_EXPECTATIONS_TABLE_SQL)
+        await _ensure_table(pool)
         row = await pool.fetchrow(
             "SELECT buckets, days_active, last_seen, last_absence_notice_at "
             "FROM symbol_temporal_expectations WHERE owner_agent = $1 AND counterpart_ref = $2",
@@ -239,7 +248,7 @@ async def mark_absence_notice(pool, owner_agent: str, counterpart_ref: str,
     """Stamp that an absence check-in was just sent (persistent once-a-day rate-limit). Fail-open."""
     when = when if when is not None else datetime.now(timezone.utc).timestamp()
     try:
-        await pool.execute(TEMPORAL_EXPECTATIONS_TABLE_SQL)
+        await _ensure_table(pool)
         await pool.execute(
             "UPDATE symbol_temporal_expectations SET last_absence_notice_at = $3 "
             "WHERE owner_agent = $1 AND counterpart_ref = $2", owner_agent, counterpart_ref, when)
