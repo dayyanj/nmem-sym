@@ -92,6 +92,46 @@ async def test_single_observation_never_integrates_even_with_high_alpha(monkeypa
 
 
 @pytest.mark.asyncio
+async def test_reflect_records_drafts_into_the_damped_store(monkeypatch):
+    pool = _Pool()
+
+    async def fake_digest(_pool, _owner, **kw):
+        return {"episodes": [{"id": 1}, {"id": 2}, {"id": 3}],
+                "calibration": {"refuted": {"n": 4, "avg_conf": 0.8}}, "surprises": []}
+
+    async def fake_llm(_backends, _model, _prompt, _timeout):
+        return [{"kind": "calibration", "subject": "pricing confidence",
+                 "observation": "I've been over-confident about pricing", "evidence_refs": ["1", "2"]},
+                {"kind": "bias", "subject": "reaching for search",
+                 "observation": "I reach for search when unsure", "evidence_refs": ["3"]}]
+
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", fake_digest)
+    monkeypatch.setattr(refl, "_llm_reflect", fake_llm)
+    n = await refl.reflect(pool, "michelle", ["http://x/v1"], "gemma")
+    assert n == 2                                            # both drafts folded into the store (as 'forming')
+    assert ("michelle", "calibration", "pricing confidence") in pool.rows
+
+
+@pytest.mark.asyncio
+async def test_reflect_skips_a_thin_digest(monkeypatch):
+    pool = _Pool()
+
+    async def thin(_pool, _owner, **kw):
+        return {"episodes": [], "calibration": {}, "surprises": []}
+
+    called = {"llm": False}
+
+    async def fake_llm(*a, **k):
+        called["llm"] = True
+        return []
+
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", thin)
+    monkeypatch.setattr(refl, "_llm_reflect", fake_llm)
+    assert await refl.reflect(pool, "m", ["http://x"], "gemma") == 0   # nothing to reflect on
+    assert called["llm"] is False                            # no wasted LLM call on a new agent
+
+
+@pytest.mark.asyncio
 async def test_invalid_input_is_rejected():
     pool = _Pool()
     assert await refl.record_self_observation(pool, "m", "nonsense_kind", "s", "o") is None

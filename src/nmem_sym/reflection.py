@@ -83,6 +83,8 @@ async def record_self_observation(pool, owner_agent: str, kind: str, subject: st
     alpha = float(config.settings.reflection_evidence_alpha)
     tau_s = float(config.settings.reflection_decay_tau_s)
     thresh = float(config.settings.reflection_integrate_threshold)
+    if isinstance(evidence_refs, str):                  # model returned a scalar, not an array — don't
+        evidence_refs = [evidence_refs]                 # iterate it into per-character junk (finding #4)
     refs = [str(r) for r in (evidence_refs or [])][:20]
     now = time.time()
     try:
@@ -154,6 +156,168 @@ async def recent_self_observations(pool, owner_agent: str, *, limit: int = 5) ->
             out.append({"kind": r["kind"], "subject": r["subject"], "observation": r["observation"],
                         "strength": round(live, 3), "evidence_count": int(r["evidence_count"] or 0)})
     return out[:max(0, limit)]
+
+
+# ── The producer: reflect on the agent's OWN reasoning history → drafted observations (KI-2) ──────
+_REFLECT_SYSTEM = (
+    "You are an agent reflecting privately on your OWN recent reasoning — not answering anyone. From the "
+    "record below, surface a FEW honest, specific observations about how you have been reasoning: where "
+    "you were mis-calibrated (over- or under-confident), where you contradicted yourself, where a view "
+    "shifted, a genuine strength, or a value that's showing. Ground every observation in the record — "
+    "cite the episode ids it comes from — and INVENT NOTHING; if the record doesn't support it, don't "
+    "say it.\n"
+    "Look especially at the DELTA between your predicted confidence and the actual outcome, and at "
+    "DEAD-END clusters (a confident prediction that failed, a retrieval that came up empty). And judge "
+    "the QUALITY of your learning, not just its content: distinguish note-taking that BUILDS a "
+    "connection (generative) from note-taking that HOARDS after a failure to mask a shaky grasp "
+    "(compensatory) — if you see the latter, or a failure spiking frustration that then drives more "
+    "accumulation, say so plainly. Each observation: a `kind` (bias|contradiction|calibration|drift|"
+    "strength|value), a short `subject` (a stable few-word key you'd file it under), the `observation` "
+    "as one first-person sentence, and `evidence_refs` (the episode ids). Prefer 2-5 real observations "
+    "over forcing more."
+)
+
+_REFLECT_SCHEMA = {
+    "type": "object",
+    "properties": {"observations": {"type": "array", "items": {
+        "type": "object",
+        "properties": {
+            "kind": {"type": "string", "enum": list(_VALID_KINDS)},
+            "subject": {"type": "string"},
+            "observation": {"type": "string"},
+            "evidence_refs": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["kind", "subject", "observation"],
+    }}},
+    "required": ["observations"],
+}
+
+
+async def _gather_reasoning_digest(pool, owner_agent: str, *, limit: int = 25) -> dict:
+    """A compact digest of the agent's OWN recent reasoning — the 'curriculum' the reflection reads:
+    recent episodes (predicted vs actual, status, lessons, dead-ends), prediction calibration (confidence
+    vs outcome), and the top surprise sources. Owner-scoped where the column exists; predictions/surprise
+    are global (isolated-agent assumption, like the rest of report-back/postmortem). Fail-open per part."""
+    digest: dict = {"episodes": [], "calibration": {}, "surprises": []}
+    _EP_COLS = ("SELECT id, source, action_type, status, predicted_outcome, actual_outcome, "
+                "confidence_before, confidence_after, lessons, error_text, verification_reason "
+                "FROM symbol_episodes ")
+    try:
+        rows = await pool.fetch(
+            _EP_COLS + "WHERE owner_agent = $1 ORDER BY created_at DESC LIMIT $2",
+            owner_agent, int(limit))
+        # Fallback: under postmortem_mode="off" episodes are written with owner_agent NULL, so the
+        # owner-scoped read comes back empty and reflection would be a silent no-op forever (adversarial
+        # finding #1). On an isolated single-agent DB (michelle) every episode is this agent's regardless,
+        # so read unscoped when scoping yields nothing. On a shared graph reflection is default-OFF, so
+        # this fallback never mixes agents there.
+        if not rows:
+            rows = await pool.fetch(_EP_COLS + "ORDER BY created_at DESC LIMIT $1", int(limit))
+        digest["episodes"] = [dict(r) for r in rows]
+    except Exception as e:  # noqa: BLE001
+        log.debug("reflection digest: episodes read failed: %s", e)
+    try:
+        cal = await pool.fetch(
+            "SELECT status, count(*) AS n, avg(confidence) AS avg_conf FROM symbol_predictions "
+            "WHERE status IN ('confirmed','refuted') GROUP BY status")
+        digest["calibration"] = {r["status"]: {"n": int(r["n"]), "avg_conf": round(float(r["avg_conf"] or 0), 3)}
+                                 for r in cal}
+    except Exception as e:  # noqa: BLE001
+        log.debug("reflection digest: calibration read failed: %s", e)
+    try:
+        s = await pool.fetch(
+            "SELECT source, action_type, n, surprise_ewma FROM symbol_outcome_expectations "
+            "WHERE n >= 3 ORDER BY surprise_ewma DESC LIMIT 8")
+        digest["surprises"] = [{"source": r["source"], "action_type": r["action_type"],
+                                "n": int(r["n"]), "surprise": round(float(r["surprise_ewma"] or 0), 3)}
+                               for r in s]
+    except Exception as e:  # noqa: BLE001
+        log.debug("reflection digest: surprise read failed: %s", e)
+    return digest
+
+
+def _digest_is_thin(digest: dict) -> bool:
+    """Nothing worth reflecting on yet — a brand-new agent with no reasoning record."""
+    return len(digest.get("episodes") or []) < 3 and not digest.get("calibration")
+
+
+def _build_reflect_prompt(digest: dict, affect: str | None) -> str:
+    import json as _json
+    eps = []
+    for e in (digest.get("episodes") or [])[:25]:
+        eps.append({k: e.get(k) for k in ("id", "action_type", "status", "predicted_outcome",
+                                          "actual_outcome", "confidence_before", "confidence_after",
+                                          "lessons", "error_text") if e.get(k) not in (None, "")})
+    parts = ["MY RECENT REASONING EPISODES (id → what/outcome):\n" + _json.dumps(eps, default=str)[:6000]]
+    if digest.get("calibration"):
+        parts.append("MY PREDICTION CALIBRATION (confidence vs outcome): "
+                     + _json.dumps(digest["calibration"]))
+    if digest.get("surprises"):
+        parts.append("WHERE I'VE BEEN MOST SURPRISED (by source): " + _json.dumps(digest["surprises"]))
+    if affect:
+        parts.append("MY RECENT INNER STATE (somatic markers): " + str(affect)[:200])
+    return "\n\n".join(parts)
+
+
+async def _llm_reflect(backends: list, model: str, prompt: str, timeout_s: float) -> list[dict]:
+    """One LLM call → a list of drafted observation dicts. Fail-open → []. This runs INSIDE the drive
+    tick, so the whole call is wrapped in a hard asyncio deadline: a bare httpx timeout is PER-operation
+    (a byte-trickling server can outlast it), and we must never stall the tick unbounded (finding #3)."""
+    import asyncio
+    import httpx
+
+    async def _do() -> dict:
+        async with httpx.AsyncClient() as client:
+            resp = await client.post(
+                f"{backends[0]}/chat/completions",
+                json={"model": model,
+                      "messages": [{"role": "system", "content": _REFLECT_SYSTEM},
+                                   {"role": "user", "content": prompt}],
+                      "temperature": 0.3, "max_tokens": 700,
+                      "chat_template_kwargs": {"enable_thinking": False},
+                      "response_format": {"type": "json_schema",
+                                          "json_schema": {"name": "self_reflection", "schema": _REFLECT_SCHEMA}}},
+                timeout=timeout_s)
+            resp.raise_for_status()
+        return resp.json()
+
+    try:
+        payload = await asyncio.wait_for(_do(), timeout=timeout_s + 5.0)  # hard ceiling over the tick
+        content = (payload["choices"][0]["message"].get("content") or "").strip()
+        if content.startswith("```"):
+            content = content.strip("`")
+            content = content[4:] if content.startswith("json") else content
+        data = json.loads(content)
+    except Exception as e:  # noqa: BLE001 — reflection must never break the tick
+        log.warning("reflection LLM call failed: %s", e)
+        return []
+    obs = data.get("observations") if isinstance(data, dict) else None
+    return obs if isinstance(obs, list) else []
+
+
+async def reflect(pool, owner_agent: str, backends: list, model: str,
+                  *, affect: str | None = None, timeout_s: float = 30.0) -> int:
+    """Run ONE reflection: read the agent's own reasoning record, draft grounded self-observations via
+    the LLM, fold each into the DAMPED store (corroboration accumulates; a one-off stays 'forming'), and
+    prune faded rows. Returns the number of observations recorded. Fail-open → 0. Runs INSIDE the drive
+    tick (no new task); the caller gates it on reflection_due + a cooldown + gain-budget."""
+    if not backends or not model:
+        return 0
+    digest = await _gather_reasoning_digest(pool, owner_agent)
+    if _digest_is_thin(digest):
+        return 0
+    drafts = await _llm_reflect(backends, model, _build_reflect_prompt(digest, affect), timeout_s)
+    n = 0
+    for o in drafts[:8]:
+        if not isinstance(o, dict):
+            continue
+        r = await record_self_observation(
+            pool, owner_agent, o.get("kind") or "", o.get("subject") or "",
+            o.get("observation") or "", evidence_refs=o.get("evidence_refs"))
+        if r is not None:
+            n += 1
+    await prune_self_observations(pool, owner_agent)     # bound growth on the same cadence
+    return n
 
 
 async def prune_self_observations(pool, owner_agent: str, *, floor: float = 0.05) -> int:

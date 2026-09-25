@@ -2498,6 +2498,11 @@ class SymbolBridge:
         # flag is on). Placed beside the growth trigger — both are post-arbitration dreamstate paths.
         await self._safe("dreamstate_on_time", self._maybe_dreamstate_on_time())
 
+        # Active Reflection (Integrated Agency KI-2): when reflection pressure is due, reflect on OWN
+        # reasoning history → damped self-observations. Runs IN the tick (no new task); gated on
+        # reflection_enabled + reflection_due + a cooldown. Inert unless reflection_enabled.
+        await self._safe("reflection", self._maybe_reflect())
+
         return intents
 
     async def _audit_damped_stamps(self) -> None:
@@ -7285,6 +7290,48 @@ class SymbolBridge:
         log.info("Chronos: consolidation pressure reached threshold (%.1fh since last) → dreamstate",
                  (now - base) / 3600.0)
         await self._do_dreamstate()
+
+    async def _maybe_reflect(self) -> None:
+        """Active Reflection (Integrated Agency KI-2): when reflection pressure (time-since-last-
+        reflection) is due, reflect on the agent's OWN reasoning history and fold grounded, DAMPED
+        self-observations into the store. Runs IN the tick (like dreamstate — deliberately NO new
+        asyncio task, so nothing can leak), bounded by a monotonic cooldown, and stamps the reflection
+        landmark BEFORE the (bounded, ~6-hourly) LLM call so the pressure discharges + persists even if
+        the call is slow or the process dies. Inert unless reflection_enabled. Fail-open."""
+        ch = getattr(self, "_chronos", None)
+        if ch is None or not config.settings.reflection_enabled:
+            return
+        import time as _t
+        interval = config.settings.reflection_interval_s
+        now = _t.time()
+        if not ch.reflection_due(now, interval):
+            return
+        mono = _t.monotonic()
+        if mono - getattr(self, "_last_reflect_mono", 0.0) < min(interval, 3600.0):
+            return   # bound re-attempts to at most hourly (e.g. if the LLM path keeps failing)
+        self._last_reflect_mono = mono
+        try:
+            ch.note_reflection()                          # discharge the pressure + persist immediately
+            await ch.flush(self._graph.pool, force=True)
+        except Exception:  # noqa: BLE001
+            pass
+        backends = getattr(self._graph, "vllm_backends", None) or config.settings.vllm_backends
+        model = getattr(self._graph, "vllm_model", None) or config.settings.vllm_model
+        if not backends or not model:
+            return
+        affect = None
+        try:
+            affect = self._drive_state_prose()            # internal state as prose (never raw scalars)
+        except Exception:  # noqa: BLE001
+            affect = None
+        try:
+            from nmem_sym import reflection
+            n = await reflection.reflect(self._graph.pool, self.effective_owner(),
+                                         backends, model, affect=affect)
+            if n:
+                log.info("[reflection] recorded %d self-observation(s) for %s", n, self.effective_owner())
+        except Exception as e:  # noqa: BLE001 — reflection must never break the tick
+            log.debug("reflection run failed: %s", e)
 
     async def _do_dreamstate(self, target: dict | None = None) -> int | None:
         # B-ii: a contributor never runs dreamstate on the shared graph — this also catches the
