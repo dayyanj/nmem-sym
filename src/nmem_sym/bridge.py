@@ -2883,6 +2883,22 @@ class SymbolBridge:
         except Exception as e:  # noqa: BLE001
             log.debug("chronos flush failed: %s", e)
 
+    async def record_human_arrival(self, principal: str, occurred_at: float | None = None) -> None:
+        """Chronos Phase 3: record that a person interacted NOW — the arrival signal the temporal-
+        expectations learner buckets by local hour to anticipate them ("they'll appear soon") and
+        notice deviations ("unusual"). Called from the chat path per authenticated turn. Owner-scoped;
+        gated on chronos_expectations_enabled; fail-open (a no-DB / sym-less turn silently no-ops)."""
+        if not principal or not config.settings.chronos_expectations_enabled:
+            return
+        try:
+            import time as _t
+            from nmem_sym import temporal_expectations as te
+            ref = principal if ":" in principal else f"person:{principal}"
+            await te.record_arrival(self._graph.pool, self.effective_owner(), ref,
+                                    occurred_at if occurred_at is not None else _t.time())
+        except Exception as e:  # noqa: BLE001
+            log.debug("record_human_arrival failed: %s", e)
+
     async def _maybe_load_concerns(self) -> None:
         """Rehydrate persisted native concerns once, with away-time decay and
         validate-on-load so stale/orphaned concerns are dropped."""
@@ -4063,6 +4079,18 @@ class SymbolBridge:
                 if ch is not None:
                     out["temporal_self"] = ch.temporal_self_inputs(
                         consolidation_interval_s=config.settings.chronos_consolidation_interval_s)
+                    # Phase 3: anticipation of the primary human's rhythm (they'll appear soon / unusual
+                    # absence / off-schedule). Owner-scoped read; fail-open; only when there's data.
+                    if config.settings.chronos_expectations_enabled:
+                        try:
+                            from nmem_sym import temporal_expectations as te
+                            person = await te.top_person(self._graph.pool, self.effective_owner())
+                            ant = (await te.anticipation(self._graph.pool, self.effective_owner(), person)
+                                   if person else None)
+                            if ant:
+                                out["temporal_self"]["anticipation"] = ant
+                        except Exception as e:  # noqa: BLE001
+                            log.debug("continuity_inputs: anticipation failed: %s", e)
             except Exception as e:  # noqa: BLE001
                 log.debug("continuity_inputs: temporal self failed: %s", e)
 

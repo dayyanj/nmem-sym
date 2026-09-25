@@ -1,7 +1,8 @@
 # The Temporal Organism — an endogenous "biological clock" for agents
 
-> Status: **Phases 1–2 SHIPPED** — P1 the clocks (`chronos.py`, migration 043); P2 consolidation-from-
-> pressure + oscillators (sensing). Phases 3–4 designed here, not yet built. Founder brief 2026-09-25.
+> Status: **Phases 1–3 SHIPPED** — P1 clocks; P2 consolidation-from-pressure + oscillators; P3 temporal
+> expectations (anticipation as cognition). P4 + the proactive absence-notice + circadian entrainment
+> designed here, not yet built. Founder brief 2026-09-25.
 
 ## Thesis
 Reading the clock (`current_time`, the prompt's grounding line) makes time **metadata**. We want time
@@ -83,14 +84,24 @@ proven). Flag `chronos_consolidation_enabled` (default OFF, behaviour) + `chrono
 live: the pressure trigger fired a dreamstate (log), the reset persisted (round-trip), and the readout
 shows "memory consolidation fresh; rhythms: exploration peak, reflection low".*
 
-### Phase 3 — temporal expectations + entrainment
-A learner over `symbol_interaction_events` builds per-(principal, time-bucket) **arrival
-distributions** using the `surprise.py` EWMA+z-gate pattern → `symbol_temporal_expectations`. Prediction
-error ("expected window passed, no interaction"; "much earlier than usual") emits an
-`outcome.surprising`-style event → the pending→dispatch path surfaces it as a TELL ("unusual — haven't
-heard from you all day"). Fills "Expected soon" in the readout. **Zeitgebers**: actual arrivals entrain
-the `circadian_offset` (`T_internal = T_oscillator + entrainment`), so the agent anticipates a human who
-reliably appears at 07:30.
+### Phase 3 — temporal expectations (SHIPPED — anticipation as cognition)
+`temporal_expectations.py` learns, per (owner, person), a distribution over the LOCAL hour-of-day:
+`buckets[hour].days` distinct days with activity → `p(hour) = days/days_active`. NOTE the arrival signal
+is a real **human turn** — `symbol_interaction_events` turned out to carry graph-entity engagement, not
+human arrivals — so `bridge.record_human_arrival(principal)` is a producer at the chat `_finalize_turn`
+(cheap owner-scoped upsert). `anticipation(now)` reads the moment against the pattern and returns
+`expected_soon` / `unusual_absence` / `off_schedule` (judged by ARRIVAL hour, not the current hour) /
+`peak_hours`. `continuity_inputs` surfaces the primary human's anticipation into the TEMPORAL SELF lane:
+"expecting Dayyan around now (their usual time)" · "no sign of Dayyan today — unusual (usually by
+~07:00)" · "Dayyan is here earlier than usual today". Flag `chronos_expectations_enabled` (default OFF).
+*Verified live: producer wrote a real arrival; the unusual-absence line rendered from a seeded pattern.*
+
+**Deliberately deferred (founder's proactive-message sensitivity):** the "haven't heard from you" note
+here is AWARENESS in the boot-state, not an unprompted push. A proactive absence-TELL (via the existing
+pending→dispatch judge, rate-limited once/day, its own default-OFF flag) is the opt-in next step.
+**Circadian entrainment** (`circadian_offset`) is moved to P4, where the circadian oscillator actually
+biases behaviour — entraining a clock nothing yet consumes is orphaned. The learned peak IS the
+anticipation signal today.
 
 ### Phase 4 — full behavioral modulation + temporal memory (deferred)
 Oscillators bias drive setpoints (exploration-peak → novelty goals; reflection cycle → consolidation;
