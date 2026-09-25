@@ -7708,6 +7708,7 @@ class SymbolBridge:
             return ""
 
         surfacing_meta: dict = {}
+        analogy_surfacing_meta: dict = {}
         try:
             # T003/T004: let the current affect steer retrieval breadth (the graph's emotion gate
             # applies it, bounded, only in 'active'; None/off → byte-identical).
@@ -7755,9 +7756,11 @@ class SymbolBridge:
 
             # ── C3: surface analogies ──
             if config.settings.analogy_enabled:
-                analogy_context = await self._surface_analogies(attended_nodes)
+                analogy_context, analogy_meta = await self._surface_analogies(attended_nodes)
                 if analogy_context:
                     context = f"{context}\n\n{analogy_context}" if context else analogy_context
+                if analogy_meta:
+                    analogy_surfacing_meta = analogy_meta
 
             # ── C4: surface self-model context ──
             if config.settings.self_model_enabled:
@@ -7829,6 +7832,10 @@ class SymbolBridge:
                         {"edge_ids": sorted(act_edges), "node_ids": act_node_ids})
                 if surfacing_meta:
                     await self._write_surfacing_ledger(turn_id, agent_id, "hypothesis", surfacing_meta)
+                if analogy_surfacing_meta:
+                    # T068: a separate 'analogy' row carries the surfaced analogy ids; the echo
+                    # pass confirms the ones the answer used on a positively-graded turn.
+                    await self._write_surfacing_ledger(turn_id, agent_id, "analogy", analogy_surfacing_meta)
 
             self._stats.search_augmentations += 1
             self._stats.last_search_augment_at = datetime.now(timezone.utc)
@@ -7849,14 +7856,15 @@ class SymbolBridge:
             await self._graph.pool.execute(
                 """
                 INSERT INTO symbol_surfacing_ledger
-                    (turn_id, agent_id, surface_kind, hypothesis_ids, edge_ids, node_ids, rank_scores)
-                VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6::jsonb, $7::jsonb)
+                    (turn_id, agent_id, surface_kind, hypothesis_ids, edge_ids, node_ids, rank_scores, analogy_ids)
+                VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb)
                 """,
                 turn_id, aid, surface_kind,
                 json.dumps(meta.get("hypothesis_ids", [])),
                 json.dumps(meta.get("edge_ids", [])),
                 json.dumps(meta.get("node_ids", [])),
                 json.dumps(meta.get("rank_scores", {})),
+                json.dumps(meta.get("analogy_ids", [])),
             )
         except Exception:
             log.warning("Bridge: surfacing-ledger write failed", exc_info=True)
@@ -8142,10 +8150,15 @@ class SymbolBridge:
             log.warning("Schema surfacing failed: %s", e)
             return ""
 
-    async def _surface_analogies(self, activated_nodes) -> str:
-        """Return analogies where source or target overlaps activated subgraph."""
+    async def _surface_analogies(self, activated_nodes) -> tuple[str, dict]:
+        """Return analogies where source or target overlaps activated subgraph.
+
+        Returns ``(context_text, meta)`` where ``meta`` carries the surfaced
+        ``analogy_ids`` for the participation ledger (T068 usage-grounded
+        confirmation — the echo pass later confirms the ones the answer used on a
+        positive turn). Returns ``("", {})`` when nothing relevant surfaces."""
         if not activated_nodes:
-            return ""
+            return "", {}
 
         try:
             from nmem_sym.analogy import get_analogies_for_nodes
@@ -8154,11 +8167,15 @@ class SymbolBridge:
             analogies = await get_analogies_for_nodes(pool, node_ids)
 
             if not analogies:
-                return ""
+                return "", {}
+
+            # Only the rendered top-5 are actually placed in the reasoning context, so only
+            # those can be "used" — the ledger records exactly that set.
+            shown = analogies[:5]
 
             # Resolve labels for readable output
             all_node_ids = set()
-            for a in analogies:
+            for a in shown:
                 all_node_ids.update(a['source_nodes'])
                 all_node_ids.update(a['target_nodes'])
 
@@ -8169,15 +8186,16 @@ class SymbolBridge:
             labels = {r['id']: r['label'] for r in rows}
 
             lines = ["=== Analogies ==="]
-            for a in analogies[:5]:
+            for a in shown:
                 src = "→".join(labels.get(nid, '?') for nid in a['source_nodes'][:3])
                 tgt = "→".join(labels.get(nid, '?') for nid in a['target_nodes'][:3])
                 lines.append(f"• [Analogy: {src} ~ {tgt} (score={a['overall_score']:.2f})]")
-            return "\n".join(lines)
+            meta = {"analogy_ids": [int(a['id']) for a in shown]}
+            return "\n".join(lines), meta
 
         except Exception as e:
             log.warning("Analogy surfacing failed: %s", e)
-            return ""
+            return "", {}
 
     async def _surface_hypotheses(self, activated_nodes) -> tuple[str, dict]:
         """Return top hypotheses whose path_nodes overlap activated subgraph.

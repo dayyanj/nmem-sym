@@ -362,6 +362,22 @@ async def get_analogies_for_nodes(pool: asyncpg.Pool, node_ids: list[int]) -> li
     } for r in rows]
 
 
+async def confirm_analogy(pool: asyncpg.Pool, analogy_id: int) -> bool:
+    """Promote a candidate analogy to `confirmed` (T068). Idempotent and safe:
+
+    Guarded on `status = 'candidate'`, so it never resurrects a rejected analogy and a
+    second confirm is a no-op. Returns True only on the REAL candidate→confirmed transition
+    (so a caller can count genuine confirmations). Analogies confirm by USE — the echo pass
+    calls this for analogies the produced answer actually referenced on a positive turn —
+    and `confirmed` analogies are the ones retention keeps rather than ageing out."""
+    updated = await pool.execute(
+        "UPDATE symbol_analogies SET status = 'confirmed', confirmed_at = NOW() "
+        "WHERE id = $1 AND status = 'candidate'",
+        int(analogy_id),
+    )
+    return isinstance(updated, str) and not updated.endswith(" 0")
+
+
 async def analogy_stats(pool: asyncpg.Pool) -> dict:
     """Return analogy statistics."""
     total = await pool.fetchval("SELECT count(*) FROM symbol_analogies WHERE status != 'rejected'")

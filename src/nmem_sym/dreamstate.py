@@ -1105,6 +1105,22 @@ class DreamstateScheduler:
             except Exception as e:
                 log.warning("  Surfacing credit assignment failed: %s", e)
 
+        # Step 8.4b (T068): usage-grounded analogy confirmation. Analogies confirm by being
+        # REFERENCED in the answer on a positively-graded turn — the echo pass reads the
+        # 'analogy' ledger rows and promotes the used candidates to 'confirmed' so retention
+        # keeps them (candidate-only analogies age out). Same echo LLM as the hypothesis path;
+        # gated on surfacing_echo_enabled AND analogy_enabled. Best-effort, fail-open.
+        if config.settings.surfacing_echo_enabled and config.settings.analogy_enabled:
+            try:
+                from nmem_sym.surfacing_echo import attribute_and_confirm_analogies
+                await attribute_and_confirm_analogies(
+                    self._pool,
+                    vllm_backends=self._vllm_backends,
+                    vllm_model=self._vllm_model,
+                )
+            except Exception as e:
+                log.warning("  Analogy echo-back confirmation failed: %s", e)
+
         # Step 8.5 (0.5.4): Auto-ground pending hypotheses. Runs before
         # the TTL archival so newly-grounded hypotheses survive the
         # sweep. Looks for LTM evidence created after each pending

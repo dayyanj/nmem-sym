@@ -648,6 +648,7 @@ CREATE TABLE IF NOT EXISTS symbol_surfacing_ledger (
     node_ids        JSONB NOT NULL DEFAULT '[]'::jsonb,
     rank_scores     JSONB NOT NULL DEFAULT '{}'::jsonb,     -- id -> confidence*overlap, for rank-weighted credit
     used_ids        JSONB NOT NULL DEFAULT '[]'::jsonb,     -- subset actually used (echo-back); empty until attributed
+    analogy_ids     JSONB NOT NULL DEFAULT '[]'::jsonb,     -- T068: surfaced analogy ids on a surface_kind='analogy' row; echo-confirmed on a positive turn (migration 045)
     attributed_at   TIMESTAMP WITH TIME ZONE,               -- T048: echo-back ran (distinguishes attributed-nothing-used from not-yet-attributed; migration 040)
     produced_answer TEXT NOT NULL DEFAULT '',               -- for offline post-hoc attribution
     outcome         FLOAT,                                  -- NULL until credited; +1 good / -1 bad / graded

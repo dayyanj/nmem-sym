@@ -266,7 +266,12 @@ async def credit_surfacing(pool: asyncpg.Pool, *, max_rows: int = 500) -> dict:
                     try:
                         outcome = float(r["outcome"])
                         edge_ids = _as_int_list(r["edge_ids"])
-                        used_hyps = _as_int_list(r["used_ids"])
+                        # `used_ids` is a subset of `hypothesis_ids` ONLY on hypothesis rows (the
+                        # echo pass writes it that way). T068 reuses `used_ids` on 'analogy' rows to
+                        # hold analogy ids — a DIFFERENT id space — so interpreting it as hypotheses
+                        # here would resolve unrelated hypothesis edges and mis-credit them. Gate on
+                        # hypothesis_ids: no hypotheses on this row → nothing to resolve from used_ids.
+                        used_hyps = _as_int_list(r["used_ids"]) if _as_int_list(r["hypothesis_ids"]) else []
                         attributed = r["attributed_at"] is not None
                         if used_hyps:
                             # echo-back attributed a non-empty subset → strong credit on the USED

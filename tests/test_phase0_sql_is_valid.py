@@ -1166,6 +1166,152 @@ async def test_unfalsified_hypotheses_are_reaped_by_retention():
     finally:
         await conn.close()
 
+async def test_confirm_analogy_is_idempotent_and_guards_status():
+    """T068: confirm_analogy promotes candidate->confirmed exactly once and never resurrects a
+    rejected analogy."""
+    from nmem_sym.analogy import confirm_analogy
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+        # _fresh clears nodes/edges/hypotheses but NOT schemas/analogies/ledger.
+        await conn.execute("DELETE FROM symbol_analogies; DELETE FROM symbol_schemas")
+        sid = await conn.fetchval(
+            "INSERT INTO symbol_schemas (name, edge_pattern, pattern_length) "
+            "VALUES ('t068a', '[\"t068a\"]'::jsonb, 1) RETURNING id")
+
+        async def analogy(status):
+            return await conn.fetchval(
+                "INSERT INTO symbol_analogies (schema_id, source_nodes, target_nodes, status) "
+                "VALUES ($1, '[1,2]'::jsonb, '[3,4]'::jsonb, $2) RETURNING id", sid, status)
+
+        cand = await analogy("candidate")
+        rej = await analogy("rejected")
+
+        assert await confirm_analogy(conn, cand) is True          # real transition
+        row = await conn.fetchrow(
+            "SELECT status, confirmed_at FROM symbol_analogies WHERE id=$1", cand)
+        assert row["status"] == "confirmed" and row["confirmed_at"] is not None
+        assert await confirm_analogy(conn, cand) is False         # idempotent: already confirmed
+        assert await confirm_analogy(conn, rej) is False          # never resurrects a rejected one
+        assert await conn.fetchval(
+            "SELECT status FROM symbol_analogies WHERE id=$1", rej) == "rejected"
+    finally:
+        await conn.close()
+
+
+async def test_analogy_echo_confirms_only_used_on_positive_turn():
+    """T068: the echo pass confirms exactly the surfaced analogies the answer referenced, and only
+    on a positively-graded turn; a non-positive turn's row is never even selected."""
+    import json
+    from unittest.mock import AsyncMock, patch
+    from nmem_sym import surfacing_echo as SE
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+        # _fresh clears nodes/edges/hypotheses but NOT schemas/analogies/ledger.
+        await conn.execute(
+            "DELETE FROM symbol_analogies; DELETE FROM symbol_schemas; "
+            "DELETE FROM symbol_surfacing_ledger")
+        vec = str([0.0] * 384)
+
+        async def node(label):
+            return await conn.fetchval(
+                "INSERT INTO symbol_nodes (label, node_type, normalized_label, embedding) "
+                "VALUES ($1,'entity',lower($1),$2::vector) RETURNING id", label, vec)
+
+        n1, n2, n3, n4 = [await node(x) for x in ("a", "b", "c", "d")]
+        sid = await conn.fetchval(
+            "INSERT INTO symbol_schemas (name, edge_pattern, pattern_length) "
+            "VALUES ('t068b', '[\"t068b\"]'::jsonb, 1) RETURNING id")
+
+        async def analogy(src, tgt):
+            return await conn.fetchval(
+                "INSERT INTO symbol_analogies (schema_id, source_nodes, target_nodes, status) "
+                "VALUES ($1, $2::jsonb, $3::jsonb, 'candidate') RETURNING id",
+                sid, json.dumps(src), json.dumps(tgt))
+
+        a_used = await analogy([n1], [n2])
+        a_unused = await analogy([n3], [n4])
+
+        async def ledger(turn, outcome, analogy_ids):
+            await conn.execute(
+                "INSERT INTO symbol_surfacing_ledger "
+                "(turn_id, agent_id, surface_kind, analogy_ids, outcome, produced_answer) "
+                "VALUES ($1,'michelle','analogy',$2::jsonb,$3,'the produced answer')",
+                turn, json.dumps(analogy_ids), outcome)
+
+        await ledger("pos", 1.0, [a_used, a_unused])   # positive → eligible
+        await ledger("neg", -1.0, [a_used])            # negative → must be ignored
+
+        # The LLM says the answer relied only on a_used.
+        with patch.object(SE, "_attribute_analogies_one", AsyncMock(return_value=[a_used])):
+            stats = await SE.attribute_and_confirm_analogies(
+                conn, vllm_backends=["http://x"], vllm_model="m")
+
+        assert stats["confirmed"] == 1
+        assert await conn.fetchval(
+            "SELECT status FROM symbol_analogies WHERE id=$1", a_used) == "confirmed"
+        assert await conn.fetchval(
+            "SELECT status FROM symbol_analogies WHERE id=$1", a_unused) == "candidate"
+        # Positive row stamped done with the used subset; negative row untouched (never selected).
+        pos = await conn.fetchrow(
+            "SELECT used_ids, attributed_at FROM symbol_surfacing_ledger WHERE turn_id='pos'")
+        assert pos["attributed_at"] is not None
+        assert {int(x) for x in json.loads(pos["used_ids"])} == {a_used}
+        neg = await conn.fetchrow(
+            "SELECT attributed_at FROM symbol_surfacing_ledger WHERE turn_id='neg'")
+        assert neg["attributed_at"] is None
+    finally:
+        await conn.close()
+
+async def test_credit_surfacing_ignores_analogy_row_used_ids():
+    """T068 regression: credit_surfacing must NOT read an 'analogy' row's used_ids (analogy ids,
+    a different id space) as hypothesis ids — doing so would resolve an unrelated hypothesis's
+    path_edges and mis-credit them. Analogy rows carry no creditable edges → no-op, but the row is
+    still stamped credited (lifecycle intact)."""
+    import json
+    from nmem_sym.plasticity import credit_surfacing
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+        await conn.execute("DELETE FROM symbol_surfacing_ledger")
+        vec = str([0.0] * 384)
+
+        async def node(label):
+            return await conn.fetchval(
+                "INSERT INTO symbol_nodes (label, node_type, normalized_label, embedding) "
+                "VALUES ($1,'entity',lower($1),$2::vector) RETURNING id", label, vec)
+
+        a, b = await node("a"), await node("b")
+        eid = await conn.fetchval(
+            "INSERT INTO symbol_edges (source_id, target_id, edge_type, weight, confidence, "
+            "groundedness) VALUES ($1,$2,'causes',0.5,0.5,1) RETURNING id", a, b)
+        # A hypothesis carrying that edge; its id is what an analogy id could collide with.
+        hid = await conn.fetchval(
+            "INSERT INTO symbol_hypotheses (description, path_nodes, path_edges, hypothesis_type, "
+            "surprise_level, status) VALUES ('h','[1,2]'::jsonb,$1::jsonb,'path_bridge',"
+            "'moderate','speculative') RETURNING id", json.dumps([eid]))
+        # An 'analogy' ledger row whose used_ids holds an analogy id equal to the hypothesis id
+        # (exactly what attribute_and_confirm_analogies stamps), positive outcome, uncredited.
+        await conn.execute(
+            "INSERT INTO symbol_surfacing_ledger (turn_id, agent_id, surface_kind, analogy_ids, "
+            "used_ids, hypothesis_ids, edge_ids, outcome, produced_answer, attributed_at) "
+            "VALUES ('t','m','analogy',$1::jsonb,$1::jsonb,'[]'::jsonb,'[]'::jsonb,1.0,'ans',NOW())",
+            json.dumps([hid]))
+
+        w0 = await conn.fetchval("SELECT weight FROM symbol_edges WHERE id=$1", eid)
+        await credit_surfacing(_Pool(conn))
+        w1 = await conn.fetchval("SELECT weight FROM symbol_edges WHERE id=$1", eid)
+        assert w1 == pytest.approx(w0), \
+            "credit_surfacing mis-credited a hypothesis edge from an analogy row's used_ids"
+        assert await conn.fetchval(
+            "SELECT credited_at FROM symbol_surfacing_ledger WHERE turn_id='t'") is not None
+    finally:
+        await conn.close()
+
 
 # ── Structural-identity back-fill ───────────────────────────────────────────
 
