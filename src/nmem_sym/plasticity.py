@@ -521,41 +521,62 @@ def _cb_naive(dt):
     return dt.replace(tzinfo=None) if (dt is not None and getattr(dt, "tzinfo", None) is not None) else dt
 
 
-_EDGE_CONTRADICTION_SCHEMA = {
-    "type": "object",
-    "properties": {"contradicts": {"type": "array", "items": {"type": "integer"}}},
-    "required": ["contradicts"],
+# The judge is parametrized by MODE so the two symmetric sweeps share it:
+#   'contradicts' — T119 circuit breaker (a HELD edge is falsified → neutralise)
+#   'confirms'    — T120 recovery       (a SUPPRESSED edge is re-supported → recover)
+_EDGE_JUDGE_MODES = {
+    "contradicts": {
+        "key": "contradicts", "region_tag": "circuit_breaker",
+        # intro/belief_label kept EXACTLY as T119's deployed prompt (don't drift the live path).
+        "intro": "a belief the agent currently HOLDS",
+        "belief_label": "a relationship the agent treats as established",
+        "verb": ("CONTRADICTS the belief — i.e. it is evidence the relationship is FALSE, no longer "
+                 "holds, or the OPPOSITE is true"),
+        "guard": "contradiction; say a memory contradicts ONLY when it clearly opposes the belief"},
+    "confirms": {
+        "key": "confirms", "region_tag": "edge_recovery",
+        "intro": "a belief the agent's memory graph has SUPPRESSED",
+        "belief_label": "a relationship whose edge was weakened by past negative outcomes",
+        "verb": ("CONFIRMS the belief — i.e. it is fresh evidence the relationship holds / is true "
+                 "AGAIN after a change"),
+        "guard": "confirmation; say a memory confirms ONLY when it clearly supports the belief"},
 }
 
-_EDGE_CONTRADICTION_PROMPT = """\
-You are re-evaluating a belief the agent currently HOLDS, using recent memory.
+_EDGE_JUDGE_PROMPT = """\
+You are re-evaluating {intro}, using recent memory.
 
-BELIEF (a relationship the agent treats as established):
+BELIEF ({belief_label}):
   {relationship}
 
 CANDIDATE MEMORY ENTRIES (most similar first):
 {evidence}
 
-For EACH numbered memory, decide whether it CONTRADICTS the belief — i.e. it is evidence the \
-relationship is FALSE, no longer holds, or the OPPOSITE is true. Mere topical similarity is NOT a \
-contradiction; say a memory contradicts ONLY when it clearly opposes the belief.
+For EACH numbered memory, decide whether it {verb}. Mere topical similarity is NOT a \
+{guard}.
 
-Respond with ONLY JSON: {{"contradicts": [<1-based memory number>, ...]}}"""
+Respond with ONLY JSON: {{"{key}": [<1-based memory number>, ...]}}"""
 
 
-async def _judge_edge_contradictions(backends, model, relationship, candidates) -> list[int] | None:
-    """LLM judge: which candidate memories CONTRADICT the edge relationship. Returns the list of
-    contradicting candidate ids, or None on failure (caller then leaves the edge untouched)."""
+async def _judge_edge_relation(backends, model, relationship, candidates, *, mode: str) -> list[int] | None:
+    """LLM judge: which candidate memories CONTRADICT (mode='contradicts') or CONFIRM
+    (mode='confirms') the edge relationship. Returns matching candidate ids, or None on failure
+    (caller then leaves the edge untouched). Shared by the circuit breaker (T119) + recovery (T120)."""
     if not backends or not candidates:
         return None
+    spec = _EDGE_JUDGE_MODES[mode]
     import json as _json
     import httpx
     from nmem_sym.viz_events import viz_llm, viz_record_usage, REGION_PARIETAL
     evidence = "\n".join(f"{i}. {str(c.get('content', ''))[:300]}" for i, c in enumerate(candidates, 1))
-    prompt = _EDGE_CONTRADICTION_PROMPT.format(relationship=relationship, evidence=evidence)
+    prompt = _EDGE_JUDGE_PROMPT.format(
+        relationship=relationship, evidence=evidence, intro=spec["intro"],
+        belief_label=spec["belief_label"], verb=spec["verb"], guard=spec["guard"], key=spec["key"])
+    schema = {"type": "object",
+              "properties": {spec["key"]: {"type": "array", "items": {"type": "integer"}}},
+              "required": [spec["key"]]}
     try:
         async with httpx.AsyncClient() as client:
-            async with viz_llm("circuit_breaker", REGION_PARIETAL, model=model):
+            async with viz_llm(spec["region_tag"], REGION_PARIETAL, model=model):
                 resp = await client.post(
                     f"{backends[0]}/chat/completions",
                     json={"model": model,
@@ -563,7 +584,7 @@ async def _judge_edge_contradictions(backends, model, relationship, candidates) 
                           "temperature": 0.1, "max_tokens": 128,
                           "chat_template_kwargs": {"enable_thinking": False},
                           "response_format": {"type": "json_schema", "json_schema": {
-                              "name": "edge_contradiction", "schema": _EDGE_CONTRADICTION_SCHEMA}}},
+                              "name": f"edge_{spec['key']}", "schema": schema}}},
                     timeout=60.0)
                 resp.raise_for_status()
                 await viz_record_usage(resp.json().get("usage"), model=model)
@@ -572,9 +593,9 @@ async def _judge_edge_contradictions(backends, model, relationship, candidates) 
             content = content.strip("`")
             if content.startswith("json"):
                 content = content[4:]
-        idxs = _json.loads(content).get("contradicts") or []
+        idxs = _json.loads(content).get(spec["key"]) or []
     except Exception as e:  # noqa: BLE001
-        log.debug("  circuit-breaker judge failed: %s", e)
+        log.debug("  edge %s judge failed: %s", mode, e)
         return None
     by_index = {i: c for i, c in enumerate(candidates, 1)}
     out: list[int] = []
@@ -589,6 +610,26 @@ async def _judge_edge_contradictions(backends, model, relationship, candidates) 
             seen.add(c["id"])
             out.append(c["id"])
     return out
+
+
+async def _judge_edge_contradictions(backends, model, relationship, candidates) -> list[int] | None:
+    """T119 circuit-breaker judge (thin wrapper over the shared parametrized judge)."""
+    return await _judge_edge_relation(backends, model, relationship, candidates, mode="contradicts")
+
+
+async def _reset_edge_to_baseline(pool, edge_id: int) -> None:
+    """Reset an edge to its extraction baseline for RE-TEST — clear the earned plasticity state
+    (myelination + LTP + LTD suppression) and return weight to `confidence`. Shared by the circuit
+    breaker (clearing an over-HELD belief) and recovery (clearing an over-SUPPRESSED one): both say
+    'this edge's current weight is stale; make it re-earn from fresh evidence' rather than asserting
+    a new value. Also stamps last_reeval_at (rotation)."""
+    await pool.execute(
+        """
+        UPDATE symbol_edges
+        SET myelinated = FALSE, ltp_score = 0.0, ltd_score = 0.0,
+            weight = confidence, last_reeval_at = NOW(), updated_at = NOW()
+        WHERE id = $1
+        """, edge_id)
 
 
 async def revalidate_held_edges(pool, embedder, *, vllm_backends=None, vllm_model=None) -> dict:
@@ -672,13 +713,7 @@ async def revalidate_held_edges(pool, embedder, *, vllm_backends=None, vllm_mode
                 continue
             if len(contra) >= min_contra:
                 # NEUTRALISE — clear the earned held state; the edge must re-earn its strength.
-                await pool.execute(
-                    """
-                    UPDATE symbol_edges
-                    SET myelinated = FALSE, ltp_score = 0.0, ltd_score = 0.0,
-                        weight = confidence, last_reeval_at = NOW(), updated_at = NOW()
-                    WHERE id = $1
-                    """, row["id"])
+                await _reset_edge_to_baseline(pool, row["id"])
                 stats["neutralized"] += 1
                 await viz_emit("plasticity.circuit_breaker",
                                {"edge_id": row["id"], "relationship": relationship[:120],
@@ -698,4 +733,116 @@ async def revalidate_held_edges(pool, embedder, *, vllm_backends=None, vllm_mode
                 "UPDATE symbol_edges SET last_reeval_at = NOW() WHERE id = ANY($1)", rotate_ids)
         except Exception as e:  # noqa: BLE001
             log.debug("circuit breaker rotation stamp failed: %s", e)
+    return stats
+
+
+async def revalidate_suppressed_edges(pool, embedder, *, vllm_backends=None, vllm_model=None) -> dict:
+    """T120 (Michelle's "accelerator", the mirror of the circuit breaker): proactively re-evaluate
+    SUPPRESSED edges against fresh, high-similarity CONFIRMING memory and RECOVER (re-test) a
+    suppressed edge that new evidence re-supports — the "re-entry path" for a wrongly-held-down belief
+    after a regime change, so it doesn't stay dead until it happens to be traversed.
+
+    SUPPRESSED = ltd_score >= edge_suppressed_ltd_threshold OR weight <= edge_suppressed_weight_threshold,
+    currently valid (valid_until IS NULL). On >= edge_recovery_min_confirmations confident confirmations
+    the edge is reset to its extraction baseline (same _reset_edge_to_baseline as the breaker) so it
+    re-earns its strength — it does NOT assert the belief is strong, only lifts the stale suppression.
+    Fair-rotation ordered (last_reeval_at, shared with the breaker — recovery excludes HELD edges so the
+    two sweeps' edge sets are disjoint by construction); per-cycle capped; LLM judge separately budgeted; stable created_at evidence floor; no-op
+    without a vLLM backend. DEFAULT-OFF (edge_recovery_enabled) — armed only once the T119 falsification
+    loop is confirmed stable (Michelle's sequencing). Fail-open per edge; keeper-gated by the caller."""
+    stats = {"checked": 0, "recovered": 0}
+    if not config.settings.edge_recovery_enabled:
+        return stats
+    backends = list(vllm_backends or config.settings.vllm_backends or [])
+    model = vllm_model or config.settings.vllm_model
+    if not (backends and model):
+        return stats
+    ltd_thr = float(config.settings.edge_suppressed_ltd_threshold)
+    wt_thr = float(config.settings.edge_suppressed_weight_threshold)
+    held_thr = float(config.settings.edge_held_weight_threshold)
+    limit = int(config.settings.edge_circuit_breaker_max_per_cycle)
+    min_conf = int(config.settings.edge_recovery_min_confirmations)
+    judge_budget = int(config.settings.hypothesis_grounding_llm_max_per_cycle)
+    # Exclude self-authored LTM (the agent's own restated beliefs): recovery searches for CONFIRMING
+    # evidence, so without this an edge's own echo would count as confirmation and resurrect a rightly
+    # -suppressed edge (the breaker needs no such guard — an echo isn't a contradiction). Shares the
+    # T009 flag/clause with the hypothesis grounding judge.
+    from nmem_sym.hypothesis import _self_authored_clause
+    excl = _self_authored_clause()
+
+    try:
+        # EXCLUDE HELD edges (the breaker's domain) so the held/suppressed sets are TRULY DISJOINT —
+        # an edge that is myelinated (or high-weight) yet also LTD'd (ltd_score >= threshold) belongs
+        # to the breaker, not recovery. Disjointness by construction, not by 8.4c-before-8.4d ordering.
+        suppressed = await pool.fetch(
+            """
+            SELECT e.id, e.confidence, e.created_at,
+                   s.label AS src_label, t.label AS tgt_label, e.edge_type
+            FROM symbol_edges e
+            JOIN symbol_nodes s ON s.id = e.source_id AND NOT s.archived
+            JOIN symbol_nodes t ON t.id = e.target_id AND NOT t.archived
+            WHERE (e.ltd_score >= $1 OR e.weight <= $2)
+              AND NOT (e.myelinated OR e.weight >= $4)
+              AND e.valid_until IS NULL
+            ORDER BY e.last_reeval_at ASC NULLS FIRST, e.updated_at ASC
+            LIMIT $3
+            """, ltd_thr, wt_thr, limit, held_thr)
+    except Exception as e:  # noqa: BLE001 — a sweep must not break the cycle
+        log.debug("edge recovery: suppressed-edge fetch failed: %s", e)
+        return stats
+    if not suppressed:
+        return stats
+
+    import json as _json
+    rotate_ids: list[int] = []
+    for row in suppressed:
+        try:
+            src = row["src_label"]
+            tgt = row["tgt_label"]
+            if not src or not tgt or judge_budget <= 0:
+                rotate_ids.append(row["id"])
+                continue
+            relationship = f"{src} {str(row['edge_type']).replace('_', ' ')} {tgt}"
+            emb = embedder.embed(relationship)
+            cands = await pool.fetch(
+                "SELECT id, content FROM nmem_long_term_memory "
+                "WHERE embedding IS NOT NULL "
+                "AND 1 - (embedding <=> $1::vector) > $2 "
+                "AND created_at > $3"
+                + excl +
+                " ORDER BY 1 - (embedding <=> $1::vector) DESC LIMIT 6",
+                _json.dumps(emb), config.EDGE_CIRCUIT_BREAKER_LTM_SIMILARITY,
+                _cb_naive(row["created_at"]))
+            if not cands:
+                rotate_ids.append(row["id"])
+                continue
+            stats["checked"] += 1
+            judge_budget -= 1
+            confirms = await _judge_edge_relation(
+                backends, model, relationship, [dict(c) for c in cands], mode="confirms")
+            if confirms is None:
+                # Judge failed — leave untouched (don't stamp), retry next cycle.
+                continue
+            if len(confirms) >= min_conf:
+                # RECOVER — lift the stale suppression; the edge must re-earn its strength.
+                await _reset_edge_to_baseline(pool, row["id"])
+                stats["recovered"] += 1
+                await viz_emit("plasticity.edge_recovery",
+                               {"edge_id": row["id"], "relationship": relationship[:120],
+                                "confirmations": len(confirms)})
+                log.info("  edge recovery: re-opened suppressed edge #%s (%s) — %d confirmations "
+                         "→ re-test", row["id"], relationship[:80], len(confirms))
+            else:
+                rotate_ids.append(row["id"])
+        except Exception as e:  # noqa: BLE001
+            log.warning("edge recovery: edge %s failed: %s",
+                        row.get("id") if hasattr(row, "get") else row["id"], e)
+            continue
+
+    if rotate_ids:
+        try:
+            await pool.execute(
+                "UPDATE symbol_edges SET last_reeval_at = NOW() WHERE id = ANY($1)", rotate_ids)
+        except Exception as e:  # noqa: BLE001
+            log.debug("edge recovery rotation stamp failed: %s", e)
     return stats

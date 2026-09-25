@@ -1968,6 +1968,77 @@ async def test_circuit_breaker_neutralizes_held_edge_on_contradiction():
         await conn.close()
 
 
+async def test_edge_recovery_reopens_suppressed_edge_on_confirmation():
+    """T120 (the recovery mirror, DEFAULT-OFF): a SUPPRESSED edge (high ltd_score / low weight) with
+    >= min_confirmations confirming memories is RECOVERED to baseline (weight=confidence, ltp/ltd=0)
+    so it re-earns. No-op when the flag is off; a HELD edge is never swept by recovery."""
+    import json
+    from unittest.mock import MagicMock, AsyncMock, patch
+    from nmem_sym import plasticity as P, config
+
+    conn = await asyncpg.connect(_DSN)
+    old_enabled = config.settings.edge_recovery_enabled
+    old_min = config.settings.edge_recovery_min_confirmations
+    try:
+        await _fresh(conn)
+        await conn.execute("ALTER TABLE nmem_long_term_memory ADD COLUMN IF NOT EXISTS embedding vector(384)")
+        # The recovery candidate fetch joins nmem_journal_entries (self-authored exclusion, a host
+        # table present in prod where the hypothesis judge already uses this clause).
+        await conn.execute("CREATE TABLE IF NOT EXISTS nmem_journal_entries "
+                           "(id BIGSERIAL PRIMARY KEY, entry_type TEXT)")
+        await conn.execute("DELETE FROM nmem_long_term_memory")
+        config.settings.edge_recovery_min_confirmations = 2
+        vec = str([0.2] * 384)
+        emb = MagicMock(); emb.embed = MagicMock(return_value=[0.2] * 384)
+
+        async def node(label):
+            return await conn.fetchval(
+                "INSERT INTO symbol_nodes (label, node_type, normalized_label, embedding) "
+                "VALUES ($1,'entity',lower($1),$2::vector) RETURNING id", label, vec)
+
+        s, t = await node("aspirin"), await node("headache")
+        sup = await conn.fetchval(
+            "INSERT INTO symbol_edges (source_id, target_id, edge_type, weight, confidence, "
+            "groundedness, ltd_score, myelinated) VALUES ($1,$2,'treats',0.05,0.7,1,0.9,FALSE) RETURNING id", s, t)
+        s2, t2 = await node("x"), await node("y")
+        held = await conn.fetchval(
+            "INSERT INTO symbol_edges (source_id, target_id, edge_type, weight, confidence, "
+            "groundedness, myelinated) VALUES ($1,$2,'causes',0.95,0.9,1,TRUE) RETURNING id", s2, t2)
+        for c in ("aspirin does treat headache", "aspirin is effective for headache relief"):
+            await conn.execute(
+                "INSERT INTO nmem_long_term_memory (content, embedding) VALUES ($1,$2::vector)", c, vec)
+
+        # DEFAULT-OFF → no-op.
+        config.settings.edge_recovery_enabled = False
+        assert (await P.revalidate_suppressed_edges(
+            conn, emb, vllm_backends=["http://x"], vllm_model="m"))["recovered"] == 0
+
+        # Armed + >= 2 confirmations → RECOVER to baseline.
+        config.settings.edge_recovery_enabled = True
+
+        async def confirm_both(backends, model, relationship, candidates, *, mode):
+            assert mode == "confirms"
+            return [c["id"] for c in candidates]
+
+        with patch.object(P, "_judge_edge_relation", confirm_both), \
+             patch.object(P, "viz_emit", AsyncMock()):
+            stats = await P.revalidate_suppressed_edges(
+                conn, emb, vllm_backends=["http://x"], vllm_model="m")
+
+        assert stats["recovered"] == 1, stats
+        r = await conn.fetchrow(
+            "SELECT weight, confidence, ltd_score, ltp_score, last_reeval_at "
+            "FROM symbol_edges WHERE id=$1", sup)
+        assert r["weight"] == r["confidence"] and r["ltd_score"] == 0.0 and r["ltp_score"] == 0.0
+        assert r["last_reeval_at"] is not None
+        # A HELD edge (not suppressed) is never swept by recovery.
+        assert await conn.fetchval("SELECT last_reeval_at FROM symbol_edges WHERE id=$1", held) is None
+    finally:
+        config.settings.edge_recovery_enabled = old_enabled
+        config.settings.edge_recovery_min_confirmations = old_min
+        await conn.close()
+
+
 async def test_schema_gaps_mint_bounded_deduped_exploration_goals():
     """T069: mint_gap_goals turns schema gaps into owner-scoped `schema_gap` exploration goals,
     bounded per cycle, and deduped so a re-found gap does not re-mint (pre-T069 the gap list was

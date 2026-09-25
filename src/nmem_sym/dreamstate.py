@@ -1138,6 +1138,21 @@ class DreamstateScheduler:
             except Exception as e:  # noqa: BLE001
                 log.warning("  Edge circuit breaker failed: %s", e)
 
+        # Step 8.4d (T120, DEFAULT-OFF): the recovery mirror — re-open a SUPPRESSED edge that fresh
+        # CONFIRMING memory re-supports (a regime-change "re-entry path"). Built but armed only once
+        # the T119 falsification loop is confirmed stable (Michelle's sequencing). Fail-open.
+        if config.settings.edge_recovery_enabled:
+            try:
+                from nmem_sym.plasticity import revalidate_suppressed_edges
+                rc = await revalidate_suppressed_edges(
+                    self._pool, self._embedder,
+                    vllm_backends=self._vllm_backends, vllm_model=self._vllm_model)
+                if rc.get("recovered"):
+                    log.info("  Edge recovery: re-opened %d suppressed edge(s) for re-test",
+                             rc["recovered"])
+            except Exception as e:  # noqa: BLE001
+                log.warning("  Edge recovery failed: %s", e)
+
         # Step 8.5 (0.5.4): Auto-ground pending hypotheses. Runs before
         # the TTL archival so newly-grounded hypotheses survive the
         # sweep. Looks for LTM evidence created after each pending
