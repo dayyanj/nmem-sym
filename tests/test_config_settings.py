@@ -151,7 +151,7 @@ _DEFAULT_ON = {
     "obligation_persistence_enabled", "obligations_enabled", "postmortem_remedy_goals",
     "prediction_enabled", "prediction_grounding_llm_enabled", "prediction_llm_reasoning_enabled",
     "procedure_llm_enrichment", "procedures_enabled", "recall_drive_enabled",
-    "schemas_enabled", "self_capability_enabled", "self_model_agent_perception",
+    "schemas_enabled", "schema_gap_goals_enabled", "self_capability_enabled", "self_model_agent_perception",
     "self_model_attention_patterns", "self_model_causal_self", "self_model_counterfactual",
     "self_model_enabled", "self_model_gap_awareness", "self_model_path_observation",
     "self_model_somatic_markers", "sensory_context_enabled", "strategy_memory_enabled",

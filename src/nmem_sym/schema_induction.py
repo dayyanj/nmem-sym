@@ -276,6 +276,99 @@ async def promote_patterns(
 # ── Schema gap detection ──────────────────────────────────────
 
 
+def _gap_exploration_objective(gap: dict) -> str:
+    """Objective text for a schema-gap exploration goal (T069). A gap is a partial-schema chain
+    whose LAST matched node lacks the schema's final edge; exploring it = finding/establishing that
+    missing relationship, which completes the pattern."""
+    labels = [str(x) for x in (gap.get("partial_labels") or []) if x]
+    last = labels[-1] if labels else "the end of the partial chain"
+    chain = " → ".join(labels) if labels else "the partial chain"
+    return (f"Explore the '{gap['missing_edge_type']}' relationship from '{last}' to complete the "
+            f"'{gap['schema_name']}' schema pattern ({chain} → ?).")
+
+
+def _gap_key(d: dict) -> tuple:
+    """A STABLE structural identity for a gap (T069 dedup). Keyed on schema + the missing edge +
+    the partial node ids — NOT the label text, so relabeling a node doesn't make the same gap look
+    new (which would re-mint). Works on both a gap dict and a stored goal's source_ref."""
+    nodes = d.get("partial_nodes") or []
+    try:
+        nodes = tuple(int(n) for n in nodes)
+    except (TypeError, ValueError):
+        nodes = tuple(nodes)
+    return (d.get("schema_id"), d.get("missing_edge_type"), nodes)
+
+
+async def mint_gap_goals(pool, embedder, gaps: list[dict], *, owner: str | None) -> int:
+    """T069: mint bounded, structurally-deduped, owner-scoped exploration goals from schema gaps.
+
+    Highest-confidence schemas' gaps come first (``find_schema_gaps`` orders schemas by confidence
+    DESC). Each NEW gap becomes a low-priority ``schema_gap`` goal to fill the missing edge.
+
+    Two guards keep this off the repo's known pending-goal-runaway path:
+      * STRUCTURAL dedup — a gap whose (schema, missing_edge, partial_nodes) key already has an OPEN
+        goal is skipped, so a re-found OR relabeled gap never re-mints (create_goal's own objective
+        dedup keys on label text, which relabeling defeats). This also advances the mint window to
+        genuinely-unexplored gaps instead of re-offering the top ones.
+      * STOCK cap — never mint while ``schema_gap_goals_max_open`` are already open (these goals mint
+        `pending` and `abandon_stale_goals` never reaps pending, so nothing ages them out on its own).
+
+    Per-cycle flow is additionally capped by ``schema_gap_goals_max_per_cycle``. Returns the count of
+    genuinely-new goals minted; fail-open. No-op unless ``schema_gap_goals_enabled`` + an embedder."""
+    if not (config.settings.schema_gap_goals_enabled and gaps and embedder is not None):
+        return 0
+    from .goals import create_goal
+    max_open = int(config.settings.schema_gap_goals_max_open)
+
+    # Existing OPEN schema_gap goals for this owner → count (stock cap) + their structural keys.
+    try:
+        existing = await pool.fetch(
+            "SELECT source_ref FROM symbol_goals "
+            "WHERE source_type = 'schema_gap' "
+            "  AND status NOT IN ('achieved', 'failed', 'abandoned') "
+            "  AND ($1::text IS NULL OR owner_agent = $1)",
+            owner)
+    except Exception:  # noqa: BLE001 — fail-open: if we can't read the stock, don't mint (safer)
+        log.debug("schema gap goals: open-stock read failed; skipping mint", exc_info=True)
+        return 0
+    if len(existing) >= max_open:
+        log.debug("schema gap goals: %d open >= cap %d — skipping mint this cycle",
+                  len(existing), max_open)
+        return 0
+    seen: set = set()
+    for r in existing:
+        sr = r["source_ref"]
+        sr = json.loads(sr) if isinstance(sr, str) else (sr or {})
+        seen.add(_gap_key(sr))
+
+    minted = 0
+    per_cycle = int(config.settings.schema_gap_goals_max_per_cycle)
+    room = max_open - len(existing)
+    for gap in gaps:
+        if minted >= per_cycle or minted >= room:
+            break
+        key = _gap_key(gap)
+        if key in seen:
+            continue                                 # already has an open goal (or minted this cycle)
+        seen.add(key)
+        try:
+            gid = await create_goal(
+                pool, embedder,
+                objective=_gap_exploration_objective(gap),
+                priority=0.35,                       # idle curiosity — below obligations
+                source_type="schema_gap",
+                source_ref={"schema_id": gap["schema_id"],
+                            "schema_name": gap["schema_name"],
+                            "partial_nodes": gap["partial_nodes"],
+                            "missing_edge_type": gap["missing_edge_type"]},
+                owner_agent=owner)
+            if gid and gid > 0:
+                minted += 1
+        except Exception:  # noqa: BLE001 — a goal-mint failure must not break induction
+            log.warning("Schema induction: gap-goal mint failed", exc_info=True)
+    return minted
+
+
 async def find_schema_gaps(pool: asyncpg.Pool) -> list[dict]:
     """Find partial schema matches with missing positions.
 
@@ -296,48 +389,84 @@ async def find_schema_gaps(pool: asyncpg.Pool) -> list[dict]:
     gaps = []
 
     for schema in schemas:
+      # Per-schema isolation: a single malformed schema (bad role_types/edge_pattern) or a query
+      # error must not abort gap detection for every OTHER schema this cycle.
+      try:
         edge_pattern = schema['edge_pattern'] if isinstance(schema['edge_pattern'], list) else json.loads(schema['edge_pattern'])
-        role_types = schema['role_types'] if isinstance(schema['role_types'], list) else json.loads(schema['role_types'])
+        role_types = schema['role_types'] if isinstance(schema['role_types'], list) else json.loads(schema['role_types'] or '[]')
 
-        if len(edge_pattern) < 2:
+        if not isinstance(edge_pattern, list) or len(edge_pattern) < 2:
             continue
 
-        # Look for the pattern with the last edge missing
-        # For a 2-edge pattern ["treats", "causes"]:
-        # Find: n0 --treats--> n1 WHERE n1 has NO outgoing "causes" edge
-        first_edge = edge_pattern[0]
+        # T066: match the FULL partial chain, not just the first edge. A k-edge schema
+        # [e0, e1, …, e_{k-1}] describes a chain n0 -e0-> n1 -e1-> … -e_{k-1}-> nk. A gap is a
+        # chain that matches the first k-1 edges (nodes n0..n_{k-1}) whose LAST matched node
+        # (n_{k-1}) lacks the final edge e_{k-1}. The old code only ever matched e0 (n0 -e0-> n1)
+        # and asked whether n1 had e_{k-1}, skipping every middle edge and checking the wrong node
+        # — so for a ≥3-edge schema it reported gaps that aren't gaps (and missed real ones),
+        # misdirecting exploration. Build the join chain dynamically; for a 2-edge schema this is
+        # byte-identical to the old query.
+        k = len(edge_pattern)                       # number of edges; partial chain = first k-1
         missing_edge = edge_pattern[-1]
+        partial_edges = edge_pattern[:-1]           # e0 .. e_{k-2}  (k-1 edges → k nodes n0..n_{k-1})
 
-        # Build parameterized role type filters
-        n0_type = role_types[0] if role_types and role_types[0] != '*' else None
-        n1_type = role_types[1] if len(role_types) > 1 and role_types[1] != '*' else None
+        def _role(idx: int):
+            return role_types[idx] if idx < len(role_types) and role_types[idx] != '*' else None
 
-        gap_rows = await pool.fetch("""
-            SELECT n0.id AS n0_id, n0.label AS n0_label,
-                   n1.id AS n1_id, n1.label AS n1_label
-            FROM symbol_edges e0
-            JOIN symbol_nodes n0 ON n0.id = e0.source_id AND NOT n0.archived
-            JOIN symbol_nodes n1 ON n1.id = e0.target_id AND NOT n1.archived
-            WHERE e0.edge_type = $1
-              AND ($3::text IS NULL OR n0.node_type = $3)
-              AND ($4::text IS NULL OR n1.node_type = $4)
-              AND NOT EXISTS (
-                  SELECT 1 FROM symbol_edges e1
-                  WHERE e1.source_id = n1.id AND e1.edge_type = $2
-              )
-            LIMIT 10
-        """, first_edge, missing_edge, n0_type, n1_type)
+        params: list = []
+        def _p(v):
+            params.append(v)
+            return f"${len(params)}"
+
+        joins = [
+            "FROM symbol_edges e0",
+            "JOIN symbol_nodes n0 ON n0.id = e0.source_id AND NOT n0.archived",
+            "JOIN symbol_nodes n1 ON n1.id = e0.target_id AND NOT n1.archived",
+        ]
+        where = [f"e0.edge_type = {_p(partial_edges[0])}"]
+        # Additional partial edges e1..e_{k-2}, extending the chain n1→n2→…→n_{k-1}.
+        for i in range(1, len(partial_edges)):
+            joins.append(
+                f"JOIN symbol_edges e{i} ON e{i}.source_id = n{i}.id "
+                f"AND e{i}.edge_type = {_p(partial_edges[i])}")
+            joins.append(
+                f"JOIN symbol_nodes n{i+1} ON n{i+1}.id = e{i}.target_id AND NOT n{i+1}.archived")
+        # Per-node role-type filters (n0..n_{k-1}); '*'/missing → unconstrained.
+        for idx in range(k):
+            rt = _role(idx)
+            if rt is not None:
+                where.append(f"n{idx}.node_type = {_p(rt)}")
+        # The gap: the last matched node lacks the final edge.
+        where.append(
+            f"NOT EXISTS (SELECT 1 FROM symbol_edges ef "
+            f"WHERE ef.source_id = n{k-1}.id AND ef.edge_type = {_p(missing_edge)})")
+
+        select_cols = ", ".join(f"n{i}.id AS n{i}_id, n{i}.label AS n{i}_label" for i in range(k))
+        # DISTINCT: parallel edges of the same type at a hop would otherwise multiply identical
+        # chains and let LIMIT 10 fill with duplicates. ORDER BY the node ids for a DETERMINISTIC
+        # mint window across cycles (paired with mint_gap_goals' structural dedup so the window
+        # advances instead of re-offering the same gaps).
+        order_cols = ", ".join(f"n{i}.id" for i in range(k))
+        gap_sql = (f"SELECT DISTINCT {select_cols} " + " ".join(joins)
+                   + " WHERE " + " AND ".join(where)
+                   + f" ORDER BY {order_cols} LIMIT 10")
+        gap_rows = await pool.fetch(gap_sql, *params)
 
         for gap in gap_rows:
             gap_info = {
                 'schema_id': schema['id'],
                 'schema_name': schema['name'],
-                'partial_nodes': [gap['n0_id'], gap['n1_id']],
-                'partial_labels': [gap['n0_label'], gap['n1_label']],
+                'partial_nodes': [gap[f'n{i}_id'] for i in range(k)],
+                'partial_labels': [gap[f'n{i}_label'] for i in range(k)],
                 'missing_edge_type': missing_edge,
                 'schema_confidence': float(schema['confidence']),
             }
             gaps.append(gap_info)
+      except Exception:  # noqa: BLE001 — isolate a bad schema; keep detecting the rest
+        log.debug("schema gap detection failed for schema %s: %s",
+                  schema.get('id') if hasattr(schema, 'get') else schema['id'],
+                  "", exc_info=True)
+        continue
 
     if gaps:
         await viz_emit('schema.gap_found', {
@@ -401,6 +530,7 @@ class SchemaInductionPlugin:
 
     def __init__(self, graph: "SymbolGraph"):
         self._graph = graph
+        self._bridge = None                       # set in register_dreamstate; used for owner-scoped goal minting (T069)
 
     async def setup(self):
         """Create tables if needed (idempotent)."""
@@ -409,6 +539,7 @@ class SchemaInductionPlugin:
 
     def register_dreamstate(self, bridge: "SymbolBridge"):
         """Register as a post-dreamstate hook."""
+        self._bridge = bridge                     # for owner-scoped gap-exploration goal minting (T069)
         bridge.register_post_dreamstate("schema_induction", self._dreamstate_induction)
         log.info("Schema induction: registered dreamstate hook")
 
@@ -428,5 +559,11 @@ class SchemaInductionPlugin:
         # Phase 3: Find gaps for future exploration
         gaps = await find_schema_gaps(pool)
 
-        log.info("Schema induction: promoted %d schemas, found %d gaps",
-                len(promoted), len(gaps))
+        # T069: turn the corrected gaps into concrete exploration GOALS instead of discarding the
+        # list (pre-T069, only the count fed drive pressure). See mint_gap_goals.
+        owner = self._bridge.effective_owner() if self._bridge is not None else None
+        minted = await mint_gap_goals(
+            pool, getattr(self._graph, "_embedder", None), gaps, owner=owner)
+
+        log.info("Schema induction: promoted %d schemas, found %d gaps, %d gap-exploration goals",
+                len(promoted), len(gaps), minted)

@@ -1894,6 +1894,129 @@ async def test_silence_past_the_horizon_refutes_a_falsifiable_hypothesis():
         await conn.close()
 
 
+async def test_schema_gaps_mint_bounded_deduped_exploration_goals():
+    """T069: mint_gap_goals turns schema gaps into owner-scoped `schema_gap` exploration goals,
+    bounded per cycle, and deduped so a re-found gap does not re-mint (pre-T069 the gap list was
+    discarded and only the count fed drive pressure)."""
+    import hashlib
+    from unittest.mock import MagicMock
+    from nmem_sym import schema_induction as SI, config
+
+    from nmem_sym import goals as _goals
+    conn = await asyncpg.connect(_DSN)
+    old_cap = config.settings.schema_gap_goals_max_per_cycle
+    try:
+        await _fresh(conn)
+        # schema.sql's symbol_goals lacks plan_state/attempts; GOALS_TABLE_SQL's ALTERs add them
+        # (the goals module runs this at setup live). Match test_goal_dedup's harness.
+        await conn.execute(_goals.GOALS_TABLE_SQL)
+        await conn.execute("DELETE FROM symbol_goals")
+
+        emb = MagicMock()
+        emb.embed = lambda text: [1.0 if i == int(hashlib.md5(text.encode()).hexdigest(), 16) % 384
+                                  else 0.0 for i in range(384)]
+        gaps = [
+            {"schema_id": 1, "schema_name": "s1", "partial_nodes": [10, 11, 12],
+             "partial_labels": ["a", "b", "c"], "missing_edge_type": "causes"},
+            {"schema_id": 1, "schema_name": "s1", "partial_nodes": [20, 21, 22],
+             "partial_labels": ["d", "e", "f"], "missing_edge_type": "prevents"},
+            {"schema_id": 2, "schema_name": "s2", "partial_nodes": [30, 31],
+             "partial_labels": ["g", "h"], "missing_edge_type": "treats"},
+        ]
+        old_open = config.settings.schema_gap_goals_max_open
+        config.settings.schema_gap_goals_max_per_cycle = 2
+        config.settings.schema_gap_goals_max_open = 20
+
+        minted = await SI.mint_gap_goals(conn, emb, gaps, owner="michelle")
+        assert minted == 2, "must be bounded to the per-cycle cap (2 of 3 gaps)"
+        rows = await conn.fetch(
+            "SELECT objective, source_type, owner_agent FROM symbol_goals WHERE source_type='schema_gap'")
+        assert len(rows) == 2
+        assert all(r["owner_agent"] == "michelle" for r in rows)
+        assert any("causes" in r["objective"] and "'c'" in r["objective"] for r in rows)
+
+        # Window ADVANCES: the still-unexplored 3rd gap is minted next cycle (the 2 already-minted
+        # gaps are structurally skipped rather than re-offered).
+        assert await SI.mint_gap_goals(conn, emb, gaps, owner="michelle") == 1
+        # Now all three have open goals → structural dedup → no new goals.
+        assert await SI.mint_gap_goals(conn, emb, gaps, owner="michelle") == 0
+        # RELABELED gaps (same partial_nodes, different labels) — structural dedup keys on node ids,
+        # NOT label text, so the same structural gaps must still not re-mint.
+        relabelled = [dict(g, partial_labels=[x.upper() for x in g["partial_labels"]]) for g in gaps]
+        assert await SI.mint_gap_goals(conn, emb, relabelled, owner="michelle") == 0
+        n_after = await conn.fetchval(
+            "SELECT count(*) FROM symbol_goals WHERE source_type='schema_gap'")
+        assert n_after == 3, "a re-found or relabeled gap must not mint a duplicate goal"
+
+        # STOCK cap: with 3 already open and the cap at 3, a brand-new gap must NOT mint.
+        config.settings.schema_gap_goals_max_open = 3
+        fresh_gap = [{"schema_id": 9, "schema_name": "s9", "partial_nodes": [90, 91],
+                      "partial_labels": ["y", "z"], "missing_edge_type": "blocks"}]
+        assert await SI.mint_gap_goals(conn, emb, fresh_gap, owner="michelle") == 0
+        assert await conn.fetchval(
+            "SELECT count(*) FROM symbol_goals WHERE source_type='schema_gap'") == 3
+    finally:
+        config.settings.schema_gap_goals_max_per_cycle = old_cap
+        config.settings.schema_gap_goals_max_open = old_open
+        await conn.close()
+
+
+async def test_schema_gap_detection_walks_the_full_chain():
+    """T066: for a >=3-edge schema, gap detection must match the FULL partial chain (the first k-1
+    edges) and check the LAST matched node for the final edge — not match only the first edge and
+    then check the wrong (second) node. Exercises a real 3-node gap, a complete chain (not a gap),
+    and a decoy the OLD first-edge-only code would have falsely reported."""
+    import json
+    from unittest.mock import AsyncMock, patch
+    from nmem_sym import schema_induction as SI
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+        # _fresh doesn't clear schemas/analogies; delete analogies first (FK to symbol_schemas).
+        await conn.execute("DELETE FROM symbol_analogies; DELETE FROM symbol_schemas")
+        vec = str([0.0] * 384)
+
+        async def node(label):
+            return await conn.fetchval(
+                "INSERT INTO symbol_nodes (label, node_type, normalized_label, embedding) "
+                "VALUES ($1,'entity',lower($1),$2::vector) RETURNING id", label, vec)
+
+        async def edge(s, t, et):
+            await conn.execute(
+                "INSERT INTO symbol_edges (source_id, target_id, edge_type, weight, confidence, "
+                "groundedness) VALUES ($1,$2,$3,0.5,0.5,1)", s, t, et)
+
+        await conn.execute(
+            "INSERT INTO symbol_schemas (name, edge_pattern, pattern_length, role_types, status, "
+            "instance_count, confidence) "
+            "VALUES ('t066', $1::jsonb, 3, '[\"*\",\"*\",\"*\",\"*\"]'::jsonb, 'active', 100, 0.9)",
+            json.dumps(["e0", "e1", "e2"]))
+
+        # REAL gap: a0 -e0-> a1 -e1-> a2, and a2 has NO outgoing e2 → gap = [a0, a1, a2].
+        a0, a1, a2 = await node("a0"), await node("a1"), await node("a2")
+        await edge(a0, a1, "e0"); await edge(a1, a2, "e1")
+        # COMPLETE chain: b0 -e0-> b1 -e1-> b2 -e2-> b3  → NOT a gap (b2 has e2).
+        b0, b1, b2, b3 = await node("b0"), await node("b1"), await node("b2"), await node("b3")
+        await edge(b0, b1, "e0"); await edge(b1, b2, "e1"); await edge(b2, b3, "e2")
+        # DECOY: d0 -e0-> dx, and dx has NO e1 (so no partial chain) and NO e2. The OLD code
+        # (match e0 only, check target for the LAST edge) would report [d0, dx] as a gap; the
+        # corrected full-chain walk must NOT, because dx never continues via e1.
+        d0, dx = await node("d0"), await node("dx")
+        await edge(d0, dx, "e0")
+
+        with patch.object(SI, "viz_emit", AsyncMock()), patch.object(SI, "drive_emit", AsyncMock()):
+            gaps = await SI.find_schema_gaps(conn)
+
+        partials = [tuple(g["partial_nodes"]) for g in gaps if g["schema_name"] == "t066"]
+        assert (a0, a1, a2) in partials, "the real 3-node chain gap was not detected"
+        assert all(len(p) == 3 for p in partials), "a 3-edge schema gap must carry 3 partial nodes"
+        assert not any(dx in p for p in partials), "the decoy (old-code false gap) leaked through"
+        assert not any(p[0] == b0 for p in partials), "a complete chain was reported as a gap"
+    finally:
+        await conn.close()
+
+
 async def test_prediction_outcome_hypothesis_graded_by_linked_prediction():
     """T060: a prediction_outcome hypothesis (previously a no-op that stayed speculative forever) is
     graded by the resolution of predictions about the SAME nodes — linked by path_nodes overlap with
