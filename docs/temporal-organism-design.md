@@ -1,8 +1,8 @@
 # The Temporal Organism — an endogenous "biological clock" for agents
 
-> Status: **Phases 1–3 SHIPPED** — P1 clocks; P2 consolidation-from-pressure + oscillators; P3 temporal
-> expectations (anticipation as cognition). P4 + the proactive absence-notice + circadian entrainment
-> designed here, not yet built. Founder brief 2026-09-25.
+> Status: **Phases 1–4 SHIPPED** — P1 clocks; P2 consolidation-from-pressure + oscillators; P3 temporal
+> expectations (anticipation); P4a temporal associative memory; P4b oscillator→behaviour coupling. The
+> temporal organism is complete. Remaining: the opt-in proactive absence-notice. Founder brief 2026-09-25.
 
 ## Thesis
 Reading the clock (`current_time`, the prompt's grounding line) makes time **metadata**. We want time
@@ -111,17 +111,22 @@ Env `NMEM_TEMPORAL_ASSOCIATION_WEIGHT` (default 0 = OFF → byte-identical SQL);
 so semantic still dominates. Mirrors the `recency_term` CTE; UTC-vs-UTC hour diff is tz-invariant.
 *Verified: math against Postgres, CTE execution, live memory_search on michelle.*
 
-### Phase 4b — oscillator → behaviour coupling (DESIGNED, awaiting sign-off)
-The remaining causal step: oscillators bias what the agent DOES. Touches the live drive engine (founder
-flagged caution), so it lands behind an explicit decision. Options, gentlest first, all default-OFF and
-always subordinate to a direct request (a chat turn answers regardless of phase):
-- **Reflection → consolidation (chronos-internal, safe):** the reflection oscillator modulates the P2
-  consolidation interval (reflection-peak → pressure builds faster → consolidate/reflect more). No
-  drive-arbiter coupling; entirely within chronos.
-- **Exploration → novelty (drive-arbiter, bolder):** the exploration oscillator raises the novelty
-  drive's arbitration setpoint at its peak → more exploratory autonomous goals. Touches the intricate
-  arbiter (`drive_registry` setpoint resolvers) — careful tuning to avoid starving other drives.
-- **Circadian entrainment:** nudge `circadian_offset` toward the primary human's learned active peak.
+### Phase 4b — oscillator → behaviour coupling (SHIPPED — founder chose full coupling)
+Time now biases what the agent DOES — bounded, default-OFF, never touching arbitration ranking, always
+subordinate to a direct request (a chat turn answers regardless of phase; this only shapes background
+drive pressure):
+- **Reflection → consolidation:** `effective_consolidation_interval` — reflection-peak shortens the P2
+  interval (consolidate/reflect more on that phase), bounded ±30%.
+- **Exploration + household → novelty:** `novelty_passive_factor` scales the NOVELTY drive's passive
+  accumulation by the exploration oscillator AND the learned household-active signal, clamped [0.5,1.6]
+  — more exploratory at exploration-peak / when the household is active, conservative in their quiet
+  hours. The safe lever (accumulation rate), NOT the fragile arbitration ranking.
+- **Circadian entrainment, reframed:** realized as `household_activity_level` — p(now-hour) for the
+  primary human from the P3 arrival distribution. The real household rhythm IS the zeitgeber, so no
+  abstract drifting-oscillator offset is needed. `bridge._apply_temporal_behaviour` applies it each
+  tick before arbitration. Flag `chronos_behaviour_enabled` (default OFF).
+*Verified live on michelle: bounded + directional (quiet→0.94×, active→1.48×; reflection interval within
+±30%), no coupling errors, structurally clamped against runaway.*
 
 ## Invariants / safety
 - **Persistence over the LLM**: never trust in-memory state across a boot; advance from wall-clock
