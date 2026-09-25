@@ -151,16 +151,28 @@ async def upsert_edge(
     if agent_id:
         source_ref["agent"] = agent_id
     meta_json = json.dumps(metadata) if metadata else "{}"
+    bare_source = json.dumps([{"tier": "ltm", "id": source_ltm_id}])
     row = await pool.fetchrow(
         """
         INSERT INTO symbol_edges (source_id, target_id, edge_type, weight, confidence, groundedness, source_ids, metadata)
         VALUES ($1, $2, $3, $4, $5, 1, $6::jsonb, $7::jsonb)
         ON CONFLICT (source_id, target_id, edge_type)
         DO UPDATE SET
-            weight = GREATEST(symbol_edges.weight, $4),
+            -- T064: `weight` is PLASTICITY-owned once the edge exists (apply_ltp raises it,
+            -- apply_ltd lowers it toward the floor). Re-extraction must NOT reset it — the old
+            -- `GREATEST(weight, confidence)` restored an LTD-weakened edge to its extraction
+            -- confidence, so merely re-reading a memory erased what negative outcomes had learned.
+            -- Corroboration from a re-read is carried by `confidence` + `groundedness`, not weight.
             confidence = GREATEST(symbol_edges.confidence, $5),
-            groundedness = symbol_edges.groundedness + 1,
-            source_ids = symbol_edges.source_ids || $6::jsonb,
+            -- T064: groundedness + source_ids are IDEMPOTENT per SOURCE memory (mirrors
+            -- add_node_source): re-extracting a source already credited to this edge must not
+            -- manufacture groundedness or duplicate the source ref. Match on {tier,id}, ignoring
+            -- the agent field, exactly as add_node_source does. A genuinely NEW source still grounds.
+            groundedness = symbol_edges.groundedness
+                + CASE WHEN symbol_edges.source_ids @> $8::jsonb THEN 0 ELSE 1 END,
+            source_ids = CASE WHEN symbol_edges.source_ids @> $8::jsonb
+                              THEN symbol_edges.source_ids
+                              ELSE symbol_edges.source_ids || $6::jsonb END,
             metadata = symbol_edges.metadata || $7::jsonb,
             updated_at = NOW()
         RETURNING id, (xmax = 0) AS inserted
@@ -172,6 +184,7 @@ async def upsert_edge(
         confidence,
         json.dumps([source_ref]),
         meta_json,
+        bare_source,
     )
     if row["inserted"]:
         await viz_emit(

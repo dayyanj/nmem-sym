@@ -1075,6 +1075,61 @@ async def test_a_genuine_external_goal_assessment_is_never_archived():
 
 
 
+async def test_reextraction_preserves_ltd_weight_and_is_idempotent_per_source():
+    """T064: re-extracting an edge must NOT restore its plasticity-owned weight, and must not
+    manufacture groundedness for a source it already credited.
+
+    The old `weight = GREATEST(symbol_edges.weight, confidence)` meant merely re-reading a memory
+    lifted an LTD-weakened edge back to its extraction confidence — erasing what negative outcomes
+    had learned. And `groundedness + 1` / unconditional source append double-counted a re-read of
+    the same source. Extraction establishes an edge; plasticity owns its weight thereafter."""
+    import json
+    from nmem_sym import graph as G, plasticity as P, config
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+        vec = str([0.0] * 384)
+
+        async def node(label):
+            return await conn.fetchval(
+                "INSERT INTO symbol_nodes (label, node_type, normalized_label, embedding) "
+                "VALUES ($1,'entity',lower($1),$2::vector) RETURNING id", label, vec)
+
+        a, b = await node("metformin"), await node("glucose")
+
+        eid = await G.upsert_edge(conn, a, b, "causes", 0.8, source_ltm_id=100)
+        w0, g0 = await conn.fetchrow(
+            "SELECT weight, groundedness FROM symbol_edges WHERE id=$1", eid)
+        assert w0 == pytest.approx(0.8) and g0 == 1
+
+        # A negative outcome weakens the edge (LTD): weight = GREATEST(0.8 - 0.5*0.3, floor) = 0.65.
+        await P.apply_ltd(conn, [eid], strength=0.5, emit=False)
+        w_ltd = await conn.fetchval("SELECT weight FROM symbol_edges WHERE id=$1", eid)
+        assert w_ltd == pytest.approx(0.65)
+        assert w_ltd > config.LTD_WEIGHT_FLOOR
+
+        # Re-extract the SAME edge from a NEW source with HIGHER confidence. Pre-fix this restored
+        # weight to 0.9; now weight stays LTD-weakened, corroboration lands on confidence+groundedness.
+        await G.upsert_edge(conn, a, b, "causes", 0.9, source_ltm_id=200)
+        w1, c1, g1, srcs1 = await conn.fetchrow(
+            "SELECT weight, confidence, groundedness, source_ids FROM symbol_edges WHERE id=$1", eid)
+        assert w1 == pytest.approx(0.65), "re-extraction erased LTD-learned weakness"
+        assert c1 == pytest.approx(0.9), "confidence should take the corroborating max"
+        assert g1 == 2, "a genuinely new source must ground the edge"
+        assert {s["id"] for s in json.loads(srcs1)} == {100, 200}
+
+        # Re-extract from the SAME source again — idempotent: no groundedness bump, no dup source.
+        await G.upsert_edge(conn, a, b, "causes", 0.9, source_ltm_id=200)
+        w2, g2, srcs2 = await conn.fetchrow(
+            "SELECT weight, groundedness, source_ids FROM symbol_edges WHERE id=$1", eid)
+        assert g2 == 2, "re-extracting an already-credited source manufactured groundedness"
+        assert {s["id"] for s in json.loads(srcs2)} == {100, 200}
+        assert w2 == pytest.approx(0.65)
+    finally:
+        await conn.close()
+
+
 async def test_unfalsified_hypotheses_are_reaped_by_retention():
     """T063: activating the D4 give-up terminal state means hypotheses now enter
     `status='unfalsified'` live. Retention must reap them (they rode NO prune bucket
