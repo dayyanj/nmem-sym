@@ -7365,6 +7365,18 @@ class SymbolBridge:
                 log.info("[reflection] recorded %d self-observation(s) for %s", n, self.effective_owner())
         except Exception as e:  # noqa: BLE001 — reflection must never break the tick
             log.debug("reflection run failed: %s", e)
+        # Phase 2.1b: close the Surface loop — judge recent pending surface influences against the record
+        # and resolve them (scores apply only when reflection_learning_enabled; else shadow). Fail-open.
+        if config.settings.reflection_surface_enabled:
+            try:
+                from nmem_sym import reflection
+                r = await reflection.resolve_surface_influences(
+                    self._graph.pool, self.effective_owner(), backends, model)
+                if r:
+                    log.info("[reflection] resolved %d surface influence(s) for %s", r,
+                             self.effective_owner())
+            except Exception as e:  # noqa: BLE001
+                log.debug("surface-influence resolve failed: %s", e)
 
     async def _do_dreamstate(self, target: dict | None = None) -> int | None:
         # B-ii: a contributor never runs dreamstate on the shared graph — this also catches the

@@ -762,13 +762,16 @@ async def record_influence(pool, owner_agent: str, kind: str, subject: str, *, a
         return None
 
 
-async def resolve_influence(pool, influence_id: int, cause: str, *, weight: float = 1.0) -> dict | None:
+async def resolve_influence(pool, influence_id: int, cause: str, *, weight: float = 1.0,
+                            score: bool = True) -> dict | None:
     """Resolve a pending influence with the outcome CAUSE (Phase 2.0) — the back half of the loop.
     ``cause``: 'confirmed' | 'refuted' (score the hunch) | 'abstain'. ABSTAIN is Michelle's survivor-bias
     guard: an execution failure UNRELATED to the hunch's claim (a 404/timeout/transient error) — the claim
-    was never tested, so NOTHING is applied and the hunch is not punished. The strength change is applied
-    only when reflection_learning_enabled (else shadow: the ledger records what WOULD have happened).
-    Idempotent (a resolved id is skipped). Fail-open → None."""
+    was never tested, so NOTHING is applied and the hunch is not punished. ``score=False`` resolves the
+    ledger row (provenance) WITHOUT applying the strength delta — used when ONE judgment about a hunch
+    resolves several of its influences (surfaced across turns), so the hunch is scored at most once. The
+    strength change is applied only when reflection_learning_enabled (else shadow). Idempotent (a resolved
+    id is skipped). Fail-open → None."""
     cause = (cause or "").strip().lower()
     if cause not in _VALID_CAUSES:
         return None
@@ -786,7 +789,7 @@ async def resolve_influence(pool, influence_id: int, cause: str, *, weight: floa
     delta = None
     applied = False
     scored = None
-    if cause in ("confirmed", "refuted"):               # abstain applies nothing (claim untested)
+    if cause in ("confirmed", "refuted") and score:     # abstain applies nothing (claim untested)
         scored = await _apply_action_outcome(
             pool, inf["owner_agent"], inf["obs_kind"], inf["obs_subject"],
             confirmed=(cause == "confirmed"), weight=weight,
@@ -836,3 +839,123 @@ async def pending_influences(pool, owner_agent: str, action_ref) -> list[dict]:
     except Exception as e:  # noqa: BLE001
         log.debug("pending_influences failed: %s", e)
         return []
+
+
+# ── Phase 2.1b: the Surface resolver — score pending influences against the reasoning record ─────────
+_JUDGE_SYSTEM = (
+    "You are judging whether each of your OWN prior self-observations is BORNE OUT by your recent reasoning "
+    "record. For each, decide one verdict: 'confirmed' — the record CLEARLY shows this pattern held or "
+    "recurred; 'refuted' — the record CLEARLY contradicts it (it did NOT hold this time); or 'abstain' — "
+    "the record doesn't clearly bear on it, OR the relevant action failed for a reason UNRELATED to the "
+    "observation's claim (a tool/timeout/access error is NOT evidence about the claim). Judge the CLAIM's "
+    "ACCURACY — whether your read of yourself was right — NOT whether being aware of it helped. Be "
+    "CONSERVATIVE: 'abstain' is the default; choose confirmed/refuted only on clear evidence in the record."
+)
+_JUDGE_SCHEMA = {
+    "type": "object",
+    "properties": {"verdicts": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"i": {"type": "integer"},          # the hunch's index in the list (robust key —
+                       "verdict": {"type": "string", "enum": list(_VALID_CAUSES)}},   # no subject echo)
+        "required": ["i", "verdict"],
+    }}},
+    "required": ["verdicts"],
+}
+
+
+async def _llm_judge_hunches(backends: list, model: str, hunches: list[dict], digest: dict,
+                             timeout_s: float) -> dict | None:
+    """One LLM call → {index: verdict} for the given hunches (order-aligned with ``hunches``), judged
+    against the reasoning digest. Keyed by INDEX not subject, so a model paraphrase/case-change can't drop a
+    verdict to abstain (finding MED-1). Returns None on FAILURE (timeout/backend/parse) — distinct from a
+    genuine empty result — so the caller leaves the batch pending instead of burning it as abstain
+    (finding HIGH-1). Conservative."""
+    import asyncio
+    import json as _json
+    import httpx
+    listing = [{"i": i, "kind": h["kind"], "subject": h["subject"], "observation": h.get("observation", ""),
+                "reasoning": h.get("reasoning", "")} for i, h in enumerate(hunches)]
+    prompt = ("MY RECENT REASONING RECORD:\n" + _build_reflect_prompt(digest, None)[:5000]
+              + "\n\nSELF-OBSERVATIONS TO JUDGE (has each been borne out by the record above? return one "
+                "verdict per `i`):\n" + _json.dumps(listing)[:4500])
+
+    async def _do() -> dict:
+        async with httpx.AsyncClient() as client:
+            resp = await client.post(
+                f"{backends[0]}/chat/completions",
+                json={"model": model,
+                      "messages": [{"role": "system", "content": _JUDGE_SYSTEM},
+                                   {"role": "user", "content": prompt}],
+                      "temperature": 0.2, "max_tokens": 700,
+                      "chat_template_kwargs": {"enable_thinking": False},
+                      "response_format": {"type": "json_schema",
+                                          "json_schema": {"name": "hunch_verdicts", "schema": _JUDGE_SCHEMA}}},
+                timeout=timeout_s)
+            resp.raise_for_status()
+        return resp.json()
+
+    try:
+        payload = await asyncio.wait_for(_do(), timeout=timeout_s + 5.0)
+        content = (payload["choices"][0]["message"].get("content") or "").strip()
+        if content.startswith("```"):
+            content = content.strip("`")
+            content = content[4:] if content.startswith("json") else content
+        data = json.loads(content)
+    except Exception as e:  # noqa: BLE001
+        log.warning("hunch-judge LLM call failed (batch left pending): %s", e)
+        return None                                        # FAILURE ≠ all-abstain — don't consume the batch
+    out: dict = {}
+    n = len(hunches)
+    for v in (data.get("verdicts") if isinstance(data, dict) else None) or []:
+        if isinstance(v, dict) and v.get("verdict") in _VALID_CAUSES and isinstance(v.get("i"), int) \
+                and 0 <= v["i"] < n:
+            out[v["i"]] = v["verdict"]
+    return out
+
+
+async def resolve_surface_influences(pool, owner_agent: str, backends: list, model: str, *,
+                                     max_items: int = 12, timeout_s: float = 30.0) -> int:
+    """Phase 2.1b (Surface back half — closes the loop): judge recent PENDING surface influences against
+    the agent's reasoning record and resolve them (confirmed / refuted / abstain, conservative). One
+    judgment per HUNCH scores it at most once even if it was surfaced across several turns (the sibling
+    influences resolve as provenance-only). Runs on the reflection cadence; the strength change applies only
+    when reflection_learning_enabled (else shadow). Bounded, fail-open → 0."""
+    if not backends or not model:
+        return 0
+    try:
+        await _ensure_table(pool)
+        rows = await pool.fetch(
+            "SELECT i.id, i.obs_kind, i.obs_subject, o.observation, o.reasoning "
+            "FROM symbol_self_observation_influences i "
+            "JOIN symbol_self_observations o ON o.owner_agent = i.owner_agent "
+            "  AND o.kind = i.obs_kind AND o.subject = i.obs_subject "
+            "WHERE i.owner_agent = $1 AND i.rung = 'surface' AND i.cause IS NULL "
+            "ORDER BY i.created_at ASC LIMIT $2", owner_agent, int(max_items))
+    except Exception as e:  # noqa: BLE001
+        log.debug("resolve_surface_influences fetch failed: %s", e)
+        return 0
+    if not rows:
+        return 0
+    by_hunch: dict = {}
+    details: dict = {}
+    for r in rows:
+        key = _norm_key(r["obs_kind"], r["obs_subject"])
+        by_hunch.setdefault(key, []).append(int(r["id"]))
+        details.setdefault(key, {"kind": key[0], "subject": key[1],
+                                 "observation": r["observation"], "reasoning": r["reasoning"]})
+    digest = await _gather_reasoning_digest(pool, owner_agent)
+    if _digest_is_thin(digest):                         # nothing to judge against yet — leave pending (LOW-4)
+        return 0
+    keys = list(by_hunch.keys())                        # stable order; verdicts come back index-keyed
+    verdicts = await _llm_judge_hunches(backends, model, [details[k] for k in keys], digest, timeout_s)
+    if verdicts is None:                                # judge FAILED (not all-abstain) — leave the batch
+        return 0                                        # pending for the next tick (HIGH-1), don't burn it
+    n = 0
+    for i, key in enumerate(keys):
+        cause = verdicts.get(i, "abstain")              # conservative default: unjudged → abstain
+        for idx, iid in enumerate(by_hunch[key]):
+            # score the hunch at most ONCE per pass (first id); the rest are provenance-only.
+            r = await resolve_influence(pool, iid, cause, score=(idx == 0))
+            if r is not None:
+                n += 1
+    return n

@@ -87,6 +87,18 @@ class _Pool:
                 "status": r["status"]}
 
     async def fetch(self, sql, *args):
+        if "JOIN symbol_self_observations" in sql:                            # resolve_surface_influences
+            owner, limit = args[0], args[1]
+            out = []
+            for inf in self.influences.values():
+                if (inf["owner_agent"] == owner and inf["rung"] == "surface" and inf["cause"] is None):
+                    obs = self.rows.get((owner, inf["obs_kind"], inf["obs_subject"]))
+                    if obs is None:                                          # JOIN drops a missing hunch
+                        continue
+                    out.append({"id": inf["id"], "obs_kind": inf["obs_kind"],
+                                "obs_subject": inf["obs_subject"],
+                                "observation": obs.get("observation"), "reasoning": obs.get("reasoning")})
+            return sorted(out, key=lambda r: r["id"])[:limit]
         if "FROM symbol_self_observation_influences" in sql:                  # pending_influences
             owner, action_ref = args[0], args[1]
             return [{"id": inf["id"], "obs_kind": inf["obs_kind"], "obs_subject": inf["obs_subject"],
@@ -600,6 +612,84 @@ async def test_learning_spine_rejects_bad_rung_and_cause(monkeypatch):
     assert await refl.record_influence(pool, "m", "bias", "s", action_ref="e", rung="nonsense") is None
     iid = await refl.record_influence(pool, "m", "bias", "s", action_ref="e", rung="surface")
     assert await refl.resolve_influence(pool, iid, "maybe") is None        # invalid cause rejected
+
+
+@pytest.mark.asyncio
+async def test_surface_resolver_scores_a_hunch_once_across_turns(monkeypatch):
+    # Phase 2.1b: one judgment about a hunch scores it AT MOST once, even if it was surfaced across
+    # several turns (the sibling influences resolve as provenance-only). Closes the loop.
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", True)
+    monkeypatch.setattr(config.settings, "reflection_surface_enabled", True)
+    pool = _Pool()
+    _seed_obs(pool, "m", "calibration", "anchoring", strength=0.34, count=1, status="forming")
+    pool.rows[("m", "calibration", "anchoring")].update(observation="I anchor", reasoning="acct")
+    await refl.record_influence(pool, "m", "calibration", "anchoring", action_ref="t1", rung="surface")
+    await refl.record_influence(pool, "m", "calibration", "anchoring", action_ref="t2", rung="surface")
+
+    async def stub_digest(*a, **k):
+        return {"episodes": [{"id": 1}, {"id": 2}, {"id": 3}], "calibration": {"refuted": {"n": 3}},
+                "surprises": []}
+
+    async def stub_judge(be, model, hunches, digest, timeout_s):
+        return {0: "confirmed"}                               # index-keyed verdict
+
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", stub_digest)
+    monkeypatch.setattr(refl, "_llm_judge_hunches", stub_judge)
+    n = await refl.resolve_surface_influences(pool, "m", ["http://x"], "model")
+    assert n == 2                                             # both influences resolved…
+    assert pool.rows[("m", "calibration", "anchoring")]["evidence_count"] == 2   # …but scored ONCE (1→2)
+    ledger = [i for i in pool.influences.values() if i["obs_subject"] == "anchoring"]
+    assert all(i["cause"] == "confirmed" for i in ledger)
+    assert sum(1 for i in ledger if i["applied"]) == 1       # exactly one applied the strength delta
+
+
+@pytest.mark.asyncio
+async def test_surface_resolver_abstains_when_unjudged(monkeypatch):
+    # Conservative default: a hunch the judge doesn't rule on → abstain → NO strength change.
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", True)
+    monkeypatch.setattr(config.settings, "reflection_surface_enabled", True)
+    pool = _Pool()
+    _seed_obs(pool, "m", "drift", "x", strength=0.34, count=1, status="forming")
+    pool.rows[("m", "drift", "x")].update(observation="o", reasoning="r")
+    await refl.record_influence(pool, "m", "drift", "x", action_ref="t1", rung="surface")
+
+    async def stub_digest(*a, **k):
+        return {"episodes": [{"id": 1}, {"id": 2}, {"id": 3}], "calibration": {"refuted": {"n": 3}},
+                "surprises": []}
+
+    async def stub_judge(*a, **k):
+        return {}                                            # genuine empty result (no verdict) → abstain
+
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", stub_digest)
+    monkeypatch.setattr(refl, "_llm_judge_hunches", stub_judge)
+    await refl.resolve_surface_influences(pool, "m", ["http://x"], "model")
+    assert pool.rows[("m", "drift", "x")]["strength"] == 0.34   # untouched (abstain)
+    inf = [i for i in pool.influences.values() if i["obs_subject"] == "x"][0]
+    assert inf["cause"] == "abstain"
+
+
+@pytest.mark.asyncio
+async def test_surface_resolver_leaves_batch_pending_on_judge_failure(monkeypatch):
+    # HIGH-1: a judge FAILURE (None, not empty) must NOT resolve the batch as abstain — the influences
+    # stay pending for the next tick so their provenance isn't silently burned.
+    monkeypatch.setattr(config.settings, "reflection_surface_enabled", True)
+    pool = _Pool()
+    _seed_obs(pool, "m", "bias", "s", strength=0.34, count=1, status="forming")
+    pool.rows[("m", "bias", "s")].update(observation="o", reasoning="r")
+    await refl.record_influence(pool, "m", "bias", "s", action_ref="t1", rung="surface")
+
+    async def stub_digest(*a, **k):
+        return {"episodes": [{"id": 1}, {"id": 2}, {"id": 3}], "calibration": {"refuted": {"n": 3}},
+                "surprises": []}
+
+    async def failed_judge(*a, **k):
+        return None                                          # judge failed (timeout/backend/parse)
+
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", stub_digest)
+    monkeypatch.setattr(refl, "_llm_judge_hunches", failed_judge)
+    assert await refl.resolve_surface_influences(pool, "m", ["http://x"], "model") == 0
+    inf = [i for i in pool.influences.values() if i["obs_subject"] == "s"][0]
+    assert inf["cause"] is None                              # still pending — not burned as abstain
 
 
 @pytest.mark.asyncio
