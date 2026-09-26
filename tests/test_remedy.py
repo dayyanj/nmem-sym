@@ -566,3 +566,100 @@ async def test_workaround_llm_returns_valid_dict(monkeypatch):
     out = await remedy._workaround_llm("obj", {}, "query_db",
                                        backends=["http://x"], model="m", timeout_s=1)
     assert out == {"has_workaround": False}
+
+
+# ── T123 lever B (a) — capability-boundary give-up ────────────────────────────────
+
+class _GiveupPool:
+    """Pool for the capability_gap give-up path: workaround finds nothing owned (fetch→[]),
+    so every capability_gap call is a DEAD-END. Records the abandon/stamp SQL it saw."""
+    def __init__(self, status="failed"):
+        self._status = status
+        self.execs = []
+        self.abandoned = False
+
+    async def fetch(self, sql, *a):
+        return []                                   # no owned capabilities → _maybe_workaround gap
+
+    async def fetchrow(self, sql, *a):
+        if "SELECT source_ref, objective" in sql:   # _give_up_boundary topic-anchor read
+            return {"source_ref": '{"target_emb": [0.1, 0.2, 0.3]}', "objective": "find X"}
+        if "SET status='abandoned'" in sql:
+            self.abandoned = True
+            return {"id": 1} if self._status == "failed" else None
+        if "SELECT objective FROM symbol_goals" in sql:  # _maybe_workaround objective read (unused; fetch is [])
+            return {"objective": "do X"}
+        return None
+
+    async def execute(self, sql, *a):
+        self.execs.append((sql, a))
+
+
+@pytest.fixture
+def _giveup_on(monkeypatch):
+    monkeypatch.setattr(scfg.settings, "capability_giveup_enabled", True)
+    monkeypatch.setattr(scfg.settings, "capability_giveup_attempts", 3)
+    monkeypatch.setattr(scfg.settings, "capability_acquisition_enabled", False)
+
+
+def _fake_giveup(monkeypatch, *, start=0):
+    """Wire nmem_sym.giveup's counter to an in-memory value; capture topic records."""
+    from nmem_sym import giveup as gv
+    state = {"count": start, "topics": [], "precheck_calls": 0}
+
+    async def _count(pool, *, owner, boundary_key):
+        state["precheck_calls"] += 1
+        return state["count"]
+
+    async def _record(pool, *, owner, boundary_key):
+        state["count"] += 1
+        return state["count"]
+
+    async def _topic(pool, *, owner, boundary_key, topic_emb, objective, ttl_days, **kwargs):
+        state["topics"].append((boundary_key, list(topic_emb), objective))
+        return True
+
+    monkeypatch.setattr(gv, "boundary_failure_count", _count)
+    monkeypatch.setattr(gv, "record_boundary_failure", _record)
+    monkeypatch.setattr(gv, "record_giveup_topic", _topic)
+    return state
+
+
+def _capgap_call(pool, lesson=None):
+    return remedy.apply_remedy(
+        pool, _Emb(), backends=["http://x"], model="m", agent_id="michelle",
+        goal_id=1, action_type="fetch_github", failure_class="capability_gap",
+        remedy="capability_gap", lesson=lesson or {"reason_failed": "GitHub 403 Forbidden"})
+
+
+async def test_giveup_disabled_is_plain_capability_gap(monkeypatch):
+    monkeypatch.setattr(scfg.settings, "postmortem_remedy_goals", True)
+    monkeypatch.setattr(scfg.settings, "capability_giveup_enabled", False)
+    monkeypatch.setattr(scfg.settings, "capability_acquisition_enabled", False)
+    st = _fake_giveup(monkeypatch)
+    assert await _capgap_call(_GiveupPool()) == "capability_gap"
+    assert st["count"] == 0 and st["precheck_calls"] == 0       # give-up path fully inert
+
+
+async def test_deadend_accrues_then_gives_up_at_threshold(monkeypatch, _giveup_on):
+    st = _fake_giveup(monkeypatch)
+    pool = _GiveupPool()
+    # first two dead-ends: counter climbs, still a plain gap
+    assert await _capgap_call(pool) == "capability_gap"            # count 0→1
+    assert await _capgap_call(pool) == "capability_gap"            # count 1→2
+    assert st["count"] == 2 and not pool.abandoned
+    # third dead-end tips to the limit → GIVE UP: boundary_exhausted, topic recorded, goal abandoned
+    out = await _capgap_call(pool)                                 # count 2→3 == limit
+    assert out == "boundary_exhausted:auth:github"
+    assert st["topics"] and st["topics"][0][0] == "auth:github"
+    assert pool.abandoned is True
+
+
+async def test_precheck_suppresses_without_workaround(monkeypatch, _giveup_on):
+    # boundary already exhausted → give up on the pre-check, never counting a fresh dead-end
+    st = _fake_giveup(monkeypatch, start=3)
+    pool = _GiveupPool()
+    out = await _capgap_call(pool)
+    assert out == "boundary_exhausted:auth:github"
+    assert st["count"] == 3                                      # record_boundary_failure NOT called
+    assert st["topics"] and pool.abandoned is True

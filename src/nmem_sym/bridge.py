@@ -5115,6 +5115,31 @@ class SymbolBridge:
         # prefix would embed identically and falsely dedup (codex P2).
         desc = ((target or {}).get("activation") or (target or {}).get("description")
                 or (intent.context or {}).get("reason") or "").strip()
+        # T123 lever B (a): SUPPRESS a drive_intent goal whose TOPIC has been GIVEN UP — one that
+        # repeatedly hit an exhausted capability boundary (giveup.record_giveup_topic, from the
+        # remedy path). This is the PRODUCER half of the give-up: per-drive backoff cannot quiet a
+        # fixation because each firing carries a fresh EPHEMERAL signal id, so the topic (its stable
+        # target_emb anchor) never accrues; matching on that anchor durably quiets EVERY drive
+        # (recall/novelty/uncertainty/social) re-pressurizing the same unreachable topic. Only
+        # topic-kind goals carry the anchor, so gate on the same condition target_emb is stored
+        # under. FAIL-OPEN: any hiccup falls through to normal creation. Default OFF.
+        if (config.settings.capability_giveup_enabled and desc
+                and kind in REINFORCE_TOPIC_KINDS
+                and config.settings.capability_giveup_topic_similarity < 1.0):
+            try:
+                from nmem_sym import giveup as _giveup
+                _temb = self._graph._embedder.embed(desc)
+                _given_up, _bkey = await _giveup.is_topic_given_up(
+                    pool, owner=self.effective_owner(), topic_emb=_temb,
+                    threshold=float(config.settings.capability_giveup_topic_similarity))
+                if _given_up:
+                    log.info("give-up: suppressing drive_intent goal for given-up topic "
+                             "(boundary=%s): '%s'", _bkey, desc[:60])
+                    await viz_emit("goal.suppressed_giveup",
+                                   {"boundary": _bkey, "drive": intent.drive_name})
+                    return
+            except Exception as e:  # noqa: BLE001 — suppression is best-effort; never block creation
+                log.debug("give-up topic check failed (→ create): %s", e)
         if thr < 1.0 and desc and kind in REINFORCE_TOPIC_KINDS:
             try:
                 import json as _json

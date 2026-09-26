@@ -39,6 +39,102 @@ CAPABILITY_GAP = "capability_gap"
 ABANDON = "abandon"
 RESPECT_POLICY = "respect_policy"
 
+# T123 lever B (a) — capability-boundary give-up. A coarse, STABLE tag for the boundary a
+# capability_gap failure hit, so repeated failures against ONE wall (GitHub 403 / outside readable
+# roots / no token) accrue on ONE counter regardless of how the objective is worded. Coarse is the
+# point: it collapses a cluster of re-phrased goals. Deterministic → unit-testable. The two-key
+# design is self-protecting: the boundary counter may over-merge, but the PRODUCER suppression is
+# gated separately on topic-embedding similarity (giveup.is_topic_given_up), so a coarse boundary
+# merge never suppresses an unrelated topic.
+_BOUNDARY_SERVICES = ("github", "gitlab", "bitbucket", "linkedin", "twitter", "slack",
+                      "google", "notion", "jira", "confluence")
+_AUTH_MARKERS = ("403", "401", "forbidden", "unauthorized", "unauthenticated", "authentication",
+                 "credential", "no token", "api key", "api token", "access token",
+                 "not authorized", "permission to access", "login required", "requires auth")
+_FS_MARKERS = ("outside", "project root", "readable root", "allowed root", "not readable",
+               "permission denied", "not permitted to read", "outside the allowed")
+_NET_MARKERS = ("connection refused", "timed out", "timeout", "unreachable", "network is",
+                "dns", "name resolution", "could not resolve", "no route to host")
+_MISSING_MARKERS = ("not found", "does not exist", "no such", "404", "could not find",
+                    "missing repository", "missing file")
+
+
+def _norm_action(action_type: str) -> str:
+    return (action_type or "unknown").strip().lower().replace(" ", "_") or "unknown"
+
+
+def _boundary_key(lesson: dict, action_type: str) -> str:
+    """Map a distilled capability_gap failure to a coarse, stable capability-boundary tag.
+    Vocabulary: ``auth:<service>`` | ``fs:outside-roots`` | ``net:unreachable`` |
+    ``missing:<service|action>`` | ``cap:<action>``. Pure — no I/O, unit-tested."""
+    text = f"{lesson.get('reason_failed', '')} {lesson.get('preventative_rule', '')}".lower()
+    service = next((s for s in _BOUNDARY_SERVICES if s in text), None)
+    if any(m in text for m in _AUTH_MARKERS):
+        return f"auth:{service or 'unknown'}"
+    if any(m in text for m in _FS_MARKERS):
+        return "fs:outside-roots"
+    if any(m in text for m in _NET_MARKERS):
+        return "net:unreachable"
+    if any(m in text for m in _MISSING_MARKERS):
+        return f"missing:{service or _norm_action(action_type)}"
+    return f"cap:{_norm_action(action_type)}"
+
+
+# Outcomes of the capability_gap remedy branch that are genuine DEAD-ENDS (no route through the
+# boundary) — the only outcomes that accrue boundary futility (I5, mirroring drive_backoff). A
+# workaround found, or an acquisition chain emitted/pending, is PROGRESS and never counts.
+def _is_dead_end(outcome: str) -> bool:
+    return outcome == "capability_gap" or outcome.startswith("not_worth_it")
+
+
+async def _give_up_boundary(pool, agent_id: str, goal_id, boundary_key: str, lesson: dict) -> str:
+    """Boundary exhausted (T123): record the failing goal's STABLE topic anchor for producer
+    suppression, stamp + abandon the goal (honest terminal, only if already failed — mirrors
+    ``_abandon``'s retry-exhaustion guard), and surface once. Best-effort; never raises."""
+    from . import giveup
+    from .viz_events import viz_emit
+    topic_emb, objective = None, ""
+    try:
+        grow = await pool.fetchrow(
+            "SELECT source_ref, objective FROM symbol_goals "
+            "WHERE id=$1 AND ($2::text='' OR owner_agent=$2)", goal_id, agent_id or "")
+        if grow is not None:
+            sr = grow["source_ref"]
+            if isinstance(sr, str):
+                sr = json.loads(sr) if sr else {}
+            topic_emb = (sr or {}).get("target_emb")
+            objective = grow["objective"] or ""
+    except Exception as e:  # noqa: BLE001
+        log.debug("give-up: could not read goal %s topic anchor: %s", goal_id, e)
+    if topic_emb:
+        await giveup.record_giveup_topic(
+            pool, owner=agent_id, boundary_key=boundary_key, topic_emb=topic_emb,
+            objective=objective, ttl_days=int(config.settings.capability_giveup_ttl_days),
+            dedup_similarity=float(config.settings.capability_giveup_topic_similarity),
+            per_boundary_cap=int(config.settings.capability_giveup_topics_per_boundary))
+    try:
+        await pool.execute(
+            "UPDATE symbol_goals SET source_ref = COALESCE(source_ref,'{}'::jsonb) || "
+            "jsonb_build_object('exhausted_boundary', $3::text), updated_at=NOW() "
+            "WHERE id=$1 AND ($2::text='' OR owner_agent=$2)", goal_id, agent_id or "", boundary_key)
+        abrow = await pool.fetchrow(
+            "UPDATE symbol_goals SET status='abandoned', resolved_at=NOW(), updated_at=NOW() "
+            "WHERE id=$1 AND status='failed' AND ($2::text='' OR owner_agent=$2) RETURNING id",
+            goal_id, agent_id or "")
+        if abrow is not None:
+            from .goals import resolve_goal
+            await resolve_goal(pool, goal_id, "abandoned",
+                               owner_agent=(agent_id or None), credit_procedures=False)
+    except Exception as e:  # noqa: BLE001
+        log.debug("give-up: goal %s abandon/stamp failed: %s", goal_id, e)
+    log.info("give-up: capability boundary %r exhausted — topic suppressed, goal %s terminated (T123)",
+             boundary_key, goal_id)
+    try:
+        await viz_emit("goal.boundary_giveup", {"goal_id": goal_id, "boundary": boundary_key})
+    except Exception:  # noqa: BLE001 — a viz hiccup must not mask the give-up as an error
+        pass
+    return f"boundary_exhausted:{boundary_key}"
+
 
 class RemedyLLMUnavailable(Exception):
     """A remedy-path LLM call failed at transport/parse level (timeout, connection, HTTP error, or a
@@ -82,15 +178,40 @@ async def apply_remedy(
         if remedy == RETRY:
             return await _retry_differently(pool, goal_id, agent_id, lesson)
         if remedy == CAPABILITY_GAP:
+            # T123 lever B (a): before spending the workaround LLM, if this capability boundary is
+            # already EXHAUSTED (repeatedly failed), give up straight away — suppress the topic and
+            # terminate the goal instead of minting yet another dead workaround/acquisition.
+            from . import giveup
+            giveup_on = config.settings.capability_giveup_enabled
+            giveup_limit = int(config.settings.capability_giveup_attempts)
+            bkey = _boundary_key(lesson, action_type) if (giveup_on and giveup_limit > 0) else None
+            if bkey is not None:
+                try:
+                    already = await giveup.boundary_failure_count(
+                        pool, owner=agent_id, boundary_key=bkey)
+                except Exception:  # noqa: BLE001 — fail open: give-up must never break the pass
+                    already = 0
+                if already >= giveup_limit:
+                    return await _give_up_boundary(pool, agent_id, goal_id, bkey, lesson)
             wa = await _maybe_workaround(
                 pool, embedder, backends=backends, model=model, agent_id=agent_id,
                 goal_id=goal_id, lesson=lesson, timeout_s=timeout_s)
             # No owned workaround → Phase C: reason the acquisition chain (worth-it gated,
             # inert). Self-gates on capability_acquisition_enabled (off → recorded gap only).
             if wa == "capability_gap" and config.settings.capability_acquisition_enabled:
-                return await _acquire_capability(
+                wa = await _acquire_capability(
                     pool, embedder, backends=backends, model=model, agent_id=agent_id,
                     goal_id=goal_id, lesson=lesson, timeout_s=timeout_s)
+            # T123: a genuine DEAD-END (no workaround, no viable acquisition) accrues boundary
+            # futility; the Nth dead-end tips the boundary to EXHAUSTED and gives up now.
+            if bkey is not None and _is_dead_end(wa):
+                try:
+                    count = await giveup.record_boundary_failure(
+                        pool, owner=agent_id, boundary_key=bkey)
+                except Exception:  # noqa: BLE001 — fail open
+                    count = 0
+                if count >= giveup_limit:
+                    return await _give_up_boundary(pool, agent_id, goal_id, bkey, lesson)
             return wa
         return "surfaced" if remedy == RESPECT_POLICY else "noop"
     except Exception as e:  # noqa: BLE001 — a remedy must never break the distillation pass

@@ -566,3 +566,80 @@ async def test_do_recall_flag_off_uses_legacy_bool(monkeypatch):
     out = await b._do_recall({"description": "q"})
     assert out is True
     b._memory.request_surface.assert_awaited_once()        # byte-identical legacy path
+
+
+# ── T123 lever B (a) — producer suppression of a GIVEN-UP topic ───────────────────
+
+def _recall_topic_intent():
+    return Intent(
+        drive_name="recall", action="recall", pressure=1.4,
+        context={"reason": "find DJ-AI config",
+                 "target": {"key": "recall:recall_query:signal=1", "kind": "recall_query",
+                            "activation": "locate the DJ-AI configuration file"}},
+    )
+
+
+def _prime_producer(monkeypatch, *, giveup_enabled):
+    monkeypatch.setattr(sym_config.settings, "drives_create_goals", True)
+    monkeypatch.setattr(sym_config.settings, "goals_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "capability_giveup_enabled", giveup_enabled)
+    # take the reinforce/enrich branches out of the way so the test isolates the suppression gate
+    monkeypatch.setattr(sym_config.settings, "goal_reinforce_similarity", 1.0)
+    monkeypatch.setattr(sym_config.settings, "drives_goal_llm_enrich", False)
+
+
+@pytest.mark.asyncio
+async def test_giveup_suppresses_given_up_topic(monkeypatch):
+    _prime_producer(monkeypatch, giveup_enabled=True)
+    from nmem_sym import giveup as gv
+    seen = {}
+
+    async def _yes(pool, *, owner, topic_emb, threshold):
+        seen["threshold"] = threshold
+        return (True, "auth:github")
+
+    monkeypatch.setattr(gv, "is_topic_given_up", _yes)
+    cgfi = AsyncMock()
+    monkeypatch.setattr(goals, "create_goal_from_intent", cgfi)
+    b = SymbolBridge(make_mock_graph())
+    b._graph.pool.fetchval = AsyncMock(return_value=None)   # no existing dup → would otherwise create
+    await b._maybe_create_goal_from_intent(_recall_topic_intent())
+    cgfi.assert_not_awaited()                                # SUPPRESSED at the producer
+    assert seen["threshold"] == 0.9
+
+
+@pytest.mark.asyncio
+async def test_giveup_allows_non_given_up_topic(monkeypatch):
+    _prime_producer(monkeypatch, giveup_enabled=True)
+    from nmem_sym import giveup as gv
+
+    async def _no(pool, *, owner, topic_emb, threshold):
+        return (False, None)
+
+    monkeypatch.setattr(gv, "is_topic_given_up", _no)
+    cgfi = AsyncMock()
+    monkeypatch.setattr(goals, "create_goal_from_intent", cgfi)
+    b = SymbolBridge(make_mock_graph())
+    b._graph.pool.fetchval = AsyncMock(return_value=None)
+    await b._maybe_create_goal_from_intent(_recall_topic_intent())
+    cgfi.assert_awaited_once()                               # not given up → normal creation
+
+
+@pytest.mark.asyncio
+async def test_giveup_disabled_never_consults_store(monkeypatch):
+    _prime_producer(monkeypatch, giveup_enabled=False)
+    from nmem_sym import giveup as gv
+    consulted = {"n": 0}
+
+    async def _spy(pool, *, owner, topic_emb, threshold):
+        consulted["n"] += 1
+        return (True, "auth:github")
+
+    monkeypatch.setattr(gv, "is_topic_given_up", _spy)
+    cgfi = AsyncMock()
+    monkeypatch.setattr(goals, "create_goal_from_intent", cgfi)
+    b = SymbolBridge(make_mock_graph())
+    b._graph.pool.fetchval = AsyncMock(return_value=None)
+    await b._maybe_create_goal_from_intent(_recall_topic_intent())
+    assert consulted["n"] == 0                               # gate inert when flag off
+    cgfi.assert_awaited_once()

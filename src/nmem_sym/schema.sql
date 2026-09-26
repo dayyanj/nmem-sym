@@ -801,6 +801,26 @@ CREATE TABLE IF NOT EXISTS drive_backoff (
 );
 CREATE INDEX IF NOT EXISTS idx_drive_backoff_retry ON drive_backoff (owner, drive, next_retry_at) WHERE next_retry_at IS NOT NULL;
 
+-- T123 lever B (a): topics GIVEN UP because they repeatedly hit an exhausted capability boundary.
+-- Partner of drive_backoff (which holds the boundary-futility COUNTER, target_kind=
+-- 'capability_boundary'); this holds the embedding-backed producer suppression a counter can't.
+-- No UNIQUE(agent_id, boundary_key): several distinct topics may feed one coarse boundary; each
+-- gets its own row (deduped in code by embedding similarity, capped per boundary) so one
+-- fixation's anchor never evicts another's.
+CREATE TABLE IF NOT EXISTS symbol_giveup_topics (
+    id                       BIGSERIAL   PRIMARY KEY,
+    agent_id                 TEXT        NOT NULL DEFAULT '',
+    boundary_key             TEXT        NOT NULL,
+    topic_emb                vector(384) NOT NULL,
+    representative_objective  TEXT        NOT NULL DEFAULT '',
+    seen_count               INTEGER     NOT NULL DEFAULT 1,
+    created_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at               TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_giveup_topics_agent ON symbol_giveup_topics (agent_id, expires_at);
+CREATE INDEX IF NOT EXISTS idx_giveup_topics_boundary ON symbol_giveup_topics (agent_id, boundary_key);
+
 -- ============================================================
 -- Self-capability statistics (migration 026). Coarse per-action self-model
 -- (self_capability_stats) + venture+domain-scoped competence (self_capability_scoped, §12.9).
