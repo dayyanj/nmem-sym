@@ -48,6 +48,12 @@ class _Pool:
                 inf.update(cause=cause, delta=delta, applied=applied, resolved_at=now)
 
     async def fetchval(self, sql, *args):
+        if "SELECT 1 FROM symbol_self_observations" in sql:                   # surface pre-check
+            owner = args[0]
+            for (o, _k, _s), v in self.rows.items():
+                if o == owner and v.get("status") == "integrated" and v.get("reasoning_embedding") is not None:
+                    return 1
+            return None
         if "INSERT INTO symbol_self_observation_influences" in sql:           # record_influence (upsert)
             owner, obs_kind, obs_subject, action_ref, rung, conf, now = args
             if action_ref is not None:                   # dedup on (owner, kind, subject, action_ref)
@@ -453,6 +459,50 @@ def _seed_obs(pool, owner, kind, subject, *, strength, count, status):
     pool.rows[(owner, kind, subject)] = {
         "strength": strength, "evidence_count": count, "evidence_refs": "[]", "status": status,
         "last_reinforced": _t.time(), "observation": "o", "reasoning": "r", "reasoning_embedding": None}
+
+
+@pytest.mark.asyncio
+async def test_surface_is_off_by_default(monkeypatch):
+    monkeypatch.setattr(config.settings, "reflection_surface_enabled", False)
+    pool = _Pool()
+    assert await refl.surface_for_decision(pool, "m", "some turn context", embedder=_Emb()) == []
+
+
+@pytest.mark.asyncio
+async def test_surface_returns_integrated_relevant_and_records_influence(monkeypatch):
+    # Phase 2.1a: surface only INTEGRATED hunches relevant to the turn, capped, and record one pending
+    # influence per surfaced hunch (keyed to the turn) — the loop's front-half provenance.
+    monkeypatch.setattr(config.settings, "reflection_surface_enabled", True)
+    monkeypatch.setattr(config.settings, "reflection_surface_cap", 2)
+    pool = _Pool()
+    # the pre-check requires at least one integrated, vectorized observation to exist
+    pool.rows[("m", "calibration", "pricing")] = {
+        "strength": 0.75, "evidence_count": 3, "evidence_refs": "[]", "status": "integrated",
+        "last_reinforced": None, "observation": "I over-trust estimates", "reasoning": "r",
+        "reasoning_embedding": "[0.0]"}
+
+    async def fake_similar(pool_, owner, query, **k):
+        assert k.get("status") == "integrated"          # surface must request integrated-only from the SQL
+        return [                                         # (so the fake returns only integrated rows)
+            {"kind": "calibration", "subject": "pricing", "observation": "I over-trust estimates",
+             "reasoning": "r", "status": "integrated", "strength": 0.75, "evidence_count": 3,
+             "last_reinforced": None, "similarity": 0.6},
+            {"kind": "strength", "subject": "synthesis", "observation": "I connect threads",
+             "reasoning": "r", "status": "integrated", "strength": 0.6, "evidence_count": 2,
+             "last_reinforced": None, "similarity": 0.45},
+            {"kind": "value", "subject": "third", "observation": "extra", "reasoning": "r",
+             "status": "integrated", "strength": 0.9, "evidence_count": 5, "last_reinforced": None,
+             "similarity": 0.4},
+        ]
+
+    monkeypatch.setattr(refl, "find_similar_self_observations", fake_similar)
+    out = await refl.surface_for_decision(pool, "m", "let's talk pricing", embedder=_Emb(),
+                                          action_ref="turn1")
+    subs = [o["subject"] for o in out]
+    assert len(out) == 2 and subs == ["pricing", "synthesis"]                  # capped at 2, most-similar
+    assert all("confidence_label" in o and "observation" in o for o in out)
+    pend = await refl.pending_influences(pool, "m", "turn1")
+    assert len(pend) == 2 and all(p["rung"] == "surface" for p in pend)         # provenance recorded
 
 
 @pytest.mark.asyncio

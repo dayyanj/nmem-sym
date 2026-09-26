@@ -4152,6 +4152,23 @@ class SymbolBridge:
 
         return out
 
+    async def surface_for_decision(self, context, *, action_ref=None) -> list[dict]:
+        """Phase 2.1 Surface: the INTEGRATED self-observations relevant to THIS turn's context, returned as
+        PROPOSITIONS the host injects into deliberation (and recorded as pending influences for the learning
+        spine). Owner-scoped, inert unless reflection_surface_enabled, fail-open → [] (never blocks a
+        turn)."""
+        if not config.settings.reflection_surface_enabled:
+            return []
+        try:
+            from nmem_sym import reflection
+            embedder = getattr(self._graph, "_embedder", None) or getattr(self._graph, "embedder", None)
+            return await reflection.surface_for_decision(
+                self._graph.pool, self.effective_owner(), context,
+                embedder=embedder, action_ref=action_ref)
+        except Exception as e:  # noqa: BLE001
+            log.debug("surface_for_decision failed: %s", e)
+            return []
+
     async def _recent_engaged_node_ids(self, *, rows: int = 20, cap: int = 60) -> list[int]:
         """Union of the nodes activated over the most recent turns (the surfacing ledger) —
         the agent's CURRENT situation for the situated wake narrative. Best-effort → []."""

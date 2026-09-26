@@ -522,6 +522,7 @@ async def reflect(pool, owner_agent: str, backends: list, model: str,
             n += 1
             run_touched.add(key)
     await prune_self_observations(pool, owner_agent)     # bound growth on the same cadence
+    await prune_influences(pool, owner_agent)            # bound the influence ledger too (Phase 2.1)
     return n
 
 
@@ -544,7 +545,8 @@ async def prune_self_observations(pool, owner_agent: str, *, floor: float = 0.05
 
 async def find_similar_self_observations(pool, owner_agent: str, query, *, embedder=None,
                                          limit: int = 5, min_sim: float = 0.0,
-                                         exclude: tuple | None = None, kind: str | None = None) -> list[dict]:
+                                         exclude: tuple | None = None, kind: str | None = None,
+                                         status: str | None = None) -> list[dict]:
     """Semantic search over an agent's self-model by the vectorized REASONING account (read-only). ``query``
     is either raw text (embedded via ``embedder``) or a pre-built pgvector-text string. Returns rows with a
     cosine ``similarity`` in [0,1], most-similar first — the substrate for step-3b semantic corroboration
@@ -555,18 +557,22 @@ async def find_similar_self_observations(pool, owner_agent: str, query, *, embed
     if not qvec:
         return []
     ex_kind, ex_subject = (exclude or (None, None))
-    kind_clause = " AND kind = $6" if kind else ""
     args = [owner_agent, qvec, max(1, limit), ex_kind or "", ex_subject or ""]
-    if kind:
+    clauses = ""
+    if kind:                                            # dynamic placeholder numbering for the optionals
         args.append(kind)
+        clauses += f" AND kind = ${len(args)}"
+    if status:
+        args.append(status)
+        clauses += f" AND status = ${len(args)}"
     try:
         await _ensure_table(pool)
         rows = await pool.fetch(
-            "SELECT kind, subject, observation, reasoning, status, "
-            "       1 - (reasoning_embedding <=> $2::vector) AS similarity "
+            "SELECT kind, subject, observation, reasoning, status, strength, evidence_count, "
+            "       last_reinforced, 1 - (reasoning_embedding <=> $2::vector) AS similarity "
             "FROM symbol_self_observations "
             "WHERE owner_agent=$1 AND reasoning_embedding IS NOT NULL "
-            "  AND NOT (kind = $4 AND subject = $5)" + kind_clause + " "
+            "  AND NOT (kind = $4 AND subject = $5)" + clauses + " "
             "ORDER BY reasoning_embedding <=> $2::vector LIMIT $3",
             *args)
     except Exception as e:  # noqa: BLE001
@@ -577,7 +583,9 @@ async def find_similar_self_observations(pool, owner_agent: str, query, *, embed
         sim = float(r["similarity"] or 0.0)
         if sim >= min_sim:
             out.append({"kind": r["kind"], "subject": r["subject"], "observation": r["observation"],
-                        "reasoning": r["reasoning"], "status": r["status"], "similarity": round(sim, 4)})
+                        "reasoning": r["reasoning"], "status": r["status"],
+                        "strength": float(r["strength"] or 0.0), "evidence_count": int(r["evidence_count"] or 0),
+                        "last_reinforced": r["last_reinforced"], "similarity": round(sim, 4)})
     return out
 
 
@@ -612,6 +620,60 @@ async def _resolve_corroboration_target(pool, owner_agent: str, kind: str, subje
         if h["similarity"] >= threshold:
             return h["subject"]
     return None
+
+
+# ── Phase 2.1: Surface — decision-time retrieval → propositions + influence provenance ─────────────
+async def surface_for_decision(pool, owner_agent: str, context, *, embedder=None, action_ref=None,
+                               limit: int | None = None) -> list[dict]:
+    """Phase 2.1 Surface (front half): retrieve the INTEGRATED self-observations most RELEVANT to the
+    current decision context (by reasoning-account similarity), record each as a pending influence
+    (rung=surface) — the loop's provenance — and return them as PROPOSITIONS for the host to inject into
+    deliberation ('you've noted X here; test it, don't assume it'). Propositional, never imperative;
+    top-K + a relevance floor (Michelle's compute budget). The influence is scored later by
+    resolve_surface_influences in the reflection tick. Inert unless reflection_surface_enabled. The ledger
+    write is fail-open and never blocks the turn → returns [] on any error. ``action_ref`` links the
+    influence to this turn (the caller's turn/episode id)."""
+    if not config.settings.reflection_surface_enabled:
+        return []
+    if not context or not str(context).strip():
+        return []
+    cap = int(limit if limit is not None else config.settings.reflection_surface_cap)
+    floor = float(config.settings.reflection_surface_sim_floor)
+    import asyncio
+    try:
+        await _ensure_table(pool)
+        # Cheap pre-check: skip the (per-turn, hot-path) embed + vector search entirely when the agent has
+        # NO integrated, vectorized self-observation to surface — the common early-days case (finding MED-2).
+        has_any = await pool.fetchval(
+            "SELECT 1 FROM symbol_self_observations WHERE owner_agent=$1 AND status='integrated' "
+            "AND reasoning_embedding IS NOT NULL LIMIT 1", owner_agent)
+        if not has_any:
+            return []
+        # Embed OFF the event loop (the embedder is synchronous) so a per-turn surface never stalls the loop
+        # (finding HIGH-1); the whole call is also wrapped in a hard timeout by the host.
+        qvec = await asyncio.to_thread(_embed, embedder, str(context)[:2000])
+        if not qvec:
+            return []
+        hits = await find_similar_self_observations(          # integrated-only window (finding MED-3)
+            pool, owner_agent, qvec, limit=max(1, cap) * 2, min_sim=floor, status="integrated")
+    except Exception as e:  # noqa: BLE001
+        log.debug("surface retrieve failed: %s", e)
+        return []
+    if action_ref is None:                              # give this turn a handle so influences aren't
+        import uuid                                     # orphaned (NULL action_ref can't be grouped/resolved)
+        action_ref = "surface:" + uuid.uuid4().hex
+    out: list[dict] = []
+    for h in hits[:cap]:
+        conf, label = _confidence(float(h.get("strength") or 0.0), int(h.get("evidence_count") or 0))
+        out.append({"kind": h["kind"], "subject": h["subject"], "observation": h["observation"],
+                    "confidence": conf, "confidence_label": label, "similarity": h.get("similarity")})
+    for o in out:                                       # provenance — one pending influence per surfaced hunch
+        try:
+            await record_influence(pool, owner_agent, o["kind"], o["subject"],
+                                   action_ref=action_ref, rung="surface", confidence=o["confidence"])
+        except Exception as e:  # noqa: BLE001
+            log.debug("surface influence record failed: %s", e)
+    return out
 
 
 # ── Phase 2.0: the learning spine — acting on a hunch scores the hunch ─────────────────────────────
@@ -742,6 +804,22 @@ async def resolve_influence(pool, influence_id: int, cause: str, *, weight: floa
         log.debug("resolve_influence update failed: %s", e)
         return None
     return {"cause": cause, "delta": delta, "applied": applied, "scored": scored}
+
+
+async def prune_influences(pool, owner_agent: str, *, max_age_s: float = 2592000.0) -> int:
+    """Bound the influence ledger — delete rows older than ``max_age`` (default 30d), resolved OR
+    stale-pending — so it can't grow without limit (finding MED-1) before/with the 2.1b resolver. Called on
+    the reflection cadence. Returns rows removed. Fail-open → 0."""
+    now = time.time()
+    try:
+        await _ensure_table(pool)
+        res = await pool.execute(
+            "DELETE FROM symbol_self_observation_influences WHERE owner_agent=$1 AND created_at < $2",
+            owner_agent, now - float(max_age_s))
+        return int(res.split()[-1]) if isinstance(res, str) and res.split()[-1].isdigit() else 0
+    except Exception as e:  # noqa: BLE001
+        log.debug("prune_influences failed: %s", e)
+        return 0
 
 
 async def pending_influences(pool, owner_agent: str, action_ref) -> list[dict]:
