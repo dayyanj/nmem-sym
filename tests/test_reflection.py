@@ -49,10 +49,20 @@ class _Pool:
                 inf.update(cause=cause, delta=delta, applied=applied, resolved_at=now)
         elif "INSERT INTO symbol_probe_proposals" in sql:                     # run_probe_cycle (upsert open)
             owner, kind, subject, claim, plan, score, conf, prox, interference, now = args
+            prev = self.proposals.get((owner, kind, subject))
+            pid = prev["id"] if (prev and not prev.get("executed")) else self._next_id
+            if pid == self._next_id:
+                self._next_id += 1
             self.proposals[(owner, kind, subject)] = {
+                "id": pid, "owner_agent": owner, "obs_kind": kind, "obs_subject": subject,
                 "claim": claim, "probe_plan": plan, "candidate_score": score, "confidence": conf,
                 "failure_proximity": prox, "interference": interference, "executed": False,
-                "created_at": now}
+                "outcome": None, "cause": None, "created_at": now}
+        elif "UPDATE symbol_probe_proposals SET executed" in sql:             # run_probe_execution (mark)
+            pid, outcome, cause = args
+            for p in self.proposals.values():
+                if p.get("id") == pid:
+                    p.update(executed=True, outcome=outcome, cause=cause)
 
     async def fetchval(self, sql, *args):
         if "SELECT 1 FROM symbol_self_observations" in sql:                   # surface pre-check
@@ -106,6 +116,16 @@ class _Pool:
                                 "obs_subject": inf["obs_subject"],
                                 "observation": obs.get("observation"), "reasoning": obs.get("reasoning")})
             return sorted(out, key=lambda r: r["id"])[:limit]
+        if "FROM symbol_probe_proposals" in sql and "interference = 'low'" in sql:   # run_probe_execution
+            owner, limit = args[0], args[1]
+            props = [p for p in self.proposals.values()
+                     if p.get("owner_agent") == owner and not p.get("executed")
+                     and p.get("interference") == "low"]
+            props.sort(key=lambda p: (p.get("candidate_score") or 0.0), reverse=True)
+            return [{"id": p["id"], "obs_kind": p["obs_kind"], "obs_subject": p["obs_subject"],
+                     "claim": p.get("claim"), "probe_plan": p.get("probe_plan"),
+                     "confidence": p.get("confidence"), "interference": p.get("interference")}
+                    for p in props][:limit]
         if "FROM symbol_self_observation_influences" in sql:                  # pending_influences
             owner, action_ref = args[0], args[1]
             return [{"id": inf["id"], "obs_kind": inf["obs_kind"], "obs_subject": inf["obs_subject"],
@@ -820,3 +840,219 @@ async def test_invalid_input_is_rejected():
     assert await refl.record_self_observation(pool, "m", "nonsense_kind", "s", "o") is None
     assert await refl.record_self_observation(pool, "m", "bias", "", "o") is None
     assert await refl.record_self_observation(pool, "m", "bias", "s", "") is None
+
+
+# ── Phase 2.2a′: probe EXECUTION — the observer-effect HARD GATE + loop closure ──────────────────────
+def _seed_probe(pool, *, subject, interference, strength=0.55, count=2, score=0.7, conf=0.5):
+    """An integrated obs + an OPEN probe proposal against it (so execution can adjudicate + score)."""
+    pool.rows[("m", "calibration", subject)] = {
+        "strength": strength, "evidence_count": count, "evidence_refs": "[]", "status": "integrated",
+        "last_reinforced": time.time(), "observation": "obs " + subject, "reasoning": "acct " + subject,
+        "reasoning_embedding": [0.1] * 384}
+    pid = pool._next_id
+    pool._next_id += 1
+    pool.proposals[("m", "calibration", subject)] = {
+        "id": pid, "owner_agent": "m", "obs_kind": "calibration", "obs_subject": subject,
+        "claim": "claim " + subject, "probe_plan": "read-only check " + subject,
+        "candidate_score": score, "confidence": conf, "failure_proximity": 0.7,
+        "interference": interference, "executed": False, "outcome": None, "cause": None,
+        "created_at": time.time()}
+    return pid
+
+
+@pytest.mark.asyncio
+async def test_probe_execution_off_by_default(monkeypatch):
+    monkeypatch.setattr(config.settings, "reflection_probe_execute", False)
+    pool = _Pool()
+    _seed_probe(pool, subject="s", interference="low")
+    assert await refl.run_probe_execution(pool, "m", ["http://x"], "model") == 0
+
+
+@pytest.mark.asyncio
+async def test_probe_execution_hard_gate_never_runs_high_interference(monkeypatch):
+    monkeypatch.setattr(config.settings, "reflection_probe_execute", True)
+    monkeypatch.setattr(config.settings, "reflection_probe_exec_cap", 4)
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", False)  # shadow
+    pool = _Pool()
+    _seed_probe(pool, subject="lo", interference="low")
+    _seed_probe(pool, subject="hi", interference="high")
+    _seed_probe(pool, subject="unclassified", interference=None)
+
+    seen = []
+
+    async def fake_run(backends, model, proposal, digest, timeout_s):
+        seen.append(proposal["obs_subject"])
+        return {"verdict": "confirmed", "reason": None, "finding": "record shows it"}
+
+    async def fat_digest(pool_, owner, **k):
+        return {"episodes": [{"id": i} for i in range(5)], "calibration": {"confirmed": {"n": 3}}}
+
+    monkeypatch.setattr(refl, "_llm_run_probe", fake_run)
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", fat_digest)
+    n = await refl.run_probe_execution(pool, "m", ["http://x"], "model")
+    assert n == 1                                            # ONLY the low-interference one ran
+    assert seen == ["lo"]                                    # high + unclassified never adjudicated
+    assert pool.proposals[("m", "calibration", "hi")]["executed"] is False
+    assert pool.proposals[("m", "calibration", "unclassified")]["executed"] is False
+
+
+@pytest.mark.asyncio
+async def test_probe_execution_shadow_records_but_moves_no_belief(monkeypatch):
+    monkeypatch.setattr(config.settings, "reflection_probe_execute", True)
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", False)  # SHADOW
+    pool = _Pool()
+    pid = _seed_probe(pool, subject="s", interference="low", strength=0.55, count=2)
+    before = pool.rows[("m", "calibration", "s")]["strength"]
+
+    async def fake_run(*a, **k):
+        return {"verdict": "confirmed", "reason": None, "finding": "did not vary the path"}
+
+    async def fat_digest(pool_, owner, **k):
+        return {"episodes": [{"id": i} for i in range(5)], "calibration": {"confirmed": {"n": 3}}}
+
+    monkeypatch.setattr(refl, "_llm_run_probe", fake_run)
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", fat_digest)
+    n = await refl.run_probe_execution(pool, "m", ["http://x"], "model")
+    assert n == 1
+    # belief UNCHANGED (shadow)…
+    assert pool.rows[("m", "calibration", "s")]["strength"] == before
+    # …but the loop recorded: a resolved probe influence with a WOULD-BE delta, applied=False
+    inf = [i for i in pool.influences.values() if i["action_ref"] == f"probe:{pid}"]
+    assert len(inf) == 1 and inf[0]["rung"] == "probe" and inf[0]["cause"] == "confirmed"
+    assert inf[0]["applied"] is False and inf[0]["delta"] is not None and inf[0]["delta"] > 0
+    # …and the proposal is marked executed with the outcome captured
+    p = pool.proposals[("m", "calibration", "s")]
+    assert p["executed"] is True and p["cause"] == "confirmed" and "did not vary" in p["outcome"]
+
+
+@pytest.mark.asyncio
+async def test_probe_execution_live_moves_belief_and_is_idempotent(monkeypatch):
+    monkeypatch.setattr(config.settings, "reflection_probe_execute", True)
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", True)   # LIVE
+    pool = _Pool()
+    pid = _seed_probe(pool, subject="s", interference="low", strength=0.55, count=2)
+    before = pool.rows[("m", "calibration", "s")]["strength"]
+
+    calls = []
+
+    async def fake_run(*a, **k):
+        calls.append(1)
+        return {"verdict": "confirmed", "reason": None, "finding": "held"}
+
+    async def fat_digest(pool_, owner, **k):
+        return {"episodes": [{"id": i} for i in range(5)], "calibration": {"confirmed": {"n": 3}}}
+
+    monkeypatch.setattr(refl, "_llm_run_probe", fake_run)
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", fat_digest)
+    assert await refl.run_probe_execution(pool, "m", ["http://x"], "model") == 1
+    after = pool.rows[("m", "calibration", "s")]["strength"]
+    assert after > before                                    # a confirmed probe strengthened the hunch
+    inf = [i for i in pool.influences.values() if i["action_ref"] == f"probe:{pid}"][0]
+    assert inf["applied"] is True
+    # second tick: the proposal is executed → not re-selected → no second run, no second belief move
+    assert await refl.run_probe_execution(pool, "m", ["http://x"], "model") == 0
+    assert len(calls) == 1
+    assert pool.rows[("m", "calibration", "s")]["strength"] == after
+
+
+@pytest.mark.asyncio
+async def test_probe_execution_refute_carries_reason(monkeypatch):
+    monkeypatch.setattr(config.settings, "reflection_probe_execute", True)
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", False)  # shadow
+    pool = _Pool()
+    pid = _seed_probe(pool, subject="s", interference="low")
+
+    async def fake_run(*a, **k):
+        return {"verdict": "refuted", "reason": "logic_error", "finding": "record shows alternatives tried"}
+
+    async def fat_digest(pool_, owner, **k):
+        return {"episodes": [{"id": i} for i in range(5)], "calibration": {"confirmed": {"n": 3}}}
+
+    monkeypatch.setattr(refl, "_llm_run_probe", fake_run)
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", fat_digest)
+    assert await refl.run_probe_execution(pool, "m", ["http://x"], "model") == 1
+    inf = [i for i in pool.influences.values() if i["action_ref"] == f"probe:{pid}"][0]
+    assert inf["cause"] == "refuted" and inf["delta"] < 0     # a refute would DECREMENT (shadow: applied False)
+    assert inf["applied"] is False
+    assert pool.proposals[("m", "calibration", "s")]["outcome"].startswith("refuted:logic_error")
+
+
+@pytest.mark.asyncio
+async def test_probe_execution_adjudication_failure_leaves_proposal_open(monkeypatch):
+    monkeypatch.setattr(config.settings, "reflection_probe_execute", True)
+    pool = _Pool()
+    _seed_probe(pool, subject="s", interference="low")
+
+    async def failed_run(*a, **k):
+        return None                                          # adjudication failed
+
+    async def fat_digest(pool_, owner, **k):
+        return {"episodes": [{"id": i} for i in range(5)], "calibration": {"confirmed": {"n": 3}}}
+
+    monkeypatch.setattr(refl, "_llm_run_probe", failed_run)
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", fat_digest)
+    assert await refl.run_probe_execution(pool, "m", ["http://x"], "model") == 0
+    assert pool.proposals[("m", "calibration", "s")]["executed"] is False   # left OPEN for the next tick
+    assert not pool.influences                                              # nothing recorded
+
+
+@pytest.mark.asyncio
+async def test_probe_execution_thin_digest_leaves_proposal_open(monkeypatch):
+    monkeypatch.setattr(config.settings, "reflection_probe_execute", True)
+    pool = _Pool()
+    _seed_probe(pool, subject="s", interference="low")
+
+    async def thin_digest(pool_, owner, **k):
+        return {"episodes": [], "calibration": {}}           # nothing to test against
+
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", thin_digest)
+    assert await refl.run_probe_execution(pool, "m", ["http://x"], "model") == 0
+    assert pool.proposals[("m", "calibration", "s")]["executed"] is False
+
+
+@pytest.mark.asyncio
+async def test_probe_execution_mark_failure_leaves_open_and_scores_exactly_once(monkeypatch):
+    """The HIGH from review: a mark failure must NOT let the next tick re-score the belief. Marking the
+    proposal executed is the idempotency token — scoring runs at most once across retries (LIVE learning)."""
+    monkeypatch.setattr(config.settings, "reflection_probe_execute", True)
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", True)   # LIVE
+    pool = _Pool()
+    pid = _seed_probe(pool, subject="s", interference="low", strength=0.55, count=2)
+    before = pool.rows[("m", "calibration", "s")]["strength"]
+
+    async def fake_run(*a, **k):
+        return {"verdict": "confirmed", "reason": None, "finding": "held"}
+
+    async def fat_digest(pool_, owner, **k):
+        return {"episodes": [{"id": i} for i in range(5)], "calibration": {"confirmed": {"n": 3}}}
+
+    monkeypatch.setattr(refl, "_llm_run_probe", fake_run)
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", fat_digest)
+
+    orig = pool.execute
+    boom = {"n": 1}                                       # fail the FIRST proposal-mark, then recover
+
+    async def flaky(sql, *args):
+        if "UPDATE symbol_probe_proposals SET executed" in sql and boom["n"]:
+            boom["n"] -= 1
+            raise RuntimeError("transient mark failure")
+        return await orig(sql, *args)
+
+    pool.execute = flaky
+
+    # tick 1: mark fails → proposal stays OPEN, belief UNMOVED, ledger row created-but-pending
+    assert await refl.run_probe_execution(pool, "m", ["http://x"], "model") == 0
+    assert pool.proposals[("m", "calibration", "s")]["executed"] is False
+    assert pool.rows[("m", "calibration", "s")]["strength"] == before
+    inf = [i for i in pool.influences.values() if i["action_ref"] == f"probe:{pid}"]
+    assert len(inf) == 1 and inf[0]["cause"] is None      # recorded, NOT yet scored
+
+    # tick 2: mark succeeds → scored EXACTLY once
+    assert await refl.run_probe_execution(pool, "m", ["http://x"], "model") == 1
+    after = pool.rows[("m", "calibration", "s")]["strength"]
+    assert after > before
+    assert len([i for i in pool.influences.values() if i["action_ref"] == f"probe:{pid}"]) == 1
+
+    # tick 3: proposal executed → not re-selected → no further belief move
+    assert await refl.run_probe_execution(pool, "m", ["http://x"], "model") == 0
+    assert pool.rows[("m", "calibration", "s")]["strength"] == after

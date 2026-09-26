@@ -1199,3 +1199,155 @@ async def prune_probe_proposals(pool, owner_agent: str, *, max_age_s: float = 25
     except Exception as e:  # noqa: BLE001
         log.debug("prune_probe_proposals failed: %s", e)
         return 0
+
+
+# ── Phase 2.2a′: Probe EXECUTION — run LOW-interference probes, close the loop through the ledger ────
+_PROBE_RUN_SYSTEM = (
+    "You are CARRYING OUT a pre-registered falsification test on one of your OWN provisional "
+    "self-observations, then returning a verdict. You are given the hunch, the specific CLAIM the probe "
+    "tests, the read-only PLAN, and a digest of your recent reasoning record (episodes: what you attempted, "
+    "predicted vs actual, errors, lessons). Execute the plan STRICTLY as a read-only inspection of that "
+    "record — you cannot take any action or change anything; reason only over the evidence provided.\n"
+    "Return one `verdict`: 'confirmed' — the evidence CLEARLY shows the claim HOLDS; 'refuted' — the "
+    "evidence CLEARLY shows the claim is FALSE (e.g. the record shows you DID the thing the claim says you "
+    "never do, or the pattern the claim asserts is absent); or 'abstain' — the record does not contain the "
+    "evidence the plan needs to settle it (the claim was never actually tested). Be CONSERVATIVE: 'abstain' "
+    "is the default; a probe that cannot reach its evidence must abstain, never guess — an untested claim "
+    "must not move the belief. Give a one-line `finding` citing what in the record decided it.\n"
+    "When (and only when) 'refuted', add a `reason`: 'data_drift' if the claim WAS true but the situation "
+    "has since changed; 'logic_error' if the claim's inference was flawed from the start; or 'epistemic_gap' "
+    "if your reasoning was sound but the record was too sparse to support the claim."
+)
+_PROBE_RUN_SCHEMA = {
+    "type": "object",
+    "properties": {"verdict": {"type": "string", "enum": list(_VALID_CAUSES)},
+                   "reason": {"type": "string", "enum": ["data_drift", "epistemic_gap", "logic_error"]},
+                   "finding": {"type": "string"}},
+    "required": ["verdict"],
+}
+
+
+async def _llm_run_probe(backends: list, model: str, proposal: dict, digest: dict,
+                         timeout_s: float) -> dict | None:
+    """Execute ONE read-only probe: adjudicate its CLAIM against the reasoning record (a pre-registered
+    falsification test) → {verdict, reason, finding} | None. None on FAILURE (timeout/backend/parse/invalid
+    verdict) — leave the proposal OPEN for the next tick rather than burning it. The probe changes NOTHING;
+    it reasons only over the digest handed in. Conservative abstain-default. Scope (documented): the evidence
+    surface is the agent's own reasoning digest — a faithful execution of read-only 'inspect the record'
+    probes; anything the digest can't reach → abstain (never a fabricated confirm/refute)."""
+    import asyncio
+    import json as _json
+    import httpx
+    eps = []
+    for e in (digest.get("episodes") or [])[:40]:
+        eps.append({k: e.get(k) for k in ("id", "action_type", "status", "predicted_outcome",
+                                          "actual_outcome", "lessons", "error_text")
+                    if e.get(k) not in (None, "")})
+    body = {"hunch": {"kind": proposal.get("obs_kind"), "subject": proposal.get("obs_subject")},
+            "claim": proposal.get("claim") or "", "plan": proposal.get("probe_plan") or "",
+            "record": eps}
+    prompt = "PROBE TO CARRY OUT (read-only) + YOUR RECORD:\n" + _json.dumps(body, default=str)[:6000]
+
+    async def _do() -> dict:
+        async with httpx.AsyncClient() as client:
+            resp = await client.post(
+                f"{backends[0]}/chat/completions",
+                json={"model": model,
+                      "messages": [{"role": "system", "content": _PROBE_RUN_SYSTEM},
+                                   {"role": "user", "content": prompt}],
+                      "temperature": 0.2, "max_tokens": 500,
+                      "chat_template_kwargs": {"enable_thinking": False},
+                      "response_format": {"type": "json_schema",
+                                          "json_schema": {"name": "probe_result",
+                                                          "schema": _PROBE_RUN_SCHEMA}}},
+                timeout=timeout_s)
+            resp.raise_for_status()
+        return resp.json()
+
+    try:
+        payload = await asyncio.wait_for(_do(), timeout=timeout_s + 5.0)
+        content = (payload["choices"][0]["message"].get("content") or "").strip()
+        if content.startswith("```"):
+            content = content.strip("`")
+            content = content[4:] if content.startswith("json") else content
+        data = json.loads(content)
+    except Exception as e:  # noqa: BLE001
+        log.warning("probe execution LLM call failed (proposal left open): %s", e)
+        return None
+    verdict = str(data.get("verdict") or "").strip().lower() if isinstance(data, dict) else ""
+    if verdict not in _VALID_CAUSES:                     # str() guards a non-string verdict (e.g. 123) —
+        return None                                      # the extraction must not raise past the try (LOW-4)
+    reason = data.get("reason") if isinstance(data, dict) else None
+    reason = reason if reason in ("data_drift", "epistemic_gap", "logic_error") else None
+    finding = str(data.get("finding") or "")[:500] if isinstance(data, dict) else ""
+    return {"verdict": verdict, "reason": (reason if verdict == "refuted" else None), "finding": finding}
+
+
+async def run_probe_execution(pool, owner_agent: str, backends: list, model: str, *, embedder=None) -> int:
+    """Phase 2.2a′: EXECUTE open LOW-INTERFERENCE probe proposals and close the loop through the learning
+    spine. The HARD GATE (Michelle's Probe-to-State / observer-effect constraint): only ``interference='low'``
+    proposals are ever selected — a high-interference (or unclassified→NULL) probe is NEVER auto-run, because
+    it could force its own hunch true by mutating what it measures. Each selected probe is adjudicated
+    read-only against the reasoning record (a pre-registered falsification test), recorded as a probe
+    influence, and resolved with the verdict — which MOVES the belief only when reflection_learning_enabled
+    (else shadow: the ledger + proposal.outcome record what WOULD score). Double-gated: reflection_probe_execute
+    turns execution on; reflection_learning_enabled turns belief-moves on. Bounded (reflection_probe_exec_cap
+    per tick), idempotent (a marked/resolved proposal is not re-run; a resolved influence is not re-scored),
+    fail-open → 0. Returns the number of probes executed."""
+    if not config.settings.reflection_probe_execute or not backends or not model:
+        return 0
+    cap = max(1, int(config.settings.reflection_probe_exec_cap))
+    try:
+        await _ensure_table(pool)
+        rows = await pool.fetch(
+            "SELECT id, obs_kind, obs_subject, claim, probe_plan, confidence, interference "
+            "FROM symbol_probe_proposals "
+            "WHERE owner_agent = $1 AND NOT executed AND interference = 'low' "   # HARD GATE: low only
+            "ORDER BY candidate_score DESC NULLS LAST LIMIT $2", owner_agent, cap)
+    except Exception as e:  # noqa: BLE001
+        log.debug("run_probe_execution fetch failed: %s", e)
+        return 0
+    if not rows:
+        return 0
+    digest = await _gather_reasoning_digest(pool, owner_agent, limit=40)
+    if _digest_is_thin(digest):                          # no record to test against — leave proposals open
+        return 0
+    n = 0
+    for r in rows:
+        prop = dict(r)
+        # Defence in depth: never execute anything not explicitly 'low' (the SQL already filters; this guards
+        # a future caller/refactor). The observer-effect gate is non-negotiable.
+        if (prop.get("interference") or "high") != "low":
+            continue
+        res = await _llm_run_probe(backends, model, prop, digest, 30.0)
+        if res is None:                                  # adjudication failed → leave OPEN, retry next tick
+            continue
+        verdict, reason = res["verdict"], res.get("reason")
+        # Front half: create the ledger row (idempotent on action_ref). If we can't even record the
+        # provenance, leave the proposal OPEN and retry — never close a probe with no ledger entry (MED-2).
+        iid = await record_influence(pool, owner_agent, prop["obs_kind"], prop["obs_subject"],
+                                     action_ref=f"probe:{int(prop['id'])}", rung="probe",
+                                     confidence=prop.get("confidence"))
+        if iid is None:
+            continue
+        # Mark the proposal EXECUTED *before* scoring — the durable idempotency token. Once set, the
+        # proposal is never re-selected, so the belief-scoring below runs AT MOST ONCE even if it (or its
+        # non-atomic ledger-mark inside resolve_influence) fails or the process dies right after: no
+        # double belief-move, no verdict-flip on a re-adjudicated retry. A transient failure here (mark not
+        # written) leaves the proposal OPEN with nothing yet scored — safe to retry.
+        outcome = verdict if not reason else f"{verdict}:{reason}"
+        if res.get("finding"):
+            outcome = (outcome + " — " + res["finding"])[:800]
+        try:
+            await pool.execute(
+                "UPDATE symbol_probe_proposals SET executed = true, outcome = $2, cause = $3 WHERE id = $1",
+                int(prop["id"]), outcome, verdict)
+        except Exception as e:  # noqa: BLE001
+            log.debug("probe execution mark failed (left open, retried next tick): %s", e)
+            continue
+        # Back half: score the hunch (applies the strength delta iff learning is live; else shadow). Runs at
+        # most once because the proposal is now executed. A transient failure here UNDER-counts (leaves the
+        # ledger row pending → later pruned) rather than risking a double belief-move — the conservative bias.
+        await resolve_influence(pool, iid, verdict, refute_reason=reason)
+        n += 1
+    return n

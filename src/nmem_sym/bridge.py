@@ -7518,6 +7518,17 @@ class SymbolBridge:
                     log.info("[reflection] proposed %d probe(s) for %s", p, self.effective_owner())
             except Exception as e:  # noqa: BLE001
                 log.debug("probe cycle failed: %s", e)
+            # Phase 2.2a': EXECUTE open LOW-interference probes and close the loop (belief moves only when
+            # reflection_learning_enabled; else shadow). HARD GATE: a high-interference probe is never auto-run.
+            if config.settings.reflection_probe_execute:
+                try:
+                    from nmem_sym import reflection
+                    x = await reflection.run_probe_execution(
+                        self._graph.pool, self.effective_owner(), backends, model, embedder=embedder)
+                    if x:
+                        log.info("[reflection] executed %d probe(s) for %s", x, self.effective_owner())
+                except Exception as e:  # noqa: BLE001
+                    log.debug("probe execution failed: %s", e)
 
     async def _do_dreamstate(self, target: dict | None = None) -> int | None:
         # B-ii: a contributor never runs dreamstate on the shared graph — this also catches the

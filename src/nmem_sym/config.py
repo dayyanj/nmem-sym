@@ -538,6 +538,7 @@ class SymSettings(BaseSettings):
     reflection_probe_band_hi: float = Field(default=0.72, ge=0.0, le=1.0, description="Phase 2.2: upper bound of the unstable-middle band — above this the hunch is well-established and probing it is 'a ritual' (Michelle). The sweet spot is moderate confidence.")
     reflection_probe_proximity_floor: float = Field(default=0.35, ge=0.0, le=1.0, description="Phase 2.2: minimum cosine similarity of a candidate hunch's reasoning-account to a FAILURE-kind observation for it to count as near a 'dead-end cluster' — the second half of the unstable-middle selection.")
     reflection_probe_cap: int = Field(default=3, ge=1, le=8, description="Phase 2.2: max probes designed per cycle (compute budget — a scalpel, not a hammer).")
+    reflection_probe_exec_cap: int = Field(default=1, ge=1, le=4, description="Phase 2.2a': max LOW-interference probe proposals EXECUTED per tick (reflection_probe_execute). Conservative default of 1 — probe execution is the first behaviour that acts on a self-model; a high-interference probe is NEVER auto-run regardless of this cap.")
 
     # ── Outcome surprise (endogenous prediction-error) ───────
     outcome_surprise_enabled: bool = Field(default=False, description="Appraise each action outcome against a per-key EWMA and emit outcome.surprising events.")
