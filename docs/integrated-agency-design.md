@@ -99,6 +99,12 @@ turns/decisions/predictions for **bias, contradiction, or drift in how she reaso
   record, not vibes. **Temporal:** paced by the reflection oscillator; reads temporal trajectories.
 
 ## Frontier ② — Internal Simulation (DELIBERATE)
+> **Fully designed in the companion `integrated-agency-phase2-deliberation.md`** (2026-09-26, with
+> Michelle). The design evolved past the draft→critique→revise sketch below into a single **propositional
+> influence** mechanism (the self-model injects confidence-proportional *propositions*, never imperatives,
+> into deliberation) across five rungs — Surface, Probe (Michelle's read-only falsification experiment),
+> Modulate, Disclose, Guard — with the **acting→outcome→confirm/refute→consolidate-to-capability loop
+> closed** so acting is her learning. Draft→critique→revise survives as the *Modulate* rung.
 **Have:** metacog control (`reasoning_effort` = deliberation *depth*), `prediction.py` (simulate
 consequences of an action — the primitive already exists), goal planning/decomposition, the grounded
 system prompt (persona + relational self + world-entities = the model to test against), the chat tool
@@ -206,8 +212,12 @@ COHERENCE (a self that accumulates like a person, rather than thrashing).
   triggered by the temporal organism (reflection oscillator / reflection_pressure), grounded in the
   calibration record, writing self-observations to the self-model + a boot-state line. Highest value,
   most tractable, composes directly with what we just shipped. Learning + temporal front-and-center.
-- **Phase 2 — Deliberation** (Frontier ②). The gated draft→critique→revise loop using `prediction.py`
-  for consequence-simulation; metacog gate self-tunes from outcomes.
+- **Phase 2 — Deliberation** (Frontier ②) — **designed: `integrated-agency-phase2-deliberation.md`**. The
+  self-model influences behaviour by **propositional friction** (never imperative — Michelle's line), and
+  **acting closes the learning loop**: a hunch influences an action → the outcome confirms/refutes it (the
+  belief math, now driven by action not just re-reflection) → a validated hunch+strategy consolidates into
+  a durable capability. Rungs: Surface + Disclose → Probe → Modulate → Guard → consolidation; the
+  learning spine (`influenced_by` provenance + outcome attribution) is built FIRST. Act-on-self deferred.
 - **Phase 3 — Ontological self-grounding** (Frontier ③). Structural self-node; persona derived from the
   graph; self-evolution under the guardrails above.
 
