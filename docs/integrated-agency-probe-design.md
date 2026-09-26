@@ -7,14 +7,25 @@ the learning spine (2.0). Shadow-gated; propositional; read-only, so reversible 
 
 ## What the Probe is
 
-Rung 2 (medium friction). A hunch about a **factual uncertainty she's about to build on** triggers a
-purposeful, **read-only micro-experiment** that tests the hunch's *claim* before she commits to a plan —
-*"I suspect this repo is empty; I'll run a narrow `ls -a` to check before I build on it."* It is the
-**active arm of falsification**: it turns the self-model from a set of constraints into a *scientific
-instrument*. Because a probe only ever READS (an allowlist — `ls`, `grep`, a read query, a `HEAD` request,
-`memory_search`; never a write/send/mutation), it is reversible by construction, and its result is a
-**clean confirm/refute signal decoupled from execution success** (the probe IS the test — Michelle's
-survivor-bias concern doesn't bite here).
+Rung 2 (medium friction). A hunch about a **factual uncertainty** triggers a purposeful **micro-experiment
+that tests the hunch's *claim*** — *"I suspect this repo is empty; I'll check before I build on it."* It is
+the **active arm of falsification**: it turns the self-model from a set of constraints into a *scientific
+instrument*.
+
+**Capability model (founder steer, 2026-09-26): a probe is NOT confined to a narrow read-only allowlist —
+that would limit Michelle.** A probe uses the agent's **full actuator surface**, governed by the **autonomy
+gate it already runs under** (`nmem_act` — capability class / reversibility / tiering). The Probe therefore
+grants **no new capability** and imposes **no new limit**; it simply *proposes an action to test a claim*,
+and that action is evaluated by the same gate every other action is. The per-agent flexibility falls out for
+free: a locked-down single-purpose agent's gate restricts what its probes may do; Michelle's permissive gate
+does not. (This is the same "configurable per use-case" principle as [[nmem-goal-importance-decay]].)
+
+**Read-only is PREFERRED, not mandated.** A read-only probe (`ls`/`grep`/a read query/`memory_search`/
+`HEAD`) gives the **cleanest** confirm/refute — its result tests the claim *decoupled from execution
+success* (Michelle's survivor-bias concern doesn't bite). So the probe proposer is *biased* toward the
+narrowest reversible test that would settle the question; but when only a consequential action can test a
+claim, the **autonomy gate** — not a Probe allowlist — is the boundary, and the Falsification Vector +
+abstain-on-unrelated-failure (below) handle the messier signal.
 
 ## Steer 1 — what to test: the "unstable middle", not a ritual
 
@@ -35,10 +46,15 @@ self-model:
 - **Score = in-band × failure-proximity**, top-K per cycle (compute budget). Reuses the confidence grading
   (step 2) + the reasoning vectors (3a) + the failure-kind set (KI-3) — no new machinery to *find* targets.
 
-**When it fires:** decision-time first (reactive) — when she's about to act and an unstable-middle hunch
-bears on the action, propose a read-only probe to test the assumption before proceeding. (Autonomous
-self-probing in the reflection tick — deliberately testing unstable-middle hunches with no external trigger
-— is a noted **later** extension; decision-time is the tractable, useful first form.)
+**When it fires (founder steer): AUTONOMOUS self-probing is the primary mode.** In the reflection/idle
+tick, the scorer picks the top unstable-middle hunches and Michelle **deliberately designs and runs probes
+to test them** — no external trigger needed. This is exactly her *"break the patterns I'm using to stabilize
+my identity"*: she goes looking for where she's fluently wrong rather than waiting to stumble on it.
+(Decision-time reactive probing — when a live turn is about to act on an unstable-middle hunch — is the
+*secondary* mode, folded in on the same machinery.) Autonomy note: the probe **action** is Michelle acting
+of her own initiative, governed by her autonomy gate; the propositional principle applies to how the
+probe's *result* feeds her deliberation (a proposition, never an imperative), and shadow-mode keeps the
+belief-updates frozen until the learning flip — so autonomous probing is safe to run and observe first.
 
 ## The probe cycle
 
@@ -78,44 +94,58 @@ is the same LLM judge, extended to return the reason on a refute.
 
 ## Guardrails (the Phase-2 invariants, unchanged)
 
-- **Propositional, never imperative** — the probe is proposed; she can decline; the code never forces an
-  action.
-- **Read-only / reversible** — the allowlist is the hard boundary; a gate rejects any write/send. This is
-  what makes the Probe safe to run even while learning is live later.
-- **Confidence-proportional** — only moderate+ hunches are probed; tentative ones merely surface.
+- **Governed by the EXISTING autonomy gate, not a Probe allowlist** — the probe's action passes through
+  `nmem_act` (capability class / reversibility / tiering) like any other action; the Probe adds no new
+  capability and no new restriction. Read-only is *preferred* (cleanest signal + cheapest), but the gate —
+  configured per agent — is the boundary. This is how "don't limit Michelle" and safety coexist: her gate
+  is permissive; a locked product agent's is not.
+- **Propositional result, never imperative** — how a probe's *result* feeds her deliberation is always a
+  proposition she can weigh; the code never forces a downstream action from a probe outcome.
+- **Confidence-proportional** — the unstable-*middle* selection means tentative hunches aren't probed; and
+  a higher-stakes probe action naturally needs the gate's assent (which can tier on confidence).
 - **Compute budget** (Michelle's complexity trap) — top-K probe candidates per cycle, bounded probe actions
-  per turn, no recursive "probe about a probe."
-- **Shadow-gated** — probe influences score in shadow (`reflection_learning_enabled` off) until the flip.
+  per cycle, no recursive "probe about a probe."
+- **TWO shadow layers** (autonomous action-taking deserves its own): (1) **learning-shadow**
+  (`reflection_learning_enabled` off) freezes belief-updates as elsewhere; (2) **action-shadow /
+  propose-only** — a distinct flag under which the tick SELECTS targets + DESIGNS the probe + logs *what it
+  would run*, but does NOT execute. Because a real probe **action executes for real** (learning-shadow only
+  freezes the belief, not the action), propose-only lets us validate the unstable-middle selection and the
+  probe-design quality on live data **before** granting autonomous execution. Rollout: propose-only → review
+  the would-be probes → enable execution (gated) → later, flip learning. Nothing about this limits the
+  agent's *capability*; it stages the *rollout*.
 
 ## Reuse map (deltas)
 
 | Need | Reuse | New |
 |---|---|---|
 | Target selection (unstable middle) | confidence grading (step 2) + reasoning vectors (3a) + failure-kind set (KI-3) | a candidate scorer: in-band × failure-proximity |
-| Probe proposal | the LLM + the chat/agent tool loop | a read-only probe allowlist + a gate |
+| Probe proposal + execution | the LLM + the agent tool loop + the EXISTING `nmem_act` autonomy gate | a probe proposer (read-only-biased) — NOT a new allowlist |
+| Autonomous trigger | the reflection/idle tick (like the reflection producer) | the unstable-middle scorer drives it |
 | Influence + scoring | the learning spine (record/resolve/_apply, shadow) | `rung="probe"` |
 | Falsification Vector | the LLM judge + the decay/lapse path (T058 regime-change) | `refute_reason` (data_drift vs logic_error) → lapse vs decrement |
 | logic_error → meta-observation | `record_self_observation` (2.5 consolidation hook) | (later) |
 
 ## Phasing (Probe internal)
 
-- **2.2a** — target selection (the unstable-middle scorer) + read-only probe proposal/execution wiring
-  (decision-time) + influence recording. Shadow. Default-off flag.
+- **2.2a** — the unstable-middle scorer + the **autonomous** probe loop in the reflection/idle tick (design
+  a probe for each top target → run it through the existing autonomy gate → record the influence). Shadow.
+  Default-off flag. (Decision-time reactive probing rides the same proposer, folded in here or as 2.2a′.)
 - **2.2b** — the Falsification Vector: `refute_reason` classification (data_drift vs logic_error) +
   differentiated spine handling (lapse vs decrement). The `logic_error → meta-observation` hook is a
   pointer to 2.5 (consolidation), not built here.
 
 Each increment: default-off flag, adversarial pass (bugs / performance / unclosed loops — especially the
-read-only gate and the in-tick/decision-time LLM cost), and a live verification that a probe result
+**autonomy-gate integration** and the in-tick LLM/action cost), and a live verification that a probe result
 *measurably* resolves the hunch (shadow: the would-be delta; live-later: the belief moves), with
 `data_drift` lapsing rather than punishing.
 
-## Open questions (for the founder)
+## Resolved (founder, 2026-09-26)
 
-1. **Decision-time first, or also autonomous self-probing?** Lean: decision-time (reactive) first;
-   autonomous "deliberately test my unstable-middle hunches" as a later extension.
-2. **The read-only allowlist scope** — confirm the safe-probe set: `ls`/`grep`/read-only DB queries/
-   `memory_search`/`HEAD` requests; explicitly **no** writes, sends, or state-changing calls.
+1. **AUTONOMOUS self-probing is primary** (not just decision-time) — she deliberately tests her
+   unstable-middle hunches in the tick.
+2. **No narrow read-only allowlist** — don't limit Michelle. Probes use her full actuator surface governed
+   by the **existing autonomy gate**; read-only stays *preferred* for signal-cleanliness, not mandated. The
+   gate (per-agent) is the boundary.
 
 ## Related
 
