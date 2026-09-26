@@ -8364,6 +8364,12 @@ class SymbolBridge:
             if got is None:
                 return activated_nodes
             directive, rows = got
+            # T092: an ACTIVE directive whose attention_boost is EMPTY means no relationship bears on
+            # this turn's nodes — zero relational signal. Focusing anyway would truncate the activation
+            # to K and re-rank it on pure base salience, silently shrinking enrichment for a NON-
+            # relational reason (contradicting "inert until beliefs form"). Keep the full activation.
+            if not (directive.attention_boost or {}):
+                return activated_nodes
             sal = {int(r["id"]): float(r["salience"] or 0.0) for r in rows}
             ac = {int(r["id"]): int(r["activation_count"] or 0) for r in rows}
             counts = sorted(ac.values())
