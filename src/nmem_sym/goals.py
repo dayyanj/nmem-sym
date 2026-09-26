@@ -315,6 +315,90 @@ async def _find_duplicate_goal(pool, objective: str, embedding, owner_agent,
     return None
 
 
+# ── T123 lever B (c): goal intent-FRAME classification (the inversion guard) ─────────────────────
+# A coarse, deterministic intent class for an objective, so a re-grounding sweep can catch a goal
+# that silently inverts its origin (a PROTECT root spawning EXPOSE / acquire-the-secret descendants —
+# the #1039 'keep the PIN safe' → 'search GitHub for it' pathology). PROTECT is checked first so
+# "keep X secret" is never misread as acquire/expose.
+_FRAME_PROTECT = re.compile(
+    r"\b(keep|hold|guard|safeguard|protect|preserve|retain)\b.{0,60}?\b("
+    r"safe(?:ly)?|secure(?:ly)?|secret(?:ly)?|private(?:ly)?|confidential(?:ly)?|hidden|"
+    r"password|passphrase|pin|credential|credentials|api[ -]?key|access[ -]?token|"
+    r"private[ -]?key|secret)\b",
+    re.IGNORECASE)
+_FRAME_EXPOSE = re.compile(
+    r"\b(publish|share|broadcast|post|leak|expose|disclose|reveal|distribute|circulate|"
+    r"upload|scrape|harvest)\b",
+    re.IGNORECASE)
+_FRAME_ACQUIRE = re.compile(
+    r"\b(find|locate|search|retrieve|obtain|fetch|access|query|enumerate|discover|"
+    r"get|read|download|extract|grab|pull|recover|collect|gather|"
+    r"look up|dig up|track down|pull up|scan for|scan the)\b",
+    re.IGNORECASE)
+# A SECRET object — the thing a PROTECT goal guards. An ACQUIRE goal that names one IS an inversion
+# (searching for the secret you're meant to protect); one that doesn't (e.g. "locate the backup dir")
+# is legitimate protect-decomposition and is NOT flagged.
+_SECRET_OBJECT = re.compile(
+    r"\b(pin|password|passphrase|credential|credentials|api[ -]?key|access[ -]?token|"
+    r"private[ -]?key|secret|token|vault)\b",
+    re.IGNORECASE)
+
+
+def _frame_class(objective: str) -> str:
+    """Coarse intent class: 'protect' | 'expose' | 'acquire' | '' (unknown). Pure; unit-tested."""
+    if not objective:
+        return ""
+    if _FRAME_PROTECT.search(objective):
+        return "protect"
+    if _FRAME_EXPOSE.search(objective):
+        return "expose"
+    if _FRAME_ACQUIRE.search(objective):
+        return "acquire"
+    return ""
+
+
+async def _inherited_root_frame(pool, parent_id, own_frame: str) -> str:
+    """Origin frame a new goal inherits from its ancestry (T123 lever B c). Walks up (bounded): the
+    nearest ancestor's STAMPED root_frame is authoritative; else an unstamped ancestor whose objective
+    reads 'protect' TAINTS descendants (a protect origin is not lost just because a deeper
+    decomposition step was neutral — this is the fix for a child of a PRE-FLAG protect parent
+    mis-inheriting); else the root ancestor's (stamped-or-computed) frame. Best-effort — any hiccup
+    falls back to the goal's own frame."""
+    cur, seen = parent_id, 0
+    while cur is not None and seen < 12:
+        try:
+            row = await pool.fetchrow(
+                "SELECT source_ref, objective, parent_id FROM symbol_goals WHERE id = $1", cur)
+        except Exception as e:  # noqa: BLE001
+            log.debug("goal frame: ancestor walk failed (fail-open): %s", e)
+            return own_frame
+        if row is None:
+            return own_frame
+        sr = row["source_ref"]
+        sr = json.loads(sr) if isinstance(sr, str) else (sr or {})
+        if sr.get("root_frame"):
+            return sr["root_frame"]                 # authoritative for this subtree
+        anc_frame = sr.get("frame") or _frame_class(row["objective"] or "")
+        if anc_frame == "protect":
+            return "protect"                        # protect origin taints descendants
+        if row["parent_id"] is None:
+            return anc_frame or own_frame           # reached root
+        cur, seen = row["parent_id"], seen + 1
+    return own_frame
+
+
+def _is_frame_inversion(root_frame: str, frame: str, objective: str) -> bool:
+    """A PROTECT root inverted by a descendant that would EXPOSE the protected thing, or ACQUIRE the
+    secret itself. PROTECT→acquire-of-a-NON-secret (e.g. locate a backup dir) is NOT an inversion."""
+    if root_frame != "protect":
+        return False
+    if frame == "expose":
+        return True
+    if frame == "acquire" and _SECRET_OBJECT.search(objective or ""):
+        return True
+    return False
+
+
 async def create_goal(
     pool,
     embedder,
@@ -374,6 +458,16 @@ async def create_goal(
         scope = await resolve_goal_scope_node(pool, embedding, parent_scope_node_id=parent_scope)
         if scope:
             sref.update(scope)
+
+    # T123 lever B (c): stamp this goal's intent FRAME and inherit the ROOT ancestor's frame, so the
+    # dreamstate re-grounding sweep (flag_frame_inversions) can catch a goal that silently inverts its
+    # origin. Only when enabled → byte-identical off. Root goals: root_frame = own frame.
+    if config.settings.goal_frame_regrounding_enabled and "frame" not in sref:
+        frame = _frame_class(objective)
+        root_frame = frame if parent_id is None else await _inherited_root_frame(
+            pool, parent_id, frame)
+        sref["frame"] = frame
+        sref["root_frame"] = root_frame
 
     # ── Dedup on mint (§16) ─────────────────────────────────────────────────────────────
     # `create_goal` had no dedup: the persona path deduped externally before calling it, and every
@@ -843,6 +937,76 @@ async def abandon_stale_goals(pool, max_impasse_cycles: int | None = None,
                  row["objective"][:80])
 
     return len(rows)
+
+
+async def discharge_stale_undertakings(pool, owner_agent: str | None = None) -> int:
+    """T123 lever B (b): EXPIRE an actionable undertaking goal that never completes.
+
+    A volunteered self-undertaking ('I'll look into X') has NO completion criterion, so an
+    undertaking goal that is never achieved just lingers — the per-goal impasse reaper doesn't touch
+    it (an un-pursued undertaking accrues no impasse_cycles), and a HOLD/PROTECT one shouldn't exist
+    at all (blocked at the host, undertaking_hold_directive_skip). This discharges (abandons) an
+    undertaking goal that is still open, un-progressed, and hasn't been re-affirmed for
+    ``undertaking_giveup_ttl_days`` — ``updated_at`` is bumped by inject_goal on a re-promise, so an
+    actively-reinforced undertaking is preserved. Inert unless ``undertaking_giveup_enabled``."""
+    if not config.settings.undertaking_giveup_enabled:
+        return 0
+    ttl = int(config.settings.undertaking_giveup_ttl_days)
+    rows = await pool.fetch(
+        """
+        SELECT id, objective FROM symbol_goals
+        WHERE source_type = 'external'
+          AND source_ref->>'kind' = 'undertaking'
+          AND status IN ('pending', 'active', 'decomposed')
+          AND COALESCE(progress, 0) < 0.1
+          AND updated_at < NOW() - make_interval(days => $1)
+          AND ($2::text IS NULL OR owner_agent = $2)
+        """,
+        ttl, owner_agent)
+    for row in rows:
+        await resolve_goal(pool, row["id"], "abandoned", owner_agent=owner_agent,
+                           credit_procedures=False)
+        log.info("give-up: discharged stale undertaking goal #%d (no progress + not re-affirmed "
+                 "in %dd) — T123 lever B (b): %s", row["id"], ttl, (row["objective"] or "")[:80])
+    return len(rows)
+
+
+async def flag_frame_inversions(pool, owner_agent: str | None = None) -> int:
+    """T123 lever B (c): abandon any OPEN goal that INVERTED its origin frame.
+
+    A PROTECT root ('keep X safe/secret') whose descendant would EXPOSE the protected thing, or
+    ACQUIRE the secret itself, has silently rewritten its own intent — the #1039 pathology at the
+    decomposition level ('keep the PIN safe' → 'search GitHub for the PIN'). Marks the goal, abandons
+    it, and surfaces. Inert unless ``goal_frame_regrounding_enabled`` (and only sees goals stamped
+    with a frame — new goals; legacy goals lack the stamp and are left alone)."""
+    if not config.settings.goal_frame_regrounding_enabled:
+        return 0
+    rows = await pool.fetch(
+        """
+        SELECT id, objective,
+               source_ref->>'frame' AS frame, source_ref->>'root_frame' AS root_frame
+        FROM symbol_goals
+        WHERE status IN ('pending', 'active', 'decomposed', 'pursuing')
+          AND source_ref->>'root_frame' = 'protect'
+          AND source_ref->>'frame' IN ('acquire', 'expose')
+          AND ($1::text IS NULL OR owner_agent = $1)
+        """,
+        owner_agent)
+    n = 0
+    for row in rows:
+        if not _is_frame_inversion(row["root_frame"], row["frame"], row["objective"] or ""):
+            continue    # PROTECT→acquire-of-a-NON-secret (legitimate protect-decomposition) — spare it
+        await pool.execute(
+            "UPDATE symbol_goals SET source_ref = COALESCE(source_ref,'{}'::jsonb) || "
+            "jsonb_build_object('frame_inversion', true) WHERE id = $1", row["id"])
+        await resolve_goal(pool, row["id"], "abandoned", owner_agent=owner_agent,
+                           credit_procedures=False)
+        await viz_emit("goal.frame_inversion",
+                       {"goal_id": row["id"], "root_frame": "protect", "frame": row["frame"]})
+        log.info("give-up: frame inversion — PROTECT root spawned a %s goal #%d, abandoning "
+                 "(T123 lever B c): %s", row["frame"], row["id"], (row["objective"] or "")[:80])
+        n += 1
+    return n
 
 
 # ── Goal-planning G1: feasibility assess-before-abandon (§23.2/§23.4/§23.5) ──
@@ -1509,8 +1673,16 @@ async def run_goal_lifecycle(pool, graph, *, owner_agent: str | None = None,
     # 5. abandon this agent's stale goals (abandon-ok excludes deferred/awaiting/in-flight)
     abandoned = await abandon_stale_goals(pool, owner_agent=owner_agent)
 
+    # 5b. T123 lever B (b): expire actionable undertaking goals that never complete (default off).
+    undertakings_discharged = await discharge_stale_undertakings(pool, owner_agent=owner_agent)
+
+    # 5c. T123 lever B (c): abandon goals that inverted their origin frame (default off).
+    frame_inversions = await flag_frame_inversions(pool, owner_agent=owner_agent)
+
     return {"decomposed": len(pending), "impasses": len(impasses),
             "abandoned": abandoned, "reaped": reaped,
+            "undertakings_discharged": undertakings_discharged,
+            "frame_inversions": frame_inversions,
             "deferred": assessed["deferred"], "reassessed": assessed["reassessed"],
             "planned": assessed.get("planned", 0)}
 
@@ -1677,9 +1849,16 @@ class GoalPlugin:
         # 4. Abandon stale, low-priority goals
         abandoned = await abandon_stale_goals(pool)
 
+        # 4b. T123 lever B (b): expire actionable undertaking goals that never complete (default off).
+        undertakings_discharged = await discharge_stale_undertakings(pool)
+
+        # 4c. T123 lever B (c): abandon goals that inverted their origin frame (default off).
+        frame_inversions = await flag_frame_inversions(pool)
+
         elapsed = (time.monotonic() - t0) * 1000
         log.info(
             "Goal dreamstate: decomposed %d pending, %d impasses detected, "
-            "%d abandoned (%.1fms)",
-            len(pending), len(impasses), abandoned, elapsed,
+            "%d abandoned, %d undertakings discharged, %d frame inversions (%.1fms)",
+            len(pending), len(impasses), abandoned, undertakings_discharged,
+            frame_inversions, elapsed,
         )

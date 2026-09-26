@@ -172,6 +172,10 @@ _DEFAULT_ON = {
     # on what it said; a mis-fire costs one deduped goal, not a breach. Set FALSE to keep chat out of
     # the goal queue.
     "chat_intent_goals_enabled",
+    # T123 lever B (b): keep a HOLD/PROTECT self-undertaking ("keep X safe/secret") OUT of the goal
+    # queue — a protect promise minted as a pursuit goal turns into a locate/expose hunt (#1039 canary).
+    # Default-ON (protective); a false skip costs one un-minted goal the human can re-ask for.
+    "undertaking_hold_directive_skip",
     # "Feels mechanical" arc — GRADUATED default-on 2026-09-24 (validated live on michelle; founder call).
     # Conversant proactive VOICE (general, not companion-gated): phrase pending utterances naturally from
     # substance instead of a raw telemetry template; both inert unless a pending-utterance producer mints,
