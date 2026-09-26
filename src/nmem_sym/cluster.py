@@ -196,7 +196,14 @@ async def create_alias_edge(pool: asyncpg.Pool, id_a: int, id_b: int, similarity
         INSERT INTO symbol_edges (source_id, target_id, edge_type, weight, confidence, groundedness)
         VALUES ($1, $2, 'related_to', $3, $3, 1)
         ON CONFLICT (source_id, target_id, edge_type) DO UPDATE SET
-            weight = GREATEST(symbol_edges.weight, $3),
+            -- T116/T064: `weight` is PLASTICITY-owned once the edge exists (apply_ltp raises it,
+            -- apply_ltd lowers it toward the floor). Re-running clustering on the same pair must NOT
+            -- restore an LTD-weakened `related_to` edge to its similarity — that erased what negative
+            -- outcomes had learned (`related_to` is plasticity-reachable: activation's default
+            -- edge_type_filter=None traverses it). Corroboration from a higher similarity rides on
+            -- `confidence`; groundedness is NOT bumped (re-finding the same similarity pair is not new
+            -- evidence — the same non-idempotent inflation the self-model edge had).
+            confidence = GREATEST(symbol_edges.confidence, $3),
             updated_at = NOW()
         """,
         id_a, id_b, similarity,

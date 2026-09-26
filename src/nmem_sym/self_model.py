@@ -1597,13 +1597,30 @@ async def derive_assessments(
                 if assessment.node_type == 'self_coverage':
                     edge_type = 'self_covers'
 
+                # The self-assessment node is the edge's grounding SOURCE; a stable {tier,id} ref makes
+                # groundedness/source_ids idempotent per source (mirrors graph.upsert_edge), so re-
+                # assessment can't manufacture groundedness.
+                self_src = json.dumps([{"tier": "self_model", "id": int(row['id'])}])
                 await pool.execute("""
                     INSERT INTO symbol_edges (source_id, target_id, edge_type, weight, confidence, groundedness, source_ids)
-                    VALUES ($1, $2, $3, $4, $5, 1, '[]'::jsonb)
+                    VALUES ($1, $2, $3, $4, $5, 1, $6::jsonb)
                     ON CONFLICT (source_id, target_id, edge_type) DO UPDATE SET
-                        weight = GREATEST(symbol_edges.weight, $4),
+                        -- T116/T064: `weight` is PLASTICITY-owned — a self-model reassessment must NOT
+                        -- restore an LTD-weakened self-edge (self_capable_of/self_limited_by/self_covers
+                        -- are plasticity-reachable). Corroboration rides on `confidence`, not weight.
                         confidence = GREATEST(symbol_edges.confidence, $5),
-                        groundedness = symbol_edges.groundedness + 1,
+                        -- T116: groundedness is now IDEMPOTENT (was a naked `+ 1` with source_ids='[]',
+                        -- so EVERY reassessment cycle inflated it with no provenance — a monotonic drift).
+                        -- The edge's only source IS its source node (also the conflict key), so once the
+                        -- ref is recorded the guard is always true → groundedness pins at 1. That's
+                        -- correct: "how often reassessed" is the NODE's groundedness (line ~1545), not the
+                        -- edge's. source_ids is REPLACED with the current ref (never `||` appended — this
+                        -- file's rows have a stable identity and live forever, so an append grows unbounded;
+                        -- groundedness carries the count, the array carries current provenance — matching
+                        -- the node upsert convention above). Legacy '[]' rows take one benign +1, then pin.
+                        groundedness = symbol_edges.groundedness
+                            + CASE WHEN symbol_edges.source_ids @> $6::jsonb THEN 0 ELSE 1 END,
+                        source_ids = $6::jsonb,
                         updated_at = NOW()
                 """,
                     row['id'],
@@ -1611,6 +1628,7 @@ async def derive_assessments(
                     edge_type,
                     assessment.confidence,
                     assessment.confidence,
+                    self_src,
                 )
 
     # ── Retire the opposite verdict ──
@@ -1759,13 +1777,20 @@ async def detect_trends(pool: asyncpg.Pool, embedder: Any) -> list[dict]:
             """, domain)
 
             if central:
+                # T116: same idempotent groundedness + current-provenance (REPLACE, not append) as the
+                # assessment edge above — was a naked `+ 1` with source_ids='[]' (a monotonic per-cycle
+                # drift, no provenance). The trend node is the edge's source; groundedness pins at 1.
+                # weight is left untouched (plasticity-owned) — this upsert never reset it, and must not.
+                self_src = json.dumps([{"tier": "self_model", "id": int(row['id'])}])
                 await pool.execute("""
                     INSERT INTO symbol_edges (source_id, target_id, edge_type, weight, confidence, groundedness, source_ids)
-                    VALUES ($1, $2, $3, 0.5, 0.5, 1, '[]'::jsonb)
+                    VALUES ($1, $2, $3, 0.5, 0.5, 1, $4::jsonb)
                     ON CONFLICT (source_id, target_id, edge_type) DO UPDATE SET
-                        groundedness = symbol_edges.groundedness + 1,
+                        groundedness = symbol_edges.groundedness
+                            + CASE WHEN symbol_edges.source_ids @> $4::jsonb THEN 0 ELSE 1 END,
+                        source_ids = $4::jsonb,
                         updated_at = NOW()
-                """, row['id'], central['id'], edge_type)
+                """, row['id'], central['id'], edge_type, self_src)
 
     return trends
 

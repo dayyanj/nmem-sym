@@ -2214,6 +2214,88 @@ async def test_edge_recovery_single_linkage_collapses_nontransitive_paraphrases(
         await conn.close()
 
 
+async def test_create_alias_edge_preserves_ltd_weight():
+    """T116: re-running clustering on the same pair must NOT restore an LTD-weakened related_to edge —
+    weight is plasticity-owned. Corroboration rides on confidence; groundedness is not inflated."""
+    from nmem_sym import cluster as C, plasticity as P
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+
+        async def node(label):
+            return await conn.fetchval(
+                "INSERT INTO symbol_nodes (label, node_type, normalized_label) "
+                "VALUES ($1,'entity',lower($1)) RETURNING id", label)
+
+        a, b = await node("alpha"), await node("beta")
+        await C.create_alias_edge(conn, a, b, 0.8, dry_run=False)
+        eid = await conn.fetchval(
+            "SELECT id FROM symbol_edges WHERE source_id=$1 AND target_id=$2 AND edge_type='related_to'", a, b)
+        g0 = await conn.fetchval("SELECT groundedness FROM symbol_edges WHERE id=$1", eid)
+
+        await P.apply_ltd(conn, [eid], strength=0.3, emit=False)   # negative outcomes weaken it
+        w_ltd = await conn.fetchval("SELECT weight FROM symbol_edges WHERE id=$1", eid)
+        assert w_ltd < 0.8
+
+        # Re-cluster the SAME pair, even at a HIGHER similarity — weight must stay put.
+        await C.create_alias_edge(conn, a, b, 0.95, dry_run=False)
+        r = await conn.fetchrow("SELECT weight, confidence, groundedness FROM symbol_edges WHERE id=$1", eid)
+        assert r["weight"] == w_ltd, "LTD weight was clobbered by re-clustering"
+        assert r["confidence"] == 0.95, "confidence should refresh to the higher similarity"
+        assert r["groundedness"] == g0, "groundedness must not inflate on re-cluster"
+    finally:
+        await conn.close()
+
+
+async def test_self_model_edge_preserves_ltd_weight_and_idempotent_groundedness():
+    """T116: a self-model reassessment must NOT restore an LTD-weakened self edge (weight is
+    plasticity-owned), and must NOT inflate groundedness every cycle (idempotent per source ref) —
+    previously `weight=GREATEST(...)` + a naked `groundedness+1` with `source_ids='[]'`."""
+    from unittest.mock import MagicMock
+    from nmem_sym import self_model as SM, plasticity as P, config
+
+    conn = await asyncpg.connect(_DSN)
+    old_min = config.settings.self_model_min_evidence
+    old_thr = config.settings.self_model_capability_threshold
+    try:
+        await _fresh(conn)
+        config.settings.self_model_min_evidence = 5
+        config.settings.self_model_capability_threshold = 0.7
+        central = await conn.fetchval(
+            "INSERT INTO symbol_nodes (label, node_type, normalized_label) "
+            "VALUES ('bht','concept','bht') RETURNING id")
+        stats = {"domain_accuracy": {}, "node_types": {}, "concept_clusters": [
+            {"label": "black hole thermodynamics", "node_ids": [central], "central_node_id": central,
+             "size": 4, "avg_groundedness": 5.0, "confirmed": 8, "refuted": 0, "expired": 1,
+             "total": 9, "accuracy": 0.889}]}
+        emb = MagicMock(); emb.embed = MagicMock(return_value=[0.0] * 384)
+
+        caps, _ = await SM.derive_assessments(conn, stats, emb)
+        assert len(caps) == 1
+        eid = await conn.fetchval(
+            "SELECT id FROM symbol_edges WHERE target_id=$1 "
+            "AND edge_type IN ('self_capable_of','self_limited_by','self_covers')", central)
+        assert eid is not None, "self-model edge was not created"
+        erow = await conn.fetchrow("SELECT groundedness, source_ids FROM symbol_edges WHERE id=$1", eid)
+        g0, src0 = erow["groundedness"], erow["source_ids"]
+        assert g0 == 1, g0
+        assert src0 not in (None, "[]"), f"self-model edge has no provenance: {src0!r}"   # not empty '[]'
+
+        await P.apply_ltd(conn, [eid], strength=0.3, emit=False)
+        w_ltd = await conn.fetchval("SELECT weight FROM symbol_edges WHERE id=$1", eid)
+
+        # Re-run the SAME assessment → conflict path.
+        await SM.derive_assessments(conn, stats, emb)
+        r = await conn.fetchrow("SELECT weight, groundedness FROM symbol_edges WHERE id=$1", eid)
+        assert r["weight"] == w_ltd, "LTD weight clobbered by reassessment"
+        assert r["groundedness"] == g0, "groundedness inflated on reassessment (non-idempotent)"
+    finally:
+        config.settings.self_model_min_evidence = old_min
+        config.settings.self_model_capability_threshold = old_thr
+        await conn.close()
+
+
 async def test_schema_gaps_mint_bounded_deduped_exploration_goals():
     """T069: mint_gap_goals turns schema gaps into owner-scoped `schema_gap` exploration goals,
     bounded per cycle, and deduped so a re-found gap does not re-mint (pre-T069 the gap list was
