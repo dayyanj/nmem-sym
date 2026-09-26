@@ -717,6 +717,7 @@ CREATE TABLE IF NOT EXISTS symbol_relational_edges (
     episode_count        INTEGER NOT NULL DEFAULT 0,
     evidence_mass        DOUBLE PRECISION NOT NULL DEFAULT 0,
     sum_weighted_valence DOUBLE PRECISION NOT NULL DEFAULT 0,
+    outbound_events      INTEGER NOT NULL DEFAULT 0,       -- self-initiated episodes (reciprocity gate, migration 056)
     status               TEXT NOT NULL DEFAULT 'speculative',
     first_seen           TIMESTAMP WITH TIME ZONE,
     last_reinforced      TIMESTAMP WITH TIME ZONE,

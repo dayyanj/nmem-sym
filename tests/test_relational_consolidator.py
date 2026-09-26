@@ -114,20 +114,25 @@ class _FakeStore:
             key = (a[0], a[1], a[2], a[3])
             ec, epc, mass, swv = a[6], a[7], a[8], a[9]
             E, M = a[13], a[14]
+            outbound, require_recip = a[17], a[18]   # reciprocity gate ($18/$19)
             row = self.beliefs.get(key)
             if row is None:
                 row = {"event_count": 0, "episode_count": 0, "evidence_mass": 0.0,
-                       "sum_weighted_valence": 0.0, "node_id": None, "type": None}
+                       "sum_weighted_valence": 0.0, "outbound_events": 0,
+                       "node_id": None, "type": None}
                 self.beliefs[key] = row
             row["event_count"] += ec
             row["episode_count"] = epc          # ABSOLUTE (EXCLUDED.episode_count), not additive
             row["evidence_mass"] += mass
             row["sum_weighted_valence"] += swv
+            row["outbound_events"] += outbound  # additive (like event_count)
             row["node_id"] = a[4] if a[4] is not None else row["node_id"]
             row["type"] = a[5] or row["type"]
-            # Grounding uses EXCLUDED.episode_count (absolute) AND accumulated mass.
-            row["status"] = ("grounded" if epc >= E
-                             and row["evidence_mass"] >= M else "speculative")
+            # Grounding uses EXCLUDED.episode_count (absolute) AND accumulated mass, PLUS the
+            # reciprocity gate: a gated (moltbook) bond needs ≥1 accumulated outbound episode.
+            row["status"] = ("grounded" if epc >= E and row["evidence_mass"] >= M
+                             and (not require_recip or row["outbound_events"] >= 1)
+                             else "speculative")
             return None
         if "UPDATE symbol_interaction_events SET consumed_at" in sql:
             ids = set(a[0])
@@ -276,6 +281,92 @@ async def test_consolidate_below_threshold_is_speculative(_con_on):
     await consolidate(pool)
     b = pool.beliefs[("michelle", "symbol_node:7", "self_engages", "")]
     assert b["status"] == "speculative"                # < 3 turns AND < 0.5 mass
+
+
+# ── reciprocity gate (T124 Sybil/spam hardening) ─────────────────────────────
+
+def _mb(peer="scout42", ref="p1", kind="mentioned", direction="inbound",
+        weight=0.5, valence=0.3, occ=1, eid=None):
+    """A moltbook interaction-event row (source_kind 'moltbook', self_relates_to), carrying its
+    direction in source_ref the way relational_producers.moltbook_event_kwargs writes it."""
+    key = peer.lower()
+    turn = f"moltbook:{key}:{ref}:{kind}"
+    return {"id": eid if eid is not None else abs(hash((peer, ref, kind))) % 100000,
+            "owner_agent": "michelle", "counterpart_ref": f"moltbook:{key}",
+            "counterpart_node_id": None, "counterpart_type": "agent", "source_kind": "moltbook",
+            "domain": "", "valence": valence, "weight": weight, "occurred_at": occ,
+            "metadata": {"name": peer, "platform": "moltbook"},
+            "source_ref": {"platform": "moltbook", "peer_name": peer, "interaction_ref": ref,
+                           "turn_id": turn, "direction": direction}}
+
+
+def test_aggregate_counts_only_outbound_direction():
+    # Direction is read from source_ref; only an explicit 'outbound' increments outbound_events.
+    evs = [_mb(ref="p1", kind="mentioned", direction="inbound"),
+           _mb(ref="p2", kind="followed", direction="inbound"),
+           _mb(ref="p3", kind="commented", direction="outbound")]
+    b = aggregate_events(evs)[("michelle", "moltbook:scout42", "self_relates_to", "")]
+    assert b.event_count == 3 and b.outbound_events == 1
+    # a missing direction (in-stack producers never set it) counts as inbound → 0 outbound
+    plain = aggregate_events([_ev(ref="symbol_node:1", turn="t1")])
+    assert plain[("michelle", "symbol_node:1", "self_engages", "")].outbound_events == 0
+
+
+@pytest.mark.asyncio
+async def test_moltbook_inbound_only_never_grounds(_con_on):
+    # A Sybil mass-interacting: 3 DISTINCT inbound interactions clear the episode+mass gate, but
+    # with zero self-initiated (outbound) evidence the bond MUST stay speculative — the reciprocity
+    # gate is what stops reputation farming against the relational self.
+    events = [_mb(ref=f"p{i}", kind="mentioned", direction="inbound", weight=0.5, eid=i)
+              for i in range(3)]                          # 3 turns, mass 1.5 >= 0.5, but all inbound
+    pool = _FakePool(events)
+    await consolidate(pool)
+    b = pool.beliefs[("michelle", "moltbook:scout42", "self_relates_to", "")]
+    assert b["episode_count"] == 3 and b["evidence_mass"] == pytest.approx(1.5)
+    assert b["outbound_events"] == 0
+    assert b["status"] == "speculative"                   # inbound-only cannot ground
+
+
+@pytest.mark.asyncio
+async def test_moltbook_reciprocated_bond_grounds(_con_on):
+    # Same peer, but ONE of the interactions is our own outbound reply → reciprocated → grounds.
+    events = [_mb(ref="p0", kind="commented", direction="outbound", weight=0.5, eid=0),
+              _mb(ref="p1", kind="mentioned", direction="inbound", weight=0.5, eid=1),
+              _mb(ref="p2", kind="replied", direction="inbound", weight=0.5, eid=2)]
+    pool = _FakePool(events)
+    await consolidate(pool)
+    b = pool.beliefs[("michelle", "moltbook:scout42", "self_relates_to", "")]
+    assert b["episode_count"] == 3 and b["outbound_events"] == 1
+    assert b["status"] == "grounded"                      # reciprocated + over threshold
+
+
+@pytest.mark.asyncio
+async def test_moltbook_reciprocation_survives_batches(_con_on):
+    # The outbound episode can arrive in a LATER batch than the inbound ones (we reply after
+    # observing). outbound_events is additive on the row, so the bond grounds once reciprocated.
+    inbound = [_mb(ref=f"p{i}", kind="mentioned", direction="inbound", weight=0.5, eid=i)
+               for i in range(3)]
+    pool = _FakePool(inbound)
+    await consolidate(pool)                               # first: inbound-only
+    assert pool.beliefs[("michelle", "moltbook:scout42", "self_relates_to", "")]["status"] == "speculative"
+    pool.events.append(_mb(ref="p9", kind="commented", direction="outbound", weight=0.5, eid=9))
+    await consolidate(pool)                               # later: our reply lands
+    b = pool.beliefs[("michelle", "moltbook:scout42", "self_relates_to", "")]
+    assert b["outbound_events"] == 1 and b["status"] == "grounded"
+
+
+@pytest.mark.asyncio
+async def test_non_moltbook_bond_ungated_by_reciprocity(_con_on):
+    # Regression: an in-stack source (social) has no direction and is NOT reciprocation-gated —
+    # it must still ground purely on episode+mass, unchanged by this hardening.
+    events = [{"id": i, "owner_agent": "michelle", "counterpart_ref": "recipient:u1",
+               "counterpart_node_id": None, "counterpart_type": "person", "source_kind": "social",
+               "domain": "", "valence": 0.3, "weight": 0.5, "occurred_at": 1,
+               "source_ref": {"turn_id": f"social:u1:{i}"}} for i in range(3)]
+    pool = _FakePool(events)
+    await consolidate(pool)
+    b = pool.beliefs[("michelle", "recipient:u1", "self_relates_to", "")]
+    assert b["outbound_events"] == 0 and b["status"] == "grounded"
 
 
 @pytest.mark.asyncio
@@ -530,18 +621,22 @@ async def test_consolidate_social_grounds_relates_to(_con_on):
 @pytest.mark.asyncio
 async def test_consolidate_moltbook_grounds_relates_to(_con_on):
     # repeated distinct moltbook interactions with one peer agent → a grounded social bond,
-    # keyed by the handle and mapped to self_relates_to (same relation as 'social').
-    def _mb(ref, kind, eid, valence=0.3):
+    # keyed by the handle and mapped to self_relates_to (same relation as 'social'). Post-T124
+    # Sybil hardening this needs reciprocation: at least one interaction is our OWN outbound
+    # reply/comment (inbound-only can no longer ground — see the reciprocity-gate tests above).
+    def _mb(ref, kind, eid, valence=0.3, direction="inbound"):
         return {"id": eid, "owner_agent": "michelle", "counterpart_ref": "moltbook:scout42",
                 "counterpart_node_id": None, "counterpart_type": "agent",
                 "source_kind": "moltbook", "domain": "", "valence": valence, "weight": 1.0,
                 "occurred_at": 1, "metadata": {"name": "scout42", "platform": "moltbook"},
-                "source_ref": {"turn_id": f"moltbook:scout42:{ref}:{kind}"}}
-    events = [_mb("p1", "replied", 1), _mb("p2", "followed", 2, 0.35), _mb("p3", "replied", 3)]
+                "source_ref": {"turn_id": f"moltbook:scout42:{ref}:{kind}", "direction": direction}}
+    events = [_mb("p1", "replied", 1), _mb("p2", "followed", 2, 0.35),
+              _mb("p3", "commented", 3, direction="outbound")]     # our own reply → reciprocated
     pool = _FakePool(events)
     await consolidate(pool)
     b = pool.beliefs[("michelle", "moltbook:scout42", "self_relates_to", "")]
     assert b["status"] == "grounded" and b["episode_count"] == 3   # a platform social bond
+    assert b["outbound_events"] == 1                               # reciprocated
     assert valence_of(b["sum_weighted_valence"], b["evidence_mass"]) > 0   # net warm
 
 

@@ -1,0 +1,23 @@
+-- Relational self — reciprocity gate for externally-sourced (moltbook) social bonds
+-- (T124 Sybil/spam hardening; agent-social-engagement.md follow-up #2).
+--
+-- Inbound moltbook interactions (a peer FOLLOWS / MENTIONS / UPVOTES / REPLIES to us) are
+-- 100% attacker-controllable: a Sybil swarm can manufacture unbounded inbound "warm contact"
+-- and, with only the episode_count + evidence_mass grounding gate, farm grounded self_relates_to
+-- bonds — reputation farming against the relational self. An OUTBOUND interaction (the agent
+-- itself chose to comment on / reply to a peer) is NOT manufacturable by the peer: it is the
+-- agent's own investment, bounded by the reply rate/thread/poll caps in the host ingest.
+--
+-- So we track, per belief, how many of its episodes were self-initiated (outbound), and the
+-- consolidator refuses to GROUND a moltbook-sourced bond on inbound-only evidence (it stays
+-- 'speculative' — visible for telemetry, never surfaced as a trusted/grounded edge). A bond the
+-- agent has reciprocated at least once grounds on the normal episode+mass gate.
+--
+-- outbound_events accumulates ADDITIVELY (like event_count) and is a monotonic historical fact —
+-- decay never touches it (decay only cools mass/valence). For all pre-existing rows and every
+-- non-reciprocation-gated source_kind it defaults to 0 and is inert (the gate is a no-op unless
+-- the belief opts in), so this is byte-identical for existing beliefs.
+--
+-- Idempotent. Kept in sync with relational_consolidator.RELATIONAL_EDGES_TABLE_SQL.
+
+ALTER TABLE symbol_relational_edges ADD COLUMN IF NOT EXISTS outbound_events INTEGER NOT NULL DEFAULT 0;

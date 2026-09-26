@@ -687,6 +687,22 @@ def test_moltbook_distinct_interactions_are_distinct_episodes():
     assert a["event_id"] == a2["event_id"]
 
 
+def test_moltbook_direction_recorded_and_defaults_inbound():
+    # Direction rides in source_ref for the consolidator's reciprocity gate (T124 Sybil guard).
+    inb = moltbook_event_kwargs(peer_name="p", kind="mentioned", interaction_ref="c1")
+    assert inb["source_ref"]["direction"] == "inbound"     # default is the conservative inbound
+    out = moltbook_event_kwargs(peer_name="p", kind="commented", interaction_ref="c2",
+                                direction="outbound")
+    assert out["source_ref"]["direction"] == "outbound"
+    # an unrecognised value is treated as inbound (never credits reciprocation not asserted)
+    junk = moltbook_event_kwargs(peer_name="p", kind="commented", interaction_ref="c3",
+                                 direction="sideways")
+    assert junk["source_ref"]["direction"] == "inbound"
+    # direction does NOT change the event identity (one interaction has one direction)
+    assert out["event_id"] == moltbook_event_kwargs(
+        peer_name="p", kind="commented", interaction_ref="c2")["event_id"]
+
+
 @pytest.mark.asyncio
 async def test_bridge_records_moltbook_interaction(monkeypatch):
     # both gates on → a moltbook interaction is recorded as a self_relates_to social event

@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS symbol_relational_edges (
     episode_count        INTEGER NOT NULL DEFAULT 0,
     evidence_mass        DOUBLE PRECISION NOT NULL DEFAULT 0,
     sum_weighted_valence DOUBLE PRECISION NOT NULL DEFAULT 0,
+    outbound_events      INTEGER NOT NULL DEFAULT 0,
     status               TEXT NOT NULL DEFAULT 'speculative',
     first_seen           TIMESTAMPTZ,
     last_reinforced      TIMESTAMPTZ,
@@ -156,6 +157,23 @@ def relation_for_source(source_kind: str) -> str | None:
     return _RELATION_BY_SOURCE.get(source_kind)
 
 
+# Source kinds whose evidence is EXTERNALLY solicitable — a peer/attacker can manufacture
+# inbound interactions at will (a moltbook Sybil swarm following/mentioning us). A bond built
+# from such a source may NOT reach 'grounded' on inbound-only evidence; it needs ≥1 self-initiated
+# (outbound) episode — the agent's own bounded investment, which a peer cannot forge. This is the
+# T124 Sybil/spam hardening (agent-social-engagement.md follow-up #2). In-stack sources
+# (surfacing/approval/delegation/obligation/conflict/social) are NOT solicitable this way — their
+# events originate inside the agent's own cognition/governance — so they are ungated (default 0
+# outbound_events is inert for them).
+RECIPROCATION_GATED_SOURCE_KINDS = frozenset({"moltbook"})
+
+
+def requires_reciprocation(source_kinds) -> bool:
+    """True if a belief drawing on ``source_kinds`` must be reciprocated (≥1 outbound episode)
+    before it can ground — see RECIPROCATION_GATED_SOURCE_KINDS. Pure; used at the grounding gate."""
+    return bool(set(source_kinds) & RECIPROCATION_GATED_SOURCE_KINDS)
+
+
 def strength_of(evidence_mass: float, k_mass: float | None = None) -> float:
     """Derived relationship strength: saturating in evidence mass."""
     k = config.settings.relational_strength_k_mass if k_mass is None else k_mass
@@ -182,6 +200,7 @@ class _Belief:
     counterpart_type: str = "entity"
     display_name: str | None = None      # from event metadata (name/label) — for id-keyed reads
     event_count: int = 0
+    outbound_events: int = 0             # self-initiated events (reciprocity gate — T124 Sybil guard)
     evidence_mass: float = 0.0
     sum_weighted_valence: float = 0.0
     first_seen: object | None = None
@@ -228,6 +247,10 @@ def aggregate_events(events) -> dict:
         turn = src.get("turn_id") if isinstance(src, dict) else None
         if isinstance(turn, (list, dict, set)):
             turn = None  # non-scalar turn id is unusable
+        # Reciprocity gate (T124): count self-initiated events. Only an explicit 'outbound' counts;
+        # any other value (incl. a missing key on an in-stack producer) is treated as inbound, so
+        # reciprocation is never credited to evidence the caller didn't assert as the agent's own.
+        outbound = isinstance(src, dict) and str(src.get("direction", "")).lower() == "outbound"
 
         owner = e.get("owner_agent") or ""
         ref = e["counterpart_ref"]
@@ -238,6 +261,8 @@ def aggregate_events(events) -> dict:
             b = _Belief(owner_agent=owner, counterpart_ref=ref, relation=relation, domain=domain)
             groups[key] = b
         b.event_count += 1
+        if outbound:
+            b.outbound_events += 1
         b.evidence_mass += w
         b.sum_weighted_valence += w * v
         if e.get("counterpart_node_id") is not None:
@@ -279,6 +304,10 @@ async def _ensure_table(pool_or_conn) -> bool:
         # hit an undefined column (codex). Cheap + idempotent.
         await pool_or_conn.execute(
             "ALTER TABLE symbol_relational_edges ADD COLUMN IF NOT EXISTS last_decayed TIMESTAMPTZ")
+        # Idempotent additive column for the reciprocity gate (migration 056) — same standalone-deploy
+        # parity as last_decayed: an EXISTING table won't gain it from CREATE IF NOT EXISTS.
+        await pool_or_conn.execute(
+            "ALTER TABLE symbol_relational_edges ADD COLUMN IF NOT EXISTS outbound_events INTEGER NOT NULL DEFAULT 0")
         await pool_or_conn.execute(RELATIONAL_EPISODES_TABLE_SQL)   # distinct-instance episode set
         # Lazy-init parity with migration 025: seed synthetic episodes for pre-existing
         # beliefs so the absolute episode_count doesn't demote them after upgrade (codex P1).
@@ -295,10 +324,15 @@ _UPSERT_SQL = """
 INSERT INTO symbol_relational_edges
     (owner_agent, counterpart_ref, relation, domain, counterpart_node_id,
      counterpart_type, event_count, episode_count, evidence_mass,
-     sum_weighted_valence, status, first_seen, last_reinforced, source_kinds, metadata)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,
+     sum_weighted_valence, outbound_events, status, first_seen, last_reinforced,
+     source_kinds, metadata)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$18,
+        -- Reciprocity gate ($19): a reciprocation-gated bond (moltbook) can't ground on
+        -- inbound-only evidence — it needs ≥1 self-initiated (outbound) episode. Ungated
+        -- sources pass $19=false, so this clause is inert for them.
         CASE WHEN $8::integer >= $14::integer
               AND $9::double precision >= $15::double precision
+              AND (NOT $19::boolean OR $18::integer >= 1)
              THEN 'grounded' ELSE 'speculative' END,
         $11,$12,$13::jsonb,
         CASE WHEN $17::text <> '' THEN jsonb_build_object('name', $17::text) ELSE '{}'::jsonb END)
@@ -317,6 +351,9 @@ ON CONFLICT (owner_agent, counterpart_ref, relation, domain) DO UPDATE SET
     episode_count        = EXCLUDED.episode_count,
     evidence_mass        = symbol_relational_edges.evidence_mass + EXCLUDED.evidence_mass,
     sum_weighted_valence = symbol_relational_edges.sum_weighted_valence + EXCLUDED.sum_weighted_valence,
+    -- Additive, like event_count; monotonic historical fact (decay never touches it). Feeds
+    -- the reciprocity gate below: distinct outbound episodes = the agent's own investment.
+    outbound_events      = symbol_relational_edges.outbound_events + EXCLUDED.outbound_events,
     counterpart_node_id  = COALESCE(EXCLUDED.counterpart_node_id, symbol_relational_edges.counterpart_node_id),
     counterpart_type     = COALESCE(EXCLUDED.counterpart_type, symbol_relational_edges.counterpart_type),
     first_seen           = LEAST(symbol_relational_edges.first_seen, EXCLUDED.first_seen),
@@ -338,6 +375,8 @@ ON CONFLICT (owner_agent, counterpart_ref, relation, domain) DO UPDATE SET
     status = CASE
         WHEN EXCLUDED.episode_count >= $14::integer
          AND symbol_relational_edges.evidence_mass + EXCLUDED.evidence_mass >= $15::double precision
+         AND (NOT $19::boolean
+              OR (symbol_relational_edges.outbound_events + EXCLUDED.outbound_events) >= 1)
         THEN 'grounded' ELSE 'speculative' END
 """
 
@@ -436,6 +475,8 @@ async def consolidate(pool, *, batch: int | None = None) -> dict:
                         b.first_seen, b.last_reinforced,
                         json.dumps(sorted(b.source_kinds)), E, M, floor,
                         b.display_name or "",                    # $17: id-keyed display name
+                        int(b.outbound_events),                  # $18: self-initiated events (reciprocity)
+                        requires_reciprocation(b.source_kinds),  # $19: gate inbound-only grounding
                     )
                     stats["beliefs"] += 1
                 ids = [r["id"] for r in rows]

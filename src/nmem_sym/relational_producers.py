@@ -440,6 +440,7 @@ def moltbook_event_kwargs(
     interaction_ref: str = "",
     owner_agent: str = "",
     valence: float | None = None,
+    direction: str = "inbound",
     occurred_at: object | None = None,
 ) -> dict | None:
     """Map one moltbook interaction with a peer agent → a social interaction-event (relation
@@ -451,6 +452,14 @@ def moltbook_event_kwargs(
     for that kind (finite, clamped to [-1, 1]); an unknown kind is allowed ONLY when an
     explicit valence is supplied (so a caller can record a novel interaction it has already
     scored, without this producer silently guessing).
+
+    ``direction`` is 'inbound' (the peer acted toward us — a follow/mention/upvote/reply we
+    OBSERVED) or 'outbound' (the self chose to act toward the peer — a comment/reply WE sent).
+    It rides in source_ref and is the Sybil/spam hardening primitive (T124 follow-up): inbound
+    contact is attacker-controllable, so the consolidator refuses to GROUND a moltbook bond on
+    inbound-only evidence — only a bond the agent has reciprocated at least once (≥1 outbound
+    episode, our own bounded investment) can ground. An unrecognised value is treated as the
+    conservative 'inbound' (never credits reciprocation the caller didn't assert).
 
     **Event-key composition** (mirrors the other producers): keyed by fields that survive
     persistence and disambiguate reuse —
@@ -482,6 +491,7 @@ def moltbook_event_kwargs(
         return None
     if not math.isfinite(v):
         return None
+    dirn = "outbound" if str(direction).strip().lower() == "outbound" else "inbound"
     turn = f"moltbook:{key}:{interaction_ref}:{kind}"
     return {
         "event_id": f"moltbook:{owner_agent or ''}:{key}:{interaction_ref}:{kind}",
@@ -495,7 +505,8 @@ def moltbook_event_kwargs(
         "source_kind": "moltbook",
         "occurred_at": occurred_at,
         "source_ref": {"platform": "moltbook", "peer_name": display,
-                       "interaction_ref": interaction_ref, "turn_id": turn},
+                       "interaction_ref": interaction_ref, "turn_id": turn,
+                       "direction": dirn},        # reciprocity gate (T124): inbound-only can't ground
         "metadata": {"name": display, "platform": "moltbook"},
     }
 

@@ -3631,7 +3631,7 @@ class SymbolBridge:
 
     async def record_moltbook_interaction(
         self, *, peer_name: str, kind: str, interaction_ref: str = "",
-        valence: float | None = None, occurred_at=None,
+        valence: float | None = None, direction: str = "inbound", occurred_at=None,
     ) -> bool:
         """PUBLIC seam (T124 step d — SOCIAL, external network): record one moltbook interaction
         with a peer agent as social-bond evidence (self_relates_to via source_kind 'moltbook').
@@ -3644,6 +3644,11 @@ class SymbolBridge:
         durable id there); ``interaction_ref`` names the specific interaction (a post/comment id or
         timestamp) so distinct ones are distinct episodes and re-emitting one is idempotent.
 
+        ``direction`` is 'inbound' (a peer's action toward us, OBSERVED via /home — the ingest's
+        default) or 'outbound' (a comment/reply WE sent — the sink passes this). It is the Sybil
+        guard: inbound contact is attacker-controllable, so a moltbook bond can't GROUND on
+        inbound-only evidence — only one the agent has reciprocated (≥1 outbound episode) can.
+
         Double-gated (it is a NEW writer of relational state): the relational master switch
         ``relational_self_enabled`` AND the ``moltbook_relational_enabled`` sub-gate — both default
         OFF. Best-effort: True when recorded (or de-duped), False on skip/disable; never raises."""
@@ -3655,7 +3660,8 @@ class SymbolBridge:
             from nmem_sym.relational_producers import moltbook_event_kwargs
             kwargs = moltbook_event_kwargs(
                 peer_name=peer_name, kind=kind, interaction_ref=interaction_ref,
-                owner_agent=self.effective_owner(), valence=valence, occurred_at=occurred_at,
+                owner_agent=self.effective_owner(), valence=valence, direction=direction,
+                occurred_at=occurred_at,
             )
             if kwargs is None:
                 return False
