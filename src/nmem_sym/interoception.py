@@ -170,8 +170,16 @@ class Interoceptor:
             for name, drive in drives.drives.items()
         }
         signals['drive_pressures'] = drive_pressures
+        # T077: drive.pressure is on a 0..max_pressure scale (default 3.0), but drive_pressure_mean
+        # feeds [0,1]-expecting consumers (the arousal drives-weight in _compute_arousal, and appraisal
+        # importance) — fed raw a pressured system pins arousal at max (same class as the dead_end_rate
+        # saturation fix). Normalize each drive by its OWN cap, then take the mean, so the scalar is a
+        # true [0,1] intensity. The raw per-drive pressures remain in drive_pressures (above) for
+        # diagnosis, and the rich concern/total signals below are unaffected.
         signals['drive_pressure_mean'] = (
-            sum(drive_pressures.values()) / max(len(drive_pressures), 1)
+            sum(min(1.0, d.pressure / (d.params.max_pressure or 3.0))
+                for d in drives.drives.values())
+            / max(len(drives.drives), 1)
         )
 
         # §6.0: the diffuse scalar above STRUCTURALLY understates concern-backed drives (a drive's
@@ -353,8 +361,12 @@ class Interoceptor:
         like the other rates; the raw value stays in source_signals for diagnosis (it's a real graph-
         fragmentation signal, just not a [0,1] arousal input)."""
         dead_ends = min(1.0, max(0.0, signals.get('dead_end_rate', 0.0)))
+        # T077: drive_pressure_mean is normalized to [0,1] at source (build_signals), but clamp here too
+        # — defense-in-depth so a raw 0..max_pressure value passed directly can't pin arousal (same
+        # class as dead_end_rate). In the live flow this is already [0,1], so the clamp is a no-op.
+        drive_pressure = min(1.0, max(0.0, signals.get('drive_pressure_mean', 0.3)))
         return (
-            config.settings.emotion_arousal_weight_drives * signals.get('drive_pressure_mean', 0.3)
+            config.settings.emotion_arousal_weight_drives * drive_pressure
             + config.settings.emotion_arousal_weight_errors * signals.get('error_rate', 0.0)
             + config.settings.emotion_arousal_weight_dead_ends * dead_ends
             + config.settings.emotion_arousal_weight_instability * (1.0 - stability)

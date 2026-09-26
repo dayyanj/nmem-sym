@@ -1,0 +1,14 @@
+-- T078: persist a concern's suspension deadline so backoff survives a restart.
+--
+-- `Concern.suspended_until` (a wall-clock epoch, §10/R4 recall + Law-5 uncertainty backoff) was held
+-- in memory and written by the runtime but was absent from the symbol_concerns (de)serialization, so
+-- on reload it reset to 0.0 (= not suspended). A backed-off concern therefore woke eligible after
+-- every restart, re-fired its action once (an LLM-costed verify for the uncertainty concern), and only
+-- then re-suspended. Persisting the deadline preserves the backoff across restarts.
+--
+-- Nullable; legacy rows / a NULL value load as 0.0 (not suspended) — byte-identical to prior behaviour
+-- for any concern that was never suspended. `ALTER TABLE IF EXISTS` (mirrors migration 042):
+-- symbol_concerns is created LAZILY by CONCERNS_TABLE_SQL on the concern-load path, not by a
+-- migration, so on a fresh DB it does not exist yet at migration time — this no-ops, and the lazy
+-- CREATE then declares the column itself (with the matching lazy-path ALTER in concerns.py).
+ALTER TABLE IF EXISTS symbol_concerns ADD COLUMN IF NOT EXISTS suspended_until DOUBLE PRECISION;

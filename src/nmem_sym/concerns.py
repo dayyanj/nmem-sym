@@ -56,7 +56,12 @@ CREATE TABLE IF NOT EXISTS symbol_concerns (
     -- reflects all in-session decay up to the flush. Kept in lockstep with migration 042. Nullable:
     -- legacy rows written before this column fall back to last_reinforced on load (pre-T040 behaviour
     -- for one boot, until the next flush stamps it).
-    pressure_saved_at DOUBLE PRECISION
+    pressure_saved_at DOUBLE PRECISION,
+    -- T078: the epoch (wall-clock) until which this concern is SUSPENDED (Law-5 backoff /
+    -- _settle_uncertainty_backoff). Persisted so a suspension survives a restart — without it the
+    -- field reset to 0.0 on reload and the concern re-fired its (LLM-costed) action once per boot
+    -- before re-suspending. Nullable; legacy/absent → 0.0 (not suspended). Lockstep with migration 055.
+    suspended_until  DOUBLE PRECISION
 );
 CREATE INDEX IF NOT EXISTS idx_symbol_concerns_drive ON symbol_concerns (drive);
 
@@ -68,6 +73,8 @@ CREATE INDEX IF NOT EXISTS idx_symbol_concerns_drive ON symbol_concerns (drive);
 -- the CREATE; an existing DB with the migration runner gets it from migration 042 — this covers the
 -- third path (existing DB, no migration runner).
 ALTER TABLE IF EXISTS symbol_concerns ADD COLUMN IF NOT EXISTS pressure_saved_at DOUBLE PRECISION;
+-- T078: same lazy-path guard for the suspension deadline (migration 055 covers the runner path).
+ALTER TABLE IF EXISTS symbol_concerns ADD COLUMN IF NOT EXISTS suspended_until DOUBLE PRECISION;
 
 -- T055: composite ownership key. This table was born PRIMARY KEY (key) alone, so on a shared/
 -- hive graph two agents' identical concern keys collided and the flush's ON CONFLICT (key)
@@ -218,6 +225,8 @@ class Concern:
             "created_at": self.created_at,
             "last_reinforced": self.last_reinforced,
             "activation_hint": self.activation_hint,
+            # T078: persist the suspension deadline so backoff survives a restart.
+            "suspended_until": self.suspended_until,
         }
 
     @classmethod
@@ -234,6 +243,8 @@ class Concern:
             last_reinforced=row["last_reinforced"],
             resolve_on_action=False,      # only native concerns are persisted
             activation_hint=row.get("activation_hint", ""),
+            # T078: restore the suspension deadline (epoch); legacy rows / absent → 0.0 (not suspended).
+            suspended_until=float(row.get("suspended_until") or 0.0),
         )
 
 

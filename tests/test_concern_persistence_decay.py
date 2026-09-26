@@ -56,6 +56,50 @@ async def test_load_decays_only_downtime_not_since_last_reinforced(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_load_restores_suspended_until(monkeypatch):
+    """T078: a persisted suspension deadline is restored on load, so a backed-off concern stays
+    suspended across a restart instead of re-firing its (LLM-costed) action once per boot."""
+    now = time.time()
+    future = now + 3600.0
+    b, store = _bridge_with_rows([_row(suspended_until=future)], monkeypatch)
+    await b._maybe_load_concerns()
+    c = store.get(concern_key("novelty", "region", {"r": "x"}))
+    assert c is not None
+    assert c.suspended_until == pytest.approx(future)        # restored, not reset to 0.0
+    assert c.is_suspended(now)                                # still suspended after "restart"
+
+
+@pytest.mark.asyncio
+async def test_load_legacy_null_suspended_until_defaults_zero(monkeypatch):
+    """A row predating the column (suspended_until NULL) loads as 0.0 = not suspended (byte-identical
+    to pre-T078 for any concern that was never suspended)."""
+    b, store = _bridge_with_rows([_row(suspended_until=None)], monkeypatch)
+    await b._maybe_load_concerns()
+    c = store.get(concern_key("novelty", "region", {"r": "x"}))
+    assert c is not None and c.suspended_until == 0.0
+
+
+@pytest.mark.asyncio
+async def test_flush_persists_suspended_until(monkeypatch):
+    """T078: the flush INSERT carries suspended_until so the deadline reaches the DB."""
+    monkeypatch.setattr(sym_config.settings, "concern_persistence_enabled", True)
+    store = ConcernStore(floor=0.05, max_per_drive=50, decay_rate=0.001)
+    c = store.reinforce("novelty", "region", {"r": "x"}, 0.5, "", 3.0)
+    c.suspended_until = time.time() + 1200.0
+    b = SymbolBridge(make_mock_graph())
+    b._drives = SimpleNamespace(concerns=store, seconds_since_concern_decay=lambda: 0.0)
+    captured = {}
+    async def fake_execute(sql, *args):
+        if "insert into symbol_concerns" in sql.lower():
+            captured["suspended_until"] = args[13]           # $14
+    b._graph.pool.execute = fake_execute
+    b._graph.pool.fetch = AsyncMock(return_value=[])
+    b._last_concern_flush = 0.0
+    await b._maybe_flush_concerns()
+    assert captured["suspended_until"] == pytest.approx(c.suspended_until)
+
+
+@pytest.mark.asyncio
 async def test_load_legacy_null_snapshot_falls_back_to_last_reinforced(monkeypatch):
     # A row written before the column exists (pressure_saved_at NULL) keeps pre-T040 behaviour:
     # decay from last_reinforced (100s here).

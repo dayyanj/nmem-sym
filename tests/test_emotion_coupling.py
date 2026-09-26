@@ -111,3 +111,19 @@ def test_arousal_saturates_unbounded_dead_end_rate():
     # and it still scales monotonically within [0,1]
     assert io._compute_arousal({**quiet, "dead_end_rate": 0.0}, stability=0.99) \
         < io._compute_arousal({**quiet, "dead_end_rate": 0.5}, stability=0.99) < a_sat
+
+
+def test_arousal_saturates_unnormalized_drive_pressure_mean():
+    """T077: drive_pressure_mean is a 0..max_pressure (default 3) mean, but the arousal weight expects
+    a [0,1] rate. Fed raw a pressured system pins arousal (same class as dead_end_rate). It is
+    normalized at source; _compute_arousal also clamps defensively so a raw value can't pin."""
+    from nmem_sym.interoception import Interoceptor
+    io = Interoceptor()
+    quiet = dict(dead_end_rate=0.0, error_rate=0.0, obligation_pressure=0.0)
+    a_max = io._compute_arousal({**quiet, "drive_pressure_mean": 3.0}, stability=0.99)
+    a_one = io._compute_arousal({**quiet, "drive_pressure_mean": 1.0}, stability=0.99)
+    assert a_max == pytest.approx(a_one)            # 3.0 clamps to 1.0 → identical, no over-pin
+    # still scales monotonically within [0,1]
+    a_lo = io._compute_arousal({**quiet, "drive_pressure_mean": 0.0}, stability=0.99)
+    a_mid = io._compute_arousal({**quiet, "drive_pressure_mean": 0.5}, stability=0.99)
+    assert a_lo < a_mid < a_one

@@ -3065,8 +3065,9 @@ class SymbolBridge:
                     INSERT INTO symbol_concerns
                         (key, drive, target_kind, target_ref, description,
                          pressure, times_reinforced, times_acted, created_at,
-                         last_reinforced, activation_hint, owner_agent, pressure_saved_at)
-                    VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+                         last_reinforced, activation_hint, owner_agent, pressure_saved_at,
+                         suspended_until)
+                    VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
                     ON CONFLICT (owner_agent, key) DO UPDATE SET
                         pressure = EXCLUDED.pressure,
                         times_reinforced = EXCLUDED.times_reinforced,
@@ -3074,13 +3075,15 @@ class SymbolBridge:
                         description = EXCLUDED.description,
                         last_reinforced = EXCLUDED.last_reinforced,
                         activation_hint = EXCLUDED.activation_hint,
-                        pressure_saved_at = EXCLUDED.pressure_saved_at
+                        pressure_saved_at = EXCLUDED.pressure_saved_at,
+                        suspended_until = EXCLUDED.suspended_until
                     """,
                     r["key"], r["drive"], r["target_kind"], json.dumps(r["target_ref"]),
                     r["description"], r["pressure"], r["times_reinforced"],
                     r["times_acted"], r["created_at"], r["last_reinforced"],
                     r["activation_hint"], owner,
                     max(decay_wall, float(r["last_reinforced"])),   # T040: per-concern "as of" wall-clock
+                    float(r.get("suspended_until") or 0.0),         # T078: persist the suspension deadline
                 )
             # Prune rows for concerns that have since resolved/decayed away — owner-scoped
             # (T055): the old unscoped SELECT+DELETE meant this agent's flush wiped EVERY other
