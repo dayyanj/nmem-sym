@@ -14,10 +14,13 @@ import nmem_sym.reflection as refl
 
 
 class _Pool:
-    """Stateful fake keyed (owner, kind, subject)."""
+    """Stateful fake for the self-observation store (keyed (owner, kind, subject)) + the Phase-2.0
+    influence ledger (keyed by id). Branches on the SQL so both tables share one fake."""
 
     def __init__(self):
-        self.rows: dict = {}
+        self.rows: dict = {}          # obs: (owner, kind, subject) -> dict
+        self.influences: dict = {}    # id -> ledger row
+        self._next_id = 1
 
     async def execute(self, sql, *args):
         if "INSERT INTO symbol_self_observations" in sql:
@@ -33,9 +36,43 @@ class _Pool:
                 "reasoning": reasoning if reasoning is not None else prev.get("reasoning"),
                 "reasoning_embedding": (reasoning_emb if reasoning is not None
                                         else prev.get("reasoning_embedding"))}
+        elif "UPDATE symbol_self_observations SET strength" in sql:           # _apply_action_outcome
+            owner, kind, subject, new, count, status, now = args
+            r = self.rows.get((owner, kind, subject))
+            if r is not None:
+                r.update(strength=new, evidence_count=count, status=status, last_reinforced=now)
+        elif "UPDATE symbol_self_observation_influences SET cause" in sql:    # resolve_influence
+            iid, cause, delta, applied, now = args
+            inf = self.influences.get(iid)
+            if inf is not None:
+                inf.update(cause=cause, delta=delta, applied=applied, resolved_at=now)
+
+    async def fetchval(self, sql, *args):
+        if "INSERT INTO symbol_self_observation_influences" in sql:           # record_influence (upsert)
+            owner, obs_kind, obs_subject, action_ref, rung, conf, now = args
+            if action_ref is not None:                   # dedup on (owner, kind, subject, action_ref)
+                for inf in self.influences.values():
+                    if (inf["owner_agent"], inf["obs_kind"], inf["obs_subject"], inf["action_ref"]) \
+                            == (owner, obs_kind, obs_subject, action_ref):
+                        inf["rung"], inf["confidence_at_decision"] = rung, conf   # ON CONFLICT DO UPDATE
+                        return inf["id"]
+            iid = self._next_id
+            self._next_id += 1
+            self.influences[iid] = {
+                "id": iid, "owner_agent": owner, "obs_kind": obs_kind, "obs_subject": obs_subject,
+                "action_ref": action_ref, "rung": rung, "confidence_at_decision": conf,
+                "cause": None, "applied": False, "delta": None, "created_at": now, "resolved_at": None}
+            return iid
+        return None
 
     async def fetchrow(self, sql, *args):
-        owner, kind, subject = args[0], args[1], args[2]
+        if "FROM symbol_self_observation_influences" in sql:                  # resolve_influence load
+            inf = self.influences.get(args[0])
+            if inf is not None and inf["cause"] is None:
+                return {"owner_agent": inf["owner_agent"], "obs_kind": inf["obs_kind"],
+                        "obs_subject": inf["obs_subject"]}
+            return None
+        owner, kind, subject = args[0], args[1], args[2]                      # obs row
         r = self.rows.get((owner, kind, subject))
         if r is None:
             return None
@@ -44,7 +81,14 @@ class _Pool:
                 "status": r["status"]}
 
     async def fetch(self, sql, *args):
-        owner = args[0]
+        if "FROM symbol_self_observation_influences" in sql:                  # pending_influences
+            owner, action_ref = args[0], args[1]
+            return [{"id": inf["id"], "obs_kind": inf["obs_kind"], "obs_subject": inf["obs_subject"],
+                     "rung": inf["rung"], "confidence_at_decision": inf["confidence_at_decision"]}
+                    for inf in self.influences.values()
+                    if inf["owner_agent"] == owner and inf["action_ref"] == action_ref
+                    and inf["cause"] is None]
+        owner = args[0]                                                       # integrated obs read
         return [{"kind": k[1], "subject": k[2], "observation": v["observation"],
                  "strength": v["strength"], "last_reinforced": v["last_reinforced"],
                  "evidence_count": v["evidence_count"]}
@@ -402,6 +446,110 @@ async def test_exact_match_wins_over_semantic_redirect(monkeypatch):
     await refl.reflect(pool, "m", ["http://x"], "model", embedder=_Emb())
     assert pool.rows[("m", "bias", "sub")]["evidence_count"] == 2       # exact reinforced
     assert ("m", "bias", "other") not in pool.rows                       # NOT merged onto the similar row
+
+
+def _seed_obs(pool, owner, kind, subject, *, strength, count, status):
+    import time as _t
+    pool.rows[(owner, kind, subject)] = {
+        "strength": strength, "evidence_count": count, "evidence_refs": "[]", "status": status,
+        "last_reinforced": _t.time(), "observation": "o", "reasoning": "r", "reasoning_embedding": None}
+
+
+@pytest.mark.asyncio
+async def test_learning_spine_confirmed_strengthens_when_enabled(monkeypatch):
+    # Phase 2.0: acting on a hunch and being right raises its strength (and counts as a corroboration) —
+    # only when learning is ENABLED. The ledger row is resolved either way.
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", True)
+    pool = _Pool()
+    _seed_obs(pool, "m", "calibration", "anchoring", strength=0.34, count=1, status="forming")
+    iid = await refl.record_influence(pool, "m", "calibration", "anchoring",
+                                      action_ref="ep42", rung="probe", confidence=0.4)
+    assert isinstance(iid, int)
+    out = await refl.resolve_influence(pool, iid, "confirmed")
+    assert out["applied"] is True and out["delta"] > 0
+    row = pool.rows[("m", "calibration", "anchoring")]
+    assert row["strength"] > 0.34 and row["evidence_count"] == 2           # corroborated by the action
+    assert pool.influences[iid]["cause"] == "confirmed"                    # ledger resolved
+
+
+@pytest.mark.asyncio
+async def test_learning_spine_shadow_mode_records_but_does_not_apply(monkeypatch):
+    # OFF (default) = shadow: the ledger captures the resolution + the WOULD-BE delta, but the self-belief
+    # is untouched, so the loop can be verified before it's allowed to move any belief.
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", False)
+    pool = _Pool()
+    _seed_obs(pool, "m", "bias", "s", strength=0.6, count=2, status="integrated")
+    iid = await refl.record_influence(pool, "m", "bias", "s", action_ref="ep7", rung="guard", confidence=0.8)
+    out = await refl.resolve_influence(pool, iid, "confirmed")
+    assert out["applied"] is False and out["scored"]["delta"] > 0          # computed…
+    assert pool.rows[("m", "bias", "s")]["strength"] == 0.6                # …but NOT applied
+    assert pool.influences[iid]["cause"] == "confirmed"
+
+
+@pytest.mark.asyncio
+async def test_learning_spine_refute_can_de_integrate(monkeypatch):
+    # A refuted well-established hunch loses strength and, if it drops below the integrate threshold,
+    # de-integrates (leaves the wake) — the self-model self-corrects against action.
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", True)
+    monkeypatch.setattr(config.settings, "reflection_integrate_threshold", 0.5)
+    monkeypatch.setattr(config.settings, "reflection_refute_decrement", 0.5)
+    pool = _Pool()
+    _seed_obs(pool, "m", "drift", "x", strength=0.55, count=2, status="integrated")
+    iid = await refl.record_influence(pool, "m", "drift", "x", action_ref="ep9", rung="surface")
+    out = await refl.resolve_influence(pool, iid, "refuted")
+    assert out["delta"] < 0
+    row = pool.rows[("m", "drift", "x")]
+    assert row["strength"] < 0.5 and row["status"] == "forming"            # de-integrated
+
+
+@pytest.mark.asyncio
+async def test_learning_spine_abstain_is_a_noop(monkeypatch):
+    # Michelle's survivor-bias guard: an execution failure unrelated to the hunch's claim scores NOTHING —
+    # a correct-but-unlucky hunch is never punished.
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", True)
+    pool = _Pool()
+    _seed_obs(pool, "m", "calibration", "s", strength=0.7, count=3, status="integrated")
+    iid = await refl.record_influence(pool, "m", "calibration", "s", action_ref="ep1", rung="probe")
+    out = await refl.resolve_influence(pool, iid, "abstain")
+    assert out["delta"] is None and out["applied"] is False
+    assert pool.rows[("m", "calibration", "s")]["strength"] == 0.7         # untouched
+    assert pool.influences[iid]["cause"] == "abstain"
+
+
+@pytest.mark.asyncio
+async def test_learning_spine_resolve_is_idempotent_and_pending_lookup(monkeypatch):
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", True)
+    pool = _Pool()
+    _seed_obs(pool, "m", "value", "care", strength=0.34, count=1, status="forming")
+    iid = await refl.record_influence(pool, "m", "value", "care", action_ref="epX", rung="disclose")
+    pend = await refl.pending_influences(pool, "m", "epX")
+    assert len(pend) == 1 and pend[0]["id"] == iid
+    assert (await refl.resolve_influence(pool, iid, "confirmed"))["applied"] is True
+    assert await refl.resolve_influence(pool, iid, "confirmed") is None    # already resolved → no re-score
+    assert await refl.pending_influences(pool, "m", "epX") == []           # no longer pending
+
+
+@pytest.mark.asyncio
+async def test_learning_spine_duplicate_influence_is_deduped(monkeypatch):
+    # MED-2: recording the same (hunch, action) twice must upsert ONE ledger row, so the action's outcome
+    # scores the hunch exactly once (no fabricated corroboration).
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", True)
+    pool = _Pool()
+    _seed_obs(pool, "m", "bias", "s", strength=0.34, count=1, status="forming")
+    iid1 = await refl.record_influence(pool, "m", "bias", "s", action_ref="epZ", rung="surface")
+    iid2 = await refl.record_influence(pool, "m", "bias", "s", action_ref="epZ", rung="probe")
+    assert iid1 == iid2 and len(pool.influences) == 1
+    await refl.resolve_influence(pool, iid1, "confirmed")
+    assert pool.rows[("m", "bias", "s")]["evidence_count"] == 2       # counted once, not twice
+
+
+@pytest.mark.asyncio
+async def test_learning_spine_rejects_bad_rung_and_cause(monkeypatch):
+    pool = _Pool()
+    _seed_obs(pool, "m", "bias", "s", strength=0.5, count=2, status="integrated")
+    assert await refl.record_influence(pool, "m", "bias", "s", action_ref="e", rung="nonsense") is None
+    iid = await refl.record_influence(pool, "m", "bias", "s", action_ref="e", rung="surface")
+    assert await refl.resolve_influence(pool, iid, "maybe") is None        # invalid cause rejected
 
 
 @pytest.mark.asyncio

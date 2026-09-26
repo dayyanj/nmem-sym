@@ -40,6 +40,28 @@ SELF_OBSERVATIONS_TABLE_SQL = (
     " created_at double precision NOT NULL DEFAULT 0,"
     " PRIMARY KEY (owner_agent, kind, subject))")
 
+# Phase 2.0 learning spine — the influence ledger. One row per (hunch, action) influence event: which
+# self-observation influenced which action, at what rung + confidence, and (on resolution) whether acting
+# CONFIRMED / REFUTED the hunch's claim or was an unrelated execution failure (→ abstain). This is the
+# provenance that closes the loop: an action's outcome scores the hunch that shaped it.
+INFLUENCES_TABLE_SQL = (
+    "CREATE TABLE IF NOT EXISTS symbol_self_observation_influences ("
+    " id bigserial PRIMARY KEY,"
+    " owner_agent text NOT NULL,"
+    " obs_kind text NOT NULL,"                    # the influenced self-observation's (kind, subject)
+    " obs_subject text NOT NULL,"
+    " action_ref text,"                           # caller's handle for the influenced action (e.g. episode id)
+    " rung text NOT NULL,"                        # surface | probe | modulate | disclose | guard
+    " confidence_at_decision double precision,"   # the hunch's confidence when it influenced the action
+    " cause text,"                                # NULL until resolved → confirmed | refuted | abstain
+    " applied boolean NOT NULL DEFAULT false,"    # was the strength delta actually applied (vs shadow)
+    " delta double precision,"                    # the strength change (computed even in shadow mode)
+    " created_at double precision NOT NULL DEFAULT 0,"
+    " resolved_at double precision)")
+
+_VALID_RUNGS = ("surface", "probe", "modulate", "disclose", "guard")
+_VALID_CAUSES = ("confirmed", "refuted", "abstain")
+
 _VALID_KINDS = ("bias", "contradiction", "calibration", "drift", "strength", "value")
 # Failure-DERIVED kinds — observations born from a miss (miscalibration, a self-contradiction, a shifted
 # view). In the WAKE boot-state these decay faster and are capped (KI-3, Michelle's steer): a run of bad
@@ -71,6 +93,20 @@ async def _ensure_table(pool) -> None:
     await pool.execute(
         "CREATE INDEX IF NOT EXISTS idx_self_obs_reasoning_vec ON symbol_self_observations "
         "USING hnsw (reasoning_embedding vector_cosine_ops)")
+    # Phase 2.0 learning-spine ledger (migration 052 tracks the same).
+    await pool.execute(INFLUENCES_TABLE_SQL)
+    await pool.execute(
+        "CREATE INDEX IF NOT EXISTS idx_self_obs_infl_hunch ON symbol_self_observation_influences "
+        "(owner_agent, obs_kind, obs_subject)")
+    await pool.execute(
+        "CREATE INDEX IF NOT EXISTS idx_self_obs_infl_action ON symbol_self_observation_influences "
+        "(owner_agent, action_ref) WHERE cause IS NULL")
+    # One influence row per (hunch, action) — so a duplicate record_influence upserts instead of spawning
+    # a second row that would double-count the same action's outcome (finding MED-2). action_ref NULL rows
+    # are exempt (distinct NULLs) — an influence with no action handle isn't attributable anyway.
+    await pool.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_self_obs_infl_unique ON symbol_self_observation_influences "
+        "(owner_agent, obs_kind, obs_subject, action_ref)")
     _ENSURED.add(id(pool))
 
 
@@ -576,3 +612,149 @@ async def _resolve_corroboration_target(pool, owner_agent: str, kind: str, subje
         if h["similarity"] >= threshold:
             return h["subject"]
     return None
+
+
+# ── Phase 2.0: the learning spine — acting on a hunch scores the hunch ─────────────────────────────
+async def _apply_action_outcome(pool, owner_agent: str, kind: str, subject: str, *, confirmed: bool,
+                                weight: float = 1.0, apply: bool = True) -> dict | None:
+    """Score a self-observation from an ACTION outcome. CONFIRMED → EWMA up with an action-weighted alpha
+    (acting-and-being-right is stronger evidence than re-observing) + one corroboration; REFUTED →
+    multiplicative strength decrement (can drop a well-established hunch below the integrate threshold →
+    de-integrate, leaving the wake). Computed from the decayed-to-now prior; the self-belief is WRITTEN
+    only when ``apply`` (shadow mode reports the delta without moving the belief). Returns
+    {delta, applied, strength, status, evidence_count} or None. Fail-open."""
+    kind, subject = _norm_key(kind, subject)
+    tau_s = float(config.settings.reflection_decay_tau_s)
+    thresh = float(config.settings.reflection_integrate_threshold)
+    w = max(0.0, min(1.0, float(weight)))
+    now = time.time()
+    # Return contract (so resolve_influence can distinguish TERMINAL from TRANSIENT — finding MED-1):
+    #   {..., "missing": True} → the hunch row is gone (pruned): nothing to score, resolve the ledger.
+    #   None                    → a TRANSIENT DB error: DON'T consume the ledger token, leave it retryable.
+    #   {"applied": bool, ...}  → scored (and written iff apply).
+    try:
+        await _ensure_table(pool)
+        row = await pool.fetchrow(
+            "SELECT strength, evidence_count, last_reinforced FROM symbol_self_observations "
+            "WHERE owner_agent=$1 AND kind=$2 AND subject=$3", owner_agent, kind, subject)
+    except Exception as e:  # noqa: BLE001
+        log.debug("action-outcome fetch failed (transient): %s", e)
+        return None
+    if row is None:
+        return {"delta": None, "applied": False, "status": None, "evidence_count": None, "missing": True}
+    prior = _decayed(float(row["strength"] or 0.0), row["last_reinforced"], now, tau_s)
+    count = int(row["evidence_count"] or 0)
+    if confirmed:
+        alpha = min(0.9, float(config.settings.reflection_evidence_alpha)
+                    * float(config.settings.reflection_action_evidence_bonus)) * w
+        new = prior + alpha * (1.0 - prior)
+        if new > prior:                                 # a confirm that didn't move strength (w≈0) is not
+            count += 1                                  # a corroboration — don't inflate the ≥2 gate (LOW-2)
+    else:
+        new = prior * (1.0 - float(config.settings.reflection_refute_decrement) * w)
+    new = max(0.0, min(1.0, new))
+    status = "integrated" if (new >= thresh and count >= 2) else "forming"
+    delta = round(new - prior, 4)
+    if apply:
+        try:
+            # last_reinforced=now on BOTH confirm and refute: `new` is computed as-of-now (prior was
+            # decayed to now first), so the stored value MUST carry now as its anchor or the next read
+            # would decay it a second time over the already-elapsed span.
+            await pool.execute(
+                "UPDATE symbol_self_observations SET strength=$4, evidence_count=$5, status=$6, "
+                "last_reinforced=$7 WHERE owner_agent=$1 AND kind=$2 AND subject=$3",
+                owner_agent, kind, subject, round(new, 4), count, status, now)
+        except Exception as e:  # noqa: BLE001
+            log.debug("action-outcome apply failed (transient): %s", e)
+            return None
+    return {"delta": delta, "applied": bool(apply), "strength": round(new, 4),
+            "status": status, "evidence_count": count}
+
+
+async def record_influence(pool, owner_agent: str, kind: str, subject: str, *, action_ref=None,
+                           rung: str, confidence: float | None = None) -> int | None:
+    """Log that a self-observation INFLUENCED an action (Phase 2.0 provenance) — the front half of the
+    loop. Returns the influence id (resolve it later with the outcome), or None. Always records (the
+    ledger is observability even in shadow mode). Fail-open."""
+    kind, subject = _norm_key(kind, subject)
+    rung = (rung or "").strip().lower()
+    if kind not in _VALID_KINDS or not subject or rung not in _VALID_RUNGS:
+        return None
+    now = time.time()
+    try:
+        await _ensure_table(pool)
+        rid = await pool.fetchval(
+            "INSERT INTO symbol_self_observation_influences"
+            " (owner_agent, obs_kind, obs_subject, action_ref, rung, confidence_at_decision, created_at)"
+            " VALUES ($1,$2,$3,$4,$5,$6,$7)"
+            # a repeat for the same (hunch, action) upserts the SAME row (dedup) — never a 2nd that would
+            # double-count one action's outcome; a still-pending row stays pending (cause untouched).
+            " ON CONFLICT (owner_agent, obs_kind, obs_subject, action_ref) DO UPDATE SET"
+            "  rung = EXCLUDED.rung, confidence_at_decision = EXCLUDED.confidence_at_decision"
+            " RETURNING id",
+            owner_agent, kind, subject, (str(action_ref) if action_ref is not None else None),
+            rung, (float(confidence) if confidence is not None else None), now)
+        return int(rid) if rid is not None else None
+    except Exception as e:  # noqa: BLE001
+        log.debug("record_influence failed: %s", e)
+        return None
+
+
+async def resolve_influence(pool, influence_id: int, cause: str, *, weight: float = 1.0) -> dict | None:
+    """Resolve a pending influence with the outcome CAUSE (Phase 2.0) — the back half of the loop.
+    ``cause``: 'confirmed' | 'refuted' (score the hunch) | 'abstain'. ABSTAIN is Michelle's survivor-bias
+    guard: an execution failure UNRELATED to the hunch's claim (a 404/timeout/transient error) — the claim
+    was never tested, so NOTHING is applied and the hunch is not punished. The strength change is applied
+    only when reflection_learning_enabled (else shadow: the ledger records what WOULD have happened).
+    Idempotent (a resolved id is skipped). Fail-open → None."""
+    cause = (cause or "").strip().lower()
+    if cause not in _VALID_CAUSES:
+        return None
+    now = time.time()
+    try:
+        await _ensure_table(pool)
+        inf = await pool.fetchrow(
+            "SELECT owner_agent, obs_kind, obs_subject FROM symbol_self_observation_influences "
+            "WHERE id=$1 AND cause IS NULL", int(influence_id))
+    except Exception as e:  # noqa: BLE001
+        log.debug("resolve_influence load failed: %s", e)
+        return None
+    if inf is None:
+        return None                                     # unknown or already resolved
+    delta = None
+    applied = False
+    scored = None
+    if cause in ("confirmed", "refuted"):               # abstain applies nothing (claim untested)
+        scored = await _apply_action_outcome(
+            pool, inf["owner_agent"], inf["obs_kind"], inf["obs_subject"],
+            confirmed=(cause == "confirmed"), weight=weight,
+            apply=bool(config.settings.reflection_learning_enabled))
+        if scored is None:
+            # TRANSIENT apply failure — do NOT consume the idempotency token; leave the influence pending
+            # so the outcome can be re-attributed later, rather than silently losing the evidence (MED-1).
+            return None
+        delta, applied = scored["delta"], scored["applied"]   # (may be a terminal 'missing' row → NULL/False)
+    try:
+        await pool.execute(
+            "UPDATE symbol_self_observation_influences SET cause=$2, delta=$3, applied=$4, resolved_at=$5 "
+            "WHERE id=$1", int(influence_id), cause, delta, applied, now)
+    except Exception as e:  # noqa: BLE001
+        log.debug("resolve_influence update failed: %s", e)
+        return None
+    return {"cause": cause, "delta": delta, "applied": applied, "scored": scored}
+
+
+async def pending_influences(pool, owner_agent: str, action_ref) -> list[dict]:
+    """The unresolved influences for an action (Phase 2.0) so a caller can attribute the action's outcome
+    to each hunch that shaped it — classifying per hunch (confirmed / refuted / abstain) at the granularity
+    of the hunch's CLAIM, not the action's overall success. Read-only, fail-open → []."""
+    try:
+        await _ensure_table(pool)
+        rows = await pool.fetch(
+            "SELECT id, obs_kind, obs_subject, rung, confidence_at_decision FROM "
+            "symbol_self_observation_influences WHERE owner_agent=$1 AND action_ref=$2 AND cause IS NULL "
+            "ORDER BY id", owner_agent, str(action_ref))
+        return [dict(r) for r in rows]
+    except Exception as e:  # noqa: BLE001
+        log.debug("pending_influences failed: %s", e)
+        return []
