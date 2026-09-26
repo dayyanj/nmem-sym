@@ -149,6 +149,11 @@ class PredictedOutcome:
     path_edge_ids: list[int]    # edge IDs along the causal path (for LTP/LTD)
     uncertain: bool             # True if path_reliability < threshold
     is_cascade: bool = False    # True if reached at hop >= 2
+    # T118: raw (pre-schema-boost) confidence. `confidence` above may be lifted in-memory when the causal
+    # chain matches a confirmed schema (sharper in-turn ranking/risk/gating), but the RAW value is what
+    # gets persisted — so schema confidence (the mean of its instances' confidence) can't feed itself.
+    # None → never boosted; storage falls back to `confidence`.
+    base_confidence: float | None = None
 
 
 @dataclass
@@ -306,6 +311,67 @@ async def _compute_path_reliability(
     if not rows:
         return 0.0
     return sum(r["ltp_score"] for r in rows) / len(rows)
+
+
+async def _active_schema_patterns(pool: asyncpg.Pool) -> dict:
+    """T118 (the 3rd advertised schema use): map an active, sufficiently-confident schema's edge-type
+    SEQUENCE → its confidence, for the prediction-confidence boost. Exact-sequence keyed (a tuple of edge
+    types), mirroring how schemas are induced/keyed. Returns {} unless the boost AND schemas are enabled,
+    and is fail-open ({} on any error) — the boost is an enhancement, never load-bearing."""
+    if not (config.settings.schema_prediction_boost_enabled and config.settings.schemas_enabled):
+        return {}
+    try:
+        rows = await pool.fetch(
+            # instance_count filter mirrors get_active_schemas/find_schema_gaps (parity: never boost on an
+            # under-supported schema if a demotion/decay path is ever added). ORDER BY confidence DESC LIMIT
+            # bounds the per-pass fetch (a DoS guard; active-schema counts are modest, so this keeps the
+            # strongest patterns if the set ever grows large).
+            "SELECT edge_pattern, confidence FROM symbol_schemas "
+            "WHERE status = 'active' AND confidence >= $1 AND instance_count >= $2 "
+            "ORDER BY confidence DESC LIMIT 500",
+            float(config.settings.schema_min_confidence),
+            int(config.settings.schema_min_instances),
+        )
+    except Exception as e:  # noqa: BLE001 — the boost must never break prediction
+        log.debug("schema-boost: schema fetch failed (fail-open): %s", e)
+        return {}
+    out: dict[tuple, float] = {}
+    for r in rows:
+        pat = r["edge_pattern"]
+        if isinstance(pat, str):
+            try:
+                pat = json.loads(pat)
+            except Exception:  # noqa: BLE001
+                continue
+        if isinstance(pat, list) and pat:
+            key = tuple(str(x) for x in pat)
+            out[key] = max(out.get(key, 0.0), float(r["confidence"] or 0.0))  # strongest schema for a pattern
+    return out
+
+
+def _schema_boosted_confidence(conf: float, schema_conf: float) -> float:
+    """T118: interpolate a schema-matched prediction's confidence toward certainty, scaled by the schema's
+    own confidence and bounded at 1.0 — conf + (1-conf)*weight*schema_conf. Weak matches gain more (they
+    have headroom); already-strong ones barely move; the boost alone never reaches 1.0."""
+    w = float(config.settings.schema_prediction_boost_weight)
+    return conf + (1.0 - conf) * w * schema_conf
+
+
+def _maybe_schema_boost(base_conf: float, edge_types: list, schema_patterns: dict,
+                        min_conf: float = 0.0) -> float:
+    """T118: return base_conf lifted iff its exact edge-type sequence matches a schema in schema_patterns
+    ({} → no-op). The match key is tuple(edge_types) — exact ordered sequence, mirroring schema keying.
+
+    Only outcomes at/above ``min_conf`` (the store threshold) are boosted: a sub-store-threshold prediction
+    is never persisted, so amplifying it into risk-ranking / LLM-gating would let it drive decisions with no
+    grounding accountability (review F1). The boost thus only SHARPENS ranking among trackable predictions."""
+    if base_conf < min_conf:
+        return base_conf
+    if schema_patterns:
+        schema_conf = schema_patterns.get(tuple(edge_types))
+        if schema_conf is not None:
+            return round(_schema_boosted_confidence(base_conf, schema_conf), 4)
+    return base_conf
 
 
 def _classify_node(
@@ -481,6 +547,7 @@ class PredictionPlugin:
 
         nodes_by_id = {n.id: n for n in activation.activated_nodes}
         outcomes: list[PredictedOutcome] = []
+        schema_patterns = await _active_schema_patterns(self.pool)   # T118: {} unless enabled
 
         for node in activation.activated_nodes:
             if node.hop == 0:
@@ -492,13 +559,19 @@ class PredictionPlugin:
             reliability = await _compute_path_reliability(self.pool, edge_ids)
             outcome_type = _classify_node(node, self._config.classification_map)
             confidence = node.activation * reliability if reliability > 0 else node.activation * 0.1
+            base_conf = round(confidence, 4)
+            # T118: if this causal chain's edge sequence matches a confirmed schema, sharpen the outcome's
+            # confidence IN-MEMORY (used for ranking/risk/LLM-gating below). base_confidence keeps the RAW
+            # value, which is what store_predictions persists — so schema confidence can't feed itself.
+            boosted = _maybe_schema_boost(base_conf, edge_types, schema_patterns,
+                                          self._config.min_confidence_to_store)
 
             outcomes.append(PredictedOutcome(
                 node_id=node.id,
                 label=node.label,
                 node_type=node.node_type,
                 outcome_type=outcome_type,
-                confidence=round(confidence, 4),
+                confidence=boosted,
                 path_reliability=round(reliability, 4),
                 activation_strength=round(node.activation, 4),
                 causal_chain=edge_types,
@@ -507,6 +580,7 @@ class PredictionPlugin:
                 path_edge_ids=edge_ids,
                 uncertain=reliability < self._config.uncertain_threshold,
                 is_cascade=node.hop >= 2,
+                base_confidence=base_conf,
             ))
 
         result = PredictionResult(
@@ -964,7 +1038,11 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                 log.warning("store_predictions novelty check failed (fail-open): %s", e)
 
         for outcome in result.all_outcomes:
-            if outcome.confidence < threshold:
+            # T118: persist the RAW (pre-schema-boost) confidence, and gate on it too — the boost is an
+            # in-turn ranking/decision aid only, and persisting it would let schema confidence (the mean of
+            # its instances) feed itself. Falls back to `confidence` for outcomes built without a raw value.
+            raw_conf = outcome.base_confidence if outcome.base_confidence is not None else outcome.confidence
+            if raw_conf < threshold:
                 continue
             # Dedup only on a real node id — a NULL outcome_node_id is not a reliable
             # identity, so never let one collapse genuinely distinct outcomes.
@@ -1003,7 +1081,7 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                     json.dumps(outcome.causal_chain),
                     outcome.activation_strength,
                     outcome.path_reliability,
-                    outcome.confidence,
+                    raw_conf,
                     source,
                     uuid.UUID(deliberation_id) if deliberation_id else None,
                     expected_by,

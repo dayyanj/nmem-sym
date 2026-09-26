@@ -2289,6 +2289,94 @@ async def test_evidence_pass_cap_follows_threshold():
         await conn.close()
 
 
+def test_schema_boost_math_and_match():
+    """T118: interpolate-toward-certainty math (bounded, headroom-scaled) + exact-sequence match helper."""
+    from nmem_sym import prediction as P, config
+    old = config.settings.schema_prediction_boost_weight
+    try:
+        config.settings.schema_prediction_boost_weight = 0.3
+        assert abs(P._schema_boosted_confidence(0.5, 0.8) - 0.62) < 1e-9   # 0.5 + (1-0.5)*0.3*0.8
+        assert P._schema_boosted_confidence(0.9, 1.0) <= 1.0               # bounded at 1.0
+        patterns = {("treats", "causes"): 0.8}
+        assert P._maybe_schema_boost(0.5, ["treats", "causes"], patterns) == round(0.62, 4)
+        assert P._maybe_schema_boost(0.5, ["treats"], patterns) == 0.5             # partial → no match
+        assert P._maybe_schema_boost(0.5, ["causes", "treats"], patterns) == 0.5   # order matters
+        assert P._maybe_schema_boost(0.5, ["treats", "causes"], {}) == 0.5         # empty map → no-op
+        # F1: a sub-store-threshold outcome is NOT boosted (never persisted → must not drive decisions).
+        assert P._maybe_schema_boost(0.29, ["treats", "causes"], patterns, min_conf=0.3) == 0.29
+        assert P._maybe_schema_boost(0.5, ["treats", "causes"], patterns, min_conf=0.3) == round(0.62, 4)
+    finally:
+        config.settings.schema_prediction_boost_weight = old
+
+
+async def test_active_schema_patterns_gated_and_filtered():
+    """T118: the schema-pattern map is gated by the flags and filters to active + confidence >= min."""
+    from nmem_sym import prediction as P, config, schema_induction as SI
+    conn = await asyncpg.connect(_DSN)
+    oe = config.settings.schema_prediction_boost_enabled
+    ose = config.settings.schemas_enabled
+    omc = config.settings.schema_min_confidence
+    omi = config.settings.schema_min_instances
+    try:
+        await _fresh(conn)
+        await conn.execute(SI.SCHEMAS_TABLE_SQL)
+        await conn.execute("DELETE FROM symbol_analogies")   # FK → symbol_schemas; clear before schemas
+        await conn.execute("DELETE FROM symbol_schemas")
+        await conn.execute(
+            "INSERT INTO symbol_schemas (name, edge_pattern, pattern_length, confidence, status, instance_count) VALUES "
+            "('s1','[\"treats\",\"causes\"]'::jsonb,2,0.8,'active',8),"
+            "('s2','[\"a\"]'::jsonb,1,0.1,'active',8),"          # below min_confidence → filtered
+            "('s3','[\"b\"]'::jsonb,1,0.9,'archived',8),"        # not active → filtered
+            "('s4','[\"c\"]'::jsonb,1,0.9,'active',1)")          # under-supported (instance_count < min) → filtered
+        config.settings.schema_min_confidence = 0.3
+        config.settings.schema_min_instances = 5
+        config.settings.schemas_enabled = True
+        config.settings.schema_prediction_boost_enabled = False
+        assert await P._active_schema_patterns(conn) == {}      # flag off → {}
+        config.settings.schema_prediction_boost_enabled = True
+        m = await P._active_schema_patterns(conn)
+        assert m == {("treats", "causes"): 0.8}, m             # only the active, sufficiently-confident one
+    finally:
+        config.settings.schema_prediction_boost_enabled = oe
+        config.settings.schemas_enabled = ose
+        config.settings.schema_min_confidence = omc
+        config.settings.schema_min_instances = omi
+        await conn.close()
+
+
+async def test_store_predictions_persists_raw_not_boosted_confidence():
+    """T118 loop-safety: store_predictions persists the RAW base_confidence, not the in-memory boost — so
+    schema confidence (the mean of its instances' confidence) can never feed itself into a loop."""
+    from types import SimpleNamespace
+    from nmem_sym.prediction import (PredictionPlugin, PredictionConfig,
+                                     PredictedOutcome, PredictionResult)
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+        cfg = PredictionConfig()
+        cfg.min_confidence_to_store = 0.0
+        cfg.novelty_gate_enabled = False
+        graph = SimpleNamespace(pool=conn, vllm_backends=None, vllm_model=None,
+                                embedder=SimpleNamespace(embed=lambda _t: [0.0] * 384))
+        p = PredictionPlugin(graph, cfg)
+        nid = await conn.fetchval(
+            "INSERT INTO symbol_nodes (label,node_type,normalized_label) "
+            "VALUES ('o','entity','o') RETURNING id")
+        outcome = PredictedOutcome(
+            node_id=nid, label="o", node_type="entity", outcome_type="risk",
+            confidence=0.72, path_reliability=0.5, activation_strength=0.6,   # 0.72 = the in-memory boost
+            causal_chain=["treats", "causes"], path_labels=["a", "o"], path_node_ids=[nid],
+            path_edge_ids=[], uncertain=False, base_confidence=0.6)           # 0.6 = the RAW value
+        result = PredictionResult(action="do X")
+        result.risks.append(outcome)
+        ids = await p.store_predictions(result, [0.0] * 384, source="test")
+        assert ids, "prediction should have been stored"
+        stored = await conn.fetchval("SELECT confidence FROM symbol_predictions WHERE id=$1", ids[0])
+        assert abs(stored - 0.6) < 1e-6, f"expected RAW 0.6, got {stored} (boost leaked into storage)"
+    finally:
+        await conn.close()
+
+
 async def test_create_alias_edge_preserves_ltd_weight():
     """T116: re-running clustering on the same pair must NOT restore an LTD-weakened related_to edge —
     weight is plasticity-owned. Corroboration rides on confidence; groundedness is not inflated."""
