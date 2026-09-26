@@ -571,12 +571,14 @@ async def test_workaround_llm_returns_valid_dict(monkeypatch):
 # ── T123 lever B (a) — capability-boundary give-up ────────────────────────────────
 
 class _GiveupPool:
-    """Pool for the capability_gap give-up path: workaround finds nothing owned (fetch→[]),
-    so every capability_gap call is a DEAD-END. Records the abandon/stamp SQL it saw."""
+    """Pool for the capability_gap give-up path. `_maybe_workaround` finds nothing owned (fetch→[])
+    so a non-give-up call returns 'capability_gap'. Records the abandon/stamp SQL it saw + whether the
+    workaround objective read ran (proxy for 'the workaround arm was reached')."""
     def __init__(self, status="failed"):
         self._status = status
         self.execs = []
         self.abandoned = False
+        self.workaround_reached = False
 
     async def fetch(self, sql, *a):
         return []                                   # no owned capabilities → _maybe_workaround gap
@@ -587,7 +589,8 @@ class _GiveupPool:
         if "SET status='abandoned'" in sql:
             self.abandoned = True
             return {"id": 1} if self._status == "failed" else None
-        if "SELECT objective FROM symbol_goals" in sql:  # _maybe_workaround objective read (unused; fetch is [])
+        if "SELECT objective FROM symbol_goals" in sql:  # _maybe_workaround objective read
+            self.workaround_reached = True
             return {"objective": "do X"}
         return None
 
@@ -605,11 +608,7 @@ def _giveup_on(monkeypatch):
 def _fake_giveup(monkeypatch, *, start=0):
     """Wire nmem_sym.giveup's counter to an in-memory value; capture topic records."""
     from nmem_sym import giveup as gv
-    state = {"count": start, "topics": [], "precheck_calls": 0}
-
-    async def _count(pool, *, owner, boundary_key):
-        state["precheck_calls"] += 1
-        return state["count"]
+    state = {"count": start, "topics": []}
 
     async def _record(pool, *, owner, boundary_key):
         state["count"] += 1
@@ -619,7 +618,6 @@ def _fake_giveup(monkeypatch, *, start=0):
         state["topics"].append((boundary_key, list(topic_emb), objective))
         return True
 
-    monkeypatch.setattr(gv, "boundary_failure_count", _count)
     monkeypatch.setattr(gv, "record_boundary_failure", _record)
     monkeypatch.setattr(gv, "record_giveup_topic", _topic)
     return state
@@ -638,28 +636,55 @@ async def test_giveup_disabled_is_plain_capability_gap(monkeypatch):
     monkeypatch.setattr(scfg.settings, "capability_acquisition_enabled", False)
     st = _fake_giveup(monkeypatch)
     assert await _capgap_call(_GiveupPool()) == "capability_gap"
-    assert st["count"] == 0 and st["precheck_calls"] == 0       # give-up path fully inert
+    assert st["count"] == 0                                      # give-up path fully inert
 
 
-async def test_deadend_accrues_then_gives_up_at_threshold(monkeypatch, _giveup_on):
+async def test_every_failure_counts_then_gives_up_at_threshold(monkeypatch, _giveup_on):
+    # count-on-ENTRY: each capability_gap remedy is a real failure (even when it emits a workaround).
     st = _fake_giveup(monkeypatch)
     pool = _GiveupPool()
-    # first two dead-ends: counter climbs, still a plain gap
-    assert await _capgap_call(pool) == "capability_gap"            # count 0→1
+    assert await _capgap_call(pool) == "capability_gap"            # count 0→1, workaround arm reached
     assert await _capgap_call(pool) == "capability_gap"            # count 1→2
     assert st["count"] == 2 and not pool.abandoned
-    # third dead-end tips to the limit → GIVE UP: boundary_exhausted, topic recorded, goal abandoned
+    # third failure tips to the limit → GIVE UP (before the workaround arm): abandoned + topic recorded
+    pool.workaround_reached = False
     out = await _capgap_call(pool)                                 # count 2→3 == limit
     assert out == "boundary_exhausted:auth:github"
     assert st["topics"] and st["topics"][0][0] == "auth:github"
     assert pool.abandoned is True
+    assert pool.workaround_reached is False                        # gave up WITHOUT minting a workaround
 
 
-async def test_precheck_suppresses_without_workaround(monkeypatch, _giveup_on):
-    # boundary already exhausted → give up on the pre-check, never counting a fresh dead-end
+async def test_already_exhausted_boundary_gives_up_immediately(monkeypatch, _giveup_on):
+    # boundary already at the limit → the entry count tips it over and gives up without a workaround
     st = _fake_giveup(monkeypatch, start=3)
     pool = _GiveupPool()
     out = await _capgap_call(pool)
     assert out == "boundary_exhausted:auth:github"
-    assert st["count"] == 3                                      # record_boundary_failure NOT called
     assert st["topics"] and pool.abandoned is True
+    assert pool.workaround_reached is False
+
+
+@pytest.mark.parametrize("reason,expected", [
+    # prose slash-pairs must NOT become the target (would re-fragment + over-merge)
+    ("unauthorized (403): lacks read/write access to Spwig/nmem", "auth:spwig/nmem"),
+    # URL host (owner segment has a dot) is skipped in favour of the real repo path
+    ("GET https://api.github.com/repos/Spwig/nmem returned 404", "missing:spwig/nmem"),
+    # no usable target token → fall back to the service, not a prose pair
+    ("and/or the repo was not found for github", "missing:github"),
+])
+def test_boundary_key_target_extraction_filters_prose_and_urls(reason, expected):
+    assert remedy._boundary_key({"reason_failed": reason}, "repo_find_files") == expected
+
+
+async def test_boundary_key_uses_repo_target_not_action(monkeypatch, _giveup_on):
+    # the live Spwig fixation: a 404 whose text names a repo target must key on the TARGET (stable
+    # across the many workaround actions), not the action_type (which fragments + never accrues).
+    st = _fake_giveup(monkeypatch, start=2)                        # one more failure hits the limit(3)
+    pool = _GiveupPool()
+    out = await remedy.apply_remedy(
+        pool, _Emb(), backends=["http://x"], model="m", agent_id="michelle",
+        goal_id=1, action_type="repo_find_files", failure_class="capability_gap",
+        remedy="capability_gap",
+        lesson={"reason_failed": "404 error for repo_find_files at Spwig/nmem"})
+    assert out == "boundary_exhausted:missing:spwig/nmem"          # target, not missing:repo_find_files

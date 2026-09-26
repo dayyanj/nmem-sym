@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 
 from nmem_sym import config
 
@@ -63,28 +64,55 @@ def _norm_action(action_type: str) -> str:
     return (action_type or "unknown").strip().lower().replace(" ", "_") or "unknown"
 
 
+# An owner/repo (or path-like) TARGET in the failure text — the STABLE specifier for a
+# repo/resource boundary, so every workaround ACTION aimed at the same target (repo_find_files,
+# repo_search_code, web_fetch, …) collapses to ONE boundary instead of fragmenting by action_type
+# (the live Spwig/nmem fixation hopped across ~6 actions, each a distinct `missing:<action>` key that
+# never accrued). Matches "Spwig/nmem", "org/repo.git", etc.
+_REPO_TARGET = re.compile(r"\b([A-Za-z][\w.-]*/[A-Za-z][\w.-]*)\b")
+# Common English/technical slash-pairs that LOOK like owner/repo but aren't — else e.g. "lacks
+# read/write access to Spwig/nmem" would key on `read/write` (both re-fragmenting the real target AND
+# over-merging unrelated failures onto one prose token).
+_TARGET_STOPSET = frozenset({
+    "read/write", "and/or", "n/a", "i/o", "tcp/ip", "he/she", "him/her", "his/her",
+    "input/output", "yes/no", "on/off", "either/or", "km/h", "w/o", "s/n", "ca/",
+})
+
+
+def _target_specifier(text: str, service: str | None) -> str:
+    """The most stable specifier for a boundary: the first repo/owner-path token that is a plausible
+    TARGET — skipping prose slash-pairs (read/write) and URL hosts (api.github.com/repos, whose owner
+    segment carries a dot) — else the service, else 'unknown'. Lowercased for a stable key."""
+    for cand in _REPO_TARGET.findall(text):
+        c = cand.lower().removesuffix(".git")
+        if c in _TARGET_STOPSET:
+            continue
+        owner = c.split("/", 1)[0]
+        if "." in owner:            # URL host (api.github.com/…) — not a repo owner
+            continue
+        return c
+    return service or "unknown"
+
+
 def _boundary_key(lesson: dict, action_type: str) -> str:
-    """Map a distilled capability_gap failure to a coarse, stable capability-boundary tag.
-    Vocabulary: ``auth:<service>`` | ``fs:outside-roots`` | ``net:unreachable`` |
-    ``missing:<service|action>`` | ``cap:<action>``. Pure — no I/O, unit-tested."""
+    """Map a distilled capability_gap failure to a coarse, stable capability-boundary tag — stable
+    across the DIFFERENT workaround actions the agent hops between for one wall.
+    Vocabulary: ``auth:<target>`` | ``fs:outside-roots`` | ``net:unreachable`` |
+    ``missing:<target>`` | ``cap:<target|action>``. Pure — no I/O, unit-tested."""
     text = f"{lesson.get('reason_failed', '')} {lesson.get('preventative_rule', '')}".lower()
     service = next((s for s in _BOUNDARY_SERVICES if s in text), None)
     if any(m in text for m in _AUTH_MARKERS):
-        return f"auth:{service or 'unknown'}"
+        return f"auth:{_target_specifier(text, service)}"
     if any(m in text for m in _FS_MARKERS):
         return "fs:outside-roots"
     if any(m in text for m in _NET_MARKERS):
         return "net:unreachable"
     if any(m in text for m in _MISSING_MARKERS):
-        return f"missing:{service or _norm_action(action_type)}"
-    return f"cap:{_norm_action(action_type)}"
-
-
-# Outcomes of the capability_gap remedy branch that are genuine DEAD-ENDS (no route through the
-# boundary) — the only outcomes that accrue boundary futility (I5, mirroring drive_backoff). A
-# workaround found, or an acquisition chain emitted/pending, is PROGRESS and never counts.
-def _is_dead_end(outcome: str) -> bool:
-    return outcome == "capability_gap" or outcome.startswith("not_worth_it")
+        return f"missing:{_target_specifier(text, service)}"
+    # No recognised boundary marker: prefer a repo/service target over the (action-fragmenting)
+    # action_type so a target hit by many actions still collapses to one boundary.
+    spec = _target_specifier(text, service)
+    return f"cap:{spec}" if spec != "unknown" else f"cap:{_norm_action(action_type)}"
 
 
 async def _give_up_boundary(pool, agent_id: str, goal_id, boundary_key: str, lesson: dict) -> str:
@@ -178,20 +206,23 @@ async def apply_remedy(
         if remedy == RETRY:
             return await _retry_differently(pool, goal_id, agent_id, lesson)
         if remedy == CAPABILITY_GAP:
-            # T123 lever B (a): before spending the workaround LLM, if this capability boundary is
-            # already EXHAUSTED (repeatedly failed), give up straight away — suppress the topic and
-            # terminate the goal instead of minting yet another dead workaround/acquisition.
-            from . import giveup
+            # T123 lever B (a): EVERY capability_gap remedy is a genuine FAILURE against a boundary —
+            # apply_remedy only runs on a FAILED episode, and a workaround that SUCCEEDS produces no
+            # failure and never re-enters here. So count on ENTRY (not on the dead-end outcome): the
+            # live fixation never dead-ends — it endlessly hops workarounds (web_fetch → repo_search →
+            # …), each a fresh failure. Past capability_giveup_attempts the boundary is EXHAUSTED →
+            # give up instead of minting the next futile workaround/acquisition.
             giveup_on = config.settings.capability_giveup_enabled
             giveup_limit = int(config.settings.capability_giveup_attempts)
-            bkey = _boundary_key(lesson, action_type) if (giveup_on and giveup_limit > 0) else None
-            if bkey is not None:
+            if giveup_on and giveup_limit > 0:
+                from . import giveup
+                bkey = _boundary_key(lesson, action_type)
                 try:
-                    already = await giveup.boundary_failure_count(
+                    count = await giveup.record_boundary_failure(
                         pool, owner=agent_id, boundary_key=bkey)
                 except Exception:  # noqa: BLE001 — fail open: give-up must never break the pass
-                    already = 0
-                if already >= giveup_limit:
+                    count = 0
+                if count >= giveup_limit:
                     return await _give_up_boundary(pool, agent_id, goal_id, bkey, lesson)
             wa = await _maybe_workaround(
                 pool, embedder, backends=backends, model=model, agent_id=agent_id,
@@ -202,16 +233,6 @@ async def apply_remedy(
                 wa = await _acquire_capability(
                     pool, embedder, backends=backends, model=model, agent_id=agent_id,
                     goal_id=goal_id, lesson=lesson, timeout_s=timeout_s)
-            # T123: a genuine DEAD-END (no workaround, no viable acquisition) accrues boundary
-            # futility; the Nth dead-end tips the boundary to EXHAUSTED and gives up now.
-            if bkey is not None and _is_dead_end(wa):
-                try:
-                    count = await giveup.record_boundary_failure(
-                        pool, owner=agent_id, boundary_key=bkey)
-                except Exception:  # noqa: BLE001 — fail open
-                    count = 0
-                if count >= giveup_limit:
-                    return await _give_up_boundary(pool, agent_id, goal_id, bkey, lesson)
             return wa
         return "surfaced" if remedy == RESPECT_POLICY else "noop"
     except Exception as e:  # noqa: BLE001 — a remedy must never break the distillation pass
