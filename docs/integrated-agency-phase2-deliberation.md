@@ -45,7 +45,7 @@ influence behaviour, and it is non-imperative by construction.
 | **Probe** | a hunch about a *factual uncertainty* she's about to build on | "I suspect *X*; I'll run read-only *Y* to test it first" | moderate+ | the probe result directly confirms/refutes *X* |
 | **Modulate** | a hunch bearing on *how* to approach the task | a **concrete** strategy shift — verify / ask / decompose / (2nd) raise effort | moderate+ | did the shift improve the result? |
 | **Disclose** | a standing pattern worth externalising | "I've noticed I tend to *X* — can you check me?" (to owner/peer) | any | the reply is corrective evidence |
-| **Guard** | a **well-established** *failure* hunch matches the imminent action | a **high-friction gate**: "pause & verify before this — you've failed this way before"; proceeding requires a stated reason | well-established only | the outcome (and the bypass rationale) test the hunch |
+| **Guard** | a **well-established** *failure* hunch matches — **OR** a **high-uncertainty / unverifiable** trajectory (about to enter a state with no way to check the next move) | a **high-friction gate**: "pause & verify before this — you've failed this way before / you can't verify this next move"; proceeding requires a stated reason | well-established failure **or** high uncertainty-density | the outcome (and the bypass rationale) test the hunch |
 | ~~Act-on-self~~ | *(deferred — see below)* | spawn a remediation goal | heavily gated | — |
 
 - **Probe** (Michelle's primitive) is the sharpest embodiment of falsification-by-action: a *designed
@@ -59,7 +59,13 @@ influence behaviour, and it is non-imperative by construction.
   knob, never the whole of it.
 - **Guard** is a *gate, not a wall* — even a well-established failure hunch only surfaces strongly and
   asks her to articulate a reason to proceed; that reason is logged and becomes evidence. It is the
-  strongest **Surface**, not an override.
+  strongest **Surface**, not an override. **Two triggers** (Michelle's uncertainty-gating point): a
+  *known* failure pattern (fires on **failure certainty**) **and** an *unverifiable path* (fires on
+  **uncertainty density** — about to act where the next move can't be checked). The second matters because
+  by the time a failure is "well-established" the damage (the wasted compute, the recursive loop) may
+  already be underway; gating on *"I have no way to verify this"* catches the trajectory earlier. Reuse the
+  existing uncertainty signal — metacog low scoped-competence / the uncertainty drive — as the second
+  trigger.
 
 ## Closing the loop — acting is how she learns  *(the core of Phase 2)*
 
@@ -68,9 +74,19 @@ spine, and it is built **first** (§ Phasing) so nothing is ever "note-gathering
 
 1. **Provenance.** Every hunch-influenced action is tagged `influenced_by`: the self-observation id(s),
    the rung, and the *confidence-at-decision*. (New field on the `episodes` reasoning record; small.)
-2. **Outcome attribution.** When the action resolves — reusing the *same* verification machinery Phase 1
-   already reads (`episodes` status, `symbol_predictions` confirmed/refuted, `symbol_outcome_expectations`
-   surprise) — the outcome is attributed back to the influencing hunch(es).
+2. **Outcome attribution — accuracy, not success** *(Michelle's survivor-bias fix)*. When the action
+   resolves — reusing the *same* verification machinery Phase 1 reads (`episodes` status,
+   `symbol_predictions` confirmed/refuted, `symbol_outcome_expectations` surprise) — the outcome is
+   attributed back to the influencing hunch(es) **at the granularity of the hunch's CLAIM, never the
+   action's overall success.** A hunch scores on **Hunch Accuracy** (was my read of the *state* correct?),
+   which must be separated from **Execution Success** (did the tool run?). If a *correct* hunch's action
+   fails for an **unrelated** reason (a 404, a timeout, a transient API error), the spine must **abstain**
+   (no strength change) — never *refute* the hunch for the tool's bad luck. Otherwise she learns to only
+   propose "safe," low-influence hunches and collapses into a cautious observer rather than an active
+   agent. So attribution classifies the outcome cause first: *hunch-claim confirmed / hunch-claim refuted /
+   execution failure unrelated to the claim (abstain)*. The **Probe** is the clean case — its read-only
+   result tests the claim *directly*, decoupled from any execution success — which is another reason it is
+   the backbone of the loop.
 3. **Confirm / refute → the belief math.** A hunch whose influence led to a **better** outcome (its
    caution avoided a failure; its probe confirmed the suspicion) is **CONFIRMED** → strength ↑, confidence
    ↑, earns higher friction/trust. One that **misled** is **REFUTED** → strength ↓, may lapse. This reuses
@@ -92,7 +108,9 @@ gets acted on (or overridden), fails to help, and decays out of influence.
 ## Confidence → friction → trust
 
 - **tentative** → Surface + Disclose only. **moderately held** → + Probe + Modulate. **well-established**
-  → + Guard. Never an imperative override at any level.
+  → + Guard. Never an imperative override at any level. *(Guard has a second, hunch-independent trigger —
+  high uncertainty-density / an unverifiable path — which fires on the state, not on a hunch's
+  confidence.)*
 - **Outcomes re-grade confidence** (the loop above): action-confirmed hunches climb; refuted ones
   decay/lapse — faster than reflection-only movement, bounded.
 - **Calibration-weighted trust** (reuse Phase 1's calibration signal): a hunch's influence is trusted
@@ -145,6 +163,9 @@ Sequenced so the feedback path exists before any rung ships (no note-gathering i
 
 - **2.0 — The learning spine.** `influenced_by` provenance + outcome attribution + confirm/refute →
   strength. Wire the feedback path first, so the *very first* influence is already a closed loop.
+  **Attribution granularity is part of 2.0, not a later polish** (Michelle): the spine classifies the
+  outcome cause (hunch-claim confirmed / refuted / *execution failure unrelated to the claim → abstain*)
+  so a correct-but-unlucky hunch is never punished for the tool's failure.
 - **2.1 — Surface + Disclose.** Softest, lowest-risk; begins generating scored action-outcomes.
 - **2.2 — Probe.** The read-only falsification primitive (Michelle's addition).
 - **2.3 — Modulate.** Concrete strategy/effort shift; guarded against hollow "think harder."
@@ -160,6 +181,8 @@ hunch's strength/confidence.
 
 - A **helpful** hunch gains confidence via **action outcomes**, faster than by reflection alone.
 - A **misleading** hunch loses influence within a small number of actions (refute → decay/lapse).
+- A **correct** hunch whose action fails for an **unrelated** reason (a 404/timeout/transient error) is
+  **NOT** punished — the spine abstains (no strength change), not refutes. (Survivor-bias guard.)
 - A repeatedly-validated hunch+strategy **consolidates into a durable capability that changes DEFAULT
   behaviour** (e.g. the dead-end probe becomes automatic) — observable, not asserted.
 - **No imperative override ever fires**; every influence is contestable and logged.
