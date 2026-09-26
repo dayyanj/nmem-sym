@@ -961,6 +961,242 @@ async def abandon_stale_goals(pool, max_impasse_cycles: int | None = None,
     return len(rows)
 
 
+# ── T072: backlog drain (nightly, gated by goal_retention_enabled) ────────────────────────────────
+# run_retention prunes hypotheses/predictions/analogies but never symbol_goals, so goals grow
+# unbounded. These two functions + a terminal-goal TTL prune in run_retention drain the backlog:
+# stale-unapproved acquisitions → abandoned, and pre-dedup-arming OPEN duplicates → merged into a
+# canonical survivor (abandon-with-provenance). Both bounded, both inert unless goal_retention_enabled.
+
+
+async def abandon_stale_acquisitions(pool, owner_agent: str | None = None,
+                                     max_per_cycle: int | None = None) -> int:
+    """T072: abandon pending awaiting_approval ACQUISITION goals left unapproved past
+    ``retention_acquisition_stale_days``. An acquisition surfaced for founder approval is inert
+    (never auto-run) and the observed backlog is 369 near-duplicates for a single underlying need;
+    one that sits unapproved for a week is declined-by-neglect → abandon it (it then ages into the
+    terminal prune). Keyed on updated_at so a re-surfaced/re-affirmed acquisition survives. Direct
+    UPDATE (no procedure reward — this is a drain, not a real outcome). Inert unless
+    goal_retention_enabled."""
+    if not config.settings.goal_retention_enabled:
+        return 0
+    days = int(config.settings.retention_acquisition_stale_days)
+    cap = int(max_per_cycle if max_per_cycle is not None
+              else config.settings.goal_collapse_max_per_cycle)
+    result = await pool.execute(
+        f"""
+        UPDATE symbol_goals SET status='abandoned', resolved_at=NOW(), updated_at=NOW(),
+            source_ref = COALESCE(source_ref, '{{}}'::jsonb)
+                         || jsonb_build_object('drain_reason', 'stale_unapproved_acquisition')
+        WHERE id IN (
+            SELECT id FROM symbol_goals
+            WHERE source_type = 'acquisition'
+              AND status = ANY($1::text[])
+              AND plan_state = 'awaiting_approval'
+              AND updated_at < NOW() - make_interval(days => $2)
+              AND ($3::text IS NULL OR owner_agent = $3)
+            ORDER BY updated_at ASC
+            LIMIT {cap}
+        )
+        """,
+        list(ACTIVE_STATUSES), days, owner_agent)
+    n = int(result.split()[-1]) if result else 0
+    if n:
+        log.info("T072 drain: abandoned %d stale unapproved acquisition goal(s) (>%dd)", n, days)
+    return n
+
+
+async def _goal_ancestry_related(pool, a_id: int, b_id: int, max_depth: int = 32) -> bool:
+    """True if a and b are in an ancestor/descendant relationship along parent_id (either direction).
+    Used to REFUSE merging a goal into its own ancestor/descendant: those are a decomposition
+    HIERARCHY, not duplicates (merging a parent into its sub-step destroys real structure), and
+    re-parenting the dup's children onto a survivor that lives inside the dup's subtree would create a
+    parent_id CYCLE — which the unbounded progress-propagation walk would then loop on (review MED).
+    Bounded walk; fail-safe (on error, treat as related → skip the merge)."""
+    try:
+        for start, target in ((a_id, b_id), (b_id, a_id)):
+            cur, seen = start, 0
+            while cur is not None and seen < max_depth:
+                parent = await pool.fetchval(
+                    "SELECT parent_id FROM symbol_goals WHERE id=$1", cur)
+                if parent is None:
+                    break
+                if int(parent) == target:
+                    return True
+                cur, seen = int(parent), seen + 1
+    except Exception as e:  # noqa: BLE001 — a walk hiccup must not risk an unsound merge
+        log.debug("goal ancestry check failed (treating as related, skipping merge): %s", e)
+        return True
+    return False
+
+
+async def _merge_goal_into(pool, dup_id: int, survivor_id: int) -> bool:
+    """Collapse ONE open duplicate into a canonical survivor: mark it abandoned with
+    source_ref.merged_into (auditable/recoverable — NOT deleted; it ages into terminal retention) and
+    re-parent its children to the survivor. Guarded on the dup still being open AND on the two not
+    being ancestry-related (no parent-into-child merge / no re-parent cycle). Returns True if it
+    merged."""
+    if dup_id == survivor_id:
+        return False
+    if await _goal_ancestry_related(pool, dup_id, survivor_id):
+        return False                            # hierarchy, not duplicates → never merge (review MED)
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            moved = await conn.fetchval(
+                """
+                UPDATE symbol_goals
+                SET status='abandoned', resolved_at=NOW(), updated_at=NOW(),
+                    source_ref = COALESCE(source_ref, '{}'::jsonb)
+                                 || jsonb_build_object('merged_into', $2::bigint,
+                                                       'drain_reason', 'duplicate_collapse')
+                WHERE id=$1 AND status = ANY($3::text[])
+                RETURNING id
+                """,
+                dup_id, survivor_id, list(ACTIVE_STATUSES))
+            if moved is None:
+                return False                    # raced (already terminal/merged) — skip
+            # Re-parent the dup's children to the survivor. `id <> $2` is belt-and-suspenders against a
+            # direct self-cycle; the ancestry guard above already precludes any cycle.
+            await conn.execute(
+                "UPDATE symbol_goals SET parent_id=$2, updated_at=NOW() "
+                "WHERE parent_id=$1 AND id <> $2",
+                dup_id, survivor_id)
+    return True
+
+
+async def collapse_duplicate_goals(pool, owner_agent: str | None = None,
+                                   max_per_cycle: int | None = None) -> int:
+    """T072: merge existing OPEN duplicate goals that predate goal_dedup arming into one canonical
+    survivor. create_goal now dedups NEW mints, but the pre-arming backlog (the 225-copy grep, the
+    near-dup acquisitions) still sits open. Two passes mirroring _find_duplicate_goal, both restricted
+    to OPEN goals and principal-isolated (never merge two people's commitments):
+      (1) EXACT objective match — a window over (owner, objective, principal); the highest-priority
+          (tie: oldest) row is the survivor, every other is merged into it.
+      (2) EMBEDDING similarity >= goal_dedup_similarity — each remaining open goal is merged into its
+          nearest STRICTLY-BETTER open survivor (higher priority, or equal priority + older) within
+          the threshold; targets already merged this cycle are excluded so no A→B→C chains form.
+    Merge = abandon-with-provenance (_merge_goal_into), not delete — a false merge is recoverable and
+    the dup ages into terminal retention. Bounded by goal_collapse_max_per_cycle. Inert unless
+    goal_retention_enabled."""
+    if not config.settings.goal_retention_enabled:
+        return 0
+    cap = int(max_per_cycle if max_per_cycle is not None
+              else config.settings.goal_collapse_max_per_cycle)
+    if cap <= 0:
+        return 0
+    merged_total = 0
+    merged_ids: set[int] = set()
+
+    # (1) EXACT — one query finds every duplicate row and its survivor within its (owner, objective,
+    #     principal) group. Survivor is rn=1; merge rn>1.
+    exact = await pool.fetch(
+        """
+        SELECT id, survivor FROM (
+            SELECT id,
+                   ROW_NUMBER() OVER w AS rn,
+                   FIRST_VALUE(id) OVER w AS survivor
+            FROM symbol_goals
+            WHERE status = ANY($1::text[]) AND ($2::text IS NULL OR owner_agent = $2)
+            WINDOW w AS (
+                PARTITION BY owner_agent, objective, COALESCE(source_ref->>'principal', '')
+                ORDER BY priority DESC, id ASC)
+        ) g
+        WHERE rn > 1
+        ORDER BY id ASC
+        """,
+        list(ACTIVE_STATUSES), owner_agent)
+    for r in exact:
+        if merged_total >= cap:
+            break
+        if await _merge_goal_into(pool, int(r["id"]), int(r["survivor"])):
+            merged_ids.add(int(r["id"]))
+            merged_total += 1
+
+    # (2) EMBEDDING similarity — for the re-phrasings exact match misses. Bounded by the remaining
+    #     budget; each candidate merges into its nearest strictly-better open survivor within threshold.
+    sim = float(config.settings.goal_dedup_similarity)
+    if merged_total < cap and sim < 1.0:
+        candidates = await pool.fetch(
+            """
+            SELECT id, objective_embedding AS emb, priority,
+                   COALESCE(source_ref->>'principal', '') AS prin, owner_agent
+            FROM symbol_goals
+            WHERE status = ANY($1::text[]) AND ($2::text IS NULL OR owner_agent = $2)
+              AND objective_embedding IS NOT NULL
+            ORDER BY priority DESC, id ASC
+            """,
+            list(ACTIVE_STATUSES), owner_agent)
+        for c in candidates:
+            if merged_total >= cap:
+                break
+            cid = int(c["id"])
+            if cid in merged_ids:
+                continue
+            # nearest STRICTLY-BETTER, still-open, not-already-merged survivor of the SAME owner +
+            # principal, within threshold. Strictly-better (priority>c OR priority=c AND id<c) keeps
+            # the merge direction consistent; excluding merged_ids stops merging into a dead TARGET.
+            # (An exact-pass survivor can still itself be merged later, so the merged_into PROVENANCE
+            # pointer may chain S→S2 — harmless, children re-parent correctly at each hop. The
+            # parent_id GRAPH stays acyclic via _merge_goal_into's ancestry guard.)
+            best = await pool.fetchrow(
+                """
+                SELECT id, 1 - (objective_embedding <=> $2::vector) AS similarity
+                FROM symbol_goals
+                WHERE status = ANY($1::text[])
+                  AND objective_embedding IS NOT NULL
+                  AND id <> $3
+                  AND id <> ALL($4::bigint[])
+                  AND owner_agent IS NOT DISTINCT FROM $5
+                  AND COALESCE(source_ref->>'principal', '') = $6
+                  AND (priority > $7 OR (priority = $7 AND id < $3))
+                ORDER BY objective_embedding <=> $2::vector ASC
+                LIMIT 1
+                """,
+                list(ACTIVE_STATUSES), c["emb"], cid, list(merged_ids),
+                c["owner_agent"], c["prin"], float(c["priority"]))
+            if best is None or float(best["similarity"]) < sim:
+                continue
+            if await _merge_goal_into(pool, cid, int(best["id"])):
+                merged_ids.add(cid)
+                merged_total += 1
+
+    if merged_total:
+        log.info("T072 drain: collapsed %d open duplicate goal(s) into canonical survivors", merged_total)
+    return merged_total
+
+
+async def prune_terminal_goals(pool, ttl_days: int | None = None, batch: int | None = None) -> int:
+    """T072: hard-prune TERMINAL goals (achieved/failed/abandoned) older than ``retention_goals_ttl_days``,
+    keyed on COALESCE(resolved_at, updated_at). FK-safe: goal_plans/goal_plan_steps are ON DELETE
+    CASCADE and parent_id is ON DELETE SET NULL, so children survive as roots. The failed-episode
+    LESSON lives in symbol_failures and procedure rewards were applied on the terminal transition, so
+    the goal row is pure accounting once ended. Batched (bounds lock/WAL). The TTL is enforced (config
+    ge=2) to stay above goal_dedup_terminal_cooldown_hours so pruning can't remove the rows dedup uses
+    to suppress a re-mint runaway. Inert unless goal_retention_enabled."""
+    if not config.settings.goal_retention_enabled:
+        return 0
+    ttl = int(ttl_days if ttl_days is not None else config.settings.retention_goals_ttl_days)
+    b = int(batch if batch is not None else config.settings.retention_batch)
+    total = 0
+    while True:
+        result = await pool.execute(
+            f"""
+            DELETE FROM symbol_goals WHERE ctid IN (
+                SELECT ctid FROM symbol_goals
+                WHERE status = ANY($1::text[])
+                  AND COALESCE(resolved_at, updated_at) < NOW() - make_interval(days => $2)
+                LIMIT {b}
+            )
+            """,
+            list(TERMINAL_STATUSES), ttl)
+        n = int(result.split()[-1]) if result else 0
+        total += n
+        if n < b:
+            break
+    if total:
+        log.info("T072 drain: pruned %d terminal goal(s) older than %dd", total, ttl)
+    return total
+
+
 async def discharge_stale_undertakings(pool, owner_agent: str | None = None) -> int:
     """T123 lever B (b): EXPIRE an actionable undertaking goal that never completes.
 

@@ -455,6 +455,21 @@ async def run_retention(pool) -> dict:
     # the agent's own journal via LTM), which is this plan's root cause #2. Retire
     # these rows there, not here.
 
+    # ── T072: symbol_goals backlog drain (run_retention never touched goals → unbounded growth).
+    #    Gated on goal_retention_enabled (default off; destructive). First COLLAPSE open duplicates
+    #    and ABANDON stale-unapproved acquisitions (both mark rows terminal), THEN TTL-prune terminal
+    #    goals. Order is immaterial for correctness (the prune only removes rows terminal for
+    #    > retention_goals_ttl_days, and freshly-abandoned rows are age-0), but collapse-then-prune
+    #    reads cleanly. try/except so a goals-table hiccup can't wedge the rest of retention. ──
+    if config.settings.goal_retention_enabled:
+        try:
+            from . import goals as _goals
+            counts["goals_collapsed"] = await _goals.collapse_duplicate_goals(pool)
+            counts["goals_stale_acq"] = await _goals.abandon_stale_acquisitions(pool)
+            counts["goals_terminal"] = await _goals.prune_terminal_goals(pool, batch=b)
+        except Exception as e:
+            log.warning("Retention: goal backlog drain skipped (fail-open): %s", e)
+
     total = sum(counts.values())
     if total:
         log.info(
