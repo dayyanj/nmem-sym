@@ -681,17 +681,22 @@ async def test_falsification_vector_datadrift_lapses_gentler_than_logic_error(mo
     monkeypatch.setattr(config.settings, "reflection_learning_enabled", True)
     monkeypatch.setattr(config.settings, "reflection_refute_decrement", 0.5)
     monkeypatch.setattr(config.settings, "reflection_refute_datadrift_decrement", 0.1)
+    monkeypatch.setattr(config.settings, "reflection_refute_epistemic_gap_decrement", 0.25)
     pool = _Pool()
     _seed_obs(pool, "m", "bias", "logic", strength=0.8, count=3, status="integrated")
     _seed_obs(pool, "m", "drift", "drifted", strength=0.8, count=3, status="integrated")
+    _seed_obs(pool, "m", "calibration", "sparse", strength=0.8, count=3, status="integrated")
     i1 = await refl.record_influence(pool, "m", "bias", "logic", action_ref="a1", rung="surface")
     await refl.resolve_influence(pool, i1, "refuted", refute_reason="logic_error")
     i2 = await refl.record_influence(pool, "m", "drift", "drifted", action_ref="a2", rung="surface")
     await refl.resolve_influence(pool, i2, "refuted", refute_reason="data_drift")
-    s_logic = pool.rows[("m", "bias", "logic")]["strength"]        # 0.8*(1-0.5) = 0.40
-    s_drift = pool.rows[("m", "drift", "drifted")]["strength"]     # 0.8*(1-0.1) = 0.72
-    assert round(s_logic, 3) == 0.4 and round(s_drift, 3) == 0.72
-    assert s_drift > s_logic                                        # correct-but-stale hunch barely punished
+    i3 = await refl.record_influence(pool, "m", "calibration", "sparse", action_ref="a3", rung="surface")
+    await refl.resolve_influence(pool, i3, "refuted", refute_reason="epistemic_gap")
+    s_logic = pool.rows[("m", "bias", "logic")]["strength"]        # 0.8*(1-0.5)  = 0.40 (full)
+    s_drift = pool.rows[("m", "drift", "drifted")]["strength"]     # 0.8*(1-0.1)  = 0.72 (gentle)
+    s_gap = pool.rows[("m", "calibration", "sparse")]["strength"]  # 0.8*(1-0.25) = 0.60 (medium)
+    assert round(s_logic, 3) == 0.4 and round(s_drift, 3) == 0.72 and round(s_gap, 3) == 0.6
+    assert s_logic < s_gap < s_drift                               # logic_error < epistemic_gap < data_drift
 
 
 @pytest.mark.asyncio

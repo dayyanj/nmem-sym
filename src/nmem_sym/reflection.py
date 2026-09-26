@@ -741,11 +741,15 @@ async def _apply_action_outcome(pool, owner_agent: str, kind: str, subject: str,
         if new > prior:                                 # a confirm that didn't move strength (w≈0) is not
             count += 1                                  # a corroboration — don't inflate the ≥2 gate (LOW-2)
     else:
-        # Falsification Vector: data_drift lapses gently (right hunch, world moved); logic_error (default)
-        # takes the full decrement (flawed inference).
-        decr = (float(config.settings.reflection_refute_datadrift_decrement)
-                if refute_reason == "data_drift"
-                else float(config.settings.reflection_refute_decrement))
+        # Falsification Vector: data_drift lapses gently (right hunch, world moved); epistemic_gap is
+        # medium (sound reasoning, sparse data — don't punish the system's blindness as a logic fault);
+        # logic_error (default) takes the full decrement (flawed inference).
+        if refute_reason == "data_drift":
+            decr = float(config.settings.reflection_refute_datadrift_decrement)
+        elif refute_reason == "epistemic_gap":
+            decr = float(config.settings.reflection_refute_epistemic_gap_decrement)
+        else:
+            decr = float(config.settings.reflection_refute_decrement)
         new = prior * (1.0 - decr * w)
     new = max(0.0, min(1.0, new))
     status = "integrated" if (new >= thresh and count >= 2) else "forming"
@@ -886,9 +890,11 @@ _JUDGE_SYSTEM = (
     "CONSERVATIVE: 'abstain' is the default; choose confirmed/refuted only on clear evidence in the record.\n"
     "When (and only when) your verdict is 'refuted', also return a `reason`: 'data_drift' if the observation "
     "WAS accurate but the situation has since CHANGED (a once-true pattern no longer holds — the world "
-    "moved, your reasoning wasn't wrong), or 'logic_error' if the inference was FLAWED from the start (you "
-    "misread the pattern). This distinction matters: data_drift should fade the belief gently; logic_error "
-    "is a real mistake to learn from."
+    "moved, your reasoning wasn't wrong); 'logic_error' if the inference was FLAWED from the start (you "
+    "misread the pattern); or 'epistemic_gap' if your reasoning was SOUND but the record was too SPARSE to "
+    "support the conclusion (the evidence was never there — not that it changed, not that you reasoned "
+    "badly). data_drift fades the belief gently; epistemic_gap trims it moderately (don't over-trust a "
+    "conclusion the data can't carry); logic_error is a real mistake to learn from."
 )
 _JUDGE_SCHEMA = {
     "type": "object",
@@ -896,7 +902,8 @@ _JUDGE_SCHEMA = {
         "type": "object",
         "properties": {"i": {"type": "integer"},          # the hunch's index in the list (robust key —
                        "verdict": {"type": "string", "enum": list(_VALID_CAUSES)},    # no subject echo)
-                       "reason": {"type": "string", "enum": ["data_drift", "logic_error"]}},  # refute only
+                       "reason": {"type": "string",                                          # refute only
+                                  "enum": ["data_drift", "epistemic_gap", "logic_error"]}},
         "required": ["i", "verdict"],
     }}},
     "required": ["verdicts"],
@@ -949,7 +956,8 @@ async def _llm_judge_hunches(backends: list, model: str, hunches: list[dict], di
     for v in (data.get("verdicts") if isinstance(data, dict) else None) or []:
         if isinstance(v, dict) and v.get("verdict") in _VALID_CAUSES and isinstance(v.get("i"), int) \
                 and 0 <= v["i"] < n:
-            reason = v.get("reason") if v.get("reason") in ("data_drift", "logic_error") else None
+            reason = (v.get("reason")
+                      if v.get("reason") in ("data_drift", "epistemic_gap", "logic_error") else None)
             out[v["i"]] = {"verdict": v["verdict"], "reason": reason}
     return out
 
