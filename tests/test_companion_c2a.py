@@ -185,6 +185,42 @@ class RelPool:
         return None
 
     async def fetchval(self, sql, *a):
+        # T083: model note_thread's atomic array upsert (update element by id, else append) — one
+        # statement, matched by its unique "open_threads = CASE" fragment (distinct from any other
+        # open_threads write). Faithful to the real UPDATE ... RETURNING TRUE.
+        if "UPDATE symbol_relationships" in sql and "open_threads = CASE" in sql:
+            owner, pref, tid, entry_json = a[0], a[1], a[2], a[3]
+            row = self._find(owner, pref)
+            if row is None:
+                return None
+            threads = row.get("open_threads")
+            threads = json.loads(threads) if isinstance(threads, str) else list(threads or [])
+            entry = json.loads(entry_json)
+            for i, t in enumerate(threads):
+                if t.get("id") == tid:
+                    threads[i] = entry
+                    break
+            else:
+                threads.append(entry)
+            row["open_threads"] = json.dumps(threads)
+            return True
+        # T083: model resolve_thread's atomic status set — only when the status actually changes
+        # (RETURNING TRUE iff a row matched the EXISTS guard; None otherwise).
+        if "UPDATE symbol_relationships" in sql and "jsonb_set(e, '{status}'" in sql:
+            owner, key, tid, status = a[0], a[1], a[2], a[3]
+            row = self._find(owner, key)
+            if row is None:
+                return None
+            threads = row.get("open_threads")
+            threads = json.loads(threads) if isinstance(threads, str) else list(threads or [])
+            changed = False
+            for t in threads:
+                if t.get("id") == tid and t.get("status") != status:
+                    t["status"] = status
+                    changed = True
+            if changed:
+                row["open_threads"] = json.dumps(threads)
+            return True if changed else None
         if "ON CONFLICT (owner_agent, person_ref)" in sql:
             (owner, pref, lca, lra, cad, rec, threads, inti, cost, cost_at, temper, meta) = a
             existing = self._find(owner, pref)

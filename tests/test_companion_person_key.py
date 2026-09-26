@@ -2,6 +2,8 @@
 (``person:<id>`` via the person-alias substrate), so a relate the voice ChannelSink delivers is
 addressed by the same id the on-call speaker resolves to, and a person's several id-strings converge
 on ONE Relationship."""
+import json
+
 import pytest
 
 from nmem_sym import config as cfg
@@ -54,6 +56,43 @@ class _Pool:
                      if r["owner_agent"] == owner and r["person_ref"] == pref), None)
 
     async def fetchval(self, sql, *a):
+        # T083: note_thread's atomic array upsert (update-by-id-else-append), matched by its unique
+        # "open_threads = CASE" fragment — routed through fetchval (RETURNING TRUE), so it does NOT
+        # collide with the reconcile-merge UPDATE modelled in execute().
+        if "UPDATE symbol_relationships" in sql and "open_threads = CASE" in sql:
+            owner, pref, tid, entry_json = a[0], a[1], a[2], a[3]
+            row = next((r for r in self.rels
+                        if r["owner_agent"] == owner and r["person_ref"] == pref), None)
+            if row is None:
+                return None
+            threads = row.get("open_threads")
+            threads = json.loads(threads) if isinstance(threads, str) else list(threads or [])
+            entry = json.loads(entry_json)
+            for i, t in enumerate(threads):
+                if t.get("id") == tid:
+                    threads[i] = entry
+                    break
+            else:
+                threads.append(entry)
+            row["open_threads"] = json.dumps(threads)
+            return True
+        # T083: resolve_thread's atomic status set (only when it changes).
+        if "UPDATE symbol_relationships" in sql and "jsonb_set(e, '{status}'" in sql:
+            owner, key, tid, status = a[0], a[1], a[2], a[3]
+            row = next((r for r in self.rels
+                        if r["owner_agent"] == owner and r["person_ref"] == key), None)
+            if row is None:
+                return None
+            threads = row.get("open_threads")
+            threads = json.loads(threads) if isinstance(threads, str) else list(threads or [])
+            changed = False
+            for t in threads:
+                if t.get("id") == tid and t.get("status") != status:
+                    t["status"] = status
+                    changed = True
+            if changed:
+                row["open_threads"] = json.dumps(threads)
+            return True if changed else None
         if "ON CONFLICT (owner_agent, person_ref)" in sql:
             owner, pref, threads, temper, meta = a[0], a[1], a[6], a[10], a[11]
             existing = next((r for r in self.rels

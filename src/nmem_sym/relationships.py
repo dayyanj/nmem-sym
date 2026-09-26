@@ -543,19 +543,36 @@ async def note_thread(
         except (TypeError, ValueError):
             due_f = None
     tid = thread_id or _thread_id_for(person_ref, summary)
-    rel = await get_relationship(pool, owner_agent=owner_agent, person_ref=person_ref)
-    threads = list(rel.open_threads) if rel is not None else []
     entry = {"id": tid, "summary": summary[:400], "salience": salience_f,
              "due_at": due_f, "status": "open"}
-    for i, t in enumerate(threads):
-        if t.get("id") == tid:
-            threads[i] = entry
-            break
-    else:
-        threads.append(entry)
-    ok = await upsert_relationship(
-        pool, owner_agent=owner_agent, person_ref=person_ref, open_threads=threads)
-    return tid if ok is not None else None
+    # T083: mutate open_threads with a SINGLE server-side atomic statement (no read-modify-write) so
+    # two concurrent note/resolve calls can't lose each other's update. First ensure the row exists
+    # (create-with-seeded-temperament if absent — open_threads left untouched: '[]' on create,
+    # preserved on update; upsert also migrates any stranded non-canonical key to canonical), then
+    # update-element-by-id-else-append in one UPDATE. Mirrors the atomic jsonb_set pattern already
+    # used for the unreciprocated-streak key.
+    if await upsert_relationship(pool, owner_agent=owner_agent, person_ref=person_ref) is None:
+        return None  # disabled / missing key / row-ensure failed
+    try:
+        ok = await pool.fetchval(
+            """
+            UPDATE symbol_relationships
+               SET open_threads = CASE
+                     WHEN open_threads @> jsonb_build_array(jsonb_build_object('id', $3::text))
+                     THEN (SELECT jsonb_agg(CASE WHEN e->>'id' = $3 THEN $4::jsonb ELSE e END)
+                             FROM jsonb_array_elements(open_threads) e)
+                     ELSE open_threads || $4::jsonb
+                   END,
+                   updated_at = NOW()
+             WHERE owner_agent = $1 AND person_ref = $2
+            RETURNING TRUE
+            """,
+            owner_agent, person_ref, tid, json.dumps(entry),
+        )
+    except Exception as e:  # noqa: BLE001 — durable relational write; surface the loss, never raise
+        log.warning("note_thread atomic upsert failed (non-fatal; thread may be lost): %s", e)
+        return None
+    return tid if ok else None
 
 
 # ── Unreciprocated streak (the C3b time-in-unaddressed-state backoff signal) ───────────────────
@@ -719,16 +736,32 @@ async def resolve_thread(
     True iff a matching thread's status changed."""
     if not _enabled() or not person_ref or not thread_id:
         return False
-    rel = await get_relationship(pool, owner_agent=owner_agent, person_ref=person_ref)
-    if rel is None:
+    if not await _ensure_table(pool):
         return False
-    threads = list(rel.open_threads)
-    changed = False
-    for t in threads:
-        if t.get("id") == thread_id and t.get("status") != status:
-            t["status"] = status
-            changed = True
-    if changed:
-        await upsert_relationship(
-            pool, owner_agent=owner_agent, person_ref=person_ref, open_threads=threads)
-    return changed
+    # T083: single atomic UPDATE — set the matching thread's status in place (no read-modify-write),
+    # and ONLY when it actually changes (EXISTS guard on a differing status), so the return value is
+    # honest and a persist failure raises (→ False) instead of being silently reported as changed.
+    # Resolve the row key exactly as get_relationship does (canonical, falling back to a stranded
+    # non-canonical key) so a thread noted before key-migration is still closable.
+    try:
+        canon = await canonical_person_ref(pool, owner_agent=owner_agent, ref=person_ref)
+        key = await _existing_key_for(pool, owner_agent=owner_agent, canon=canon) or canon
+        changed = await pool.fetchval(
+            """
+            UPDATE symbol_relationships
+               SET open_threads = (SELECT jsonb_agg(
+                       CASE WHEN e->>'id' = $3 THEN jsonb_set(e, '{status}', to_jsonb($4::text))
+                            ELSE e END)
+                     FROM jsonb_array_elements(open_threads) e),
+                   updated_at = NOW()
+             WHERE owner_agent = $1 AND person_ref = $2
+               AND EXISTS (SELECT 1 FROM jsonb_array_elements(open_threads) e
+                            WHERE e->>'id' = $3 AND e->>'status' IS DISTINCT FROM $4)
+            RETURNING TRUE
+            """,
+            owner_agent, key, thread_id, status,
+        )
+    except Exception as e:  # noqa: BLE001 — durable relational write; surface the loss, never raise
+        log.warning("resolve_thread atomic update failed (non-fatal): %s", e)
+        return False
+    return bool(changed)
