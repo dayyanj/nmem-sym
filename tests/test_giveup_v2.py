@@ -111,6 +111,23 @@ async def test_scout_inert_when_v2_off(conn, monkeypatch):
     assert await _ps(conn, gid) == "shelved"
 
 
+async def test_scout_caps_reactivations_per_cycle(conn, _v2_on, monkeypatch):
+    """Re-awakening-storm guard (Michelle's watch-item): the scout un-shelves at most
+    giveup_rescout_max_per_cycle goals per cycle; the rest stay shelved (still env-eligible) and
+    reopen next cycle."""
+    monkeypatch.setattr(sym_config.settings, "giveup_rescout_max_per_cycle", 2)
+    gids = [await _shelved_goal(conn, gen=0) for _ in range(5)]
+    await _bump_registry(conn)                             # env changed for ALL five
+    n = await goals_mod.rescout_shelved_boundaries(conn, owner_agent=_OWNER)
+    assert n == 2                                          # capped this cycle
+    states = [await _ps(conn, g) for g in gids]
+    assert states.count("none") == 2 and states.count("shelved") == 3
+    # next cycle drains the remainder (still env-eligible)
+    n2 = await goals_mod.rescout_shelved_boundaries(conn, owner_agent=_OWNER)
+    assert n2 == 2
+    assert [await _ps(conn, g) for g in gids].count("none") == 4
+
+
 async def test_shelve_matching_open_siblings(conn, _v2_on):
     # a shelved-topic in the store, and an OPEN goal whose target_emb matches it
     await giveup.record_giveup_topic(conn, owner=_OWNER, boundary_key="auth:github",

@@ -248,6 +248,12 @@ async def distill_failures(
             lesson["failure_class"] = "policy_blocked"
         remedy = REMEDY_FOR_CLASS.get(lesson["failure_class"], "")   # Phase B.1 classification
         persisted = (mode == "canary")   # canary "persists" by observing (log below)
+        # T073: a remedy that hit a TRANSIENT LLM outage (`transient_error` — timeout/transport/parse)
+        # must not retire the episode — the goal is unchanged, so leave it undistilled to retry a later
+        # cycle. Any legitimate terminal outcome (workaround/acquisition/capability_gap/…) AND a
+        # DETERMINISTIC `error` (a poison row — retiring it bounds the retry, review Finding 1) still
+        # stamp.
+        remedy_transient_error = False
         try:
             if mode == "active":
                 ok = await record_failure(
@@ -285,6 +291,7 @@ async def distill_failures(
                         lesson=lesson, timeout_s=timeout_s)
                     log.info("postmortem[remedy] goal=%s remedy=%s -> %s",
                              ep.get("goal_id"), remedy, act)
+                    remedy_transient_error = (act == "transient_error")  # T073: retry, don't retire
             else:  # canary
                 log.info("postmortem[canary] ep=%s class=%s remedy=%s reason=%s recover=%s",
                          ep.get("id"), lesson["failure_class"], remedy,
@@ -292,8 +299,9 @@ async def distill_failures(
         except Exception as e:  # noqa: BLE001 — one bad episode must not wedge the pass
             log.warning("postmortem: processing failed for episode %s: %s", ep.get("id"), e)
         # Stamp ONLY if the lesson actually persisted (active write ok) or was observed (canary) —
-        # a transient write/LLM failure must not permanently retire the episode (codex P2).
-        if persisted:
+        # a transient write/LLM failure must not permanently retire the episode (codex P2) — AND the
+        # remedy didn't hit a transient transport error (T073: the goal is unchanged, retry later).
+        if persisted and not remedy_transient_error:
             try:
                 await pool.execute(_STAMP_SQL, ep.get("id"))
             except Exception as e:  # noqa: BLE001

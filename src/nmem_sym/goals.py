@@ -1042,6 +1042,8 @@ async def rescout_shelved_boundaries(pool, owner_agent: str | None = None) -> in
     giveup_v2_enabled. Mirrors assess_and_defer_goals' registry-driven re-assess of `deferred` goals."""
     if not (config.settings.giveup_v2_enabled and config.settings.capability_giveup_enabled):
         return 0
+    # Fair-rotation ordered (highest priority, then longest-shelved first) so a capped cycle covers
+    # the most-wanted / oldest goals; the rest stay env-changed-eligible and reopen next cycle.
     rows = await pool.fetch(
         """
         SELECT id, source_ref->>'shelved_boundary' AS bkey,
@@ -1049,26 +1051,37 @@ async def rescout_shelved_boundaries(pool, owner_agent: str | None = None) -> in
         FROM symbol_goals
         WHERE plan_state = 'shelved' AND source_ref ? 'shelved_boundary'
           AND ($1::text IS NULL OR owner_agent = $1)
+        ORDER BY priority DESC, (source_ref->>'shelved_at') ASC
         """, owner_agent)
     if not rows:
         return 0
     from . import planning, giveup
     current_gen = await planning.registry_generation(pool, owner_agent)
     decay = float(config.settings.giveup_rescout_count_decay)
+    # T123 v2 / re-awakening-storm cap (Michelle's watch-item): bound un-shelves per cycle so a large
+    # shelved backlog can't all reopen at once on an env change (mirrors T109's plan-fan-out throttle).
+    cap = config.settings.giveup_rescout_max_per_cycle
     decayed: set = set()
     reactivated = 0
     for r in rows:
+        if reactivated >= cap:
+            break                       # per-cycle reactivation budget spent → rest reopen next cycle
         gen = r["gen"]
         if gen is not None and current_gen <= int(gen):
             continue                    # environment unchanged since shelve → stay shelved
+        # Reopen FIRST (guarded) so a raced/concurrently-changed row neither inflates the count nor
+        # triggers a wasted decay (review Finding 4). Only a real un-shelve counts toward the cap.
+        moved = await pool.fetchval(
+            "UPDATE symbol_goals SET plan_state='none', status='pending', updated_at=NOW() "
+            "WHERE id=$1 AND plan_state='shelved' AND ($2::text IS NULL OR owner_agent=$2) "
+            "RETURNING id",
+            r["id"], owner_agent)
+        if moved is None:
+            continue                    # raced (already reopened/resolved) — don't count or decay
         bkey = r["bkey"]
         if bkey and bkey not in decayed:
             await giveup.decay_boundary(pool, owner=owner_agent, boundary_key=bkey, factor=decay)
             decayed.add(bkey)
-        await pool.execute(
-            "UPDATE symbol_goals SET plan_state='none', status='pending', updated_at=NOW() "
-            "WHERE id=$1 AND plan_state='shelved' AND ($2::text IS NULL OR owner_agent=$2)",
-            r["id"], owner_agent)
         reactivated += 1
     if reactivated:
         log.info("scout: reopened %d shelved goal(s) across %d boundary(ies) on env change (T123 v2)",
@@ -1203,6 +1216,18 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None, graph=
     threshold = config.settings.goal_impasse_threshold
     interval = config.settings.goal_feasibility_reassess_interval_s
     registry_on = config.settings.goal_registry_enabled
+    # T109: shared per-cycle budget on the costly try_plan_goal LLM fan-out, across BOTH cohorts. A
+    # registry_generation bump changes every deferred goal's feasibility fingerprint (T107 Slice C
+    # boot), so cohort-2 would otherwise fire one synchronous ~12s plan call per backlog row in a
+    # single tick. Once spent, cohort-1 goals still PARK cheaply (deferred, no churn) and cohort-2
+    # rows are left untouched (stale fingerprint/clock preserved) so they re-qualify and drain over
+    # successive cycles at this rate. Counts each try_plan_goal INVOCATION (each a POTENTIAL ~12s HTTP
+    # call); a few are cheap no-ops (empty registry / deterministic catch-all), so the count is a
+    # CONSERVATIVE over-estimate — the safe direction for a cap: never MORE than plan_budget real calls,
+    # at worst a mixed-owner burst defers an expensive plan by a cycle (self-correcting). Fine on
+    # single-owner Michelle where every invocation is same-owner (review Finding 2).
+    plan_budget = config.settings.goal_plan_llm_max_per_cycle
+    plans_attempted = 0
     deferred = 0
     reassessed = 0
     planned = 0
@@ -1225,7 +1250,10 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None, graph=
         row_owner = owner_agent if owner_agent is not None else row["owner_agent"]
         # G2a: try to PLAN first (atomically moves goal→planned + writes plan). If it plans, record a
         # `supported` assessment and move on; else fall through to the honest UNKNOWN→deferred path.
-        if registry_on:
+        # T109: past the per-cycle plan budget, SKIP the LLM attempt and just park (deferred) — the
+        # goal stops churning now and gets a plan attempt in a later cycle (cohort-2, fair-rotated).
+        if registry_on and plans_attempted < plan_budget:
+            plans_attempted += 1
             ok, reqs = await planning.try_plan_goal(
                 pool, graph, row["id"], row["objective"], row_owner,
                 source_type=row["source_type"], planner=planner)
@@ -1283,6 +1311,7 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None, graph=
             ) a ON TRUE
             WHERE g.plan_state = 'deferred' AND g.owner_agent = $1
               AND (a.next_assessment_at <= NOW() OR a.input_fingerprint <> $2)
+            ORDER BY a.next_assessment_at ASC NULLS FIRST
         """, owner_agent, current_fp)
     else:
         stale = await pool.fetch("""
@@ -1295,6 +1324,7 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None, graph=
                 WHERE goal_id = g.id ORDER BY created_at DESC LIMIT 1
             ) a ON TRUE
             WHERE g.plan_state = 'deferred'
+            ORDER BY a.next_assessment_at ASC NULLS FIRST
         """)
     # Per-owner decision (the authority): re-process only when the clock is due OR the goal's OWN
     # owner's fingerprint changed. No-op churn-free for unchanged owners (scoped, or an agent's
@@ -1306,8 +1336,14 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None, graph=
             fp_cache[row_owner] = await _feasibility_fingerprint(pool, row_owner)
         if not row["clock_due"] and row["fp"] == fp_cache[row_owner]:
             continue  # spuriously selected by the unscoped pre-filter — nothing changed for its owner
+        # T109: plan budget spent this cycle → leave the row DEFERRED and UNTOUCHED (no re-confirm
+        # write, so its stale fingerprint/clock are preserved) → it re-qualifies for selection next
+        # cycle and the backlog drains at the budgeted rate instead of storming a single tick.
+        if registry_on and plans_attempted >= plan_budget:
+            continue
         # G2a: a registry change (fingerprint bump) may mean this deferred goal can now be PLANNED.
         if registry_on:
+            plans_attempted += 1
             ok, reqs = await planning.try_plan_goal(
                 pool, graph, row["id"], row["objective"], row_owner,
                 source_type=row["source_type"], planner=planner)
@@ -1331,8 +1367,9 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None, graph=
         reassessed += 1
 
     if deferred or reassessed or planned:
-        log.info("Goal feasibility: planned %d, deferred %d new, re-assessed %d (owner=%s)",
-                 planned, deferred, reassessed, owner_agent or "-")
+        budget_note = " [plan budget SPENT]" if (registry_on and plans_attempted >= plan_budget) else ""
+        log.info("Goal feasibility: planned %d, deferred %d new, re-assessed %d, plan-attempts %d/%d (owner=%s)%s",
+                 planned, deferred, reassessed, plans_attempted, plan_budget, owner_agent or "-", budget_note)
     return {"deferred": deferred, "reassessed": reassessed, "planned": planned}
 
 

@@ -4,7 +4,8 @@ Mock-pool + fake-embedder + monkeypatched LLM (house style). Default off = no-op
 """
 import pytest
 
-from nmem_sym import failures, postmortem
+from nmem_sym import config as sym_config
+from nmem_sym import failures, postmortem, remedy
 
 pytestmark = pytest.mark.asyncio
 
@@ -91,6 +92,12 @@ async def test_active_writes_and_forwards_fields(_lesson, monkeypatch):
         wrote.append(k)
         return True
     monkeypatch.setattr(failures, "record_failure", spy)
+    # Isolate from the Phase-B.2 remedy path (this test asserts field-forwarding + stamping): on the
+    # bare fake pool apply_remedy would transiently error, which — post-T073 — correctly blocks the
+    # stamp. Stub it to a benign terminal outcome so the stamping assertion reflects lesson-persist.
+    async def remedy_noop(*a, **k):
+        return "noop"
+    monkeypatch.setattr(remedy, "apply_remedy", remedy_noop)
     pool = _Pool(rows=[_ep(id=9, goal=7)])
     out = await postmortem.distill_failures(
         pool, _Emb(), backends=["http://x"], model="m",
@@ -157,3 +164,56 @@ async def test_undistillable_episode_not_stamped_retries(monkeypatch):
         pool, _Emb(), backends=["http://x"], model="m", mode="active")
     assert out["distilled"] == 0
     assert not _stamped(pool)          # NOT retired — retry next cycle
+
+
+# ── T073: a TRANSIENT remedy error must not retire the (unchanged) episode ──
+
+async def test_transient_remedy_error_does_not_stamp(_lesson, monkeypatch):
+    """T073: the lesson persisted, but apply_remedy hit a TRANSIENT transport blip
+    ('transient_error') → the goal is UNCHANGED, so the episode stays undistilled to retry later."""
+    monkeypatch.setattr(sym_config.settings, "postmortem_remedy_goals", True)
+    async def wrote_ok(*a, **k):
+        return True
+    monkeypatch.setattr(failures, "record_failure", wrote_ok)
+    async def remedy_errors(*a, **k):
+        return "transient_error"                          # transient non-attempt sentinel
+    monkeypatch.setattr(remedy, "apply_remedy", remedy_errors)
+    pool = _Pool(rows=[_ep(id=21)])
+    out = await postmortem.distill_failures(
+        pool, _Emb(), backends=["http://x"], model="m", agent_id="michelle", mode="active")
+    assert out["written"] == 1                            # lesson DID persist
+    assert not _stamped(pool)                             # but episode NOT retired — retry
+
+
+async def test_deterministic_remedy_error_still_stamps(_lesson, monkeypatch):
+    """Review Finding 1: a DETERMINISTIC remedy failure ('error', a poison row) must still RETIRE
+    the episode — otherwise it re-distills+re-remedies (LLM cost) every cycle forever."""
+    monkeypatch.setattr(sym_config.settings, "postmortem_remedy_goals", True)
+    async def wrote_ok(*a, **k):
+        return True
+    monkeypatch.setattr(failures, "record_failure", wrote_ok)
+    async def remedy_errors(*a, **k):
+        return "error"                                    # deterministic failure — bounded, retire
+    monkeypatch.setattr(remedy, "apply_remedy", remedy_errors)
+    pool = _Pool(rows=[_ep(id=23)])
+    out = await postmortem.distill_failures(
+        pool, _Emb(), backends=["http://x"], model="m", agent_id="michelle", mode="active")
+    assert out["written"] == 1
+    assert _stamped(pool)                                 # retired — no unbounded retry loop
+
+
+async def test_terminal_remedy_outcome_still_stamps(_lesson, monkeypatch):
+    """A legitimate terminal remedy outcome (workaround/acquisition/capability_gap/…) retires the
+    episode as before — only the transient 'error' sentinel blocks the stamp."""
+    monkeypatch.setattr(sym_config.settings, "postmortem_remedy_goals", True)
+    async def wrote_ok(*a, **k):
+        return True
+    monkeypatch.setattr(failures, "record_failure", wrote_ok)
+    async def remedy_ok(*a, **k):
+        return "workaround:repo_search"                  # a real terminal outcome
+    monkeypatch.setattr(remedy, "apply_remedy", remedy_ok)
+    pool = _Pool(rows=[_ep(id=22)])
+    out = await postmortem.distill_failures(
+        pool, _Emb(), backends=["http://x"], model="m", agent_id="michelle", mode="active")
+    assert out["written"] == 1
+    assert _stamped(pool)                                 # retired normally

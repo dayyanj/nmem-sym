@@ -344,7 +344,16 @@ async def apply_remedy(
                     goal_id=goal_id, lesson=lesson, timeout_s=timeout_s)
             return wa
         return "surfaced" if remedy == RESPECT_POLICY else "noop"
+    except RemedyLLMUnavailable as e:
+        # TRANSIENT (timeout/transport/parse) — a non-attempt, not a real 'nothing to do'. Distinct
+        # from a deterministic failure so the postmortem caller can RETRY the (unchanged) episode
+        # without looping forever on a poison row (T073 / review Finding 1). apply_capability_remedy
+        # keeps its own "error" contract (competence backoff) — a separate function, untouched.
+        log.info("apply_remedy(%s) transient LLM outage for goal %s: %s", remedy, goal_id, e)
+        return "transient_error"
     except Exception as e:  # noqa: BLE001 — a remedy must never break the distillation pass
+        # DETERMINISTIC failure (a bug/poison row): surface as "error" but let the caller RETIRE the
+        # episode (stamp) so it can't re-distill+re-remedy every cycle unboundedly (review Finding 1).
         log.warning("apply_remedy(%s) failed for goal %s: %s", remedy, goal_id, e)
         return "error"
 

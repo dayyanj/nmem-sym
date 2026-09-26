@@ -509,8 +509,10 @@ async def test_competence_llm_failure_is_error_not_gap(monkeypatch):
     assert await _cap_call(_KPool()) == "error"          # NOT "capability_gap"
 
 
-async def test_capability_gap_llm_failure_is_error(monkeypatch):
-    """Goal path: a workaround-LLM outage → error, not a recorded capability_gap."""
+async def test_capability_gap_llm_failure_is_transient_error(monkeypatch):
+    """Goal path: a workaround-LLM outage → transient_error (a non-attempt, retryable), not a
+    recorded capability_gap. The distinct sentinel lets the postmortem caller retry the unchanged
+    episode without looping on a deterministic poison row (T073 / review Finding 1)."""
     async def descs(*a, **k):
         return [{"name": "query_db"}]
     monkeypatch.setattr(planning, "live_descriptors", descs)
@@ -519,7 +521,7 @@ async def test_capability_gap_llm_failure_is_error(monkeypatch):
     monkeypatch.setattr(remedy, "_workaround_llm", boom)
     out = await _call(_Pool(status="failed", obj="find X"), "capability_gap",
                       failure_class="external_precondition", lesson={"reason_failed": "x"})
-    assert out == "error"
+    assert out == "transient_error"
 
 
 class _FakeResp:

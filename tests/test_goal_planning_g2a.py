@@ -159,9 +159,11 @@ class _Conn:
 
 
 class _Pool:
-    def __init__(self, *, descriptors=None, new_rows=None, live_row=None, caps=0, gen=0):
+    def __init__(self, *, descriptors=None, new_rows=None, stale_rows=None,
+                 live_row=None, caps=0, gen=0):
         self._descriptors = descriptors or []
         self._new_rows = new_rows or []
+        self._stale_rows = stale_rows or []
         self.live_row = live_row
         self._caps = caps
         self._gen = gen
@@ -188,6 +190,8 @@ class _Pool:
             return self._descriptors
         if "AND impasse_cycles >= $1" in sql:
             return self._new_rows
+        if "JOIN LATERAL" in sql:
+            return self._stale_rows   # cohort-2 re-assess set
         if "plan_state = 'deferred'" in sql:
             return []             # no re-assess cohort
         return []
@@ -292,6 +296,62 @@ async def test_assess_defers_when_no_plan(monkeypatch):
                  new_rows=[{"id": 5, "objective": "research X", "owner_agent": None, "source_type": "decomposition"}])
     res = await assess_and_defer_goals(pool, owner_agent=None, graph=None, planner=_no_plan)
     assert res["planned"] == 0 and res["deferred"] == 1
+
+
+# ── T109: per-cycle plan-attempt budget throttles the try_plan_goal fan-out ──
+
+def _counting_planner():
+    """A plannable planner that records how many times it was CALLED (= plan attempts)."""
+    calls = {"n": 0}
+
+    async def _p(objective, descriptors):
+        calls["n"] += 1
+        return [{"step_index": 0, "actuator": descriptors[0]["name"], "args": {},
+                 "requirement": "do it", "expected_effect": "done", "depends_on": []}]
+    return _p, calls
+
+
+@pytest.mark.asyncio
+async def test_cohort1_past_budget_still_parks_no_churn(monkeypatch):
+    """Past the plan budget, cohort-1 impassed goals must still DEFER (park) — never left
+    un-processed to fall through to detect/abandon (the churn T109 guards against)."""
+    from nmem_sym.goals import assess_and_defer_goals
+    monkeypatch.setattr(sym_config.settings, "goal_planning_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "goal_registry_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "goal_plan_llm_max_per_cycle", 2)
+    planner, calls = _counting_planner()
+    new_rows = [{"id": i, "objective": f"research {i}", "owner_agent": None,
+                 "source_type": "decomposition"} for i in range(5)]
+    pool = _Pool(descriptors=[_reg_descriptor("web", id=7)], new_rows=new_rows)
+    res = await assess_and_defer_goals(pool, owner_agent=None, graph=None, planner=planner)
+    assert calls["n"] == 2                       # only 2 (costly) plan attempts made
+    assert res["planned"] == 2                   # the 2 attempted goals planned
+    assert res["deferred"] == 3                  # the other 3 parked cheaply (no plan attempt)
+    assert res["planned"] + res["deferred"] == 5  # ALL rows accounted for — none left to churn
+
+
+@pytest.mark.asyncio
+async def test_plan_budget_is_shared_across_cohorts(monkeypatch):
+    """The budget is one pool across cohort-1 (new impasse) + cohort-2 (re-assess): cohort-1
+    spends first, cohort-2 gets only the remainder, the rest of the backlog waits for next cycle."""
+    from nmem_sym.goals import assess_and_defer_goals
+    monkeypatch.setattr(sym_config.settings, "goal_planning_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "goal_registry_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "goal_plan_llm_max_per_cycle", 3)
+    planner, calls = _counting_planner()
+    new_rows = [{"id": i, "objective": f"new {i}", "owner_agent": None,
+                 "source_type": "decomposition"} for i in range(2)]
+    stale_rows = [{"id": 100 + i, "objective": f"stale {i}", "owner_agent": None,
+                   "source_type": "decomposition", "assess_id": 900 + i,
+                   "fp": "old", "clock_due": True} for i in range(5)]
+    pool = _Pool(descriptors=[_reg_descriptor("web", id=7)],
+                 new_rows=new_rows, stale_rows=stale_rows)
+    res = await assess_and_defer_goals(pool, owner_agent=None, graph=None, planner=planner)
+    assert calls["n"] == 3                        # 2 (cohort-1) + 1 (cohort-2 remainder) = budget
+    assert res["planned"] == 3                    # all attempted goals planned
+    # The 4 un-attempted stale rows were left UNTOUCHED (no re-confirm write) so they re-qualify
+    # next cycle — reassessed counts only rows that were re-confirmed unknown, here 0.
+    assert res["reassessed"] == 0
 
 
 # ── register_actuators: idempotent-on-hash, supersede-on-change ──
