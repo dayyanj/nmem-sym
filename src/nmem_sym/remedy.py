@@ -115,6 +115,25 @@ def _boundary_key(lesson: dict, action_type: str) -> str:
     return f"cap:{spec}" if spec != "unknown" else f"cap:{_norm_action(action_type)}"
 
 
+def _structural_boundary(lesson: dict) -> bool:
+    """T123 v2 slice 2: does this failure carry a HARD structural boundary signal (auth/permission,
+    network, outside-roots) — a wall where retrying the same way cannot help — REGARDLESS of how the
+    LLM classifier bucketed it? MISSING (404/not-found) is deliberately EXCLUDED (ambiguous: the thing
+    may have moved / a different path may work). Pure; unit-tested."""
+    text = f"{lesson.get('reason_failed', '')} {lesson.get('preventative_rule', '')}".lower()
+    return (any(m in text for m in _AUTH_MARKERS)
+            or any(m in text for m in _NET_MARKERS)
+            or any(m in text for m in _FS_MARKERS))
+
+
+async def _give_up_or_shelve(pool, agent_id: str, goal_id, boundary_key: str, lesson: dict) -> str:
+    """Boundary exhausted → v2 SHELVE (reversible, scout-reopenable) if giveup_v2_enabled, else v1
+    ABANDON (terminal). Single dispatch point so every give-up trigger shares the action choice."""
+    if config.settings.giveup_v2_enabled:
+        return await _shelve_boundary(pool, agent_id, goal_id, boundary_key, lesson)
+    return await _give_up_boundary(pool, agent_id, goal_id, boundary_key, lesson)
+
+
 async def _record_boundary_topic(pool, agent_id: str, goal_id, boundary_key: str) -> str:
     """Read the failing goal's STABLE topic anchor + record it for producer suppression (shared by
     the v1 abandon path and the v2 shelf path). Returns the objective (for logging). Best-effort."""
@@ -243,20 +262,25 @@ async def apply_remedy(
     if goal_id is None:
         return "no_goal"          # drive-sourced episode — no goal to mutate
     try:
-        if remedy == ABANDON:
-            return await _abandon(pool, goal_id, agent_id)
-        if remedy == RETRY:
-            return await _retry_differently(pool, goal_id, agent_id, lesson)
-        if remedy == CAPABILITY_GAP:
-            # T123 lever B (a): EVERY capability_gap remedy is a genuine FAILURE against a boundary —
-            # apply_remedy only runs on a FAILED episode, and a workaround that SUCCEEDS produces no
-            # failure and never re-enters here. So count on ENTRY (not on the dead-end outcome): the
-            # live fixation never dead-ends — it endlessly hops workarounds (web_fetch → repo_search →
-            # …), each a fresh failure. Past capability_giveup_attempts the boundary is EXHAUSTED →
-            # give up instead of minting the next futile workaround/acquisition.
-            giveup_on = config.settings.capability_giveup_enabled
-            giveup_limit = int(config.settings.capability_giveup_attempts)
-            if giveup_on and giveup_limit > 0:
+        # T123 lever B (a)+v2(slice 2): BOUNDARY FUTILITY, counted on ENTRY, INDEPENDENT of the
+        # classifier's remedy. Every capability_gap remedy is a real failure against a boundary
+        # (apply_remedy only runs on a FAILED episode; a successful workaround never re-enters); and
+        # (giveup_structural_override) ANY failure whose reason carries a HARD structural signal
+        # (403/401/token/DNS/outside-roots) is ALSO a boundary — even one the LLM mislabeled
+        # retry_differently ('look elsewhere'), the token-as-capability zombie loop. The live fixation
+        # never dead-ends (it hops workarounds web_fetch→repo_search→…), so counting only dead-end
+        # OUTCOMES never accrued. Past capability_giveup_attempts → give up (shelve v2 / abandon v1),
+        # OVERRIDING the classifier's remedy, instead of minting the next futile attempt.
+        giveup_on = config.settings.capability_giveup_enabled
+        giveup_limit = int(config.settings.capability_giveup_attempts)
+        if giveup_on and giveup_limit > 0:
+            # RESPECT_POLICY is a governance denial — surface only, NEVER give up / acquire around it,
+            # even if its text carries auth markers ("forbidden"/"not authorized"). policy_blocked is
+            # already short-circuited above; this keeps a mislabeled governance remedy out too.
+            is_boundary = remedy != RESPECT_POLICY and (
+                remedy == CAPABILITY_GAP
+                or (config.settings.giveup_structural_override and _structural_boundary(lesson)))
+            if is_boundary:
                 from . import giveup
                 bkey = _boundary_key(lesson, action_type)
                 try:
@@ -265,10 +289,13 @@ async def apply_remedy(
                 except Exception:  # noqa: BLE001 — fail open: give-up must never break the pass
                     count = 0
                 if count >= giveup_limit:
-                    # v2: SHELVE (reversible + scout-reopenable); v1: ABANDON (terminal). Same trigger.
-                    if config.settings.giveup_v2_enabled:
-                        return await _shelve_boundary(pool, agent_id, goal_id, bkey, lesson)
-                    return await _give_up_boundary(pool, agent_id, goal_id, bkey, lesson)
+                    return await _give_up_or_shelve(pool, agent_id, goal_id, bkey, lesson)
+        if remedy == ABANDON:
+            return await _abandon(pool, goal_id, agent_id)
+        if remedy == RETRY:
+            return await _retry_differently(pool, goal_id, agent_id, lesson)
+        if remedy == CAPABILITY_GAP:
+            # Below the give-up threshold: try to sidestep the gap (boundary already counted above).
             wa = await _maybe_workaround(
                 pool, embedder, backends=backends, model=model, agent_id=agent_id,
                 goal_id=goal_id, lesson=lesson, timeout_s=timeout_s)

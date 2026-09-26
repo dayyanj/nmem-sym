@@ -733,3 +733,54 @@ async def test_v1_still_abandons_when_v2_off(monkeypatch, _giveup_on):
     out = await _capgap_call(pool)
     assert out == "boundary_exhausted:auth:github"   # v1 terminal path
     assert pool.abandoned is True and pool.shelved is False
+
+
+# ── T123 v2 slice 2: structural boundary override (accrue regardless of classifier bucket) ──────────
+
+def _retry_struct_call(pool, lesson=None):
+    """A failure the classifier bucketed retry_differently, but whose reason carries a structural
+    boundary signal (403/token)."""
+    return remedy.apply_remedy(
+        pool, _Emb(), backends=["http://x"], model="m", agent_id="michelle",
+        goal_id=1, action_type="fetch_github", failure_class="external_precondition",
+        remedy="retry_differently",
+        lesson=lesson or {"reason_failed": "GitHub API 403 Forbidden — no token available"})
+
+
+async def test_structural_override_counts_boundary_under_non_capgap_remedy(monkeypatch, _giveup_on):
+    monkeypatch.setattr(scfg.settings, "giveup_structural_override", True)
+    st = _fake_giveup(monkeypatch, start=2)                # limit 3 → this failure tips it
+    out = await _retry_struct_call(_GiveupPool())
+    assert out == "boundary_exhausted:auth:github"         # gave up despite remedy=retry_differently
+    assert st["count"] == 3
+
+
+async def test_structural_override_off_leaves_retry_uncounted(monkeypatch, _giveup_on):
+    monkeypatch.setattr(scfg.settings, "giveup_structural_override", False)
+    st = _fake_giveup(monkeypatch, start=2)
+    out = await _retry_struct_call(_GiveupPool())
+    assert st["count"] == 2                                 # a retry is NOT a boundary when override off
+    assert not out.startswith("boundary_")                 # fell through to the retry remedy
+
+
+async def test_structural_override_ignores_ambiguous_missing_404(monkeypatch, _giveup_on):
+    monkeypatch.setattr(scfg.settings, "giveup_structural_override", True)
+    st = _fake_giveup(monkeypatch, start=2)
+    # 404/not-found is ambiguous (the thing may have moved) → NOT a hard structural boundary
+    out = await _retry_struct_call(_GiveupPool(), lesson={"reason_failed": "repository not found (404)"})
+    assert st["count"] == 2
+    assert not out.startswith("boundary_")
+
+
+async def test_structural_override_shelves_under_v2(monkeypatch, _giveup_on):
+    monkeypatch.setattr(scfg.settings, "giveup_structural_override", True)
+    monkeypatch.setattr(scfg.settings, "giveup_v2_enabled", True)
+    st = _fake_giveup(monkeypatch, start=2)
+
+    async def _gen(pool, agent_id):
+        return 3
+    monkeypatch.setattr(planning, "registry_generation", _gen)
+    pool = _ShelvePool()
+    out = await _retry_struct_call(pool)
+    assert out == "boundary_shelved:auth:github"           # v2 shelve via the same give-up dispatch
+    assert pool.shelved is True and pool.abandoned is False
