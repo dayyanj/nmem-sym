@@ -298,6 +298,112 @@ async def test_record_without_embedder_stores_reasoning_but_no_vector():
     assert row["reasoning_embedding"] is None                # no embedder → account stored, not vectorized
 
 
+async def _digest_stub(*a, **k):
+    return {"episodes": [{"id": 1}, {"id": 2}, {"id": 3}], "calibration": {"refuted": {"n": 3}},
+            "surprises": []}
+
+
+@pytest.mark.asyncio
+async def test_within_cycle_exact_duplicate_is_not_double_counted(monkeypatch):
+    # Correctness (independent of the 3b flag): two drafts with the SAME (kind, subject) in ONE reflection
+    # must not bump evidence_count to 2 — that would fabricate a corroboration from a single cycle and
+    # prematurely integrate. The run_touched guard records it once.
+    pool = _Pool()
+
+    async def llm(*a, **k):
+        return [{"kind": "bias", "subject": "anchoring", "observation": "I anchor",
+                 "reasoning": "eps 1/2 show it", "evidence_refs": ["1"]},
+                {"kind": "bias", "subject": "anchoring", "observation": "I anchor, again",
+                 "reasoning": "eps also show it", "evidence_refs": ["2"]}]
+
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", _digest_stub)
+    monkeypatch.setattr(refl, "_llm_reflect", llm)
+    n = await refl.reflect(pool, "m", ["http://x"], "model")
+    assert n == 1
+    assert pool.rows[("m", "bias", "anchoring")]["evidence_count"] == 1   # NOT 2 — no self-corroboration
+
+
+@pytest.mark.asyncio
+async def test_semantic_corroboration_reinforces_existing_account(monkeypatch):
+    # 3b ON: a draft under a NEW subject whose ACCOUNT matches an existing prior-cycle observation
+    # reinforces that row (count 1→2) instead of spawning a near-dup.
+    monkeypatch.setattr(config.settings, "reflection_corroboration_enabled", True)
+    monkeypatch.setattr(config.settings, "reflection_corroboration_sim_threshold", 0.8)
+    pool = _Pool()
+    pool.rows[("m", "calibration", "overconfidence")] = {
+        "strength": 0.34, "evidence_count": 1, "evidence_refs": "[]", "status": "forming",
+        "last_reinforced": time.time() - 99999, "observation": "prior", "reasoning": "prior account",
+        "reasoning_embedding": "[0.0]"}
+
+    async def llm(*a, **k):
+        return [{"kind": "calibration", "subject": "over-trusting my estimates", "observation": "I over-trust",
+                 "reasoning": "same account, different words", "evidence_refs": ["9"]}]
+
+    async def fake_similar(pool_, owner, query, **k):
+        return [{"kind": "calibration", "subject": "overconfidence", "observation": "prior",
+                 "reasoning": "prior account", "status": "forming", "similarity": 0.92}]
+
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", _digest_stub)
+    monkeypatch.setattr(refl, "_llm_reflect", llm)
+    monkeypatch.setattr(refl, "find_similar_self_observations", fake_similar)
+    await refl.reflect(pool, "m", ["http://x"], "model", embedder=_Emb())
+    assert ("m", "calibration", "over-trusting my estimates") not in pool.rows   # no near-dup spawned
+    assert pool.rows[("m", "calibration", "overconfidence")]["evidence_count"] == 2   # corroborated
+
+
+@pytest.mark.asyncio
+async def test_within_cycle_semantic_match_is_excluded(monkeypatch):
+    # The subtle trap: draft 2's account matches draft 1 (written THIS cycle). It must NOT merge into it —
+    # exclude_keys(run_touched) blocks self-corroboration, so both become separate forming rows.
+    monkeypatch.setattr(config.settings, "reflection_corroboration_enabled", True)
+    monkeypatch.setattr(config.settings, "reflection_corroboration_sim_threshold", 0.8)
+    pool = _Pool()
+
+    async def llm(*a, **k):
+        return [{"kind": "drift", "subject": "s1", "observation": "o1", "reasoning": "acct A",
+                 "evidence_refs": ["1"]},
+                {"kind": "drift", "subject": "s2", "observation": "o2", "reasoning": "acct A-ish",
+                 "evidence_refs": ["2"]}]
+
+    async def fake_similar(pool_, owner, query, **k):
+        return [{"kind": "drift", "subject": "s1", "observation": "o1", "reasoning": "acct A",
+                 "status": "forming", "similarity": 0.95}]
+
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", _digest_stub)
+    monkeypatch.setattr(refl, "_llm_reflect", llm)
+    monkeypatch.setattr(refl, "find_similar_self_observations", fake_similar)
+    await refl.reflect(pool, "m", ["http://x"], "model", embedder=_Emb())
+    assert ("m", "drift", "s1") in pool.rows and ("m", "drift", "s2") in pool.rows   # NOT merged
+    assert pool.rows[("m", "drift", "s1")]["evidence_count"] == 1
+    assert pool.rows[("m", "drift", "s2")]["evidence_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_exact_match_wins_over_semantic_redirect(monkeypatch):
+    # If the draft's exact (kind, subject) already exists, reinforce IT — never redirect onto a merely
+    # similar row (that would corrupt a distinct existing belief).
+    monkeypatch.setattr(config.settings, "reflection_corroboration_enabled", True)
+    monkeypatch.setattr(config.settings, "reflection_corroboration_sim_threshold", 0.8)
+    pool = _Pool()
+    pool.rows[("m", "bias", "sub")] = {
+        "strength": 0.34, "evidence_count": 1, "evidence_refs": "[]", "status": "forming",
+        "last_reinforced": time.time() - 99999, "observation": "x", "reasoning": "r", "reasoning_embedding": "[0.0]"}
+
+    async def llm(*a, **k):
+        return [{"kind": "bias", "subject": "sub", "observation": "y", "reasoning": "r2", "evidence_refs": ["3"]}]
+
+    async def fake_similar(pool_, owner, query, **k):
+        return [{"kind": "bias", "subject": "other", "reasoning": "r", "observation": "x",
+                 "status": "forming", "similarity": 0.99}]
+
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", _digest_stub)
+    monkeypatch.setattr(refl, "_llm_reflect", llm)
+    monkeypatch.setattr(refl, "find_similar_self_observations", fake_similar)
+    await refl.reflect(pool, "m", ["http://x"], "model", embedder=_Emb())
+    assert pool.rows[("m", "bias", "sub")]["evidence_count"] == 2       # exact reinforced
+    assert ("m", "bias", "other") not in pool.rows                       # NOT merged onto the similar row
+
+
 @pytest.mark.asyncio
 async def test_invalid_input_is_rejected():
     pool = _Pool()

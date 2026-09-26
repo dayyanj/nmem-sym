@@ -93,6 +93,12 @@ def _embed(embedder, text: str) -> str | None:
         return None
 
 
+def _norm_key(kind: str, subject: str) -> tuple[str, str]:
+    """Normalize (kind, subject) EXACTLY as the store's primary key does — kind lower-cased, subject
+    stripped + bounded. Shared by the writer and the corroboration resolver so their keys always match."""
+    return (kind or "").strip().lower(), (subject or "").strip()[:200]
+
+
 def _decayed(strength: float, last_reinforced: float | None, now: float, tau_s: float) -> float:
     """Exponential decay of accumulated strength since it was last reinforced. Sparse (un-reinforced)
     observations fade; repeatedly-evidenced ones persist. tau = the decay time-constant."""
@@ -112,8 +118,7 @@ async def record_self_observation(pool, owner_agent: str, kind: str, subject: st
     into ``reasoning_embedding`` for later semantic corroboration/search — both optional and fail-open, so a
     caller without them stores exactly as before. Returns {strength, status, evidence_count,
     newly_integrated} or None on failure. Fail-open."""
-    kind = (kind or "").strip().lower()
-    subject = (subject or "").strip()[:200]
+    kind, subject = _norm_key(kind, subject)
     observation = (observation or "").strip()[:600]
     reasoning = (reasoning or "").strip()[:1200] or None
     if kind not in _VALID_KINDS or not subject or not observation:
@@ -452,16 +457,34 @@ async def reflect(pool, owner_agent: str, backends: list, model: str,
     if _digest_is_thin(digest):
         return 0
     drafts = await _llm_reflect(backends, model, _build_reflect_prompt(digest, affect), timeout_s)
+    corrob_on = bool(config.settings.reflection_corroboration_enabled)
+    thr = float(config.settings.reflection_corroboration_sim_threshold)
+    run_touched: set = set()             # (kind, subject) keys already written THIS cycle
     n = 0
     for o in drafts[:8]:
         if not isinstance(o, dict):
             continue
+        kind, subject = _norm_key(o.get("kind") or "", o.get("subject") or "")
+        reasoning = o.get("reasoning")
+        # Step 3b: redirect to an existing same-kind observation whose ACCOUNT is a near-duplicate, so the
+        # corroboration lands on that row instead of a near-dup under a new subject. Prior-cycle rows only
+        # (exclude run_touched) so a single reflection can never self-corroborate. Best-effort.
+        if corrob_on and reasoning and embedder and kind in _VALID_KINDS and subject:
+            match = await _resolve_corroboration_target(
+                pool, owner_agent, kind, subject, reasoning, embedder,
+                exclude_keys=run_touched, threshold=thr)
+            if match and match != subject:
+                log.info("[reflection] corroboration merge (%s): '%s' → '%s'", kind, subject, match)
+                subject = match
+        key = (kind, subject)
+        if key in run_touched:
+            continue                     # this account already recorded this cycle — never double-count it
         r = await record_self_observation(
-            pool, owner_agent, o.get("kind") or "", o.get("subject") or "",
-            o.get("observation") or "", evidence_refs=o.get("evidence_refs"),
-            reasoning=o.get("reasoning"), embedder=embedder)
+            pool, owner_agent, kind, subject, o.get("observation") or "",
+            evidence_refs=o.get("evidence_refs"), reasoning=reasoning, embedder=embedder)
         if r is not None:
             n += 1
+            run_touched.add(key)
     await prune_self_observations(pool, owner_agent)     # bound growth on the same cadence
     return n
 
@@ -485,17 +508,21 @@ async def prune_self_observations(pool, owner_agent: str, *, floor: float = 0.05
 
 async def find_similar_self_observations(pool, owner_agent: str, query, *, embedder=None,
                                          limit: int = 5, min_sim: float = 0.0,
-                                         exclude: tuple | None = None) -> list[dict]:
+                                         exclude: tuple | None = None, kind: str | None = None) -> list[dict]:
     """Semantic search over an agent's self-model by the vectorized REASONING account (read-only). ``query``
     is either raw text (embedded via ``embedder``) or a pre-built pgvector-text string. Returns rows with a
     cosine ``similarity`` in [0,1], most-similar first — the substrate for step-3b semantic corroboration
     ('does this same account already exist under a different label?') and, later (gated), Phase-2 decision-
     time retrieval ('am I about to do the thing I noted I'm bad at?'). ``exclude`` skips one (kind, subject)
-    (e.g. the row being written). Fail-open → []."""
+    (e.g. the row being written); ``kind`` restricts to that observation kind. Fail-open → []."""
     qvec = query if (isinstance(query, str) and query.startswith("[")) else _embed(embedder, query or "")
     if not qvec:
         return []
     ex_kind, ex_subject = (exclude or (None, None))
+    kind_clause = " AND kind = $6" if kind else ""
+    args = [owner_agent, qvec, max(1, limit), ex_kind or "", ex_subject or ""]
+    if kind:
+        args.append(kind)
     try:
         await _ensure_table(pool)
         rows = await pool.fetch(
@@ -503,9 +530,9 @@ async def find_similar_self_observations(pool, owner_agent: str, query, *, embed
             "       1 - (reasoning_embedding <=> $2::vector) AS similarity "
             "FROM symbol_self_observations "
             "WHERE owner_agent=$1 AND reasoning_embedding IS NOT NULL "
-            "  AND NOT (kind = $4 AND subject = $5) "
+            "  AND NOT (kind = $4 AND subject = $5)" + kind_clause + " "
             "ORDER BY reasoning_embedding <=> $2::vector LIMIT $3",
-            owner_agent, qvec, max(1, limit), ex_kind or "", ex_subject or "")
+            *args)
     except Exception as e:  # noqa: BLE001
         log.debug("find_similar_self_observations failed: %s", e)
         return []
@@ -516,3 +543,36 @@ async def find_similar_self_observations(pool, owner_agent: str, query, *, embed
             out.append({"kind": r["kind"], "subject": r["subject"], "observation": r["observation"],
                         "reasoning": r["reasoning"], "status": r["status"], "similarity": round(sim, 4)})
     return out
+
+
+async def _resolve_corroboration_target(pool, owner_agent: str, kind: str, subject: str, reasoning: str,
+                                        embedder, *, exclude_keys: set, threshold: float) -> str | None:
+    """Step 3b: return an EXISTING same-kind observation's subject whose reasoning-ACCOUNT is a near-
+    duplicate of this draft's — so we corroborate it rather than spawn a near-dup under a new subject — or
+    None to write under the draft's own subject. Guardrails:
+      * EXACT wins: if a row already exists at this (kind, subject) it is reinforced directly (return None);
+        we never redirect off an exact match onto a merely-similar one.
+      * PRIOR-CYCLE only: any (kind, subject) in ``exclude_keys`` (the keys already written THIS reflection
+        cycle) is skipped, so a single reflection can NEVER corroborate itself → premature integration.
+      * SAME kind only + a HIGH threshold — prefer under-merge (a spurious merge collapses distinct
+        self-beliefs, the worse failure).
+    Read-only, fail-open → None (falls back to exact-or-new)."""
+    if not reasoning:
+        return None
+    try:
+        exact = await pool.fetchrow(
+            "SELECT 1 FROM symbol_self_observations WHERE owner_agent=$1 AND kind=$2 AND subject=$3",
+            owner_agent, kind, subject)
+        if exact:
+            return None
+        hits = await find_similar_self_observations(
+            pool, owner_agent, reasoning, embedder=embedder, kind=kind, limit=6, exclude=(kind, subject))
+    except Exception as e:  # noqa: BLE001
+        log.debug("corroboration resolve failed: %s", e)
+        return None
+    for h in hits:
+        if (kind, h["subject"]) in exclude_keys:
+            continue                                    # written this cycle — not a prior corroboration
+        if h["similarity"] >= threshold:
+            return h["subject"]
+    return None

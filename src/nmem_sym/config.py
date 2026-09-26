@@ -493,6 +493,8 @@ class SymSettings(BaseSettings):
     reflection_decay_tau_s: float = Field(default=604800.0, description="Decay time-constant for un-reinforced self-observations (default 7 days) — sparse observations fade, repeated ones persist.")
     reflection_failure_decay_tau_s: float = Field(default=259200.0, description="Faster boot-state decay (default 3 days) for FAILURE-derived self-observations (bias/contradiction/calibration/drift) — a bad session can't cage the waking persona for long (KI-3, Michelle's steer).")
     reflection_boot_cap: int = Field(default=3, description="Hard cap on how many INTEGRATED self-observations enter the wake boot-state — 'cognitive headroom' for un-modeled experience (KI-3). At most cap-1 may be failure-kind (identity-drift guard).")
+    reflection_corroboration_enabled: bool = Field(default=False, description="Step 3b: a new self-observation reinforces an EXISTING same-kind observation when its reasoning-ACCOUNT is near-duplicate (cosine >= threshold), instead of spawning a near-dup under a slightly different subject. Corroboration by account, not exact subject string. Prior-cycle rows only — a single reflection can never self-corroborate. Requires reasoning + an embedder.")
+    reflection_corroboration_sim_threshold: float = Field(default=0.8, ge=0.0, le=1.0, description="Step 3b: cosine-similarity floor for two reasoning-accounts to count as the SAME observation. High by default — prefer under-merge (a spurious merge collapses distinct self-beliefs, the worse failure).")
 
     # ── Outcome surprise (endogenous prediction-error) ───────
     outcome_surprise_enabled: bool = Field(default=False, description="Appraise each action outcome against a per-key EWMA and emit outcome.surprising events.")
