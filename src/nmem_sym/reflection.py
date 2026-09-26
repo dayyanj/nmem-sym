@@ -59,6 +59,25 @@ INFLUENCES_TABLE_SQL = (
     " created_at double precision NOT NULL DEFAULT 0,"
     " resolved_at double precision)")
 
+# Phase 2.2 Probe — the proposals log. One row per (hunch) the probe cycle picks: the claim it would test,
+# the designed probe, and its unstable-middle score — so PROPOSE-ONLY runs are fully reviewable before any
+# probe executes. In execution mode the same row carries the outcome + cause (2.2a'/2.2b).
+PROBE_PROPOSALS_TABLE_SQL = (
+    "CREATE TABLE IF NOT EXISTS symbol_probe_proposals ("
+    " id bigserial PRIMARY KEY,"
+    " owner_agent text NOT NULL,"
+    " obs_kind text NOT NULL,"
+    " obs_subject text NOT NULL,"
+    " claim text,"                                # the testable assertion the probe checks
+    " probe_plan text,"                           # the designed (read-only-preferred) test
+    " candidate_score double precision,"          # unstable-middle score (for review/ranking)
+    " confidence double precision,"               # the hunch's confidence at selection
+    " failure_proximity double precision,"        # cosine proximity to a failure cluster
+    " executed boolean NOT NULL DEFAULT false,"
+    " outcome text,"                              # execution mode: the probe result summary
+    " cause text,"                               # execution mode: confirmed|refuted|abstain (+reason)
+    " created_at double precision NOT NULL DEFAULT 0)")
+
 _VALID_RUNGS = ("surface", "probe", "modulate", "disclose", "guard")
 _VALID_CAUSES = ("confirmed", "refuted", "abstain")
 
@@ -107,6 +126,12 @@ async def _ensure_table(pool) -> None:
     await pool.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_self_obs_infl_unique ON symbol_self_observation_influences "
         "(owner_agent, obs_kind, obs_subject, action_ref)")
+    # Phase 2.2 probe proposals (migration 053). One OPEN (un-executed) proposal per hunch — a re-proposal
+    # refreshes it rather than spamming a new row each cycle.
+    await pool.execute(PROBE_PROPOSALS_TABLE_SQL)
+    await pool.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_probe_open_unique ON symbol_probe_proposals "
+        "(owner_agent, obs_kind, obs_subject) WHERE NOT executed")
     _ENSURED.add(id(pool))
 
 
@@ -959,3 +984,179 @@ async def resolve_surface_influences(pool, owner_agent: str, backends: list, mod
             if r is not None:
                 n += 1
     return n
+
+
+# ── Phase 2.2: the Probe — pick the "unstable middle" and design falsification experiments ──────────
+def _select_unstable_middle(rows: list, now: float, cap: int) -> list[dict]:
+    """Pure: from candidate observations (each with strength/evidence_count/last_reinforced +
+    failure_proximity), keep those in the MODERATE confidence band AND near a failure cluster (Michelle's
+    'edges where I'm fluently wrong'), ranked by failure-proximity, top-``cap``. Testable without a DB."""
+    band_lo = float(config.settings.reflection_probe_band_lo)
+    band_hi = float(config.settings.reflection_probe_band_hi)
+    floor = float(config.settings.reflection_probe_proximity_floor)
+    tau_s = float(config.settings.reflection_decay_tau_s)
+    out = []
+    for r in rows:
+        prox = r.get("failure_proximity")
+        if prox is None or float(prox) < floor:          # not near a dead-end cluster
+            continue
+        live = _decayed(float(r.get("strength") or 0.0), r.get("last_reinforced"), now, tau_s)
+        conf, _label = _confidence(live, int(r.get("evidence_count") or 0))
+        if not (band_lo <= conf <= band_hi):             # not in the unstable middle (too weak / too settled)
+            continue
+        out.append({"kind": r["kind"], "subject": r["subject"], "observation": r.get("observation"),
+                    "reasoning": r.get("reasoning"), "confidence": conf,
+                    "failure_proximity": round(float(prox), 4),
+                    "score": round(float(prox), 4)})       # rank by proximity within the band
+    out.sort(key=lambda o: o["score"], reverse=True)
+    return out[:max(1, cap)]
+
+
+async def probe_candidates(pool, owner_agent: str, *, limit: int | None = None) -> list[dict]:
+    """The UNSTABLE-MIDDLE hunches worth probing: moderate-confidence observations whose reasoning-account
+    is close to a FAILURE-kind cluster. One SQL pass (each candidate's max cosine proximity to a
+    failure-kind observation) + the pure band/floor selection. Read-only, fail-open → []."""
+    cap = int(limit if limit is not None else config.settings.reflection_probe_cap)
+    try:
+        await _ensure_table(pool)
+        rows = await pool.fetch(
+            "SELECT c.kind, c.subject, c.observation, c.reasoning, c.strength, c.evidence_count, "
+            "       c.last_reinforced, "
+            "       (SELECT 1 - (c.reasoning_embedding <=> f.reasoning_embedding) "
+            "        FROM symbol_self_observations f "
+            "        WHERE f.owner_agent = c.owner_agent AND f.reasoning_embedding IS NOT NULL "
+            "          AND f.kind = ANY($2::text[]) AND NOT (f.kind = c.kind AND f.subject = c.subject) "
+            "        ORDER BY c.reasoning_embedding <=> f.reasoning_embedding ASC LIMIT 1) AS failure_proximity "
+            "FROM symbol_self_observations c "
+            "WHERE c.owner_agent = $1 AND c.reasoning_embedding IS NOT NULL "
+            "LIMIT 300",                                  # safety bound on the raw fetch (LOW-2); table is pruned
+            owner_agent, list(_FAILURE_KINDS))
+    except Exception as e:  # noqa: BLE001
+        log.debug("probe_candidates fetch failed: %s", e)
+        return []
+    return _select_unstable_middle([dict(r) for r in rows], time.time(), cap)
+
+
+_PROBE_SYSTEM = (
+    "You are designing FALSIFICATION experiments for your OWN provisional self-observations — small, "
+    "purposeful tests to check whether each hunch's CLAIM actually holds, before you rely on it. For each "
+    "hunch: state the `claim` (the specific, checkable assertion it makes) in one line, then a `plan` — the "
+    "NARROWEST test that would confirm or refute that claim. PREFER a read-only check (inspect a file/repo, "
+    "run a read query, search memory, re-examine the cited episodes) — the cleanest evidence is a test that "
+    "changes nothing. Only propose an action with side effects if nothing read-only could settle it. Keep "
+    "each plan concrete and minimal — a scalpel, not a sweep."
+)
+_PROBE_SCHEMA = {
+    "type": "object",
+    "properties": {"probes": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"i": {"type": "integer"}, "claim": {"type": "string"}, "plan": {"type": "string"}},
+        "required": ["i", "claim", "plan"],
+    }}},
+    "required": ["probes"],
+}
+
+
+async def _llm_design_probes(backends: list, model: str, candidates: list[dict],
+                             timeout_s: float) -> dict | None:
+    """One LLM call → {index: {claim, plan}} designing a probe per candidate. Returns None on FAILURE
+    (distinct from empty) so the caller leaves the cycle for next time. Conservative; read-only-preferred."""
+    import asyncio
+    import json as _json
+    listing = [{"i": i, "kind": c["kind"], "subject": c["subject"], "observation": c.get("observation", ""),
+                "reasoning": c.get("reasoning", "")} for i, c in enumerate(candidates)]
+    prompt = ("HUNCHES TO DESIGN A FALSIFICATION PROBE FOR (one per `i`):\n" + _json.dumps(listing)[:4500])
+    import httpx
+
+    async def _do() -> dict:
+        async with httpx.AsyncClient() as client:
+            resp = await client.post(
+                f"{backends[0]}/chat/completions",
+                json={"model": model,
+                      "messages": [{"role": "system", "content": _PROBE_SYSTEM},
+                                   {"role": "user", "content": prompt}],
+                      "temperature": 0.3, "max_tokens": 900,
+                      "chat_template_kwargs": {"enable_thinking": False},
+                      "response_format": {"type": "json_schema",
+                                          "json_schema": {"name": "probes", "schema": _PROBE_SCHEMA}}},
+                timeout=timeout_s)
+            resp.raise_for_status()
+        return resp.json()
+
+    try:
+        payload = await asyncio.wait_for(_do(), timeout=timeout_s + 5.0)
+        content = (payload["choices"][0]["message"].get("content") or "").strip()
+        if content.startswith("```"):
+            content = content.strip("`")
+            content = content[4:] if content.startswith("json") else content
+        data = json.loads(content)
+    except Exception as e:  # noqa: BLE001
+        log.warning("probe-design LLM call failed (cycle left for next tick): %s", e)
+        return None
+    out: dict = {}
+    n = len(candidates)
+    for p in (data.get("probes") if isinstance(data, dict) else None) or []:
+        if isinstance(p, dict) and isinstance(p.get("i"), int) and 0 <= p["i"] < n \
+                and (p.get("claim") or p.get("plan")):
+            out[p["i"]] = {"claim": (p.get("claim") or "").strip()[:500],
+                           "plan": (p.get("plan") or "").strip()[:800]}
+    return out
+
+
+async def run_probe_cycle(pool, owner_agent: str, backends: list, model: str, *, embedder=None) -> int:
+    """Phase 2.2a: autonomously pick the unstable-middle hunches, design a falsification probe for each, and
+    LOG the proposal. PROPOSE-ONLY unless reflection_probe_execute — so the target selection + probe design
+    are reviewable on live data before any probe runs. One OPEN proposal per hunch (a re-proposal refreshes
+    it). Bounded, fail-open → 0. Returns the number of probes proposed."""
+    if not config.settings.reflection_probe_enabled or not backends or not model:
+        return 0
+    cands = await probe_candidates(pool, owner_agent)
+    if not cands:
+        return 0
+    designs = await _llm_design_probes(backends, model, cands, 30.0)
+    if designs is None:                                  # design call failed → try again next tick
+        return 0
+    now = time.time()
+    n = 0
+    for i, c in enumerate(cands):
+        d = designs.get(i)
+        if not d:
+            continue
+        try:
+            await pool.execute(
+                "INSERT INTO symbol_probe_proposals"
+                " (owner_agent, obs_kind, obs_subject, claim, probe_plan, candidate_score, confidence,"
+                "  failure_proximity, executed, created_at)"
+                " VALUES ($1,$2,$3,$4,$5,$6,$7,$8,false,$9)"
+                " ON CONFLICT (owner_agent, obs_kind, obs_subject) WHERE NOT executed DO UPDATE SET"
+                "  claim = EXCLUDED.claim, probe_plan = EXCLUDED.probe_plan,"
+                "  candidate_score = EXCLUDED.candidate_score, confidence = EXCLUDED.confidence,"
+                "  failure_proximity = EXCLUDED.failure_proximity, created_at = EXCLUDED.created_at",
+                owner_agent, c["kind"], c["subject"], d["claim"], d["plan"], c["score"],
+                c["confidence"], c["failure_proximity"], now)
+            n += 1
+        except Exception as e:  # noqa: BLE001
+            log.debug("probe proposal record failed: %s", e)
+    # NOTE: execution (running the probe through the agent's autonomy gate → influence + resolve) is 2.2a';
+    # gated behind reflection_probe_execute and deliberately NOT wired here (propose-only rollout).
+    await prune_probe_proposals(pool, owner_agent)       # reclaim orphaned/stale proposals (LOW-1)
+    return n
+
+
+async def prune_probe_proposals(pool, owner_agent: str, *, max_age_s: float = 2592000.0) -> int:
+    """Bound the probe-proposals log (finding LOW-1): delete any row older than ``max_age`` (30d) and any
+    OPEN proposal whose hunch no longer exists (orphaned when the self-observation was pruned) — otherwise
+    a faded hunch's open proposal is never re-hit by ON CONFLICT and lingers forever. Fail-open → 0."""
+    now = time.time()
+    try:
+        await _ensure_table(pool)
+        res = await pool.execute(
+            "DELETE FROM symbol_probe_proposals p WHERE p.owner_agent = $1 AND ("
+            "  p.created_at < $2 OR (NOT p.executed AND NOT EXISTS ("
+            "    SELECT 1 FROM symbol_self_observations o WHERE o.owner_agent = p.owner_agent "
+            "      AND o.kind = p.obs_kind AND o.subject = p.obs_subject)))",
+            owner_agent, now - float(max_age_s))
+        return int(res.split()[-1]) if isinstance(res, str) and res.split()[-1].isdigit() else 0
+    except Exception as e:  # noqa: BLE001
+        log.debug("prune_probe_proposals failed: %s", e)
+        return 0

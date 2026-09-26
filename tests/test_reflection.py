@@ -20,6 +20,7 @@ class _Pool:
     def __init__(self):
         self.rows: dict = {}          # obs: (owner, kind, subject) -> dict
         self.influences: dict = {}    # id -> ledger row
+        self.proposals: dict = {}     # (owner, kind, subject) -> probe proposal (open)
         self._next_id = 1
 
     async def execute(self, sql, *args):
@@ -46,6 +47,11 @@ class _Pool:
             inf = self.influences.get(iid)
             if inf is not None:
                 inf.update(cause=cause, delta=delta, applied=applied, resolved_at=now)
+        elif "INSERT INTO symbol_probe_proposals" in sql:                     # run_probe_cycle (upsert open)
+            owner, kind, subject, claim, plan, score, conf, prox, now = args
+            self.proposals[(owner, kind, subject)] = {
+                "claim": claim, "probe_plan": plan, "candidate_score": score, "confidence": conf,
+                "failure_proximity": prox, "executed": False, "created_at": now}
 
     async def fetchval(self, sql, *args):
         if "SELECT 1 FROM symbol_self_observations" in sql:                   # surface pre-check
@@ -690,6 +696,75 @@ async def test_surface_resolver_leaves_batch_pending_on_judge_failure(monkeypatc
     assert await refl.resolve_surface_influences(pool, "m", ["http://x"], "model") == 0
     inf = [i for i in pool.influences.values() if i["obs_subject"] == "s"][0]
     assert inf["cause"] is None                              # still pending — not burned as abstain
+
+
+def test_select_unstable_middle_picks_moderate_confidence_near_failure(monkeypatch):
+    # Phase 2.2: probe targets = MODERATE confidence AND near a failure cluster (Michelle's unstable
+    # middle). Exclude the well-established (ritual), the tentative (noise), and the far-from-failure.
+    monkeypatch.setattr(config.settings, "reflection_probe_band_lo", 0.4)
+    monkeypatch.setattr(config.settings, "reflection_probe_band_hi", 0.72)
+    monkeypatch.setattr(config.settings, "reflection_probe_proximity_floor", 0.35)
+    now = time.time()
+    rows = [
+        {"kind": "calibration", "subject": "a", "observation": "o", "reasoning": "r", "strength": 0.6,
+         "evidence_count": 2, "last_reinforced": now, "failure_proximity": 0.7},   # conf 0.5, near — PICK
+        {"kind": "strength", "subject": "b", "observation": "o", "reasoning": "r", "strength": 0.9,
+         "evidence_count": 6, "last_reinforced": now, "failure_proximity": 0.8},    # conf 0.95 — too settled
+        {"kind": "drift", "subject": "c", "observation": "o", "reasoning": "r", "strength": 0.6,
+         "evidence_count": 2, "last_reinforced": now, "failure_proximity": 0.1},    # far from failure
+        {"kind": "bias", "subject": "d", "observation": "o", "reasoning": "r", "strength": 0.34,
+         "evidence_count": 1, "last_reinforced": now, "failure_proximity": 0.9},    # conf 0.27 — too tentative
+    ]
+    out = refl._select_unstable_middle(rows, now, cap=3)
+    assert [o["subject"] for o in out] == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_probe_cycle_propose_only_logs_without_executing(monkeypatch):
+    # 2.2a PROPOSE-ONLY: the cycle designs + logs a probe proposal but does NOT execute (executed=False),
+    # so the target selection + probe design are reviewable before anything runs.
+    monkeypatch.setattr(config.settings, "reflection_probe_enabled", True)
+    monkeypatch.setattr(config.settings, "reflection_probe_execute", False)
+    pool = _Pool()
+
+    async def fake_cands(pool_, owner, **k):
+        return [{"kind": "calibration", "subject": "a", "observation": "o", "reasoning": "r",
+                 "confidence": 0.5, "failure_proximity": 0.7, "score": 0.7}]
+
+    async def fake_designs(be, model, cands, timeout_s):
+        return {0: {"claim": "repo X is empty", "plan": "read-only ls of X"}}
+
+    monkeypatch.setattr(refl, "probe_candidates", fake_cands)
+    monkeypatch.setattr(refl, "_llm_design_probes", fake_designs)
+    n = await refl.run_probe_cycle(pool, "m", ["http://x"], "model")
+    assert n == 1
+    prop = pool.proposals[("m", "calibration", "a")]
+    assert prop["executed"] is False and "ls" in prop["probe_plan"] and prop["claim"].startswith("repo X")
+
+
+@pytest.mark.asyncio
+async def test_probe_cycle_off_by_default(monkeypatch):
+    monkeypatch.setattr(config.settings, "reflection_probe_enabled", False)
+    pool = _Pool()
+    assert await refl.run_probe_cycle(pool, "m", ["http://x"], "model") == 0
+
+
+@pytest.mark.asyncio
+async def test_probe_cycle_design_failure_leaves_cycle(monkeypatch):
+    monkeypatch.setattr(config.settings, "reflection_probe_enabled", True)
+    pool = _Pool()
+
+    async def fake_cands(pool_, owner, **k):
+        return [{"kind": "bias", "subject": "z", "observation": "o", "reasoning": "r",
+                 "confidence": 0.5, "failure_proximity": 0.7, "score": 0.7}]
+
+    async def failed_design(*a, **k):
+        return None                                          # design LLM failed
+
+    monkeypatch.setattr(refl, "probe_candidates", fake_cands)
+    monkeypatch.setattr(refl, "_llm_design_probes", failed_design)
+    assert await refl.run_probe_cycle(pool, "m", ["http://x"], "model") == 0   # nothing logged
+    assert pool.proposals == {}
 
 
 @pytest.mark.asyncio

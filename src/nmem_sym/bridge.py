@@ -7402,6 +7402,17 @@ class SymbolBridge:
                              self.effective_owner())
             except Exception as e:  # noqa: BLE001
                 log.debug("surface-influence resolve failed: %s", e)
+        # Phase 2.2 Probe: autonomously pick unstable-middle hunches + design falsification probes. Propose-
+        # only unless reflection_probe_execute (rollout: review the proposals first). Fail-open.
+        if config.settings.reflection_probe_enabled:
+            try:
+                from nmem_sym import reflection
+                p = await reflection.run_probe_cycle(
+                    self._graph.pool, self.effective_owner(), backends, model, embedder=embedder)
+                if p:
+                    log.info("[reflection] proposed %d probe(s) for %s", p, self.effective_owner())
+            except Exception as e:  # noqa: BLE001
+                log.debug("probe cycle failed: %s", e)
 
     async def _do_dreamstate(self, target: dict | None = None) -> int | None:
         # B-ii: a contributor never runs dreamstate on the shared graph — this also catches the
