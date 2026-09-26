@@ -150,7 +150,12 @@ PLAN_IMPASSE_AGING = "plan_state IN ('none', 'assessing', 'feasible')"
 PLAN_IMPASSE_VISIBLE = "plan_state IN ('none', 'assessing', 'feasible')"
 PLAN_ABANDON_OK = ("plan_state NOT IN "
                    "('deferred', 'blocked', 'awaiting_host', 'awaiting_approval', "
-                   "'executing', 'planned')")
+                   "'executing', 'planned', 'shelved')")
+# T123 v2: 'shelved' — empirically exhausted against a capability boundary, parked pending an
+# environment change (the scout un-shelves it). Reversible sibling of 'deferred' (feasibility unknown).
+# It is in NONE of the positive plan-state sets above → automatically non-dispatchable / non-impasse /
+# non-decompose; and excluded from PLAN_ABANDON_OK so the stale reaper never terminalises a
+# deliberately-shelved goal.
 
 
 # ── Goal-lifecycle driver self-guard (T100) ─────────────────
@@ -828,7 +833,7 @@ async def resolve_goal(
         WHERE id = $1
           AND ($4::text IS NULL OR owner_agent = $4)
           AND ($6::text[] IS NULL OR status = ANY($6))
-        RETURNING id
+        RETURNING id, source_ref
     """, goal_id, status,
         json.dumps(procedure_ids) if procedure_ids else None,
         owner_agent, plan_terminal,
@@ -836,6 +841,23 @@ async def resolve_goal(
     )
     if resolved is None and (owner_agent is not None or require_status is not None):
         return   # not ours, or the atomic status guard didn't match — resolve/emit/reward nothing
+
+    # T123 v2: a goal that ACHIEVED against a shelved boundary proves the wall is GONE → fully clear
+    # the boundary (drop its cost row + lift topic suppression). This is the ONLY full clear; a scout
+    # reopen only decays. Best-effort, gated, never breaks resolution.
+    if (status == "achieved" and resolved is not None
+            and config.settings.giveup_v2_enabled):
+        try:
+            sr = resolved["source_ref"]
+            sr = json.loads(sr) if isinstance(sr, str) else (sr or {})
+            bkey = sr.get("shelved_boundary")
+            if bkey:
+                from . import giveup
+                await giveup.clear_boundary(pool, owner=owner_agent, boundary_key=bkey)
+                log.info("scout: goal %s achieved against shelved boundary %r — wall gone, cleared "
+                         "(T123 v2)", goal_id, bkey)
+        except Exception as e:  # noqa: BLE001
+            log.debug("give-up v2: clear-on-success for goal %s failed: %s", goal_id, e)
 
     if status == "achieved":
         await viz_emit("goal.achieved", {
@@ -958,10 +980,11 @@ async def discharge_stale_undertakings(pool, owner_agent: str | None = None) -> 
         WHERE source_type = 'external'
           AND source_ref->>'kind' = 'undertaking'
           AND status IN ('pending', 'active', 'decomposed')
+          AND {PLAN_ABANDON_OK}
           AND COALESCE(progress, 0) < 0.1
           AND updated_at < NOW() - make_interval(days => $1)
           AND ($2::text IS NULL OR owner_agent = $2)
-        """,
+        """.format(PLAN_ABANDON_OK=PLAN_ABANDON_OK),
         ttl, owner_agent)
     for row in rows:
         await resolve_goal(pool, row["id"], "abandoned", owner_agent=owner_agent,
@@ -1007,6 +1030,99 @@ async def flag_frame_inversions(pool, owner_agent: str | None = None) -> int:
                  "(T123 lever B c): %s", row["frame"], row["id"], (row["objective"] or "")[:80])
         n += 1
     return n
+
+
+# ── T123 v2: reversible shelf + passive env-change scout ─────────────────────────────────────────
+
+async def rescout_shelved_boundaries(pool, owner_agent: str | None = None) -> int:
+    """T123 v2 SCOUT: reopen a SHELVED boundary when the ENVIRONMENT changed — a new/changed capability
+    or actuator (registry_generation advanced since the goal was shelved). DECAYS (not clears) the
+    boundary cost + un-shelves its goals to re-test the wall once; a re-failure re-accrues from the
+    decayed base (escalating patience), a success fully clears (resolve_goal hook). Inert unless
+    giveup_v2_enabled. Mirrors assess_and_defer_goals' registry-driven re-assess of `deferred` goals."""
+    if not (config.settings.giveup_v2_enabled and config.settings.capability_giveup_enabled):
+        return 0
+    rows = await pool.fetch(
+        """
+        SELECT id, source_ref->>'shelved_boundary' AS bkey,
+               (source_ref->>'shelved_at_gen')::int AS gen
+        FROM symbol_goals
+        WHERE plan_state = 'shelved' AND source_ref ? 'shelved_boundary'
+          AND ($1::text IS NULL OR owner_agent = $1)
+        """, owner_agent)
+    if not rows:
+        return 0
+    from . import planning, giveup
+    current_gen = await planning.registry_generation(pool, owner_agent)
+    decay = float(config.settings.giveup_rescout_count_decay)
+    decayed: set = set()
+    reactivated = 0
+    for r in rows:
+        gen = r["gen"]
+        if gen is not None and current_gen <= int(gen):
+            continue                    # environment unchanged since shelve → stay shelved
+        bkey = r["bkey"]
+        if bkey and bkey not in decayed:
+            await giveup.decay_boundary(pool, owner=owner_agent, boundary_key=bkey, factor=decay)
+            decayed.add(bkey)
+        await pool.execute(
+            "UPDATE symbol_goals SET plan_state='none', status='pending', updated_at=NOW() "
+            "WHERE id=$1 AND plan_state='shelved' AND ($2::text IS NULL OR owner_agent=$2)",
+            r["id"], owner_agent)
+        reactivated += 1
+    if reactivated:
+        log.info("scout: reopened %d shelved goal(s) across %d boundary(ies) on env change (T123 v2)",
+                 reactivated, len(decayed))
+        await viz_emit("giveup.rescout", {"reactivated": reactivated, "boundaries": len(decayed)})
+    return reactivated
+
+
+async def shelve_matching_open_goals(pool, owner_agent: str | None = None) -> int:
+    """T123 v2: DRAIN the backlog — shelve OPEN goals whose topic matches an already-shelved boundary
+    (its topic sits in symbol_giveup_topics). Safe because shelving is REVERSIBLE (the scout reopens
+    on env change), so — unlike v1's abandon — it can pre-empt siblings before they each churn. Bounded
+    per cycle. Inert unless giveup_v2_enabled."""
+    if not (config.settings.giveup_v2_enabled and config.settings.capability_giveup_enabled):
+        return 0
+    thr = float(config.settings.capability_giveup_topic_similarity)
+    if thr >= 1.0:
+        return 0
+    from . import planning, giveup
+    gen = await planning.registry_generation(pool, owner_agent)
+    rows = await pool.fetch(
+        """
+        SELECT id, source_ref->'target_emb' AS te
+        FROM symbol_goals
+        WHERE status IN ('pending','active','decomposed') AND plan_state = 'none'
+          AND source_ref ? 'target_emb'
+          AND NOT (source_ref ? 'shelved_boundary')
+          AND ($1::text IS NULL OR owner_agent = $1)
+        LIMIT 50
+        """, owner_agent)
+    shelved = 0
+    for r in rows:
+        te = r["te"]
+        if te is None:
+            continue
+        v = te if isinstance(te, list) else json.loads(te)
+        if not v:
+            continue
+        given_up, bkey = await giveup.is_topic_given_up(
+            pool, owner=owner_agent, topic_emb=v, threshold=thr)
+        if not given_up:
+            continue
+        await pool.execute(
+            "UPDATE symbol_goals SET plan_state='shelved', "
+            "source_ref = COALESCE(source_ref,'{}'::jsonb) || jsonb_build_object("
+            "  'shelved_boundary', $3::text, 'shelved_at_gen', $4::int, 'shelved_at', to_jsonb(NOW())), "
+            "updated_at=NOW() "
+            "WHERE id=$1 AND plan_state='none' AND ($2::text IS NULL OR owner_agent=$2)",
+            r["id"], owner_agent, bkey, int(gen))
+        shelved += 1
+    if shelved:
+        log.info("give-up v2: shelved %d open topic-sibling goal(s) of an exhausted boundary (T123)",
+                 shelved)
+    return shelved
 
 
 # ── Goal-planning G1: feasibility assess-before-abandon (§23.2/§23.4/§23.5) ──
@@ -1679,10 +1795,15 @@ async def run_goal_lifecycle(pool, graph, *, owner_agent: str | None = None,
     # 5c. T123 lever B (c): abandon goals that inverted their origin frame (default off).
     frame_inversions = await flag_frame_inversions(pool, owner_agent=owner_agent)
 
+    # 5d. T123 v2: scout reopens shelved boundaries on env change; drain topic-siblings (default off).
+    rescouted = await rescout_shelved_boundaries(pool, owner_agent=owner_agent)
+    siblings_shelved = await shelve_matching_open_goals(pool, owner_agent=owner_agent)
+
     return {"decomposed": len(pending), "impasses": len(impasses),
             "abandoned": abandoned, "reaped": reaped,
             "undertakings_discharged": undertakings_discharged,
             "frame_inversions": frame_inversions,
+            "rescouted": rescouted, "siblings_shelved": siblings_shelved,
             "deferred": assessed["deferred"], "reassessed": assessed["reassessed"],
             "planned": assessed.get("planned", 0)}
 
@@ -1855,10 +1976,15 @@ class GoalPlugin:
         # 4c. T123 lever B (c): abandon goals that inverted their origin frame (default off).
         frame_inversions = await flag_frame_inversions(pool)
 
+        # 4d. T123 v2: scout reopens shelved boundaries on env change; drain topic-siblings (default off).
+        rescouted = await rescout_shelved_boundaries(pool)
+        siblings_shelved = await shelve_matching_open_goals(pool)
+
         elapsed = (time.monotonic() - t0) * 1000
         log.info(
             "Goal dreamstate: decomposed %d pending, %d impasses detected, "
-            "%d abandoned, %d undertakings discharged, %d frame inversions (%.1fms)",
+            "%d abandoned, %d undertakings discharged, %d frame inversions, "
+            "%d rescouted, %d siblings shelved (%.1fms)",
             len(pending), len(impasses), abandoned, undertakings_discharged,
-            frame_inversions, elapsed,
+            frame_inversions, rescouted, siblings_shelved, elapsed,
         )

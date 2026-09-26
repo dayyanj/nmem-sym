@@ -688,3 +688,48 @@ async def test_boundary_key_uses_repo_target_not_action(monkeypatch, _giveup_on)
         remedy="capability_gap",
         lesson={"reason_failed": "404 error for repo_find_files at Spwig/nmem"})
     assert out == "boundary_exhausted:missing:spwig/nmem"          # target, not missing:repo_find_files
+
+
+# ── T123 v2: shelve (reversible) instead of abandon when giveup_v2_enabled ──────────
+
+class _ShelvePool(_GiveupPool):
+    """Extends the give-up pool to observe the v2 shelve UPDATE (plan_state='shelved')."""
+    def __init__(self, status="failed"):
+        super().__init__(status)
+        self.shelved = False
+
+    async def fetchrow(self, sql, *a):
+        if "plan_state='shelved'" in sql:
+            self.shelved = True
+            return None
+        return await super().fetchrow(sql, *a)
+
+    async def execute(self, sql, *a):
+        if "plan_state='shelved'" in sql:
+            self.shelved = True
+        self.execs.append((sql, a))
+
+
+async def test_v2_shelves_instead_of_abandons(monkeypatch, _giveup_on):
+    monkeypatch.setattr(scfg.settings, "giveup_v2_enabled", True)
+    st = _fake_giveup(monkeypatch, start=2)          # next failure hits the limit(3)
+
+    async def _gen(pool, agent_id):                  # registry_generation stub
+        return 7
+    from nmem_sym import planning
+    monkeypatch.setattr(planning, "registry_generation", _gen)
+    pool = _ShelvePool()
+    out = await _capgap_call(pool)
+    assert out == "boundary_shelved:auth:github"     # SHELVED, not boundary_exhausted
+    assert pool.shelved is True
+    assert pool.abandoned is False                    # v2 does NOT abandon
+    assert st["topics"]                               # topic still recorded for suppression
+
+
+async def test_v1_still_abandons_when_v2_off(monkeypatch, _giveup_on):
+    monkeypatch.setattr(scfg.settings, "giveup_v2_enabled", False)
+    st = _fake_giveup(monkeypatch, start=2)
+    pool = _ShelvePool()
+    out = await _capgap_call(pool)
+    assert out == "boundary_exhausted:auth:github"   # v1 terminal path
+    assert pool.abandoned is True and pool.shelved is False

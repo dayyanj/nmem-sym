@@ -126,3 +126,32 @@ async def test_saturation_caps_without_overflow(conn):
     assert r["no_result_count"] == 61
     # saturated → delay is exactly the cap, not an overflowed/errored value
     assert abs((r["next_retry_at"] - (fin + timedelta(seconds=_CAP))).total_seconds()) < 1
+
+
+async def test_decay_softens_count_without_clearing(conn):
+    # accrue to 8, then decay ×0.5 → 4 (eligible now), not deleted
+    for _ in range(8):
+        await bo.record_no_match(conn, **_K, target_fingerprint=_FP, corpus_revision=0,
+                                 base_seconds=_BASE, cap_seconds=_CAP, now=_T0)
+    n = await bo.decay(conn, **_K, target_fingerprint=_FP, factor=0.5, floor=1,
+                       now=_T0 + timedelta(seconds=5))
+    assert n == 4
+    row = await conn.fetchrow(
+        "SELECT no_result_count FROM drive_backoff WHERE target_fingerprint=$1", _FP)
+    assert row["no_result_count"] == 4              # row PRESERVED, not deleted
+    # eligible now (next_retry_at == the decay timestamp)
+    assert await bo.is_suspended(conn, **_K, target_fingerprint=_FP, corpus_revision=0,
+                                 now=_T0 + timedelta(seconds=6)) is False
+
+
+async def test_decay_floors_at_one_never_clears(conn):
+    await bo.record_no_match(conn, **_K, target_fingerprint=_FP, corpus_revision=0,
+                             base_seconds=_BASE, cap_seconds=_CAP, now=_T0)  # count 1
+    n = await bo.decay(conn, **_K, target_fingerprint=_FP, factor=0.5, floor=1, now=_T0)
+    assert n == 1                                   # floor(1*0.5)=0 → GREATEST(1,0)=1, never 0
+    assert await conn.fetchval(
+        "SELECT count(*) FROM drive_backoff WHERE target_fingerprint=$1", _FP) == 1
+
+
+async def test_decay_noop_on_missing_row(conn):
+    assert await bo.decay(conn, **_K, target_fingerprint="fp:none", factor=0.5) == 0

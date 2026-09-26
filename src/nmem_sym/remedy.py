@@ -115,12 +115,10 @@ def _boundary_key(lesson: dict, action_type: str) -> str:
     return f"cap:{spec}" if spec != "unknown" else f"cap:{_norm_action(action_type)}"
 
 
-async def _give_up_boundary(pool, agent_id: str, goal_id, boundary_key: str, lesson: dict) -> str:
-    """Boundary exhausted (T123): record the failing goal's STABLE topic anchor for producer
-    suppression, stamp + abandon the goal (honest terminal, only if already failed — mirrors
-    ``_abandon``'s retry-exhaustion guard), and surface once. Best-effort; never raises."""
+async def _record_boundary_topic(pool, agent_id: str, goal_id, boundary_key: str) -> str:
+    """Read the failing goal's STABLE topic anchor + record it for producer suppression (shared by
+    the v1 abandon path and the v2 shelf path). Returns the objective (for logging). Best-effort."""
     from . import giveup
-    from .viz_events import viz_emit
     topic_emb, objective = None, ""
     try:
         grow = await pool.fetchrow(
@@ -140,6 +138,50 @@ async def _give_up_boundary(pool, agent_id: str, goal_id, boundary_key: str, les
             objective=objective, ttl_days=int(config.settings.capability_giveup_ttl_days),
             dedup_similarity=float(config.settings.capability_giveup_topic_similarity),
             per_boundary_cap=int(config.settings.capability_giveup_topics_per_boundary))
+    return objective
+
+
+async def _shelve_boundary(pool, agent_id: str, goal_id, boundary_key: str, lesson: dict) -> str:
+    """T123 v2: boundary exhausted → SHELVE (reversible) instead of abandon. Record the topic for
+    producer suppression, then park the goal at plan_state='shelved' (non-eligible but reversible),
+    stamping the boundary + the registry generation at shelve-time so the scout can detect a later
+    environment change. NOT terminal — the scout un-shelves it when a new capability appears; a
+    success then fully clears the boundary. Best-effort; never raises."""
+    from .viz_events import viz_emit
+    await _record_boundary_topic(pool, agent_id, goal_id, boundary_key)
+    try:
+        from . import planning
+        gen = await planning.registry_generation(pool, agent_id or None)
+    except Exception:  # noqa: BLE001
+        gen = 0
+    try:
+        # Park a still-live goal (not achieved/abandoned/in-flight) — parking a 'failed' goal too, so
+        # the wrong-strategy reopen can't re-dispatch it into the churn.
+        await pool.execute(
+            "UPDATE symbol_goals SET plan_state='shelved', "
+            "source_ref = COALESCE(source_ref,'{}'::jsonb) || jsonb_build_object("
+            "  'shelved_boundary', $3::text, 'shelved_at_gen', $4::int, 'shelved_at', to_jsonb(NOW())), "
+            "updated_at=NOW() "
+            "WHERE id=$1 AND ($2::text='' OR owner_agent=$2) "
+            "  AND status IN ('pending','active','decomposed','failed')",
+            goal_id, agent_id or "", boundary_key, int(gen))
+    except Exception as e:  # noqa: BLE001
+        log.debug("give-up: goal %s shelve failed: %s", goal_id, e)
+    log.info("give-up v2: capability boundary %r exhausted — topic suppressed, goal %s SHELVED "
+             "(reversible; scout reopens on env change) (T123)", boundary_key, goal_id)
+    try:
+        await viz_emit("goal.boundary_shelved", {"goal_id": goal_id, "boundary": boundary_key})
+    except Exception:  # noqa: BLE001
+        pass
+    return f"boundary_shelved:{boundary_key}"
+
+
+async def _give_up_boundary(pool, agent_id: str, goal_id, boundary_key: str, lesson: dict) -> str:
+    """v1: Boundary exhausted → record the topic, stamp + ABANDON the goal (terminal, only if already
+    failed — mirrors ``_abandon``'s retry-exhaustion guard), surface once. Best-effort; never raises.
+    (v2's `_shelve_boundary` supersedes this on the auto path when giveup_v2_enabled.)"""
+    from .viz_events import viz_emit
+    await _record_boundary_topic(pool, agent_id, goal_id, boundary_key)
     try:
         await pool.execute(
             "UPDATE symbol_goals SET source_ref = COALESCE(source_ref,'{}'::jsonb) || "
@@ -223,6 +265,9 @@ async def apply_remedy(
                 except Exception:  # noqa: BLE001 — fail open: give-up must never break the pass
                     count = 0
                 if count >= giveup_limit:
+                    # v2: SHELVE (reversible + scout-reopenable); v1: ABANDON (terminal). Same trigger.
+                    if config.settings.giveup_v2_enabled:
+                        return await _shelve_boundary(pool, agent_id, goal_id, bkey, lesson)
                     return await _give_up_boundary(pool, agent_id, goal_id, bkey, lesson)
             wa = await _maybe_workaround(
                 pool, embedder, backends=backends, model=model, agent_id=agent_id,
@@ -256,10 +301,11 @@ async def _abandon(pool, goal_id, agent_id: str) -> str:
     progress propagation."""
     row = await pool.fetchrow(
         "UPDATE symbol_goals SET status='abandoned', resolved_at=NOW(), updated_at=NOW() "
-        "WHERE id=$1 AND status='failed' AND ($2::text='' OR owner_agent=$2) RETURNING id",
+        "WHERE id=$1 AND status='failed' AND plan_state <> 'shelved' "
+        "AND ($2::text='' OR owner_agent=$2) RETURNING id",
         goal_id, agent_id or "")
     if row is None:
-        return "abandon_deferred"     # gone, not-failed, or concurrently changed
+        return "abandon_deferred"     # gone, not-failed, shelved (T123 v2), or concurrently changed
     from .goals import resolve_goal
     await resolve_goal(pool, goal_id, "abandoned",
                        owner_agent=(agent_id or None), credit_procedures=False)
@@ -288,6 +334,7 @@ SET status = CASE WHEN plan_state = 'none' THEN 'pending' ELSE 'active' END,
             'preventative_rule', $3::text, 'recovery_action', $4::text)),
     updated_at = NOW()
 WHERE id = $1 AND ($2::text = '' OR owner_agent = $2) AND status = 'failed'
+  AND plan_state <> 'shelved'                 -- T123 v2: never un-shelve a deliberately-parked goal
   AND COALESCE((source_ref->'postmortem'->>'replan_count')::int, 0) < $5
 RETURNING id
 """

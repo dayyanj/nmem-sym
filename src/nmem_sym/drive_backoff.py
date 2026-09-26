@@ -116,6 +116,32 @@ async def clear(
     )
 
 
+async def decay(
+    pool, *, owner: str | None, drive: str, action: str, target_kind: str,
+    target_fingerprint: str, factor: float, floor: int = 1, now: datetime | None = None,
+) -> int:
+    """SOFTEN an existing futility row without deleting it (T123 v2 scout reopen): multiply
+    ``no_result_count`` by ``factor`` (floored at ``floor`` so it never reaches 0 — only a real
+    success clears) and make the target eligible NOW. Memory is preserved, so a wall that keeps
+    coming back re-accrues from the decayed base (escalating patience). No-op / returns 0 if no row
+    exists. Returns the resulting count."""
+    t = _now(now)
+    row = await pool.fetchrow(
+        """
+        UPDATE drive_backoff SET
+            no_result_count = GREATEST($6::int, floor(no_result_count * $7::double precision)::int),
+            next_retry_at   = $8::timestamptz,
+            updated_at      = $8::timestamptz
+        WHERE owner = $1 AND drive = $2 AND action = $3
+          AND target_kind = $4 AND target_fingerprint = $5
+        RETURNING no_result_count
+        """,
+        _norm_owner(owner), drive, action, target_kind, target_fingerprint,
+        int(floor), float(factor), t,
+    )
+    return int(row["no_result_count"]) if row else 0
+
+
 async def is_suspended(
     pool, *, owner: str | None, drive: str, action: str, target_kind: str,
     target_fingerprint: str, corpus_revision: int, now: datetime | None = None,

@@ -130,6 +130,18 @@ async def record_boundary_failure(pool, *, owner: str | None, boundary_key: str)
     return int(row.get("no_result_count") or 0) if isinstance(row, dict) else 0
 
 
+async def decay_boundary(pool, *, owner: str | None, boundary_key: str,
+                         factor: float, floor: int = 1) -> int:
+    """T123 v2 scout reopen: SOFTEN the boundary's futility count (× factor, floored) and make it
+    eligible now — WITHOUT clearing it or lifting the topic suppression (a scout reopen is a second
+    chance, not a full pardon; only a real success clears). Returns the resulting count."""
+    from . import drive_backoff
+    return await drive_backoff.decay(
+        pool, owner=owner, drive=BOUNDARY_DRIVE, action=BOUNDARY_ACTION,
+        target_kind=BOUNDARY_TARGET_KIND, target_fingerprint=boundary_key,
+        factor=factor, floor=floor)
+
+
 async def clear_boundary(pool, *, owner: str | None, boundary_key: str) -> None:
     """The boundary recovered (a capability was acquired / access granted): drop its futility row
     AND lift the topic suppression, so previously-given-up topics can be pursued again."""
