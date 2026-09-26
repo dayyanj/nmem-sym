@@ -1558,6 +1558,24 @@ class SymbolBridge:
             log.warning("execute_plan(%s) failed mid-walk — deferring: %s", goal_id, e)
             return {"planned": True, "verified": False, "verdict": None, "progress": {}, "ran": 0}
 
+    async def record_unsupported(self, *, goal_id: int, blocker: dict,
+                                 agent_id: str | None = None) -> None:
+        """Host seam: durably mark a goal UNSUPPORTED from a terminal execution-kernel Blocker. The
+        /act experiential sink calls this when a pursuit's composite carries a terminal
+        ``observations['blocker']`` — writing the immutable ``unsupported`` feasibility assessment
+        (goals.record_unsupported) so the ledger records why + what-would-unblock, beyond the transient
+        reportback. Fail-open: a malformed payload from an external sink must never propagate out of
+        the bridge (crash-safe contract)."""
+        if self._graph is None or not isinstance(blocker, dict) or goal_id is None:
+            return
+        try:
+            from .goals import record_unsupported as _record_unsupported
+            await _record_unsupported(
+                self._graph.pool, goal_id=int(goal_id),
+                agent_id=(agent_id or self.effective_owner() or ""), blocker=blocker)
+        except Exception as e:  # noqa: BLE001
+            log.warning("record_unsupported failed: %s", e)
+
     def seed_recall(self, query: str, *, ref: dict | None = None,
                     pressure: float | None = None) -> bool:
         """Host-facing recall pressure source: seed a target-bearing recall concern

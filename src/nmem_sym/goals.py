@@ -1433,6 +1433,47 @@ async def _write_assessment(pool, *, goal_id, agent_id, verdict, requirements,
         str(reassess_interval_s))
 
 
+async def record_unsupported(pool, *, goal_id: int, agent_id: str, blocker: dict,
+                             reassess_interval_s: int | None = None) -> None:
+    """Durably record a goal as UNSUPPORTED from a terminal execution-kernel Blocker (a hard wall — no
+    access / outside workspace / no network / missing tool — or a recovery ladder exhausted with zero
+    progress). Appends the immutable ``unsupported`` feasibility assessment: the verdict the taxonomy
+    documented (§23, `supported | unsupported | unknown`) but that NO code wrote until now — G1 always
+    defers to `unknown` so as never to self-limit from absence (§23.6), whereas THIS is a concrete,
+    observed "I tried and hit a wall" with structured evidence. The requirements row carries the
+    blocker's reason_class + what_would_unblock + scrubbed evidence, so the ledger records WHY the goal
+    couldn't be done and WHAT would unblock it — the DURABLE counterpart to the transient reportback
+    surfacing (which the requester hears once). A later capability change re-assesses via
+    ``next_assessment_at`` / a feasibility-fingerprint shift, so an `unsupported` verdict is revisable,
+    not a permanent self-limitation.
+
+    Does NOT resolve the goal — on the /act pursuit path the FAILURE composite already burns it
+    (non-infra), so resolving here too would double-apply the A2 penalty. Assessment-write only."""
+    blocker = blocker or {}
+    reason_class = str(blocker.get("reason_class") or "capability-gap")
+    what = str(blocker.get("what_would_unblock") or "")
+    raw_lesson = str(blocker.get("raw_lesson") or "")
+    evidence = blocker.get("evidence") if isinstance(blocker.get("evidence"), dict) else {}
+    requirements = [{
+        "requirement_id": "blocker",
+        "text": (what or raw_lesson or reason_class)[:300],
+        "bucket": "unsupported",
+        "basis": "execution-kernel-blocker",
+        "capability_ref": blocker.get("capability"),
+        "method": None,
+        "reason_class": reason_class,
+        "what_would_unblock": what[:300],
+        "evidence": evidence,
+    }]
+    fingerprint = await _feasibility_fingerprint(pool, agent_id or None)
+    interval = (reassess_interval_s if reassess_interval_s is not None
+                else config.settings.goal_feasibility_reassess_interval_s)
+    await _write_assessment(
+        pool, goal_id=goal_id, agent_id=agent_id or "", verdict="unsupported",
+        requirements=requirements, confidence=1.0, fingerprint=fingerprint,
+        supersedes_id=None, reassess_interval_s=interval, assessor_version="exec-kernel")
+
+
 async def assess_and_defer_goals(pool, *, owner_agent: str | None = None, graph=None,
                                  planner=None) -> dict:
     """G1 (§23.2) + G2a (§25.4): assess feasibility of ALL impasse-visible, impassed goals BEFORE the
