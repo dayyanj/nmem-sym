@@ -126,6 +126,32 @@ def _structural_boundary(lesson: dict) -> bool:
             or any(m in text for m in _FS_MARKERS))
 
 
+async def _is_thrashing(pool, agent_id: str, goal_id) -> bool:
+    """T123 v2 slice 3: is this goal THRASHING — repeatedly failing the SAME way despite 'different
+    strategies' (Michelle's illusion-of-agency)? One pgvector query, no re-embed: cluster the goal's
+    symbol_failures around its MOST-RECENT signature and SUM seen_count over that cluster; a sum ≥
+    giveup_thrash_attempts is repetition, not novelty (the seen_count weighting also folds in the
+    somatic-marker/INTENSITY signal). Fails OPEN to False (no history / no failure table → normal
+    remedy)."""
+    try:
+        n = await pool.fetchval(
+            """
+            WITH q AS (
+                SELECT signature_embedding AS e FROM symbol_failures
+                WHERE goal_id = $1 AND ($2::text = '' OR agent_id = $2)
+                  AND signature_embedding IS NOT NULL
+                ORDER BY updated_at DESC LIMIT 1)
+            SELECT COALESCE(SUM(f.seen_count), 0) FROM symbol_failures f, q
+            WHERE f.goal_id = $1 AND ($2::text = '' OR f.agent_id = $2)
+              AND f.signature_embedding IS NOT NULL
+              AND 1 - (f.signature_embedding <=> q.e) >= $3
+            """,
+            goal_id, agent_id or "", float(config.settings.giveup_thrash_similarity))
+    except Exception:  # noqa: BLE001 — fail open: no history / missing table → not thrashing
+        return False
+    return int(n or 0) >= int(config.settings.giveup_thrash_attempts)
+
+
 async def _give_up_or_shelve(pool, agent_id: str, goal_id, boundary_key: str, lesson: dict) -> str:
     """Boundary exhausted → v2 SHELVE (reversible, scout-reopenable) if giveup_v2_enabled, else v1
     ABANDON (terminal). Single dispatch point so every give-up trigger shares the action choice."""
@@ -280,9 +306,20 @@ async def apply_remedy(
             is_boundary = remedy != RESPECT_POLICY and (
                 remedy == CAPABILITY_GAP
                 or (config.settings.giveup_structural_override and _structural_boundary(lesson)))
+            # T123 v2 slice 3: THRASHING — a retry_differently that isn't structural but is the SAME
+            # failure repeated ('new param ≠ new strategy'). Only checked when not already a boundary
+            # (avoids the query on the common path) and only for a goal with history.
+            via_thrash = False
+            if (not is_boundary and remedy != RESPECT_POLICY and goal_id is not None
+                    and config.settings.giveup_thrash_detect
+                    and await _is_thrashing(pool, agent_id, goal_id)):
+                is_boundary = via_thrash = True
             if is_boundary:
                 from . import giveup
-                bkey = _boundary_key(lesson, action_type)
+                # A thrash give-up has no stable CAPABILITY target (the agent hops action_types), so a
+                # _boundary_key would fragment to a different cap:<action> each hop and never accrue —
+                # key it on the GOAL instead. A capability/structural boundary keeps its derived key.
+                bkey = f"thrash:{goal_id}" if via_thrash else _boundary_key(lesson, action_type)
                 try:
                     count = await giveup.record_boundary_failure(
                         pool, owner=agent_id, boundary_key=bkey)

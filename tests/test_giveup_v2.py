@@ -15,6 +15,8 @@ from nmem_sym import config as sym_config  # noqa: E402
 from nmem_sym import goals as goals_mod     # noqa: E402
 from nmem_sym import giveup                 # noqa: E402
 from nmem_sym import planning               # noqa: E402
+from nmem_sym import failures as failures_mod  # noqa: E402
+from nmem_sym import remedy as remedy_mod   # noqa: E402
 
 _DSN = os.environ.get("NMEM_SYM_TEST_DSN")
 pytestmark = [
@@ -31,7 +33,9 @@ _V2 = [0.0, 1.0] + [0.0] * 382
 async def conn():
     c = await asyncpg.connect(_DSN)
     await c.execute("CREATE EXTENSION IF NOT EXISTS vector")
-    for t in ("symbol_goals", "drive_backoff", "symbol_giveup_topics", "capability_registry"):
+    _tables = ("symbol_goals", "drive_backoff", "symbol_giveup_topics",
+               "capability_registry", "symbol_failures")
+    for t in _tables:
         await c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
     await c.execute(goals_mod.GOALS_TABLE_SQL)
     with open(os.path.join(_MIG, "023_drive_backoff.sql")) as f:
@@ -39,12 +43,13 @@ async def conn():
     with open(os.path.join(_MIG, "053_giveup_topics.sql")) as f:
         await c.execute(f.read())
     await c.execute(planning.CAPABILITY_REGISTRY_TABLE_SQL)
+    await c.execute(failures_mod.SYMBOL_FAILURES_TABLE_SQL)
     giveup._table_ready = True
     try:
         yield c
     finally:
         giveup._table_ready = False
-        for t in ("symbol_goals", "drive_backoff", "symbol_giveup_topics", "capability_registry"):
+        for t in _tables:
             await c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
         await c.close()
 
@@ -172,3 +177,51 @@ async def test_undertaking_discharge_skips_shelved(conn, monkeypatch):
     assert await goals_mod.discharge_stale_undertakings(conn, owner_agent=_OWNER) == 0
     assert await _ps(conn, gid) == "shelved"
     assert await conn.fetchval("SELECT status FROM symbol_goals WHERE id=$1", gid) == "pending"
+
+
+# ── T123 v2 slice 3: thrashing detection ──────────────────────────────────────────
+
+async def _mk_failure(conn, *, goal_id, situation_key, emb, seen=1):
+    await conn.execute(
+        "INSERT INTO symbol_failures (agent_id, situation_key, action_type, goal_id, "
+        "failure_signature, signature_embedding, seen_count, updated_at) "
+        "VALUES ($1,$2,'act',$3,'sig',$4::vector,$5,NOW())",
+        _OWNER, situation_key, goal_id, json.dumps(emb), seen)
+
+
+@pytest.fixture
+def _thrash_on(monkeypatch):
+    monkeypatch.setattr(sym_config.settings, "giveup_thrash_detect", True)
+    monkeypatch.setattr(sym_config.settings, "giveup_thrash_similarity", 0.93)
+    monkeypatch.setattr(sym_config.settings, "giveup_thrash_attempts", 3)
+
+
+async def test_is_thrashing_clustered_repetition(conn, _thrash_on):
+    # three near-identical failures on one goal → cluster seen_count sum 3 ≥ attempts(3)
+    for i in range(3):
+        await _mk_failure(conn, goal_id=42, situation_key=f"s{i}", emb=_V1, seen=1)
+    assert await remedy_mod._is_thrashing(conn, _OWNER, 42) is True
+
+
+async def test_is_thrashing_seen_count_intensity(conn, _thrash_on):
+    # a SINGLE situation retried 3× (seen_count=3) is also thrashing (intensity signal)
+    await _mk_failure(conn, goal_id=43, situation_key="only", emb=_V1, seen=3)
+    assert await remedy_mod._is_thrashing(conn, _OWNER, 43) is True
+
+
+async def test_is_thrashing_below_threshold(conn, _thrash_on):
+    for i in range(2):
+        await _mk_failure(conn, goal_id=44, situation_key=f"s{i}", emb=_V1, seen=1)
+    assert await remedy_mod._is_thrashing(conn, _OWNER, 44) is False
+
+
+async def test_is_thrashing_dissimilar_last_strategy_not_counted(conn, _thrash_on):
+    # two V1 failures, then a genuinely-different (V2) most-recent one → cluster around V2 = just itself
+    await _mk_failure(conn, goal_id=45, situation_key="s1", emb=_V1, seen=1)
+    await _mk_failure(conn, goal_id=45, situation_key="s2", emb=_V1, seen=1)
+    await _mk_failure(conn, goal_id=45, situation_key="s3", emb=_V2, seen=1)
+    assert await remedy_mod._is_thrashing(conn, _OWNER, 45) is False   # a real new strategy, not thrash
+
+
+async def test_is_thrashing_empty_history_fails_open(conn, _thrash_on):
+    assert await remedy_mod._is_thrashing(conn, _OWNER, 999) is False

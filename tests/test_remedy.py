@@ -784,3 +784,48 @@ async def test_structural_override_shelves_under_v2(monkeypatch, _giveup_on):
     out = await _retry_struct_call(pool)
     assert out == "boundary_shelved:auth:github"           # v2 shelve via the same give-up dispatch
     assert pool.shelved is True and pool.abandoned is False
+
+
+# ── T123 v2 slice 3: thrashing promotes a repeated retry to a boundary give-up ──────
+
+def _retry_plain_call(pool):
+    return remedy.apply_remedy(
+        pool, _Emb(), backends=["http://x"], model="m", agent_id="michelle",
+        goal_id=1, action_type="pursue", failure_class="wrong_strategy",
+        remedy="retry_differently", lesson={"reason_failed": "the search returned nothing useful"})
+
+
+async def test_thrashing_promotes_retry_to_giveup(monkeypatch, _giveup_on):
+    monkeypatch.setattr(scfg.settings, "giveup_thrash_detect", True)
+    monkeypatch.setattr(scfg.settings, "giveup_structural_override", False)
+
+    async def _yes(pool, agent_id, goal_id):
+        return True
+    monkeypatch.setattr(remedy, "_is_thrashing", _yes)
+    st = _fake_giveup(monkeypatch, start=2)                 # limit 3 → this failure tips it
+    out = await _retry_plain_call(_GiveupPool())
+    assert out == "boundary_exhausted:thrash:1"            # goal-stable key (not the action-derived one)
+    assert st["count"] == 3
+
+
+async def test_thrash_detect_off_lets_retry_through(monkeypatch, _giveup_on):
+    monkeypatch.setattr(scfg.settings, "giveup_thrash_detect", False)
+
+    async def _yes(pool, agent_id, goal_id):               # would say yes, but must not be consulted
+        raise AssertionError("thrash check ran while disabled")
+    monkeypatch.setattr(remedy, "_is_thrashing", _yes)
+    st = _fake_giveup(monkeypatch, start=2)
+    out = await _retry_plain_call(_GiveupPool())
+    assert st["count"] == 2 and not out.startswith("boundary_")
+
+
+async def test_thrash_skipped_when_already_structural(monkeypatch, _giveup_on):
+    # a capability_gap is already a boundary → the thrash query must NOT run (avoids the extra query)
+    monkeypatch.setattr(scfg.settings, "giveup_thrash_detect", True)
+
+    async def _boom(pool, agent_id, goal_id):
+        raise AssertionError("thrash check ran on an already-boundary path")
+    monkeypatch.setattr(remedy, "_is_thrashing", _boom)
+    st = _fake_giveup(monkeypatch, start=2)
+    out = await _capgap_call(_GiveupPool())               # capability_gap → is_boundary already True
+    assert out == "boundary_exhausted:auth:github"
