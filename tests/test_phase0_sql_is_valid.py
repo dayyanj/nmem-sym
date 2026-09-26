@@ -2214,6 +2214,81 @@ async def test_edge_recovery_single_linkage_collapses_nontransitive_paraphrases(
         await conn.close()
 
 
+async def test_ltm_observation_marks_capped_rows_seen():
+    """T115: rows the grounding check evaluated but DROPPED past the per-pass [:3] count cap must still be
+    returned as 'seen', so a dropped confirming row can't be re-counted — or picked up by the separate
+    refute_when search and counted as REFUTING — on a later cycle (one memory inflating BOTH sides). The
+    cap limits the COUNT, not which rows are spent."""
+    import datetime as _dt
+    from unittest.mock import MagicMock
+    from nmem_sym import hypothesis as H
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+        await conn.execute("ALTER TABLE nmem_long_term_memory ADD COLUMN IF NOT EXISTS embedding vector(384)")
+        await conn.execute("CREATE TABLE IF NOT EXISTS nmem_journal_entries "
+                           "(id BIGSERIAL PRIMARY KEY, entry_type TEXT)")
+        await conn.execute("DELETE FROM nmem_long_term_memory")
+        vec = str([0.2] * 384)
+        emb = MagicMock(); emb.embed = MagicMock(return_value=[0.2] * 384)
+        # 5 confirming rows, all matching watch_for (and refute_when — same mocked embedding).
+        for i in range(5):
+            await conn.execute(
+                "INSERT INTO nmem_long_term_memory (content, embedding) VALUES ($1,$2::vector)",
+                f"observation {i}", vec)
+        row = {"id": 9999, "created_at": _dt.datetime(2020, 1, 1), "description": "belief"}
+        predicate = {"kind": "ltm_observation", "watch_for": "x", "refute_when": "y"}
+
+        # Tier 2 (embedding-only) path: llm_ctx=None. All 5 rows are confirming.
+        c, r, new_ids = await H._check_ltm_observation(
+            conn, emb, row, predicate, 0.5, "confirms", set(), llm_ctx=None)
+        assert c == 3, c                          # count capped at 3
+        assert r == 0, r                          # refute_when rows all already-confirming → excluded
+        assert len(set(new_ids)) == 5, new_ids    # but ALL 5 evaluated rows are marked seen, not just 3
+
+        # Next cycle: with those 5 in seen_ids, nothing is re-counted and nothing flips to refuting.
+        c2, r2, _ = await H._check_ltm_observation(
+            conn, emb, row, predicate, 0.5, "confirms", set(new_ids), llm_ctx=None)
+        assert c2 == 0 and r2 == 0, (c2, r2)
+    finally:
+        await conn.close()
+
+
+async def test_evidence_pass_cap_follows_threshold():
+    """T115 review Finding 1: the per-pass count cap is SIZED TO THE THRESHOLDS, not a bare 3. Since rows
+    past the cap are marked seen (spent permanently), a cap below the threshold would starve a hypothesis
+    whose exactly-threshold evidence all arrived in one batch. With threshold=5 and 5 same-batch confirming
+    rows, all 5 must count in one pass (previously it would cap at 3 and discard 2 forever)."""
+    import datetime as _dt
+    from unittest.mock import MagicMock
+    from nmem_sym import hypothesis as H, config
+
+    conn = await asyncpg.connect(_DSN)
+    old = config.settings.hypothesis_evidence_threshold
+    try:
+        await _fresh(conn)
+        await conn.execute("ALTER TABLE nmem_long_term_memory ADD COLUMN IF NOT EXISTS embedding vector(384)")
+        await conn.execute("CREATE TABLE IF NOT EXISTS nmem_journal_entries "
+                           "(id BIGSERIAL PRIMARY KEY, entry_type TEXT)")
+        await conn.execute("DELETE FROM nmem_long_term_memory")
+        config.settings.hypothesis_evidence_threshold = 5
+        vec = str([0.2] * 384)
+        emb = MagicMock(); emb.embed = MagicMock(return_value=[0.2] * 384)
+        for i in range(5):
+            await conn.execute(
+                "INSERT INTO nmem_long_term_memory (content, embedding) VALUES ($1,$2::vector)", f"o{i}", vec)
+        row = {"id": 9998, "created_at": _dt.datetime(2020, 1, 1), "description": "belief"}
+        predicate = {"kind": "ltm_observation", "watch_for": "x"}
+        c, r, new_ids = await H._check_ltm_observation(
+            conn, emb, row, predicate, 0.5, "confirms", set(), llm_ctx=None)
+        assert c == 5, f"cap must follow threshold (5), got {c}"
+        assert len(set(new_ids)) == 5
+    finally:
+        config.settings.hypothesis_evidence_threshold = old
+        await conn.close()
+
+
 async def test_create_alias_edge_preserves_ltd_weight():
     """T116: re-running clustering on the same pair must NOT restore an LTD-weakened related_to edge —
     weight is plasticity-owned. Corroboration rides on confidence; groundedness is not inflated."""

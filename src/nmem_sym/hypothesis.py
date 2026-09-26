@@ -2286,6 +2286,16 @@ async def _independent_source_ids(pool, ids: set[int], after) -> set[int]:
     return {r["id"] for r in rows}
 
 
+def _evidence_pass_cap() -> int:
+    """Per-pass COUNT cap for the evidence checkers (T115). Sized to the grounding thresholds, because
+    rows past the cap are marked seen (spent permanently): a cap below the threshold would discard genuine
+    evidence a higher threshold still needs, so a hypothesis with exactly-threshold same-batch evidence and
+    no later arrivals would never ground/dispute. Uses the larger of the confirm/refute thresholds (one cap
+    bounds both sides), floored at 3 to preserve the historical minimum for low thresholds."""
+    return max(3, int(config.settings.hypothesis_evidence_threshold),
+               int(config.settings.hypothesis_refutation_threshold))
+
+
 async def _check_via_predicate(
     pool, embedder, row, predicate: dict, sim: float, seen_ids: set[int],
     llm_ctx: "_LLMGroundingBudget | None" = None,
@@ -2370,9 +2380,12 @@ async def _check_prediction_outcome(
             confirming_ids.append(p["id"])
         else:
             refuting_ids.append(p["id"])
-    confirming_ids = confirming_ids[:3]
-    refuting_ids = refuting_ids[:3]
-    return len(confirming_ids), len(refuting_ids), confirming_ids + refuting_ids
+    # T115: cap the COUNT per pass (sized to the thresholds — see _evidence_pass_cap), but return EVERY
+    # evaluated prediction id (even those past the cap) so the caller marks them seen — else a dropped one
+    # is re-counted next cycle. Predictions have terminal status so this is confirming-side re-count
+    # inflation rather than a polarity flip, but same root.
+    cap = _evidence_pass_cap()
+    return len(confirming_ids[:cap]), len(refuting_ids[:cap]), confirming_ids + refuting_ids
 
 
 async def _check_ltm_observation(
@@ -2558,11 +2571,16 @@ async def _check_ltm_observation(
             # take down the confirming result we already have
             log.debug("  refuting-evidence search failed: %s", e)
 
-    # Cap per-pass increments to prevent a single noisy LTM batch from
-    # crossing the threshold in one go.
-    confirming_ids = confirming_ids[:3]
-    refuting_ids = refuting_ids[:3]
-    return len(confirming_ids), len(refuting_ids), confirming_ids + refuting_ids
+    # Cap per-pass increments so a single noisy LTM batch can't over-count. T115: the cap limits the
+    # COUNT, not which rows are spent — return EVERY evaluated id (including those dropped past the cap) so
+    # the caller marks them all seen. Otherwise a dropped confirming row is re-fetched next cycle and
+    # re-counted, or (worse) picked up by the refute_when search below the cut and counted as REFUTING —
+    # one memory inflating BOTH evidence sides across cycles. The cap is SIZED TO THE THRESHOLDS (not a
+    # bare 3): since marked-seen rows are spent permanently, a smaller cap would discard genuine evidence a
+    # higher threshold still needs; at cap>=threshold any pass that drops rows already crosses the bar and
+    # transitions the row that pass, so the dropped excess is never needed again.
+    cap = _evidence_pass_cap()
+    return len(confirming_ids[:cap]), len(refuting_ids[:cap]), confirming_ids + refuting_ids
 
 
 async def _check_edge_appearance(
