@@ -143,6 +143,8 @@ class TemporalAwareness:
                         "current_rate": current,
                         "avg_rate": avg,
                         "ratio": round(ratio, 3),
+                        # T079: deeper silence (lower ratio vs the running average) is more activating.
+                        "magnitude": round(min(3.0, 1.0 + max(0.0, 1.0 - ratio)), 3),
                     },
                 })
                 self._silence_emitted = True
@@ -202,6 +204,8 @@ class TemporalAwareness:
                         "prediction_id": row["id"],
                         "overdue_seconds": abs(remaining),
                         "pressure": round(pressure, 3),
+                        # T079: urgency scales with lateness (1× on-time → 4× at 3× overdue).
+                        "magnitude": round(1.0 + overdue_factor, 3),
                     },
                 })
             elif age > 0:
@@ -297,10 +301,20 @@ class TemporalAwareness:
         self.state.stale_regions = len(rows)
 
         if rows:
+            # T080: carry the stalest NODE_TYPE so this event mints an object-bound novelty region
+            # concern that routes to the `explore` actuator — which re-activates the actual stalest
+            # NODES of that type (not the type-word), advancing their last_activated so the region
+            # genuinely refreshes. One concern/tick (the stalest type); as it refreshes, the
+            # next-stalest becomes top next tick, so the stale backlog drains one type at a time
+            # without minting 5 concerns (and 5× the coherence diffuse delta) at once.
+            top = rows[0]
             drives.on_event({
                 "type": "temporal.knowledge_stale",
                 "data": {
+                    "node_type": top["node_type"],
                     "stale_region_count": len(rows),
+                    # T079: more stale regions ⇒ more activating (1× at 1 → 4× at 15+).
+                    "magnitude": round(min(4.0, 1.0 + len(rows) / 5.0), 3),
                     "regions": [
                         {
                             "node_type": r["node_type"],
@@ -347,6 +361,11 @@ class TemporalAwareness:
                 "data": {
                     "unextracted_count": backlog,
                     "pressure": round(pressure, 3),
+                    # T079: a larger backlog is more activating (1× at ~none → 4× at ~60+ unextracted).
+                    # Stays DIFFUSE by design — a backlog is a bulk state with no per-object concern
+                    # target (the actuator would be the extraction pipeline, not a drive handler);
+                    # magnitude scaling is the honest improvement here (T080 diffuse-by-design note).
+                    "magnitude": round(min(4.0, 1.0 + backlog / 20.0), 3),
                 },
             })
             if backlog >= 10:

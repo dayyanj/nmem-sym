@@ -485,7 +485,13 @@ _NOVELTY_FEEDS = (
               concern=ConcernSpec("novelty", "region", 0.15, ("region",), ("region",))),
     EventFeed("temporal.silence", delta=0.2),
     EventFeed("temporal.silence_ended", delta=-0.1),
-    EventFeed("temporal.knowledge_stale", delta=0.05),
+    # T080: knowledge_stale carries the stalest `node_type`, so mint an object-bound novelty region
+    # concern (keyed on node_type) that routes to the `explore` actuator — which re-activates the
+    # actual stalest NODES of that type (bridge._do_exploration) — instead of leaving the pressure
+    # diffuse with nothing to act on. The positive novelty diffuse delta is withheld once it's a
+    # concern (on_event double-count guard); the other drive's diffuse staleness feed is unaffected.
+    EventFeed("temporal.knowledge_stale", delta=0.05,
+              concern=ConcernSpec("novelty", "region", 0.1, ("node_type",), ("node_type",))),
     EventFeed("goal.impasse", delta=0.1),
 )
 

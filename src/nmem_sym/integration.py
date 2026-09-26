@@ -140,8 +140,12 @@ class SensoryGroundingReconciler:
                 return {"type": "sensory.promoted", "data": data}
             if prev == "promoted":
                 return None
-            # prev in {confirmed, revoked}: record the band without re-announcing.
-            self._phase[cid] = "promoted" if prev == "confirmed" else prev
+            # prev in {confirmed, revoked}: HOLD the last phase without re-announcing. Critically, a
+            # cluster coming DOWN from 'confirmed' into this band stays 'confirmed' — do NOT downgrade
+            # it to 'promoted'. Staying quiet is right (still above REVOKE = not yet a loss), but if we
+            # forgot it was confirmed, a subsequent GRADUAL drop below REVOKE would see prev='promoted'
+            # and the grounding_revoked branch (which only fires on prev=='confirmed') would never fire
+            # — so a slowly-decaying belief is never noticed as lost (T089). Preserve the memory.
             return None
 
         if conf < REVOKE_CONFIDENCE:

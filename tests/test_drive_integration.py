@@ -156,6 +156,27 @@ async def test_transition_state_machine_emits_once(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_gradual_decay_through_promoted_band_still_revokes(monkeypatch):
+    """T089: a confirmed grounding that decays SLOWLY — confirmed → promoted-band → below REVOKE —
+    must still fire grounding_revoked. Pre-fix, dropping into the promoted band downgraded the phase
+    to 'promoted', erasing the 'confirmed' memory, so the later sub-REVOKE drop (which only fires on
+    prev=='confirmed') stayed silent and a slowly-decaying belief was never noticed as lost."""
+    monkeypatch.setattr(sym_config.settings, "sensory_context_enabled", True)
+    recon, pool = _reconciler([_cluster(1, CONFIRM_CONFIDENCE + 0.01)])
+    events = []
+    await recon.reconcile(events.append)
+    assert events[-1]["type"] == "sensory.grounded"                # confirmed
+    # decay INTO the promoted band (still above REVOKE) — stay quiet, but remember it was confirmed
+    pool.rows = [_cluster(1, PROMOTE_CONFIDENCE + 0.05)]
+    n = await recon.reconcile(events.append)
+    assert n == 0 and events[-1]["type"] == "sensory.grounded"     # no new event
+    # decay BELOW REVOKE — the loss must now be perceived
+    pool.rows = [_cluster(1, REVOKE_CONFIDENCE - 0.05)]
+    await recon.reconcile(events.append)
+    assert events[-1]["type"] == "bridge.grounding_revoked"        # T089: fires despite the gradual path
+
+
+@pytest.mark.asyncio
 async def test_never_grounded_low_confidence_is_not_an_orphan(monkeypatch):
     """A low-confidence, never-solid cluster must NOT manufacture pressure (§7.2 gap #4)."""
     monkeypatch.setattr(sym_config.settings, "sensory_context_enabled", True)

@@ -379,6 +379,9 @@ EXPECTED_ECM = {   # event: (drive, kind, amount, ref_keys, label_keys)
     # intake is the envelope-free §6.4 projection. Their diffuse EPM deltas remain (above).
     'self_model.coverage_gap': ('novelty', 'region', 0.1, ('region',), ('region',)),
     'sensory.promoted': ('integration', 'sensory_cluster', 0.02, ('cluster_id',), ()),
+    # T080: knowledge_stale now mints an object-bound novelty region concern keyed on the stale
+    # node_type (→ explore actuator re-activates the stalest nodes of that type).
+    'temporal.knowledge_stale': ('novelty', 'region', 0.1, ('node_type',), ('node_type',)),
     'temporal.prediction_overdue': ('uncertainty', 'prediction', 0.15, ('prediction_id',), ()),
     'temporal.speculation_backlog': ('uncertainty', 'speculation', 0.15,
                                      ('hypothesis_id',), ('description',)),

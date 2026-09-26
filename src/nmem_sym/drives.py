@@ -447,13 +447,21 @@ class DriveAccumulator:
         # Apply fixed diffuse pressure mappings. When this event became a concern,
         # skip the *positive* delta on that drive (it is now object-bound); relief
         # deltas and all other drives still apply diffusely.
+        # T079: honor a per-event MAGNITUDE multiplier so urgency scales with severity — a
+        # 3-day-overdue prediction, a large stale-knowledge region, or a big processing backlog inject
+        # MORE diffuse pressure than a marginal one. The emitter (e.g. temporal.py) computes a bounded
+        # multiplier and passes data['magnitude']; absent → 1.0 → byte-identical to the flat delta.
+        # Clamped to [0, 4] so a runaway magnitude can't blow past the drive's own max_pressure cap.
+        magnitude = min(4.0, max(0.0, float(data.get('magnitude', 1.0))))
         adjustments = EVENT_PRESSURE_MAP.get(event_type, [])
         for drive_name, delta in adjustments:
             if concern_drive is not None and drive_name == concern_drive and delta > 0:
                 continue
             drive = self.drives.get(drive_name)
             if drive:
-                drive.accumulate(delta)
+                # Scale only the ACCUMULATING (positive) delta by magnitude; a relief (negative) delta
+                # is a fixed credit, not a severity signal, so it applies flat.
+                drive.accumulate(delta * magnitude if delta > 0 else delta)
 
         # Special handling for events that need data-dependent adjustments
         if event_type == 'search.executed':

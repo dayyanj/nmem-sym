@@ -5838,6 +5838,25 @@ class SymbolBridge:
             # concerns (e.g. a curiosity signal) carry the text to activate in
             # `activation` (the signal's summary). Either way, explore THAT.
             ref = target.get('ref', {})
+            # T080: a knowledge-staleness concern names a stale NODE_TYPE (a category), not a semantic
+            # label. Re-activate the actual STALEST nodes OF that type so their last_activated advances
+            # and the region genuinely refreshes — activating the type WORD would spread by semantic
+            # similarity to the wrong nodes and never drain the region (and would falsely discharge
+            # novelty). Bounded; honest — discharge (return None) only if a real node was activated.
+            node_type = ref.get('node_type')
+            if target.get('kind') in ('region', 'node') and node_type:
+                stale = await pool.fetch(
+                    "SELECT label FROM symbol_nodes WHERE node_type = $1 AND NOT archived "
+                    "ORDER BY last_activated ASC NULLS FIRST LIMIT 5", node_type)
+                if stale:
+                    for r in stale:
+                        await self._graph.activate(str(r["label"]))
+                    self._stats.explorations_run += 1
+                    self._stats.last_exploration_at = datetime.now(timezone.utc)
+                    log.info("Drive explore (stale node_type '%s'): re-activated %d node(s)",
+                             node_type, len(stale))
+                    return None
+                # no live nodes of that type → nothing to re-activate; fall through (no false discharge)
             label = None
             if target.get('kind') in ('region', 'node'):
                 label = ref.get('node_label') or ref.get('region') or ref.get('label')

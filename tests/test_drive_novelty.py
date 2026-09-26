@@ -68,6 +68,38 @@ def test_intake_live_diffuse_raiser_and_reliever(monkeypatch):
     assert acc.drives["novelty"].pressure == pytest.approx(0.0)   # 0.2 − 0.2 (clamped ≥ 0)
 
 
+def test_magnitude_scales_positive_delta_not_relief(monkeypatch):
+    """T079: a per-event `magnitude` multiplier scales the ACCUMULATING diffuse delta (urgency scales
+    with severity) but a relief (negative) delta stays flat; absent magnitude ⇒ ×1 (byte-identical)."""
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", False)
+    acc = DriveAccumulator()
+    acc.on_event({"type": "temporal.silence", "data": {"magnitude": 2.0}})
+    assert acc.drives["novelty"].pressure == pytest.approx(0.4)    # 0.2 × 2.0
+    # a relief delta is a fixed credit — magnitude must NOT amplify it
+    acc.on_event({"type": "dreamstate.complete", "data": {"magnitude": 3.0}})
+    assert acc.drives["novelty"].pressure == pytest.approx(0.2)    # 0.4 − 0.2 (relief flat)
+    # magnitude is clamped to [0,4] so it can't blow past a drive's cap
+    acc2 = DriveAccumulator()
+    acc2.on_event({"type": "temporal.silence", "data": {"magnitude": 99.0}})
+    assert acc2.drives["novelty"].pressure == pytest.approx(0.2 * 4.0)
+
+
+def test_knowledge_stale_mints_region_concern(monkeypatch):
+    """T080: temporal.knowledge_stale now carries a scalar `region` (the stalest node_type), so it
+    mints an object-bound novelty `region` concern (→ explore actuator) instead of only diffuse
+    pressure with nothing to act on; the positive novelty diffuse delta is withheld (object-bound)."""
+    monkeypatch.setattr(sym_config.settings, "concerns_enabled", True)
+    acc = DriveAccumulator()
+    assert acc.concerns is not None
+    acc.on_event({"type": "temporal.knowledge_stale",
+                  "data": {"node_type": "chemistry", "stale_region_count": 3, "magnitude": 1.6}})
+    key = concern_key("novelty", "region", {"node_type": "chemistry"})
+    concern = acc.concerns.get(key)
+    assert concern is not None, "knowledge_stale must mint a novelty region concern"
+    assert concern.pressure == pytest.approx(0.1)                  # the ConcernSpec amount (unscaled)
+    assert acc.drives["novelty"].pressure == pytest.approx(0.0)    # positive diffuse withheld
+
+
 # ── 2. DISCHARGE: targeted explore does genuine work → honest full discharge ──
 
 @pytest.mark.asyncio
@@ -100,6 +132,28 @@ async def test_genuine_discharge_diffuse_activates_underexplored(monkeypatch):
         Intent(drive_name="novelty", action="explore", pressure=1.0))
 
     graph.activate.assert_awaited_once_with("widget")
+    assert result == 1.0
+    assert bridge.stats.explorations_run == 1
+
+
+@pytest.mark.asyncio
+async def test_stale_node_type_reactivates_actual_nodes(monkeypatch):
+    """T080 (review Finding 1): a knowledge-staleness concern names a stale NODE_TYPE. explore must
+    re-activate the actual stalest NODES of that type (so their last_activated advances and the region
+    refreshes) — NOT activate the type WORD, which would spread by semantic similarity to the wrong
+    nodes and falsely discharge novelty without draining the region."""
+    monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
+    graph = make_mock_graph()
+    graph.pool.fetch = AsyncMock(return_value=[{"label": "photosynthesis"}, {"label": "mitosis"}])
+    bridge = SymbolBridge(graph)
+    intent = Intent(drive_name="novelty", action="explore", pressure=1.0,
+                    context={"target": {"kind": "region", "ref": {"node_type": "concept"}}})
+
+    result = await bridge._handle_drive_intent(intent)
+
+    activated = [c.args[0] for c in graph.activate.await_args_list]
+    assert activated == ["photosynthesis", "mitosis"]      # the real stale nodes
+    assert "concept" not in activated                       # NOT the type-word
     assert result == 1.0
     assert bridge.stats.explorations_run == 1
 
