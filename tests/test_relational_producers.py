@@ -718,6 +718,30 @@ async def test_bridge_moltbook_gated_off_by_subflag(monkeypatch):
     assert ok is False and pool.rows == []
 
 
+@pytest.mark.asyncio
+async def test_bridge_mint_moltbook_reply_gating(monkeypatch):
+    # verify the bridge seam's DOUBLE-GATE (the mint mechanics are covered in test_pending_utterances):
+    # both gates on → delegates to pending.mint_moltbook_reply; sub-gate off → never called, returns None.
+    from nmem_sym import pending
+    from nmem_sym.bridge import SymbolBridge
+    calls = []
+
+    async def fake_mint(pool, **kw):
+        calls.append(kw)
+        return 42
+    monkeypatch.setattr(pending, "mint_moltbook_reply", fake_mint)
+    monkeypatch.setattr(cfg.settings, "relational_self_enabled", True)
+    monkeypatch.setattr(cfg.settings, "moltbook_relational_enabled", True)
+    pool = FakePool()
+    rid = await SymbolBridge.mint_moltbook_reply(
+        _fake_self(None, pool), peer_name="scout", text="nice", post_id="p1")
+    assert rid == 42 and len(calls) == 1 and calls[0]["post_id"] == "p1"
+    monkeypatch.setattr(cfg.settings, "moltbook_relational_enabled", False)
+    rid2 = await SymbolBridge.mint_moltbook_reply(
+        _fake_self(None, pool), peer_name="scout", text="nice", post_id="p1")
+    assert rid2 is None and len(calls) == 1     # not called when the sub-gate is off
+
+
 # ── conflict producer (design §15 #5) → self_conflicts_with (the NEGATIVE pole) ──
 
 from nmem_sym.relational_producers import conflict_event_kwargs  # noqa: E402

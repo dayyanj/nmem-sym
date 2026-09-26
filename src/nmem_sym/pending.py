@@ -77,7 +77,10 @@ _PENDING_UTTERANCES_MIGRATE_SQL = (
 # ASK / REQUEST_ACTION producers arrive in later slices. Stamped by the producer, never
 # chosen freely by the model (keeps the generator epistemic, not social).
 SPEECH_ACTS = ("tell", "ask", "request_action", "relate")
-RECIPIENT_KINDS = ("human", "peer")
+# 'moltbook' = an external-social-network outreach lane (T124): a relate routed to the MoltbookSink,
+# not to the human (voice/chat) or peer (a2a) lanes — so it coexists with a voice companion instead of
+# being spoken aloud. Stored in the recipient_kind column (no DB constraint) + routed by RoutingSink.
+RECIPIENT_KINDS = ("human", "peer", "moltbook")
 EXPECTS = ("none", "answer", "completion")
 
 # Per-field clip for hydrated episode substance — episode TEXT is unbounded (error_text can be
@@ -711,6 +714,49 @@ async def consider_utterance(pool, payload: dict, *, emit: bool = True,
         log.info("utterance.pending #%s (%s/%s → %s): %s", uid, speech_act, valence,
                  addressee or "—", text)
     return result
+
+
+async def mint_moltbook_reply(pool, *, peer_name: str, text: str, post_id: str = "",
+                              broadcast: bool = False, submolt: str = "") -> int | None:
+    """Mint a moltbook-targeted social relate that the MoltbookSink delivers as a comment on a peer's
+    post (``post_id``) — or a broadcast post (``broadcast=True``). The reply ``text`` is ALREADY
+    composed by the caller; this just persists it as a ready-to-deliver row.
+
+    The row is shaped so the whole delivery chain accepts it: ``source='drive:social'`` (the sink's
+    safety guard requires it, and the CommsLoop `socialize` lane drains it), ``speech_act='relate'``,
+    ``recipient_kind='moltbook'`` (RoutingSink → MoltbookSink, never the voice/human lane), and the
+    ``substance`` carries the moltbook target that CommsLoop threads into the delivered utterance's
+    context. Returns the row id, or None on empty text / no target / a persistence failure."""
+    text = (text or "").strip()
+    if not text or (not post_id and not broadcast):
+        return None
+    if not await _ensure_table(pool):
+        return None
+    substance: dict = {"moltbook_peer": peer_name or ""}
+    if post_id:
+        substance["moltbook_post_id"] = str(post_id)
+    if broadcast:
+        substance["moltbook_broadcast"] = True
+    if submolt:
+        substance["moltbook_submolt"] = submolt
+    addressee = f"moltbook:{peer_name.lower()}" if peer_name else "moltbook:feed"
+    try:
+        return await pool.fetchval(
+            """
+            INSERT INTO symbol_pending_utterances
+                (source, action_type, valence, predicted, actual, delta, magnitude,
+                 proposal_id, text, relevance, addressee, trigger_embedding,
+                 speech_act, recipient_kind, expects, substance, status)
+            VALUES ('drive:social', 'moltbook_reply', 'neutral', 0, 0, 0, 0,
+                    '', $1, 1.0, $2, NULL,
+                    'relate', 'moltbook', 'none', $3::jsonb, 'pending')
+            RETURNING id
+            """,
+            text, addressee, json.dumps(substance),
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning("mint_moltbook_reply: insert failed (peer %s): %s", peer_name, e)
+        return None
 
 
 async def record_response(pool, utterance_id: int, outcome_strength: float,

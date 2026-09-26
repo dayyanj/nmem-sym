@@ -3643,6 +3643,28 @@ class SymbolBridge:
             log.debug("record_moltbook_interaction failed (non-fatal)", exc_info=True)
             return False
 
+    async def mint_moltbook_reply(self, *, peer_name: str, text: str, post_id: str = "",
+                                  broadcast: bool = False, submolt: str = "") -> int | None:
+        """PUBLIC seam (T124 reply half): queue a moltbook reply the outreach sink will post. The host
+        (the inbound ingest, having decided a peer's post is worth replying to and composed ``text``)
+        calls this; it mints a moltbook-targeted social relate (see pending.mint_moltbook_reply) that
+        the CommsLoop delivers via the MoltbookSink as a comment on ``post_id`` (or a broadcast post).
+
+        Double-gated like the recorder — ``relational_self_enabled`` AND ``moltbook_relational_enabled``
+        (both default OFF). Best-effort: the row id, or None on skip/disable/failure; never raises."""
+        if not (config.settings.relational_self_enabled
+                and getattr(config.settings, "moltbook_relational_enabled", False)):
+            return None
+        if self._graph is None:
+            return None
+        try:
+            from nmem_sym.pending import mint_moltbook_reply as _mint
+            return await _mint(self._graph.pool, peer_name=peer_name, text=text, post_id=post_id,
+                               broadcast=broadcast, submolt=submolt)
+        except Exception:  # noqa: BLE001 — a host-facing seam must never raise into the host
+            log.debug("mint_moltbook_reply failed (non-fatal)", exc_info=True)
+            return None
+
     async def _record_conflict_from_edge_pair(self, pool, ref: dict, strength) -> None:
         """Relational self (design §15 #5): record a FRAUGHT interaction toward the subject of
         an UNRESOLVED contradiction. Only 0 < strength < 1.0 (a real contradiction the reconcile

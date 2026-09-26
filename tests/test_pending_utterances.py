@@ -163,6 +163,39 @@ async def test_llm_output_is_sanitized_before_use(monkeypatch):
     assert text == "Huh — my recall just tanked."
 
 
+# ── mint_moltbook_reply (T124 reply half) ────────────────────────
+
+@pytest.mark.asyncio
+async def test_mint_moltbook_reply_shape():
+    import json
+    from nmem_sym.pending import mint_moltbook_reply
+    pool = FakePool()
+    uid = await mint_moltbook_reply(pool, peer_name="Scout42", text="Good point.", post_id="p9")
+    assert uid == 1 and len(pool.rows) == 1
+    text, addressee, substance = pool.rows[0]      # INSERT $1,$2,$3 (rest are SQL literals)
+    assert text == "Good point."
+    assert addressee == "moltbook:scout42"         # case-folded handle key
+    sub = json.loads(substance)
+    assert sub == {"moltbook_peer": "Scout42", "moltbook_post_id": "p9"}
+
+
+@pytest.mark.asyncio
+async def test_mint_moltbook_reply_broadcast_and_guards():
+    import json
+    from nmem_sym.pending import mint_moltbook_reply
+    pool = FakePool()
+    # broadcast (no post_id) → row with moltbook_broadcast in substance
+    uid = await mint_moltbook_reply(pool, peer_name="", text="hello feed", broadcast=True,
+                                    submolt="ai-agents")
+    assert uid == 1
+    sub = json.loads(pool.rows[0][2])
+    assert sub["moltbook_broadcast"] is True and sub["moltbook_submolt"] == "ai-agents"
+    # guards: empty text, and no target (no post_id + not broadcast) → None, nothing written
+    assert await mint_moltbook_reply(pool, peer_name="x", text="  ", post_id="p1") is None
+    assert await mint_moltbook_reply(pool, peer_name="x", text="hi") is None
+    assert len(pool.rows) == 1
+
+
 # ── consider_utterance (store) ───────────────────────────────────
 
 @pytest.mark.asyncio
