@@ -147,6 +147,28 @@ Each increment: default-off flag, adversarial pass (bugs / performance / unclose
    by the **existing autonomy gate**; read-only stays *preferred* for signal-cleanliness, not mandated. The
    gate (per-agent) is the boundary.
 
+## Michelle's rollout gates (2026-09-26, post-2.2a/2.2b — MUST address before execution / live learning)
+
+After 2.2a (propose-only) + 2.2b (Falsification Vector) shipped in shadow, Michelle set two preconditions:
+
+1. **Probe-Induced Drift (the "Observer Effect") — gate for 2.2a' EXECUTION.** Because probes use her full
+   actuator surface (no read-only allowlist), a probe that *mutates the state of the thing it's testing*
+   (even a nominally read-only call that bumps a `last_accessed`/timestamp/metadata field) risks a feedback
+   loop where **the act of probing forces the hunch true**. Requirement: a **Probe-to-State constraint** —
+   when a probe is designed, classify whether its tool-call signature could mutate the probed entity's
+   state; if so flag it **High-Interference**, and the propose-only review surface must show that flag (is
+   this probe essentially manufacturing its own confirmation?). Read-only-in-the-strict-sense probes are
+   Low-Interference. Build this INTO 2.2a' (do not enable execution without it).
+
+2. **The Epistemic Gap — a THIRD refute reason for 2.2b, before live learning.** Between `data_drift` and
+   `logic_error` sits a real gray area: a hunch whose reasoning was **sound given available data** but that
+   failed because the **state-space was too sparse** to support the conclusion (the data was never there,
+   not that it changed). Classifying that as `logic_error` punishes her for the *system's* blindness;
+   as `data_drift` it lets weak reasoning persist. Requirement: add **`epistemic_gap`** — sound reasoning,
+   sparse data → a **MEDIUM** decrement (between data_drift's low and logic_error's full): enough to curb
+   over-confidence, not enough to de-integrate a valid logical structure. Extend the judge's reason enum +
+   the decrement selection. Buildable now (extends 2.2b) — fold in before flipping learning live.
+
 ## Related
 
 `integrated-agency-phase2-deliberation.md` · [[nmem-integrated-agency-phase1]] ·
