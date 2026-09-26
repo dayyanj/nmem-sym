@@ -826,6 +826,26 @@ def test_delegation_unknown_kind_and_missing_peer_skipped():
     assert delegation_event_kwargs(peer_id="", peer_name="x", kind="completed") is None
 
 
+def test_delegation_distinct_task_refs_are_distinct_episodes():
+    """T094 dedup-correctness: the per-hand-off task_ref (the unique task_id, passed by the runtime)
+    must make each completed delegation a DISTINCT event_id + turn_id, so repeated real hand-offs to
+    the same peer accumulate toward grounding. Passing the task TYPE instead (or a constant) would
+    collapse them via ON CONFLICT (event_id) / the episode turn_id PK — the exact bug the review
+    caught. Same task_ref → same keys (an at-least-once redelivery of ONE hand-off dedups)."""
+    a = delegation_event_kwargs(peer_id="dj-ai", peer_name="DJ-AI", kind="completed",
+                                owner_agent="michelle", task_ref="task-1")
+    b = delegation_event_kwargs(peer_id="dj-ai", peer_name="DJ-AI", kind="completed",
+                                owner_agent="michelle", task_ref="task-2")
+    a_again = delegation_event_kwargs(peer_id="dj-ai", peer_name="DJ-AI", kind="completed",
+                                      owner_agent="michelle", task_ref="task-1")
+    # Distinct hand-offs → distinct dedup keys → distinct episodes.
+    assert a["event_id"] != b["event_id"]
+    assert a["source_ref"]["turn_id"] != b["source_ref"]["turn_id"]
+    # Redelivery of the SAME hand-off → identical keys (idempotent, no double-count).
+    assert a["event_id"] == a_again["event_id"]
+    assert a["source_ref"]["turn_id"] == a_again["source_ref"]["turn_id"]
+
+
 def test_delegation_maps_to_collaboration_relation():
     from nmem_sym.relational_consolidator import relation_for_source, SUPPORTED_SOURCE_KINDS
     assert relation_for_source("delegation") == "self_collaborates_with"
