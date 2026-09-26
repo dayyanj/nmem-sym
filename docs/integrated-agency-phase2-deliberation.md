@@ -167,7 +167,9 @@ Sequenced so the feedback path exists before any rung ships (no note-gathering i
   outcome cause (hunch-claim confirmed / refuted / *execution failure unrelated to the claim → abstain*)
   so a correct-but-unlucky hunch is never punished for the tool's failure.
 - **2.1 — Surface + Disclose.** Softest, lowest-risk; begins generating scored action-outcomes.
-- **2.2 — Probe.** The read-only falsification primitive (Michelle's addition).
+- **2.2 — Probe.** The read-only falsification primitive (Michelle's addition) — **detailed design:
+  `integrated-agency-probe-design.md`** (target the "unstable middle" — moderate-confidence hunches near
+  failure clusters; the Falsification Vector — refute reason data_drift→lapse vs logic_error→learn).
 - **2.3 — Modulate.** Concrete strategy/effort shift; guarded against hollow "think harder."
 - **2.4 — Guard.** The high-friction propositional gate; well-established failure hunches only.
 - **2.5 — Consolidation → capability.** Graduation of a validated hunch+strategy into a durable procedure
