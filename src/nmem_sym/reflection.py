@@ -703,13 +703,16 @@ async def surface_for_decision(pool, owner_agent: str, context, *, embedder=None
 
 # ── Phase 2.0: the learning spine — acting on a hunch scores the hunch ─────────────────────────────
 async def _apply_action_outcome(pool, owner_agent: str, kind: str, subject: str, *, confirmed: bool,
-                                weight: float = 1.0, apply: bool = True) -> dict | None:
+                                weight: float = 1.0, apply: bool = True,
+                                refute_reason: str | None = None) -> dict | None:
     """Score a self-observation from an ACTION outcome. CONFIRMED → EWMA up with an action-weighted alpha
     (acting-and-being-right is stronger evidence than re-observing) + one corroboration; REFUTED →
-    multiplicative strength decrement (can drop a well-established hunch below the integrate threshold →
-    de-integrate, leaving the wake). Computed from the decayed-to-now prior; the self-belief is WRITTEN
-    only when ``apply`` (shadow mode reports the delta without moving the belief). Returns
-    {delta, applied, strength, status, evidence_count} or None. Fail-open."""
+    multiplicative strength decrement. The Falsification Vector (2.2b): a ``refute_reason`` of 'data_drift'
+    (the hunch WAS accurate, the world moved) applies the GENTLER decrement — a slow lapse, not a punishment
+    for correct reasoning; 'logic_error' (or unspecified) applies the FULL decrement (the inference was
+    flawed). A refute can drop a well-established hunch below the integrate threshold → de-integrate.
+    Computed from the decayed-to-now prior; written only when ``apply`` (shadow reports the delta without
+    moving the belief). Returns {delta, applied, strength, status, evidence_count} or None. Fail-open."""
     kind, subject = _norm_key(kind, subject)
     tau_s = float(config.settings.reflection_decay_tau_s)
     thresh = float(config.settings.reflection_integrate_threshold)
@@ -738,7 +741,12 @@ async def _apply_action_outcome(pool, owner_agent: str, kind: str, subject: str,
         if new > prior:                                 # a confirm that didn't move strength (w≈0) is not
             count += 1                                  # a corroboration — don't inflate the ≥2 gate (LOW-2)
     else:
-        new = prior * (1.0 - float(config.settings.reflection_refute_decrement) * w)
+        # Falsification Vector: data_drift lapses gently (right hunch, world moved); logic_error (default)
+        # takes the full decrement (flawed inference).
+        decr = (float(config.settings.reflection_refute_datadrift_decrement)
+                if refute_reason == "data_drift"
+                else float(config.settings.reflection_refute_decrement))
+        new = prior * (1.0 - decr * w)
     new = max(0.0, min(1.0, new))
     status = "integrated" if (new >= thresh and count >= 2) else "forming"
     delta = round(new - prior, 4)
@@ -788,7 +796,7 @@ async def record_influence(pool, owner_agent: str, kind: str, subject: str, *, a
 
 
 async def resolve_influence(pool, influence_id: int, cause: str, *, weight: float = 1.0,
-                            score: bool = True) -> dict | None:
+                            score: bool = True, refute_reason: str | None = None) -> dict | None:
     """Resolve a pending influence with the outcome CAUSE (Phase 2.0) — the back half of the loop.
     ``cause``: 'confirmed' | 'refuted' (score the hunch) | 'abstain'. ABSTAIN is Michelle's survivor-bias
     guard: an execution failure UNRELATED to the hunch's claim (a 404/timeout/transient error) — the claim
@@ -818,7 +826,8 @@ async def resolve_influence(pool, influence_id: int, cause: str, *, weight: floa
         scored = await _apply_action_outcome(
             pool, inf["owner_agent"], inf["obs_kind"], inf["obs_subject"],
             confirmed=(cause == "confirmed"), weight=weight,
-            apply=bool(config.settings.reflection_learning_enabled))
+            apply=bool(config.settings.reflection_learning_enabled),
+            refute_reason=(refute_reason if cause == "refuted" else None))
         if scored is None:
             # TRANSIENT apply failure — do NOT consume the idempotency token; leave the influence pending
             # so the outcome can be re-attributed later, rather than silently losing the evidence (MED-1).
@@ -874,14 +883,20 @@ _JUDGE_SYSTEM = (
     "the record doesn't clearly bear on it, OR the relevant action failed for a reason UNRELATED to the "
     "observation's claim (a tool/timeout/access error is NOT evidence about the claim). Judge the CLAIM's "
     "ACCURACY — whether your read of yourself was right — NOT whether being aware of it helped. Be "
-    "CONSERVATIVE: 'abstain' is the default; choose confirmed/refuted only on clear evidence in the record."
+    "CONSERVATIVE: 'abstain' is the default; choose confirmed/refuted only on clear evidence in the record.\n"
+    "When (and only when) your verdict is 'refuted', also return a `reason`: 'data_drift' if the observation "
+    "WAS accurate but the situation has since CHANGED (a once-true pattern no longer holds — the world "
+    "moved, your reasoning wasn't wrong), or 'logic_error' if the inference was FLAWED from the start (you "
+    "misread the pattern). This distinction matters: data_drift should fade the belief gently; logic_error "
+    "is a real mistake to learn from."
 )
 _JUDGE_SCHEMA = {
     "type": "object",
     "properties": {"verdicts": {"type": "array", "items": {
         "type": "object",
         "properties": {"i": {"type": "integer"},          # the hunch's index in the list (robust key —
-                       "verdict": {"type": "string", "enum": list(_VALID_CAUSES)}},   # no subject echo)
+                       "verdict": {"type": "string", "enum": list(_VALID_CAUSES)},    # no subject echo)
+                       "reason": {"type": "string", "enum": ["data_drift", "logic_error"]}},  # refute only
         "required": ["i", "verdict"],
     }}},
     "required": ["verdicts"],
@@ -934,7 +949,8 @@ async def _llm_judge_hunches(backends: list, model: str, hunches: list[dict], di
     for v in (data.get("verdicts") if isinstance(data, dict) else None) or []:
         if isinstance(v, dict) and v.get("verdict") in _VALID_CAUSES and isinstance(v.get("i"), int) \
                 and 0 <= v["i"] < n:
-            out[v["i"]] = v["verdict"]
+            reason = v.get("reason") if v.get("reason") in ("data_drift", "logic_error") else None
+            out[v["i"]] = {"verdict": v["verdict"], "reason": reason}
     return out
 
 
@@ -977,10 +993,12 @@ async def resolve_surface_influences(pool, owner_agent: str, backends: list, mod
         return 0                                        # pending for the next tick (HIGH-1), don't burn it
     n = 0
     for i, key in enumerate(keys):
-        cause = verdicts.get(i, "abstain")              # conservative default: unjudged → abstain
+        v = verdicts.get(i) or {}                        # {verdict, reason}; unjudged → abstain
+        cause = v.get("verdict", "abstain") if isinstance(v, dict) else "abstain"
+        reason = v.get("reason") if isinstance(v, dict) else None
         for idx, iid in enumerate(by_hunch[key]):
             # score the hunch at most ONCE per pass (first id); the rest are provenance-only.
-            r = await resolve_influence(pool, iid, cause, score=(idx == 0))
+            r = await resolve_influence(pool, iid, cause, score=(idx == 0), refute_reason=reason)
             if r is not None:
                 n += 1
     return n

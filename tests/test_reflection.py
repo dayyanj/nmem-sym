@@ -637,7 +637,7 @@ async def test_surface_resolver_scores_a_hunch_once_across_turns(monkeypatch):
                 "surprises": []}
 
     async def stub_judge(be, model, hunches, digest, timeout_s):
-        return {0: "confirmed"}                               # index-keyed verdict
+        return {0: {"verdict": "confirmed", "reason": None}}  # index-keyed {verdict, reason}
 
     monkeypatch.setattr(refl, "_gather_reasoning_digest", stub_digest)
     monkeypatch.setattr(refl, "_llm_judge_hunches", stub_judge)
@@ -672,6 +672,26 @@ async def test_surface_resolver_abstains_when_unjudged(monkeypatch):
     assert pool.rows[("m", "drift", "x")]["strength"] == 0.34   # untouched (abstain)
     inf = [i for i in pool.influences.values() if i["obs_subject"] == "x"][0]
     assert inf["cause"] == "abstain"
+
+
+@pytest.mark.asyncio
+async def test_falsification_vector_datadrift_lapses_gentler_than_logic_error(monkeypatch):
+    # 2.2b: a data_drift refute (right hunch, world moved) barely dents strength; a logic_error refute
+    # (flawed inference) takes the full decrement. Same starting belief, very different punishment.
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", True)
+    monkeypatch.setattr(config.settings, "reflection_refute_decrement", 0.5)
+    monkeypatch.setattr(config.settings, "reflection_refute_datadrift_decrement", 0.1)
+    pool = _Pool()
+    _seed_obs(pool, "m", "bias", "logic", strength=0.8, count=3, status="integrated")
+    _seed_obs(pool, "m", "drift", "drifted", strength=0.8, count=3, status="integrated")
+    i1 = await refl.record_influence(pool, "m", "bias", "logic", action_ref="a1", rung="surface")
+    await refl.resolve_influence(pool, i1, "refuted", refute_reason="logic_error")
+    i2 = await refl.record_influence(pool, "m", "drift", "drifted", action_ref="a2", rung="surface")
+    await refl.resolve_influence(pool, i2, "refuted", refute_reason="data_drift")
+    s_logic = pool.rows[("m", "bias", "logic")]["strength"]        # 0.8*(1-0.5) = 0.40
+    s_drift = pool.rows[("m", "drift", "drifted")]["strength"]     # 0.8*(1-0.1) = 0.72
+    assert round(s_logic, 3) == 0.4 and round(s_drift, 3) == 0.72
+    assert s_drift > s_logic                                        # correct-but-stale hunch barely punished
 
 
 @pytest.mark.asyncio
