@@ -1464,8 +1464,13 @@ class SymbolBridge:
         """The shortest cadence of the time-based maintenance :meth:`tick_drives` also
         performs — temporal awareness, curiosity mirroring, concern persistence. An
         event-mode driver loop must cap its sleep at this so that maintenance isn't
-        starved during quiet periods. Returns ``default`` when none is enabled."""
-        caps = [default]
+        starved during quiet periods. Returns ``default`` when none is enabled.
+
+        T102: also honors the operator knob ``drive_min_maintenance_interval_s`` as an explicit upper
+        bound on the sleep, so BOTH event-mode loops (the MCP ``_drive_tick_loop`` and the host
+        runtime ``_drive_loop``) respect the configured maximum — a small value forces more frequent
+        guaranteed maintenance regardless of subsystem cadences."""
+        caps = [default, config.settings.drive_min_maintenance_interval_s]
         if self._temporal is not None:
             caps.append(config.settings.temporal_check_interval_s)
         concerns_on = self._drives is not None and self._drives.concerns is not None
@@ -2297,6 +2302,20 @@ class SymbolBridge:
             if (c.drive == 'social' and c.target_kind == 'relational_thread'
                     and c.key not in live_keys):
                 drives.concerns.resolve(c.key, authorized=True)
+
+    async def wait_next(self, max_sleep: float) -> None:
+        """T102 event-wake passthrough for the host drive loop: sleep until the next projected
+        pressure-threshold crossing, or until a pressure event wakes us early, bounded by max_sleep
+        (drive_min_maintenance_interval_s). No-op fallback (plain sleep) if drives aren't up yet or the
+        accumulator lacks the event machinery, so the host loop never wedges. The accumulator
+        (drives.py) is the authority; this only bridges the host→sym boundary."""
+        drives = self._drives
+        waiter = getattr(drives, "wait_next", None)
+        if drives is None or waiter is None:
+            import asyncio as _asyncio
+            await _asyncio.sleep(max_sleep)
+            return
+        await waiter(max_sleep=max_sleep)
 
     async def tick_drives(self, dt: float) -> list:
         """Advance drives by dt seconds. Returns any intents that fired.

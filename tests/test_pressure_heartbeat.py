@@ -213,3 +213,41 @@ async def test_run_event_mode_fires_on_injected_pressure():
     acc.stop()                                       # must wake wait_next itself (no manual set)
     await asyncio.wait_for(task, timeout=1.0)         # stop() unblocks the loop → exits promptly
     assert "novelty" in fired
+
+
+# ── T102: bridge.wait_next passthrough (host drive loop → sym accumulator) ──
+
+@pytest.mark.asyncio
+async def test_bridge_wait_next_delegates_to_drives():
+    """T102: SymbolBridge.wait_next forwards the host loop's max_sleep to the accumulator's wait_next
+    (the accumulator is the authority; the bridge only crosses the host→sym boundary)."""
+    from nmem_sym.bridge import SymbolBridge
+    from tests.test_bridge import make_mock_graph
+    b = SymbolBridge(make_mock_graph())
+    seen = {}
+
+    class _Drives:
+        async def wait_next(self, max_sleep):
+            seen["max_sleep"] = max_sleep
+
+    b._drives = _Drives()
+    await b.wait_next(max_sleep=42.0)
+    assert seen["max_sleep"] == 42.0
+
+
+@pytest.mark.asyncio
+async def test_bridge_wait_next_falls_back_to_sleep_without_drives(monkeypatch):
+    """If drives aren't up (or lack wait_next), the passthrough must plain-sleep max_sleep — never
+    wedge the host loop."""
+    from nmem_sym.bridge import SymbolBridge
+    from tests.test_bridge import make_mock_graph
+    b = SymbolBridge(make_mock_graph())
+    b._drives = None
+    slept = {}
+
+    async def fake_sleep(s):
+        slept["s"] = s
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    await b.wait_next(max_sleep=7.5)
+    assert slept["s"] == 7.5
