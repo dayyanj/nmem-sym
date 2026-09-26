@@ -117,6 +117,124 @@ async def canonicalize(pool, embedder, name: str, *, agent_id: str = "",
         return name
 
 
+async def _merge_canon(pool, agent_id: str, loser: str, winner: str, loser_seen: int) -> None:
+    """Merge canon row ``loser`` into ``winner`` for ``agent_id``: re-point every goal source_ref tag
+    that names the loser (capability_needed drives benefit aggregation; for_capability/capability keep
+    the acquisition rows consistent), fold loser's seen_count into winner, then drop the loser row.
+    Atomic."""
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            # Re-point ONLY the keys that hold the canonical NEED: capability_needed (the benefit-
+            # aggregation key _worth_it counts) and for_capability (the acquisition/workaround top-need,
+            # also read by the re-emit guard). Deliberately NOT source_ref.capability — on a workaround
+            # goal that is an OWNED descriptor name and on an acquisition CHAIN STEP it is a prerequisite
+            # name, neither of which the canon namespace owns; rewriting it would corrupt them (review F1).
+            for key in ("capability_needed", "for_capability"):
+                await conn.execute(
+                    "UPDATE symbol_goals "
+                    "SET source_ref = jsonb_set(source_ref, ARRAY[$3::text], to_jsonb($2::text)), "
+                    "    updated_at = NOW() "
+                    "WHERE ($4::text = '' OR owner_agent = $4) AND source_ref->>$3 = $1",
+                    loser, winner, key, agent_id)
+            await conn.execute(
+                "UPDATE symbol_capability_canon SET seen_count = seen_count + $3, updated_at = NOW() "
+                "WHERE agent_id = $1 AND canonical = $2", agent_id, winner, int(loser_seen))
+            await conn.execute(
+                "DELETE FROM symbol_capability_canon WHERE agent_id = $1 AND canonical = $2",
+                agent_id, loser)
+
+
+async def consolidate(pool, embedder, *, agent_id: str | None = None, backends=None, model=None,
+                      timeout_s: float = 8.0, max_per_cycle: int | None = None) -> int:
+    """Drift-repair for canonicalize: RE-CLUSTER existing canonicals by FUNCTIONAL identity and merge
+    fragments into one survivor, so benefit aggregation (goals counted by source_ref.capability_needed)
+    sees a recurring need as recurring. canonicalize dedups per-mint, but a verbose variant that
+    embedded below the LLM floor AT MINT TIME became its own canonical; this consolidates the residue.
+
+    Per agent (agent_id=None → every distinct agent in the table, each in isolation): walk canonicals
+    highest-seen_count first (survivors), and for each un-merged survivor find the cosine-near, not-yet-
+    merged, smaller-or-equal canonicals (>= canon_llm_floor) and LLM-adjudicate FUNCTIONAL identity;
+    merge every SAME one into the survivor. Bounded by max_per_cycle. Inert unless
+    capability_acquisition_canonicalize AND capability_acquisition_canon_consolidate (+ canon_llm + a
+    backend — it is an LLM-arbitrated merge, never cosine-alone, so it can't silently over-collapse)."""
+    if not (getattr(config.settings, "capability_acquisition_canonicalize", False)
+            and getattr(config.settings, "capability_acquisition_canon_consolidate", False)
+            and getattr(config.settings, "capability_acquisition_canon_llm", False)):
+        return 0
+    if not backends or embedder is None:
+        return 0
+    if not await _ensure(pool):
+        return 0
+    cap = int(max_per_cycle if max_per_cycle is not None
+              else getattr(config.settings, "capability_acquisition_canon_consolidate_max_per_cycle", 20))
+    floor = float(getattr(config.settings, "capability_acquisition_canon_llm_floor", 0.45))
+    # Bound TOTAL LLM adjudications per pass, not just merges (review F2): a table of near-but-genuinely-
+    # different canonicals would otherwise fire ~survivors×candidates HTTP calls while few merge. When the
+    # budget is spent the pass stops and resumes next cycle.
+    adj_budget = cap * 5
+    merged_total = 0
+    adjudications = 0
+    try:
+        if agent_id is None:
+            # Deterministic order (review F5); SKIP the '' (unowned/global) bucket in the auto-sweep —
+            # a '' merge would re-point EVERY agent's goals (review F3). A '' consolidation must be an
+            # explicit agent_id='' call.
+            agents = [r["agent_id"] for r in await pool.fetch(
+                "SELECT DISTINCT agent_id FROM symbol_capability_canon "
+                "WHERE agent_id <> '' ORDER BY agent_id")]
+        else:
+            agents = [agent_id]
+        for aid in agents:
+            if merged_total >= cap or adjudications >= adj_budget:
+                break
+            rows = await pool.fetch(
+                "SELECT canonical, name_embedding, seen_count FROM symbol_capability_canon "
+                "WHERE agent_id = $1 AND name_embedding IS NOT NULL "
+                "ORDER BY seen_count DESC, canonical ASC", aid)
+            merged: set = set()
+            for surv in rows:
+                if merged_total >= cap or adjudications >= adj_budget:
+                    break
+                s_name = surv["canonical"]
+                if s_name in merged:
+                    continue
+                # cosine-near, smaller-or-equal, un-merged candidates of THIS survivor
+                cands = await pool.fetch(
+                    "SELECT canonical, seen_count, 1 - (name_embedding <=> $2::vector) AS sim "
+                    "FROM symbol_capability_canon "
+                    "WHERE agent_id = $1 AND name_embedding IS NOT NULL AND canonical <> $3 "
+                    "  AND seen_count <= $4 "
+                    "ORDER BY name_embedding <=> $2::vector ASC LIMIT 12",
+                    aid, surv["name_embedding"], s_name, int(surv["seen_count"]))
+                near = [c["canonical"] for c in cands
+                        if c["sim"] is not None and float(c["sim"]) >= floor
+                        and c["canonical"] not in merged]
+                if not near:
+                    continue
+                # LLM adjudicates which of `near` are the SAME acquisition as the survivor. Reuse
+                # _adjudicate but from the survivor's POV: for each candidate ask "is it the survivor?".
+                for cand in near:
+                    if merged_total >= cap or adjudications >= adj_budget:
+                        break
+                    adjudications += 1
+                    match = await _adjudicate(cand, [s_name], backends=backends, model=model,
+                                              timeout_s=timeout_s)
+                    if match == s_name:
+                        c_row = next((c for c in cands if c["canonical"] == cand), None)
+                        seen = int(c_row["seen_count"]) if c_row else 1
+                        sim = (float(c_row["sim"]) if c_row and c_row["sim"] is not None else 0.0)
+                        await _merge_canon(pool, aid, cand, s_name, seen)
+                        merged.add(cand)
+                        merged_total += 1
+                        log.info("canon consolidate: merged %r -> %r (agent=%s sim=%.3f +seen=%d)",
+                                 cand, s_name, aid, sim, seen)
+    except Exception as e:  # noqa: BLE001 — hygiene pass; never break the cycle
+        log.warning("canon consolidate failed (partial, fail-open): %s", e)
+    if merged_total:
+        log.info("canon consolidate: merged %d fragmented capability canonical(s)", merged_total)
+    return merged_total
+
+
 _ADJUDICATE_SCHEMA = {
     "type": "object",
     "properties": {"match": {"type": "string"}},

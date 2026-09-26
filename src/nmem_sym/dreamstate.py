@@ -1245,6 +1245,18 @@ class DreamstateScheduler:
         except Exception as e:
             log.warning("  Retention pruning failed: %s", e)
 
+        # Step 9a: capability-canon consolidation — merge functional-identity duplicate canonicals
+        # (drift-repair for canonicalize's per-mint tiering) so acquisition benefit aggregates across
+        # a recurring need instead of fragmenting across verbose synonyms. LLM-arbitrated; inert unless
+        # capability_acquisition_canon_consolidate. Fail-open.
+        try:
+            from nmem_sym import capability_canon
+            await capability_canon.consolidate(
+                self._pool, self._embedder,
+                backends=self._vllm_backends, model=self._vllm_model)
+        except Exception as e:  # noqa: BLE001
+            log.warning("  Capability-canon consolidation failed: %s", e)
+
         # Step 9b: reap drive_intent verify goals orphaned by the step above (or by grounding)
         # — a prediction pruned/resolved out from under a verify goal leaves it un-actionable,
         # so the goal pool doesn't accumulate stale goals an actuator would thrash on.
