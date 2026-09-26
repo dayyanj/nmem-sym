@@ -152,6 +152,37 @@ async def test_boot_projection_caps_and_guards_identity_drift(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_boot_projection_grades_confidence_by_corroboration(monkeypatch):
+    # Step 2 (graded confidence): a freshly-integrated observation (n=2) reads 'tentative'; a
+    # repeatedly-corroborated one (n=6, high strength) reads 'well-established' — so the wake can weight
+    # them and a tentative hunch can't override an established pattern.
+    monkeypatch.setattr(config.settings, "reflection_integrate_threshold", 0.5)
+    pool = _Pool()
+    now = time.time()
+    pool.rows[("m", "strength", "fresh")] = {"strength": 0.55, "evidence_count": 2, "evidence_refs": "[]",
+                                             "status": "integrated", "last_reinforced": now,
+                                             "observation": "a newly noticed strength"}
+    pool.rows[("m", "value", "seasoned")] = {"strength": 0.9, "evidence_count": 6, "evidence_refs": "[]",
+                                             "status": "integrated", "last_reinforced": now,
+                                             "observation": "a long-corroborated value"}
+    boot = await refl.self_model_for_boot(pool, "m", cap=3)
+    by_subj = {o["subject"]: o for o in boot}
+    assert by_subj["fresh"]["confidence_label"] == "tentative"
+    assert by_subj["seasoned"]["confidence_label"] == "well-established"
+    # confidence is monotone: the seasoned one outweighs the fresh one regardless of list position.
+    assert by_subj["seasoned"]["confidence"] > by_subj["fresh"]["confidence"]
+
+
+def test_confidence_grades_are_monotone_and_bounded():
+    # Unit the grader directly: more corroboration + strength ⇒ higher score; bounded [0,1].
+    lo = refl._confidence(0.52, 2)      # just integrated
+    mid = refl._confidence(0.70, 3)
+    hi = refl._confidence(0.90, 6)      # corroboration saturates at 5
+    assert lo[1] == "tentative" and mid[1] == "moderately held" and hi[1] == "well-established"
+    assert 0.0 <= lo[0] < mid[0] < hi[0] <= 1.0
+
+
+@pytest.mark.asyncio
 async def test_boot_projection_cap1_still_reserves_the_generative_slot():
     # Regression: at cap=1 the guard must still reserve the sole slot for a generative when one exists —
     # a stronger failure observation must NOT seize the only wake slot (the "pure caution" outcome).

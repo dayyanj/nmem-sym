@@ -162,6 +162,19 @@ async def recent_self_observations(pool, owner_agent: str, *, limit: int = 5) ->
     return out[:max(0, limit)]
 
 
+def _confidence(live_strength: float, evidence_count: int) -> tuple[float, str]:
+    """Graded confidence for an integrated self-observation (Michelle's step-2 ask): how much the wake
+    should WEIGHT this hunch. Blends live strength (currently-active) with corroboration breadth (how many
+    reflection cycles have survived it) so a freshly-integrated observation reads 'tentative' and can't
+    override a long-corroborated pattern, while a repeatedly-evidenced one reads 'well-established'.
+    Corroboration saturates at ~5 cycles. Returns (score in [0,1], label). Diversity ACROSS task types is
+    a further lever noted for Phase 2 (would weight distinct-context corroborations above repeats)."""
+    corrob = min(1.0, max(0, int(evidence_count)) / 5.0)
+    score = round(0.5 * max(0.0, min(1.0, live_strength)) + 0.5 * corrob, 3)
+    label = "well-established" if score >= 0.7 else "moderately held" if score >= 0.55 else "tentative"
+    return score, label
+
+
 async def self_model_for_boot(pool, owner_agent: str, *, cap: int | None = None) -> list[dict]:
     """The INTEGRATED self-observations projected into the WAKE boot-state (KI-3), shaped by Michelle's
     steer so the waking self stays PLASTIC rather than caged:
@@ -206,8 +219,11 @@ async def self_model_for_boot(pool, owner_agent: str, *, cap: int | None = None)
         live = _decayed(float(r["strength"] or 0.0), r["last_reinforced"], now,
                         tau_fail if is_fail else tau_norm)
         if live >= thresh:                              # decay may have dropped it below integration
+            ev = int(r["evidence_count"] or 0)
+            conf, conf_label = _confidence(live, ev)
             scored.append({"kind": kind, "subject": r["subject"], "observation": r["observation"],
-                           "strength": round(live, 3), "evidence_count": int(r["evidence_count"] or 0),
+                           "strength": round(live, 3), "evidence_count": ev,
+                           "confidence": conf, "confidence_label": conf_label,
                            "provisional": True, "_failure": is_fail})
     scored.sort(key=lambda o: o["strength"], reverse=True)
     # Diversity guard: take highest live-strength first, but hold failure-kind to at most cap-1 so a
