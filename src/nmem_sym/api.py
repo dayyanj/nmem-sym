@@ -906,7 +906,9 @@ class SymbolGraph:
             raw = row["causal_path_edges"]
             path_edges = raw if isinstance(raw, list) else json.loads(raw)
             if path_edges:
-                await apply_ltd(self.pool, path_edges)
+                # A refuted prediction FALSIFIED this causal path → contradiction (recovery-eligible if a
+                # later regime change re-supports it), not disuse. (T120)
+                await apply_ltd(self.pool, path_edges, cause="contradiction")
 
     # ── Hypothesis grounding helpers (0.5.4) ──────────────────
     #
@@ -976,7 +978,8 @@ class SymbolGraph:
             raw = row["path_edges"]
             path_edges = raw if isinstance(raw, list) else json.loads(raw)
             if path_edges:
-                await apply_ltd(self.pool, path_edges)
+                # A disputed (false) hypothesis FALSIFIED its path → contradiction, not disuse. (T120)
+                await apply_ltd(self.pool, path_edges, cause="contradiction")
 
     async def observe_hypothesis_evidence(
         self,

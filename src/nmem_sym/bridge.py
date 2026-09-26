@@ -6304,7 +6304,10 @@ class SymbolBridge:
             before_ltd = weak['ltd_score'] or 0.0
             # apply_ltd soft-weakens (no hard delete / no status column) but SWALLOWS write
             # failures — so verify the mutation actually took before crediting relief.
-            await apply_ltd(pool, [weak_id])
+            # cause='contradiction' (T120): the loser was beaten by CONTRADICTING better-grounded evidence,
+            # so it's recovery-eligible — a later regime change favouring it should re-open the re-entry path
+            # (not a disuse quieting, which recovery ignores).
+            await apply_ltd(pool, [weak_id], cause="contradiction")
             after_ltd = await pool.fetchval(
                 "SELECT ltd_score FROM symbol_edges WHERE id = $1", weak_id)
             if after_ltd is not None and after_ltd > before_ltd:
@@ -7336,10 +7339,11 @@ class SymbolBridge:
             affect = self._drive_state_prose()            # internal state as prose (never raw scalars)
         except Exception:  # noqa: BLE001
             affect = None
+        embedder = getattr(self._graph, "_embedder", None) or getattr(self._graph, "embedder", None)
         try:
             from nmem_sym import reflection
             n = await reflection.reflect(self._graph.pool, self.effective_owner(),
-                                         backends, model, affect=affect)
+                                         backends, model, affect=affect, embedder=embedder)
             if n:
                 log.info("[reflection] recorded %d self-observation(s) for %s", n, self.effective_owner())
         except Exception as e:  # noqa: BLE001 — reflection must never break the tick

@@ -1814,7 +1814,9 @@ async def apply_self_plasticity(pool: asyncpg.Pool, stats: dict):
 
             if cap_edges:
                 from nmem_sym.plasticity import apply_ltd
-                await apply_ltd(pool, cap_edges, strength=0.05)
+                # Poor accuracy weakens a capability edge — it recovers when accuracy improves, NOT via
+                # confirming memory, so this is 'capability', never recovery-eligible 'contradiction'. (T120)
+                await apply_ltd(pool, cap_edges, strength=0.05, cause="capability")
             if lim_edges:
                 from nmem_sym.plasticity import apply_ltp
                 await apply_ltp(pool, lim_edges, strength=0.05)

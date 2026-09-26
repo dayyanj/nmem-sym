@@ -1997,16 +1997,23 @@ async def test_edge_recovery_reopens_suppressed_edge_on_confirmation():
                 "VALUES ($1,'entity',lower($1),$2::vector) RETURNING id", label, vec)
 
         s, t = await node("aspirin"), await node("headache")
+        # SUPPRESSED by a CONTRADICTION (recovery-eligible); a disuse/NULL edge is excluded (guard test below).
         sup = await conn.fetchval(
             "INSERT INTO symbol_edges (source_id, target_id, edge_type, weight, confidence, "
-            "groundedness, ltd_score, myelinated) VALUES ($1,$2,'treats',0.05,0.7,1,0.9,FALSE) RETURNING id", s, t)
+            "groundedness, ltd_score, myelinated, last_ltd_cause) "
+            "VALUES ($1,$2,'treats',0.05,0.7,1,0.9,FALSE,'contradiction') RETURNING id", s, t)
         s2, t2 = await node("x"), await node("y")
         held = await conn.fetchval(
             "INSERT INTO symbol_edges (source_id, target_id, edge_type, weight, confidence, "
             "groundedness, myelinated) VALUES ($1,$2,'causes',0.95,0.9,1,TRUE) RETURNING id", s2, t2)
-        for c in ("aspirin does treat headache", "aspirin is effective for headache relief"):
-            await conn.execute(
-                "INSERT INTO nmem_long_term_memory (content, embedding) VALUES ($1,$2::vector)", c, vec)
+        # TWO DISTINCT confirming claims: vec (cos 1.0 to the query) and vec2 (~0.84 to the query — a
+        # candidate at >0.5, but a SEPARATE cluster at the 0.9 dedup threshold). Two distinct claims meet
+        # min_conf=2.
+        vec2 = str([0.2] * 270 + [0.0] * 114)
+        await conn.execute("INSERT INTO nmem_long_term_memory (content, embedding) VALUES ($1,$2::vector)",
+                           "aspirin does treat headache", vec)
+        await conn.execute("INSERT INTO nmem_long_term_memory (content, embedding) VALUES ($1,$2::vector)",
+                           "aspirin is effective for headache relief", vec2)
 
         # DEFAULT-OFF → no-op.
         config.settings.edge_recovery_enabled = False
@@ -2033,6 +2040,174 @@ async def test_edge_recovery_reopens_suppressed_edge_on_confirmation():
         assert r["last_reeval_at"] is not None
         # A HELD edge (not suppressed) is never swept by recovery.
         assert await conn.fetchval("SELECT last_reeval_at FROM symbol_edges WHERE id=$1", held) is None
+    finally:
+        config.settings.edge_recovery_enabled = old_enabled
+        config.settings.edge_recovery_min_confirmations = old_min
+        await conn.close()
+
+
+async def test_edge_recovery_skips_disuse_and_near_duplicate_confirmations():
+    """T120 redesign guards: recovery must NOT re-open (a) an edge suppressed by DISUSE/NULL cause — only
+    'contradiction'-suppressed edges are recovery-eligible; nor (b) a contradiction edge whose confirmations
+    are NEAR-IDENTICAL restatements — after semantic-cluster dedup they are ONE claim, below min_conf ('the
+    consensus of the exhausted', the exact misfire this redesign fixes)."""
+    import json
+    from unittest.mock import MagicMock, AsyncMock, patch
+    from nmem_sym import plasticity as P, config
+
+    conn = await asyncpg.connect(_DSN)
+    old_enabled = config.settings.edge_recovery_enabled
+    old_min = config.settings.edge_recovery_min_confirmations
+    try:
+        await _fresh(conn)
+        await conn.execute("ALTER TABLE nmem_long_term_memory ADD COLUMN IF NOT EXISTS embedding vector(384)")
+        await conn.execute("CREATE TABLE IF NOT EXISTS nmem_journal_entries "
+                           "(id BIGSERIAL PRIMARY KEY, entry_type TEXT)")
+        await conn.execute("DELETE FROM nmem_long_term_memory")
+        config.settings.edge_recovery_enabled = True
+        config.settings.edge_recovery_min_confirmations = 2
+        vec = str([0.2] * 384)
+        emb = MagicMock(); emb.embed = MagicMock(return_value=[0.2] * 384)
+
+        async def node(label):
+            return await conn.fetchval(
+                "INSERT INTO symbol_nodes (label, node_type, normalized_label, embedding) "
+                "VALUES ($1,'entity',lower($1),$2::vector) RETURNING id", label, vec)
+
+        # (a) suppressed by DISUSE — must be EXCLUDED from recovery even with plenty of confirmations.
+        sd, td = await node("disuse_s"), await node("disuse_t")
+        disuse = await conn.fetchval(
+            "INSERT INTO symbol_edges (source_id, target_id, edge_type, weight, confidence, "
+            "groundedness, ltd_score, myelinated, last_ltd_cause) "
+            "VALUES ($1,$2,'treats',0.05,0.7,1,0.9,FALSE,'disuse') RETURNING id", sd, td)
+        # (b) suppressed by CONTRADICTION, but confirmations are NEAR-IDENTICAL (same embedding) → 1 claim.
+        sc, tc = await node("contra_s"), await node("contra_t")
+        contra = await conn.fetchval(
+            "INSERT INTO symbol_edges (source_id, target_id, edge_type, weight, confidence, "
+            "groundedness, ltd_score, myelinated, last_ltd_cause) "
+            "VALUES ($1,$2,'treats',0.05,0.7,1,0.9,FALSE,'contradiction') RETURNING id", sc, tc)
+        # Four confirming rows, ALL with the identical embedding vec → one cluster → one distinct claim.
+        for c in ("restated fact one", "restated fact two", "restated fact three", "restated fact four"):
+            await conn.execute(
+                "INSERT INTO nmem_long_term_memory (content, embedding) VALUES ($1,$2::vector)", c, vec)
+
+        async def confirm_all(backends, model, relationship, candidates, *, mode):
+            return [c["id"] for c in candidates]   # judge confirms every candidate
+
+        with patch.object(P, "_judge_edge_relation", confirm_all), \
+             patch.object(P, "viz_emit", AsyncMock()):
+            stats = await P.revalidate_suppressed_edges(
+                conn, emb, vllm_backends=["http://x"], vllm_model="m")
+
+        # NEITHER edge recovers: disuse is gated out (never even judged); contradiction has only 1 distinct
+        # claim after dedup (< min_conf=2).
+        assert stats["recovered"] == 0, stats
+        for eid in (disuse, contra):
+            r = await conn.fetchrow("SELECT weight, ltd_score FROM symbol_edges WHERE id=$1", eid)
+            assert r["weight"] == 0.05 and r["ltd_score"] == 0.9, (eid, dict(r))   # untouched
+        # The disuse edge is never a candidate (cause gate), so it's not even rotation-stamped.
+        assert await conn.fetchval(
+            "SELECT last_reeval_at FROM symbol_edges WHERE id=$1", disuse) is None
+    finally:
+        config.settings.edge_recovery_enabled = old_enabled
+        config.settings.edge_recovery_min_confirmations = old_min
+        await conn.close()
+
+
+async def test_apply_ltd_disuse_does_not_clobber_contradiction():
+    """T120 (review Finding 2): last_ltd_cause is last-writer-wins, but a diffuse 'disuse' write (e.g. the
+    per-cycle credit_surfacing negative-outcome weaken) must NOT downgrade a prior 'contradiction' — else a
+    genuinely-falsified, recovery-eligible edge is silently barred from the re-entry path. Explicit causes
+    still write."""
+    from nmem_sym import plasticity as P
+
+    conn = await asyncpg.connect(_DSN)
+    try:
+        await _fresh(conn)
+
+        async def node(label):
+            return await conn.fetchval(
+                "INSERT INTO symbol_nodes (label, node_type, normalized_label) "
+                "VALUES ($1,'entity',lower($1)) RETURNING id", label)
+
+        s, t = await node("p"), await node("q")
+        e = await conn.fetchval(
+            "INSERT INTO symbol_edges (source_id, target_id, edge_type, weight, confidence, groundedness) "
+            "VALUES ($1,$2,'treats',0.5,0.5,1) RETURNING id", s, t)
+
+        async def cause():
+            return await conn.fetchval("SELECT last_ltd_cause FROM symbol_edges WHERE id=$1", e)
+
+        await P.apply_ltd(conn, [e], cause="contradiction", emit=False)
+        assert await cause() == "contradiction"
+        # A diffuse disuse write (default) must NOT erase the contradiction record.
+        await P.apply_ltd(conn, [e], emit=False)
+        assert await cause() == "contradiction"
+        # But an EXPLICIT cause still writes.
+        await P.apply_ltd(conn, [e], cause="capability", emit=False)
+        assert await cause() == "capability"
+    finally:
+        await conn.close()
+
+
+async def test_edge_recovery_single_linkage_collapses_nontransitive_paraphrases():
+    """T120 (review Finding 1): distinct-claim counting must be SINGLE-LINKAGE (transitive), not greedy
+    rep-only. Three restatements of ONE fact with embeddings on an arc — cos(A,B)=cos(B,C)=0.95 but
+    cos(A,C)=0.805 — are one claim. Greedy rep-only counting would call them 2 and (mis)recover; single-
+    linkage collapses them to 1 (< min_conf=2 → no recovery)."""
+    import math
+    from unittest.mock import MagicMock, AsyncMock, patch
+    from nmem_sym import plasticity as P, config
+
+    th = math.radians(18.2)   # cos(th)=0.95, cos(2th)=0.805
+    def pad(v):
+        return v + [0.0] * (384 - len(v))
+    A = pad([1.0, 0.0])
+    B = pad([math.cos(th), math.sin(th)])
+    C = pad([math.cos(2 * th), math.sin(2 * th)])
+    # sanity: the arc is exactly the non-transitive case the greedy counter mishandles.
+    assert abs(sum(a * b for a, b in zip(A, B)) - 0.95) < 0.01
+    assert sum(a * b for a, b in zip(A, C)) < 0.9
+
+    conn = await asyncpg.connect(_DSN)
+    old_enabled = config.settings.edge_recovery_enabled
+    old_min = config.settings.edge_recovery_min_confirmations
+    try:
+        await _fresh(conn)
+        await conn.execute("ALTER TABLE nmem_long_term_memory ADD COLUMN IF NOT EXISTS embedding vector(384)")
+        await conn.execute("CREATE TABLE IF NOT EXISTS nmem_journal_entries "
+                           "(id BIGSERIAL PRIMARY KEY, entry_type TEXT)")
+        await conn.execute("DELETE FROM nmem_long_term_memory")
+        config.settings.edge_recovery_enabled = True
+        config.settings.edge_recovery_min_confirmations = 2
+        emb = MagicMock(); emb.embed = MagicMock(return_value=A)   # query at A → all three are candidates (>0.5)
+
+        async def node(label):
+            return await conn.fetchval(
+                "INSERT INTO symbol_nodes (label, node_type, normalized_label, embedding) "
+                "VALUES ($1,'entity',lower($1),$2::vector) RETURNING id", label, str(A))
+
+        s, t = await node("arc_s"), await node("arc_t")
+        edge = await conn.fetchval(
+            "INSERT INTO symbol_edges (source_id, target_id, edge_type, weight, confidence, "
+            "groundedness, ltd_score, myelinated, last_ltd_cause) "
+            "VALUES ($1,$2,'treats',0.05,0.7,1,0.9,FALSE,'contradiction') RETURNING id", s, t)
+        for content, vec in (("paraphrase A", A), ("paraphrase B", B), ("paraphrase C", C)):
+            await conn.execute(
+                "INSERT INTO nmem_long_term_memory (content, embedding) VALUES ($1,$2::vector)",
+                content, str(vec))
+
+        async def confirm_all(backends, model, relationship, candidates, *, mode):
+            return [c["id"] for c in candidates]
+
+        with patch.object(P, "_judge_edge_relation", confirm_all), \
+             patch.object(P, "viz_emit", AsyncMock()):
+            stats = await P.revalidate_suppressed_edges(
+                conn, emb, vllm_backends=["http://x"], vllm_model="m")
+
+        assert stats["recovered"] == 0, stats   # single-linkage → 1 distinct claim < 2
+        r = await conn.fetchrow("SELECT weight, ltd_score FROM symbol_edges WHERE id=$1", edge)
+        assert r["weight"] == 0.05 and r["ltd_score"] == 0.9   # untouched
     finally:
         config.settings.edge_recovery_enabled = old_enabled
         config.settings.edge_recovery_min_confirmations = old_min

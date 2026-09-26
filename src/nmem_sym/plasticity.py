@@ -118,10 +118,21 @@ async def apply_ltp(pool: asyncpg.Pool, edge_ids: list[int], strength: float | N
 
 
 async def apply_ltd(pool: asyncpg.Pool, edge_ids: list[int], strength: float | None = None,
-                    *, raise_on_error: bool = False, emit: bool = True):
-    """Weaken edges — caller reports these results were traversed but unused.
+                    *, cause: str = "disuse", raise_on_error: bool = False, emit: bool = True):
+    """Weaken edges. ``cause`` records WHY (T120): 'disuse' (traversed-unused — the default),
+    'contradiction' (a hypothesis/prediction on this path was refuted → the edge was FALSIFIED), or
+    'capability' (a self-capability edge weakened by poor accuracy). Recovery (revalidate_suppressed_edges)
+    only ever re-opens edges whose last depression was a 'contradiction' — a disuse- or capability-quieted
+    edge must NOT be resurrected by confirming memory (disuse recovers naturally via apply_ltp on re-use;
+    a capability edge recovers when accuracy improves). This is the disuse-vs-falsity distinction that
+    stops recovery re-fuelling a true-but-unproductive failure reflex ('consensus of the exhausted').
 
-    Increases ltd_score. Reduces weight but never below LTD_WEIGHT_FLOOR.
+    Increases ltd_score. Reduces weight but never below LTD_WEIGHT_FLOOR. Stamps last_ltd_cause — but a
+    diffuse 'disuse' write must NOT overwrite a prior 'contradiction' (a specific falsification record):
+    'disuse' LTD (e.g. the per-cycle credit_surfacing negative-outcome weaken) runs continuously and would
+    otherwise silently downgrade a genuinely-falsified edge to disuse, permanently barring it from the
+    recovery re-entry path. Any EXPLICIT cause ('contradiction'/'capability') still writes; only the default
+    'disuse' is prevented from erasing an existing 'contradiction'.
 
     ``pool`` may be a Pool OR a transaction Connection. ``raise_on_error`` (default False) re-raises
     for atomic callers; ``emit`` (default True) gates viz/drive events (see apply_ltp).
@@ -135,12 +146,16 @@ async def apply_ltd(pool: asyncpg.Pool, edge_ids: list[int], strength: float | N
             UPDATE symbol_edges
             SET ltd_score = LEAST(ltd_score + $2, 1.0),
                 weight = GREATEST(weight - $2 * 0.3, $3),
+                last_ltd_cause = CASE
+                    WHEN $4 = 'disuse' AND last_ltd_cause = 'contradiction' THEN 'contradiction'
+                    ELSE $4 END,
                 updated_at = NOW()
             WHERE id = ANY($1)
             """,
             edge_ids,
             incr,
             config.LTD_WEIGHT_FLOOR,
+            cause,
         )
         log.info(f"LTD applied: {len(edge_ids)} edges (+{incr})")
         if emit:
@@ -617,6 +632,60 @@ async def _judge_edge_contradictions(backends, model, relationship, candidates) 
     return await _judge_edge_relation(backends, model, relationship, candidates, mode="contradicts")
 
 
+def _parse_vec(v) -> list[float] | None:
+    """Parse a stored pgvector into a float list. asyncpg returns it as a '[..]' string (no vector codec
+    registered); already-list is passed through. Returns None if unusable (that candidate then doesn't
+    count toward the distinct-claim bar — conservative: a missing embedding can't help trigger recovery)."""
+    if v is None:
+        return None
+    if isinstance(v, (list, tuple)):
+        return [float(x) for x in v]
+    try:
+        import json as _json
+        out = _json.loads(v)
+        return [float(x) for x in out] if isinstance(out, list) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _distinct_claim_count(vectors: list, threshold: float) -> int:
+    """Count DISTINCT claims among candidate embeddings by SINGLE-LINKAGE clustering: two memories are the
+    same claim when cosine >= threshold, and sameness is TRANSITIVE (A~B and B~C ⇒ {A,B,C} is one claim).
+    Returns the number of connected components of the >=threshold similarity graph. Used by recovery to
+    collapse near-identical restatements of one fact so they can't fake a multi-source consensus ('the
+    consensus of the exhausted'). Single-linkage (vs greedy rep-only comparison) is what makes this robust
+    to embedding NON-transitivity — three paraphrases with cos(A,B)=cos(B,C)=0.95 but cos(A,C)=0.86 collapse
+    to ONE claim, not two. It deliberately errs toward FEWER distinct claims (the safe direction: harder to
+    trigger recovery). Unparseable/empty/zero-norm vectors are skipped (don't inflate the count)."""
+    import math
+    normed: list[list[float]] = []
+    for v in vectors:
+        if not v:
+            continue
+        norm = math.sqrt(sum(x * x for x in v))
+        if norm == 0.0:
+            continue
+        normed.append([x / norm for x in v])
+    n = len(normed)
+    if n <= 1:
+        return n
+    parent = list(range(n))
+
+    def _find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]   # path compression
+            i = parent[i]
+        return i
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            if sum(a * b for a, b in zip(normed[i], normed[j])) >= threshold:
+                ri, rj = _find(i), _find(j)
+                if ri != rj:
+                    parent[ri] = rj
+    return len({_find(i) for i in range(n)})
+
+
 async def _reset_edge_to_baseline(pool, edge_id: int) -> None:
     """Reset an edge to its extraction baseline for RE-TEST — clear the earned plasticity state
     (myelination + LTP + LTD suppression) and return weight to `confidence`. Shared by the circuit
@@ -627,7 +696,7 @@ async def _reset_edge_to_baseline(pool, edge_id: int) -> None:
         """
         UPDATE symbol_edges
         SET myelinated = FALSE, ltp_score = 0.0, ltd_score = 0.0,
-            weight = confidence, last_reeval_at = NOW(), updated_at = NOW()
+            weight = confidence, last_ltd_cause = NULL, last_reeval_at = NOW(), updated_at = NOW()
         WHERE id = $1
         """, edge_id)
 
@@ -742,10 +811,17 @@ async def revalidate_suppressed_edges(pool, embedder, *, vllm_backends=None, vll
     suppressed edge that new evidence re-supports — the "re-entry path" for a wrongly-held-down belief
     after a regime change, so it doesn't stay dead until it happens to be traversed.
 
-    SUPPRESSED = ltd_score >= edge_suppressed_ltd_threshold OR weight <= edge_suppressed_weight_threshold,
-    currently valid (valid_until IS NULL). On >= edge_recovery_min_confirmations confident confirmations
-    the edge is reset to its extraction baseline (same _reset_edge_to_baseline as the breaker) so it
-    re-earns its strength — it does NOT assert the belief is strong, only lifts the stale suppression.
+    SUPPRESSED = (ltd_score >= edge_suppressed_ltd_threshold OR weight <= edge_suppressed_weight_threshold)
+    AND last_ltd_cause = 'contradiction' — recovery re-opens ONLY edges FALSIFIED by a refuted
+    hypothesis/prediction (recovery-eligible after a regime change), never edges quieted by DISUSE (a
+    traversed-unused reflex — those recover naturally via apply_ltp on re-use) or by a CAPABILITY drop.
+    That disuse-vs-falsity gate is what stops recovery re-fuelling a true-but-unproductive failure reflex.
+    NULL cause (suppressed before cause-tracking) is excluded by design. Currently valid (valid_until NULL).
+    On >= edge_recovery_min_confirmations DISTINCT confirming claims (confirming memories are semantic-
+    cluster deduped by edge_recovery_dedup_similarity first, so near-identical restatements of one fact
+    can't fake a consensus — the 'consensus of the exhausted' that misfired the first build) the edge is
+    reset to its extraction baseline (same _reset_edge_to_baseline as the breaker) so it re-earns its
+    strength — it does NOT assert the belief is strong, only lifts the stale suppression.
     Fair-rotation ordered (last_reeval_at, shared with the breaker — recovery excludes HELD edges so the
     two sweeps' edge sets are disjoint by construction); per-cycle capped; LLM judge separately budgeted; stable created_at evidence floor; no-op
     without a vLLM backend. DEFAULT-OFF (edge_recovery_enabled) — armed only once the T119 falsification
@@ -783,6 +859,7 @@ async def revalidate_suppressed_edges(pool, embedder, *, vllm_backends=None, vll
             JOIN symbol_nodes t ON t.id = e.target_id AND NOT t.archived
             WHERE (e.ltd_score >= $1 OR e.weight <= $2)
               AND NOT (e.myelinated OR e.weight >= $4)
+              AND e.last_ltd_cause = 'contradiction'
               AND e.valid_until IS NULL
             ORDER BY e.last_reeval_at ASC NULLS FIRST, e.updated_at ASC
             LIMIT $3
@@ -805,7 +882,7 @@ async def revalidate_suppressed_edges(pool, embedder, *, vllm_backends=None, vll
             relationship = f"{src} {str(row['edge_type']).replace('_', ' ')} {tgt}"
             emb = embedder.embed(relationship)
             cands = await pool.fetch(
-                "SELECT id, content FROM nmem_long_term_memory "
+                "SELECT id, content, embedding FROM nmem_long_term_memory "
                 "WHERE embedding IS NOT NULL "
                 "AND 1 - (embedding <=> $1::vector) > $2 "
                 "AND created_at > $3"
@@ -823,15 +900,25 @@ async def revalidate_suppressed_edges(pool, embedder, *, vllm_backends=None, vll
             if confirms is None:
                 # Judge failed — leave untouched (don't stamp), retry next cycle.
                 continue
-            if len(confirms) >= min_conf:
+            # DE-DUPLICATE the confirming memories by semantic cluster before counting: N near-identical
+            # RESTATEMENTS of one fact must not fake a consensus ("consensus of the exhausted" — the failure
+            # that misfired the first build, where a saturated cluster of restated failure-memories trivially
+            # produced 4-6 "confirmations"). Count DISTINCT claims (embedding-clustered), require min_conf of
+            # them — so it takes min_conf independent memories, not min_conf paraphrases.
+            confirm_ids = set(confirms)
+            confirm_vecs = [_parse_vec(c["embedding"]) for c in cands if c["id"] in confirm_ids]
+            distinct = _distinct_claim_count(
+                confirm_vecs, float(config.settings.edge_recovery_dedup_similarity))
+            if distinct >= min_conf:
                 # RECOVER — lift the stale suppression; the edge must re-earn its strength.
                 await _reset_edge_to_baseline(pool, row["id"])
                 stats["recovered"] += 1
                 await viz_emit("plasticity.edge_recovery",
                                {"edge_id": row["id"], "relationship": relationship[:120],
-                                "confirmations": len(confirms)})
-                log.info("  edge recovery: re-opened suppressed edge #%s (%s) — %d confirmations "
-                         "→ re-test", row["id"], relationship[:80], len(confirms))
+                                "confirmations": len(confirms), "distinct_claims": distinct})
+                log.info("  edge recovery: re-opened suppressed edge #%s (%s) — %d distinct claim(s) "
+                         "(%d raw confirmations) → re-test", row["id"], relationship[:80],
+                         distinct, len(confirms))
             else:
                 rotate_ids.append(row["id"])
         except Exception as e:  # noqa: BLE001

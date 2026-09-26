@@ -2748,8 +2748,10 @@ async def _apply_plasticity(pool, row, *, apply_ltd: bool) -> int:
     try:
         if apply_ltd:
             from nmem_sym.plasticity import apply_ltd as _apply
-        else:
-            from nmem_sym.plasticity import apply_ltp as _apply
+            # A refuted hypothesis FALSIFIED its path → contradiction (recovery-eligible), not disuse. (T120)
+            await _apply(pool, path_edges, cause="contradiction")
+            return len(path_edges)
+        from nmem_sym.plasticity import apply_ltp as _apply
         await _apply(pool, path_edges)
     except Exception as e:
         log.warning("plasticity application failed: %s", e)

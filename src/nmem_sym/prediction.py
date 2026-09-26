@@ -1715,9 +1715,10 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                             )
                             stats.refuted += 1
 
-                            # Apply LTD to weaken the causal path
+                            # Apply LTD to weaken the causal path — the prediction was REFUTED, so this
+                            # path was falsified (contradiction, recovery-eligible), not merely unused. (T120)
                             if path_edges:
-                                await apply_ltd(self.pool, path_edges)
+                                await apply_ltd(self.pool, path_edges, cause="contradiction")
                                 stats.ltd_applied += len(path_edges)
 
                                 # Somatic marker: tag edges with negative outcome signal
