@@ -163,7 +163,7 @@ class TestRefuteHypothesis:
         pool.path_edges_for[42] = [100, 101, 102]
 
         ltd_calls = []
-        async def fake_ltd(pool_arg, edge_ids, strength=None):
+        async def fake_ltd(pool_arg, edge_ids, strength=None, **kwargs):
             ltd_calls.append(list(edge_ids))
         import nmem_sym.plasticity as plasticity
         monkeypatch.setattr(plasticity, "apply_ltd", fake_ltd)

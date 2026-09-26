@@ -385,7 +385,7 @@ class TestEvidenceAccumulation:
         ]
 
         ltd_calls = []
-        async def fake_ltd(p, edges, strength=None):
+        async def fake_ltd(p, edges, strength=None, **kwargs):
             ltd_calls.append(list(edges))
         import nmem_sym.plasticity
         monkeypatch.setattr(nmem_sym.plasticity, "apply_ltd", fake_ltd)
@@ -428,7 +428,7 @@ class TestEvidenceAccumulation:
         ltd_calls = []
         async def fake_ltp(p, edges, strength=None):
             ltp_calls.append(list(edges))
-        async def fake_ltd(p, edges, strength=None):
+        async def fake_ltd(p, edges, strength=None, **kwargs):
             ltd_calls.append(list(edges))
         import nmem_sym.plasticity
         monkeypatch.setattr(nmem_sym.plasticity, "apply_ltp", fake_ltp)
