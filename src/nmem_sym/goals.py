@@ -1075,9 +1075,10 @@ async def collapse_duplicate_goals(pool, owner_agent: str | None = None,
           nearest STRICTLY-BETTER open survivor (higher priority, or equal priority + older) within
           the threshold; targets already merged this cycle are excluded so no A→B→C chains form.
     Merge = abandon-with-provenance (_merge_goal_into), not delete — a false merge is recoverable and
-    the dup ages into terminal retention. Bounded by goal_collapse_max_per_cycle. Inert unless
-    goal_retention_enabled."""
-    if not config.settings.goal_retention_enabled:
+    the dup ages into terminal retention. Bounded by goal_collapse_max_per_cycle. Inert unless BOTH
+    goal_retention_enabled AND goal_collapse_enabled (the second gate lets the safer terminal/acq
+    drains arm first — founder's staged arm)."""
+    if not (config.settings.goal_retention_enabled and config.settings.goal_collapse_enabled):
         return 0
     cap = int(max_per_cycle if max_per_cycle is not None
               else config.settings.goal_collapse_max_per_cycle)

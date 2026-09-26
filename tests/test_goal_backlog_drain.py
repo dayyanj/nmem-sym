@@ -50,6 +50,13 @@ def _drain_on(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "goal_retention_enabled", True)
 
 
+@pytest.fixture
+def _collapse_on(monkeypatch):
+    # collapse needs BOTH gates (founder's staged arm: terminal/acq first, collapse second)
+    monkeypatch.setattr(sym_config.settings, "goal_retention_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "goal_collapse_enabled", True)
+
+
 async def _goal(conn, *, objective="hunt X", status="pending", plan_state="none",
                 source_type="drive_intent", priority=1.0, emb=None, principal=None,
                 parent_id=None, resolved_days_ago=None, updated_days_ago=None):
@@ -145,7 +152,7 @@ async def test_abandon_stale_acquisitions_inert_when_flag_off(conn, monkeypatch)
 
 # ── collapse_duplicate_goals ──────────────────────────────────────────────
 
-async def test_collapse_exact_duplicates(conn, _drain_on):
+async def test_collapse_exact_duplicates(conn, _collapse_on):
     # three identical objectives; the highest-priority is the survivor
     survivor = await _goal(conn, objective="grep DJ-AI", priority=2.0)
     dup1 = await _goal(conn, objective="grep DJ-AI", priority=1.0)
@@ -162,7 +169,7 @@ async def test_collapse_exact_duplicates(conn, _drain_on):
     assert await conn.fetchval("SELECT parent_id FROM symbol_goals WHERE id=$1", child) == survivor
 
 
-async def test_collapse_similarity_duplicates(conn, _drain_on):
+async def test_collapse_similarity_duplicates(conn, _collapse_on):
     survivor = await _goal(conn, objective="Execute a recursive grep for DJ-AI", priority=2.0, emb=_V1)
     rephrase = await _goal(conn, objective="Run a recursive grep across the tree for DJ-AI",
                            priority=1.0, emb=_V1B)                     # ~cos 0.9997 → merges
@@ -175,7 +182,7 @@ async def test_collapse_similarity_duplicates(conn, _drain_on):
     assert mi == survivor
 
 
-async def test_collapse_respects_principal_isolation(conn, _drain_on):
+async def test_collapse_respects_principal_isolation(conn, _collapse_on):
     # same objective, DIFFERENT principals → must NOT merge (two people's commitments)
     a = await _goal(conn, objective="look into the thing", priority=2.0, principal="person:alice")
     b = await _goal(conn, objective="look into the thing", priority=1.0, principal="person:bob")
@@ -184,7 +191,7 @@ async def test_collapse_respects_principal_isolation(conn, _drain_on):
     assert await _status(conn, a) == "pending" and await _status(conn, b) == "pending"
 
 
-async def test_collapse_bounded_per_cycle(conn, _drain_on):
+async def test_collapse_bounded_per_cycle(conn, _collapse_on):
     survivor = await _goal(conn, objective="dup obj", priority=5.0)
     dups = [await _goal(conn, objective="dup obj", priority=1.0) for _ in range(4)]
     n = await goals_mod.collapse_duplicate_goals(conn, owner_agent=_OWNER, max_per_cycle=2)
@@ -197,7 +204,7 @@ async def test_collapse_bounded_per_cycle(conn, _drain_on):
     _ = survivor
 
 
-async def test_collapse_ignores_terminal_goals(conn, _drain_on):
+async def test_collapse_ignores_terminal_goals(conn, _collapse_on):
     # a terminal duplicate is NOT a merge target and NOT collapsed (only OPEN goals participate)
     survivor = await _goal(conn, objective="same", priority=2.0)
     failed_dup = await _goal(conn, objective="same", status="failed", priority=1.0,
@@ -208,7 +215,7 @@ async def test_collapse_ignores_terminal_goals(conn, _drain_on):
     assert await _status(conn, survivor) == "pending"
 
 
-async def test_collapse_refuses_parent_child_merge_no_cycle(conn, _drain_on):
+async def test_collapse_refuses_parent_child_merge_no_cycle(conn, _collapse_on):
     """Review MED: a decomposition CHILD reinforced above its parent's priority, with a similar
     objective, must NOT be merged with the parent — that's a hierarchy, not a duplicate, and
     re-parenting would create a parent_id cycle. Guard refuses it (exact + similarity)."""
@@ -226,6 +233,17 @@ async def test_collapse_refuses_parent_child_merge_no_cycle(conn, _drain_on):
 
 async def test_collapse_inert_when_flag_off(conn, monkeypatch):
     monkeypatch.setattr(sym_config.settings, "goal_retention_enabled", False)
+    await _goal(conn, objective="dup", priority=2.0)
+    dup = await _goal(conn, objective="dup", priority=1.0)
+    assert await goals_mod.collapse_duplicate_goals(conn, owner_agent=_OWNER) == 0
+    assert await _status(conn, dup) == "pending"
+
+
+async def test_collapse_inert_in_staged_state(conn, monkeypatch):
+    """Founder's staged arm: goal_retention_enabled ON but goal_collapse_enabled OFF → the terminal
+    prune + acq-abandon run, but collapse does NOT (it needs the second gate)."""
+    monkeypatch.setattr(sym_config.settings, "goal_retention_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "goal_collapse_enabled", False)
     await _goal(conn, objective="dup", priority=2.0)
     dup = await _goal(conn, objective="dup", priority=1.0)
     assert await goals_mod.collapse_duplicate_goals(conn, owner_agent=_OWNER) == 0
