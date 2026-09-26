@@ -21,10 +21,18 @@ class _Pool:
 
     async def execute(self, sql, *args):
         if "INSERT INTO symbol_self_observations" in sql:
-            (owner, kind, subject, observation, strength, count, refs_json, status, now) = args
+            (owner, kind, subject, observation, reasoning, reasoning_emb,
+             strength, count, refs_json, status, now) = args
+            prev = self.rows.get((owner, kind, subject), {})
             self.rows[(owner, kind, subject)] = {
                 "strength": strength, "evidence_count": count, "evidence_refs": refs_json,
-                "status": status, "last_reinforced": now, "observation": observation}
+                "status": status, "last_reinforced": now, "observation": observation,
+                # reasoning COALESCEs (bare reinforce keeps prior account); the embedding is gated on
+                # WHETHER new reasoning came (CASE), so text+vector never diverge — new reasoning with a
+                # failed embed nulls the vector rather than keeping the stale one.
+                "reasoning": reasoning if reasoning is not None else prev.get("reasoning"),
+                "reasoning_embedding": (reasoning_emb if reasoning is not None
+                                        else prev.get("reasoning_embedding"))}
 
     async def fetchrow(self, sql, *args):
         owner, kind, subject = args[0], args[1], args[2]
@@ -227,6 +235,67 @@ async def test_boot_projection_failure_kinds_decay_faster(monkeypatch):
     boot = await refl.self_model_for_boot(pool, "m", cap=3)
     kinds = [o["kind"] for o in boot]
     assert "strength" in kinds and "bias" not in kinds        # failure faded faster, generative persists
+
+
+class _Emb:
+    """Fake embedder — record.embed returns a fixed 384-vector so _embed produces a pgvector-text string."""
+    def embed(self, text):
+        return [0.01] * 384
+
+
+@pytest.mark.asyncio
+async def test_record_captures_reasoning_and_embeds_and_coalesces():
+    # Step 3a: a self-observation carries its ACCOUNT (reasoning), vectorized when an embedder is given;
+    # a later reinforcement WITHOUT reasoning must not blank the stored account.
+    pool = _Pool()
+    out = await refl.record_self_observation(
+        pool, "m", "bias", "anchoring", "I anchor on my first estimate",
+        reasoning="in eps 12/19 confidence_before was high then the outcome refuted", embedder=_Emb())
+    assert out is not None
+    row = pool.rows[("m", "bias", "anchoring")]
+    assert row["reasoning"].startswith("in eps 12/19")
+    assert row["reasoning_embedding"] is not None            # embedded to a pgvector-text string
+    await refl.record_self_observation(pool, "m", "bias", "anchoring", "I anchor on my first estimate")
+    assert pool.rows[("m", "bias", "anchoring")]["reasoning"].startswith("in eps 12/19")  # account preserved
+
+
+@pytest.mark.asyncio
+async def test_reinforce_with_new_reasoning_but_failed_embed_does_not_leave_stale_vector():
+    # Adversarial finding #1: text and vector must not diverge. Seed with a good embed, then reinforce
+    # with NEW reasoning but NO embedder (embed → None): the vector must drop, not keep the stale one.
+    pool = _Pool()
+    await refl.record_self_observation(pool, "m", "bias", "anchoring", "obs", reasoning="account one",
+                                       embedder=_Emb())
+    assert pool.rows[("m", "bias", "anchoring")]["reasoning_embedding"] is not None
+    await refl.record_self_observation(pool, "m", "bias", "anchoring", "obs", reasoning="account two now")
+    row = pool.rows[("m", "bias", "anchoring")]
+    assert row["reasoning"] == "account two now"              # text updated to the new account
+    assert row["reasoning_embedding"] is None                # stale vector dropped (not kept), no divergence
+
+
+@pytest.mark.asyncio
+async def test_wrong_dim_embedding_keeps_the_observation_and_drops_only_the_vector():
+    # Adversarial finding #2: a wrong-dimension vector must not fail the whole INSERT (dropping the text) —
+    # _embed returns None on a dim mismatch so the account is still stored.
+    class _BadEmb:
+        def embed(self, text):
+            return [0.1] * 7                                 # not 384
+    pool = _Pool()
+    out = await refl.record_self_observation(pool, "m", "value", "care", "I value rigor",
+                                             reasoning="the account", embedder=_BadEmb())
+    assert out is not None                                    # observation NOT dropped
+    row = pool.rows[("m", "value", "care")]
+    assert row["reasoning"] == "the account" and row["reasoning_embedding"] is None
+
+
+@pytest.mark.asyncio
+async def test_record_without_embedder_stores_reasoning_but_no_vector():
+    pool = _Pool()
+    await refl.record_self_observation(pool, "m", "value", "care", "I value getting it right",
+                                       reasoning="repeatedly re-checked my work in eps 3/7")
+    row = pool.rows[("m", "value", "care")]
+    assert row["reasoning"].startswith("repeatedly re-checked")
+    assert row["reasoning_embedding"] is None                # no embedder → account stored, not vectorized
 
 
 @pytest.mark.asyncio

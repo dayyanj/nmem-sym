@@ -29,6 +29,8 @@ SELF_OBSERVATIONS_TABLE_SQL = (
     " kind text NOT NULL,"                       # bias | contradiction | calibration | drift | strength | value
     " subject text NOT NULL,"                    # normalized key the corroboration dedups on
     " observation text NOT NULL,"                # the human-readable statement (latest phrasing)
+    " reasoning text,"                           # the ACCOUNT: why this follows from the record (falsifiable)
+    " reasoning_embedding vector(384),"          # the account vectorized — for semantic corroboration/search
     " strength double precision NOT NULL DEFAULT 0,"   # accumulated confidence [0,1] — grows/decays
     " evidence_count integer NOT NULL DEFAULT 0,"
     " evidence_refs jsonb NOT NULL DEFAULT '[]'::jsonb,"   # corroborating episode/prediction ids
@@ -61,7 +63,34 @@ async def _ensure_table(pool) -> None:
     await pool.execute(
         "CREATE INDEX IF NOT EXISTS idx_self_obs_integrated "
         "ON symbol_self_observations (owner_agent, last_reinforced DESC) WHERE status = 'integrated'")
+    # Self-heal: a table created by an earlier version has no reasoning columns — CREATE IF NOT EXISTS
+    # no-ops on it, so ADD COLUMN idempotently (the KI-1 self-heal lesson). Migration 051 tracks the same.
+    await pool.execute("ALTER TABLE symbol_self_observations ADD COLUMN IF NOT EXISTS reasoning text")
+    await pool.execute("ALTER TABLE symbol_self_observations "
+                       "ADD COLUMN IF NOT EXISTS reasoning_embedding vector(384)")
+    await pool.execute(
+        "CREATE INDEX IF NOT EXISTS idx_self_obs_reasoning_vec ON symbol_self_observations "
+        "USING hnsw (reasoning_embedding vector_cosine_ops)")
     _ENSURED.add(id(pool))
+
+
+def _embed(embedder, text: str) -> str | None:
+    """Encode reasoning to a pgvector-text string for binding to ``$n::vector`` (the codebase binds
+    vectors as json.dumps(list), NOT a raw list — asyncpg would send an array pgvector rejects). Fail-open
+    → None so a missing/broken embedder never blocks the (non-behavioral) store. Mirrors failures._embed."""
+    if embedder is None or not text:
+        return None
+    try:
+        vec = embedder.embed(text)
+        vec = vec.tolist() if hasattr(vec, "tolist") else list(vec)
+        expected = int(getattr(config, "EMBED_DIMENSIONS", 384) or 384)
+        if len(vec) != expected:                        # a wrong-dim vector would make the shared INSERT
+            log.debug("reasoning embed dim %d != %d — storing account without vector", len(vec), expected)
+            return None                                 # raise → dropping the whole observation (finding #2)
+        return json.dumps(vec)
+    except Exception as e:  # noqa: BLE001
+        log.debug("self-observation reasoning embed failed: %s", e)
+        return None
 
 
 def _decayed(strength: float, last_reinforced: float | None, now: float, tau_s: float) -> float:
@@ -74,16 +103,22 @@ def _decayed(strength: float, last_reinforced: float | None, now: float, tau_s: 
 
 
 async def record_self_observation(pool, owner_agent: str, kind: str, subject: str, observation: str,
-                                  *, evidence_refs: list | None = None) -> dict | None:
+                                  *, evidence_refs: list | None = None, reasoning: str | None = None,
+                                  embedder=None) -> dict | None:
     """Fold ONE drafted self-observation into the store with damping. Reinforces the existing (owner,
     kind, subject) row if present (decay-then-EWMA-toward-1, merge evidence, bump count), else seeds a
-    new 'forming' row. Marks 'integrated' once strength >= the integrate threshold. Returns the row
-    state {strength, status, evidence_count, newly_integrated} or None on failure. Fail-open."""
+    new 'forming' row. Marks 'integrated' once strength >= the integrate threshold. ``reasoning`` (the
+    ACCOUNT of why this follows from the record) is stored and, when an ``embedder`` is supplied, vectorized
+    into ``reasoning_embedding`` for later semantic corroboration/search — both optional and fail-open, so a
+    caller without them stores exactly as before. Returns {strength, status, evidence_count,
+    newly_integrated} or None on failure. Fail-open."""
     kind = (kind or "").strip().lower()
     subject = (subject or "").strip()[:200]
     observation = (observation or "").strip()[:600]
+    reasoning = (reasoning or "").strip()[:1200] or None
     if kind not in _VALID_KINDS or not subject or not observation:
         return None
+    reasoning_emb = _embed(embedder, reasoning) if reasoning else None
     alpha = float(config.settings.reflection_evidence_alpha)
     tau_s = float(config.settings.reflection_decay_tau_s)
     thresh = float(config.settings.reflection_integrate_threshold)
@@ -118,14 +153,24 @@ async def record_self_observation(pool, owner_agent: str, kind: str, subject: st
     try:
         await pool.execute(
             "INSERT INTO symbol_self_observations"
-            " (owner_agent, kind, subject, observation, strength, evidence_count, evidence_refs,"
-            "  status, first_seen, last_reinforced, created_at)"
-            " VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$9,$9)"
+            " (owner_agent, kind, subject, observation, reasoning, reasoning_embedding, strength,"
+            "  evidence_count, evidence_refs, status, first_seen, last_reinforced, created_at)"
+            " VALUES ($1,$2,$3,$4,$5,$6::vector,$7,$8,$9::jsonb,$10,$11,$11,$11)"
             " ON CONFLICT (owner_agent, kind, subject) DO UPDATE SET"
-            "  observation = EXCLUDED.observation, strength = EXCLUDED.strength,"
-            "  evidence_count = EXCLUDED.evidence_count, evidence_refs = EXCLUDED.evidence_refs,"
-            "  status = EXCLUDED.status, last_reinforced = EXCLUDED.last_reinforced",
-            owner_agent, kind, subject, observation, round(strength, 4), count,
+            "  observation = EXCLUDED.observation,"
+            # A bare corroboration (no new reasoning) keeps the prior account+vector. But when NEW reasoning
+            # arrives, the embedding must track it ATOMICALLY: take EXCLUDED.reasoning_embedding even if it
+            # is NULL (a failed embed), so text and vector never diverge — a stale vector would silently
+            # poison the semantic search (adversarial finding #1). EXCLUDED.reasoning is non-null exactly
+            # when new reasoning was supplied, so it gates both.
+            "  reasoning = COALESCE(EXCLUDED.reasoning, symbol_self_observations.reasoning),"
+            "  reasoning_embedding = CASE WHEN EXCLUDED.reasoning IS NOT NULL"
+            "                             THEN EXCLUDED.reasoning_embedding"
+            "                             ELSE symbol_self_observations.reasoning_embedding END,"
+            "  strength = EXCLUDED.strength, evidence_count = EXCLUDED.evidence_count,"
+            "  evidence_refs = EXCLUDED.evidence_refs, status = EXCLUDED.status,"
+            "  last_reinforced = EXCLUDED.last_reinforced",
+            owner_agent, kind, subject, observation, reasoning, reasoning_emb, round(strength, 4), count,
             json.dumps(merged), status, now)
     except Exception as e:  # noqa: BLE001
         log.debug("record_self_observation upsert failed: %s", e)
@@ -268,8 +313,11 @@ _REFLECT_SYSTEM = (
     "(compensatory) — if you see the latter, or a failure spiking frustration that then drives more "
     "accumulation, say so plainly. Each observation: a `kind` (bias|contradiction|calibration|drift|"
     "strength|value), a short `subject` (a stable few-word key you'd file it under), the `observation` "
-    "as one first-person sentence, and `evidence_refs` (the episode ids). Prefer 2-5 real observations "
-    "over forcing more."
+    "as one first-person sentence, `reasoning` (one or two sentences: the ACCOUNT — WHAT in the record "
+    "makes you say this and the inference from it, e.g. 'in eps 12/19 I set confidence_before high then the "
+    "outcome refuted, so I anchor on my first figure and under-revise'; this is what makes the hunch "
+    "testable, so be concrete about the evidence, not vague), and `evidence_refs` (the episode ids). "
+    "Prefer 2-5 real observations over forcing more."
 )
 
 _REFLECT_SCHEMA = {
@@ -280,9 +328,10 @@ _REFLECT_SCHEMA = {
             "kind": {"type": "string", "enum": list(_VALID_KINDS)},
             "subject": {"type": "string"},
             "observation": {"type": "string"},
+            "reasoning": {"type": "string"},
             "evidence_refs": {"type": "array", "items": {"type": "string"}},
         },
-        "required": ["kind", "subject", "observation"],
+        "required": ["kind", "subject", "observation", "reasoning"],
     }}},
     "required": ["observations"],
 }
@@ -368,7 +417,7 @@ async def _llm_reflect(backends: list, model: str, prompt: str, timeout_s: float
                 json={"model": model,
                       "messages": [{"role": "system", "content": _REFLECT_SYSTEM},
                                    {"role": "user", "content": prompt}],
-                      "temperature": 0.3, "max_tokens": 700,
+                      "temperature": 0.3, "max_tokens": 900,   # +room for each observation's reasoning
                       "chat_template_kwargs": {"enable_thinking": False},
                       "response_format": {"type": "json_schema",
                                           "json_schema": {"name": "self_reflection", "schema": _REFLECT_SCHEMA}}},
@@ -391,11 +440,12 @@ async def _llm_reflect(backends: list, model: str, prompt: str, timeout_s: float
 
 
 async def reflect(pool, owner_agent: str, backends: list, model: str,
-                  *, affect: str | None = None, timeout_s: float = 30.0) -> int:
+                  *, affect: str | None = None, embedder=None, timeout_s: float = 30.0) -> int:
     """Run ONE reflection: read the agent's own reasoning record, draft grounded self-observations via
-    the LLM, fold each into the DAMPED store (corroboration accumulates; a one-off stays 'forming'), and
-    prune faded rows. Returns the number of observations recorded. Fail-open → 0. Runs INSIDE the drive
-    tick (no new task); the caller gates it on reflection_due + a cooldown + gain-budget."""
+    the LLM, fold each (with its REASONING account, vectorized when ``embedder`` is supplied) into the
+    DAMPED store (corroboration accumulates; a one-off stays 'forming'), and prune faded rows. Returns the
+    number of observations recorded. Fail-open → 0. Runs INSIDE the drive tick (no new task); the caller
+    gates it on reflection_due + a cooldown + gain-budget."""
     if not backends or not model:
         return 0
     digest = await _gather_reasoning_digest(pool, owner_agent)
@@ -408,7 +458,8 @@ async def reflect(pool, owner_agent: str, backends: list, model: str,
             continue
         r = await record_self_observation(
             pool, owner_agent, o.get("kind") or "", o.get("subject") or "",
-            o.get("observation") or "", evidence_refs=o.get("evidence_refs"))
+            o.get("observation") or "", evidence_refs=o.get("evidence_refs"),
+            reasoning=o.get("reasoning"), embedder=embedder)
         if r is not None:
             n += 1
     await prune_self_observations(pool, owner_agent)     # bound growth on the same cadence
@@ -430,3 +481,38 @@ async def prune_self_observations(pool, owner_agent: str, *, floor: float = 0.05
     except Exception as e:  # noqa: BLE001
         log.debug("prune_self_observations failed: %s", e)
         return 0
+
+
+async def find_similar_self_observations(pool, owner_agent: str, query, *, embedder=None,
+                                         limit: int = 5, min_sim: float = 0.0,
+                                         exclude: tuple | None = None) -> list[dict]:
+    """Semantic search over an agent's self-model by the vectorized REASONING account (read-only). ``query``
+    is either raw text (embedded via ``embedder``) or a pre-built pgvector-text string. Returns rows with a
+    cosine ``similarity`` in [0,1], most-similar first — the substrate for step-3b semantic corroboration
+    ('does this same account already exist under a different label?') and, later (gated), Phase-2 decision-
+    time retrieval ('am I about to do the thing I noted I'm bad at?'). ``exclude`` skips one (kind, subject)
+    (e.g. the row being written). Fail-open → []."""
+    qvec = query if (isinstance(query, str) and query.startswith("[")) else _embed(embedder, query or "")
+    if not qvec:
+        return []
+    ex_kind, ex_subject = (exclude or (None, None))
+    try:
+        await _ensure_table(pool)
+        rows = await pool.fetch(
+            "SELECT kind, subject, observation, reasoning, status, "
+            "       1 - (reasoning_embedding <=> $2::vector) AS similarity "
+            "FROM symbol_self_observations "
+            "WHERE owner_agent=$1 AND reasoning_embedding IS NOT NULL "
+            "  AND NOT (kind = $4 AND subject = $5) "
+            "ORDER BY reasoning_embedding <=> $2::vector LIMIT $3",
+            owner_agent, qvec, max(1, limit), ex_kind or "", ex_subject or "")
+    except Exception as e:  # noqa: BLE001
+        log.debug("find_similar_self_observations failed: %s", e)
+        return []
+    out = []
+    for r in rows:
+        sim = float(r["similarity"] or 0.0)
+        if sim >= min_sim:
+            out.append({"kind": r["kind"], "subject": r["subject"], "observation": r["observation"],
+                        "reasoning": r["reasoning"], "status": r["status"], "similarity": round(sim, 4)})
+    return out
