@@ -626,6 +626,67 @@ async def test_bridge_records_social_from_delivered(monkeypatch):
     assert pool.rows[0]["owner_agent"] == "michelle" and pool.rows[0]["outcome"] == "reached"
 
 
+# ── moltbook social producer (T124 step c) → self_relates_to ──────────────────
+
+from nmem_sym.relational_producers import moltbook_event_kwargs  # noqa: E402
+
+
+def test_moltbook_keys_by_handle_and_maps_to_relates_to():
+    from nmem_sym.relational_consolidator import relation_for_source, SUPPORTED_SOURCE_KINDS
+    kw = moltbook_event_kwargs(peer_name="scout42", kind="replied",
+                               interaction_ref="post_9", owner_agent="michelle")
+    # the handle is moltbook's durable id → namespaced counterpart_ref (no id key)
+    assert kw["counterpart_ref"] == "moltbook:scout42"
+    assert kw["counterpart_type"] == "agent" and kw["role"] == "actor"
+    assert kw["source_kind"] == "moltbook" and kw["outcome"] == "replied"
+    assert kw["valence"] > 0                              # a reply is warm contact
+    assert kw["metadata"] == {"name": "scout42", "platform": "moltbook"}
+    assert kw["event_id"] == "moltbook:michelle:scout42:post_9:replied"
+    assert kw["source_ref"]["turn_id"] == "moltbook:scout42:post_9:replied"
+    # the social axis: moltbook is a distinct transport for the SAME relation as 'social'
+    assert relation_for_source("moltbook") == "self_relates_to"
+    assert "moltbook" in SUPPORTED_SOURCE_KINDS
+
+
+def test_moltbook_handle_case_folded_for_key_display_preserved():
+    # mixed-case references of the same handle must NOT split into two bonds
+    upper = moltbook_event_kwargs(peer_name="Scout42", kind="replied", interaction_ref="c1")
+    lower = moltbook_event_kwargs(peer_name="scout42", kind="replied", interaction_ref="c1")
+    assert upper["counterpart_ref"] == lower["counterpart_ref"] == "moltbook:scout42"
+    assert upper["event_id"] == lower["event_id"]                # same belief + same event (idempotent)
+    assert upper["metadata"]["name"] == "Scout42"               # original casing kept for display
+
+
+def test_moltbook_hostile_kinds_cool_the_bond():
+    for k in ("blocked", "reported", "hostile"):
+        kw = moltbook_event_kwargs(peer_name="troll", kind=k, interaction_ref="e1")
+        assert kw is not None and kw["valence"] < 0
+
+
+def test_moltbook_requires_handle_and_known_or_scored_kind():
+    # no handle → skip
+    assert moltbook_event_kwargs(peer_name="", kind="replied") is None
+    assert moltbook_event_kwargs(peer_name="  ", kind="replied") is None
+    # unknown kind with NO explicit valence → skip (never guess)
+    assert moltbook_event_kwargs(peer_name="a", kind="poked") is None
+    # unknown kind WITH an explicit score → allowed, clamped
+    kw = moltbook_event_kwargs(peer_name="a", kind="poked", valence=2.0)
+    assert kw is not None and kw["valence"] == 1.0
+    # non-finite valence → skip
+    assert moltbook_event_kwargs(peer_name="a", kind="replied", valence=float("inf")) is None
+
+
+def test_moltbook_distinct_interactions_are_distinct_episodes():
+    a = moltbook_event_kwargs(peer_name="p", kind="replied", interaction_ref="c1")
+    b = moltbook_event_kwargs(peer_name="p", kind="replied", interaction_ref="c2")
+    # same peer, distinct interactions → distinct event ids AND distinct episode turn_ids
+    assert a["event_id"] != b["event_id"]
+    assert a["source_ref"]["turn_id"] != b["source_ref"]["turn_id"]
+    # re-emitting the SAME interaction is idempotent (identical event id → ON CONFLICT drops)
+    a2 = moltbook_event_kwargs(peer_name="p", kind="replied", interaction_ref="c1")
+    assert a["event_id"] == a2["event_id"]
+
+
 # ── conflict producer (design §15 #5) → self_conflicts_with (the NEGATIVE pole) ──
 
 from nmem_sym.relational_producers import conflict_event_kwargs  # noqa: E402

@@ -135,7 +135,7 @@ WHERE e.source_kind = 'obligation'
 # derivation, nor left blocking the queue (codex #5). Must stay in sync with the relations
 # in _RELATION_BY_SOURCE (a claimed kind with no relation would be dropped in aggregate).
 SUPPORTED_SOURCE_KINDS = ("surfacing", "approval", "social", "conflict", "delegation",
-                          "obligation")
+                          "obligation", "moltbook")
 
 # source_kind -> relation. Engagement is attention coloured by outcome, never promoted
 # to reliance/trust (codex #11). Approval/correction is DEFERENCE toward an authority —
@@ -146,7 +146,10 @@ SUPPORTED_SOURCE_KINDS = ("surfacing", "approval", "social", "conflict", "delega
 _RELATION_BY_SOURCE = {"surfacing": "self_engages", "approval": "self_defers_to",
                        "social": "self_relates_to", "conflict": "self_conflicts_with",
                        "delegation": "self_collaborates_with",
-                       "obligation": "self_accountable_to"}
+                       "obligation": "self_accountable_to",
+                       # moltbook = the social-contact bond with a peer agent on an external
+                       # network (T124). Same social relation as 'social', distinct transport.
+                       "moltbook": "self_relates_to"}
 
 
 def relation_for_source(source_kind: str) -> str | None:

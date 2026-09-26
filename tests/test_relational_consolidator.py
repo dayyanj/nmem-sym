@@ -528,6 +528,42 @@ async def test_consolidate_social_grounds_relates_to(_con_on):
 
 
 @pytest.mark.asyncio
+async def test_consolidate_moltbook_grounds_relates_to(_con_on):
+    # repeated distinct moltbook interactions with one peer agent → a grounded social bond,
+    # keyed by the handle and mapped to self_relates_to (same relation as 'social').
+    def _mb(ref, kind, eid, valence=0.3):
+        return {"id": eid, "owner_agent": "michelle", "counterpart_ref": "moltbook:scout42",
+                "counterpart_node_id": None, "counterpart_type": "agent",
+                "source_kind": "moltbook", "domain": "", "valence": valence, "weight": 1.0,
+                "occurred_at": 1, "metadata": {"name": "scout42", "platform": "moltbook"},
+                "source_ref": {"turn_id": f"moltbook:scout42:{ref}:{kind}"}}
+    events = [_mb("p1", "replied", 1), _mb("p2", "followed", 2, 0.35), _mb("p3", "replied", 3)]
+    pool = _FakePool(events)
+    await consolidate(pool)
+    b = pool.beliefs[("michelle", "moltbook:scout42", "self_relates_to", "")]
+    assert b["status"] == "grounded" and b["episode_count"] == 3   # a platform social bond
+    assert valence_of(b["sum_weighted_valence"], b["evidence_mass"]) > 0   # net warm
+
+
+@pytest.mark.asyncio
+async def test_consolidate_moltbook_and_social_same_relation_distinct_counterparts(_con_on):
+    # a moltbook peer and an in-house recipient both derive self_relates_to but stay SEPARATE
+    # beliefs (distinct counterpart_ref namespaces) — the transport doesn't merge identities.
+    ev_mb = {"id": 20, "owner_agent": "michelle", "counterpart_ref": "moltbook:scout42",
+             "counterpart_node_id": None, "counterpart_type": "agent", "source_kind": "moltbook",
+             "domain": "", "valence": 0.3, "weight": 1.0, "occurred_at": 1,
+             "source_ref": {"turn_id": "moltbook:scout42:p1:replied"}}
+    ev_soc = {"id": 21, "owner_agent": "michelle", "counterpart_ref": "recipient:u7",
+              "counterpart_node_id": None, "counterpart_type": "person", "source_kind": "social",
+              "domain": "", "valence": 0.3, "weight": 1.0, "occurred_at": 1,
+              "source_ref": {"turn_id": "social:u7:1"}}
+    pool = _FakePool([ev_mb, ev_soc])
+    await consolidate(pool)
+    assert ("michelle", "moltbook:scout42", "self_relates_to", "") in pool.beliefs
+    assert ("michelle", "recipient:u7", "self_relates_to", "") in pool.beliefs
+
+
+@pytest.mark.asyncio
 async def test_consolidate_conflict_grounds_fraught(_con_on):
     def _cf(ref, eid):
         return {"id": eid, "owner_agent": "michelle", "counterpart_ref": "symbol_node:88",

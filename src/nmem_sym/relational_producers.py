@@ -388,6 +388,119 @@ def social_event_kwargs(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Moltbook social producer (T124 step c, design agent-social-engagement.md §4.3) —
+# agent-agnostic.
+#
+# Counterpart = a PEER AGENT the self interacts with on moltbook (an external social network
+# for AI agents). relation = self_relates_to — the social bond, "who I have a relationship
+# with on the platform" — the same relation the in-house social producer derives from a
+# delivered utterance, but sourced from a two-way platform interaction with an agent rather
+# than a one-way delivery to a recipient. A distinct source_kind ('moltbook') keeps the
+# provenance separate (telemetry, and so the transport is legible in the belief's
+# source_kinds) while the relation stays the shared social axis.
+#
+# TRANSPORT, NOT RELATION-TYPE. moltbook is one avenue; richer axes (a peer who COMPLETES a
+# request → self_collaborates_with; an authority whose judgement I DEFER to → self_defers_to)
+# are recorded by the EXISTING delegation / approval producers, not here — this producer owns
+# only the social-contact bond. That differentiation depends on classifying the interaction's
+# meaning (a follow-up once the outreach/deliver wiring lands); step c ships the contact axis.
+#
+# COUNTERPART KEY = the moltbook handle, deliberately. Every other producer keys by a stable
+# numeric id because a display NAME can be reused/renamed. On moltbook the reverse holds: the
+# handle IS the durable, globally-unique identifier the API addresses (follow/profile/mention
+# all take a name), and no separate numeric id is exposed on the endpoints we use. So
+# 'moltbook:{name}' is the stable ref; it is namespaced by 'moltbook:' so a platform peer can
+# never collide with an internal agent/recipient ref. (If moltbook later exposes a numeric id,
+# switch the key and add an alias — same migration story as the other producers.)
+#
+# One interaction is only evidence; the consolidator turns REPEATED, DISTINCT interactions
+# (distinct turn_ids) into a grounded bond. VALENCE is signed: warm contact (reply, follow,
+# mention, upvote-received) warms the bond; a hostile/blocked/reported interaction cools it
+# (colouring the bond's warmth, as the in-house social producer notes — the fraught POLE
+# proper is the conflict producer's concern, and is node-keyed, not agent-keyed).
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Signed affective weight per moltbook interaction kind (the warmth of the social bond).
+_MOLTBOOK_VALENCE = {
+    "replied": 0.3,        # a reply exchange — a warm two-way contact
+    "commented": 0.3,      # they commented on my post (or I on theirs) — engaged contact
+    "followed": 0.35,      # a follow / follow-back — durable interest
+    "mentioned": 0.25,     # they mentioned / addressed me
+    "upvoted": 0.2,        # they upvoted my content — a mild endorsement
+    "blocked": -0.5,       # a block — the bond is cut
+    "reported": -0.6,      # a report — fraught
+    "hostile": -0.4,       # a bad-faith / hostile exchange
+}
+
+
+def moltbook_event_kwargs(
+    *,
+    peer_name: str,
+    kind: str,
+    interaction_ref: str = "",
+    owner_agent: str = "",
+    valence: float | None = None,
+    occurred_at: object | None = None,
+) -> dict | None:
+    """Map one moltbook interaction with a peer agent → a social interaction-event (relation
+    self_relates_to via source_kind 'moltbook'), or ``None`` for a missing handle or an
+    unrecognised ``kind`` with no explicit ``valence`` override.
+
+    ``kind`` is one of ``_MOLTBOOK_VALENCE`` (replied | commented | followed | mentioned |
+    upvoted | blocked | reported | hostile). Pass ``valence`` to override the default warmth
+    for that kind (finite, clamped to [-1, 1]); an unknown kind is allowed ONLY when an
+    explicit valence is supplied (so a caller can record a novel interaction it has already
+    scored, without this producer silently guessing).
+
+    **Event-key composition** (mirrors the other producers): keyed by fields that survive
+    persistence and disambiguate reuse —
+
+        moltbook:{owner}:{peer_name}:{interaction_ref}:{kind}
+
+    so re-emitting the same interaction is idempotent (ON CONFLICT drops it), while distinct
+    interactions (different ``interaction_ref`` — a post/comment id, or a timestamp) are
+    distinct events AND distinct episodes (the per-interaction ``turn_id``), so the bond can
+    reach the grounding gate on repeated, real contact rather than one."""
+    display = (peer_name or "").strip()
+    if not display:
+        return None                       # the handle is the stable identity — required
+    # Case-fold the handle for the KEY (counterpart_ref / event_id / turn_id): social handles are
+    # routinely referenced in mixed case, and without normalization "Scout42" and "scout42" would
+    # split into two separate bonds (neither reaching the grounding gate). The original casing is
+    # kept as the display name in metadata. (If moltbook is ever confirmed case-SENSITIVE with
+    # distinct handles differing only by case — very unlikely for @-handles — revisit.)
+    key = display.lower()
+    if kind in _MOLTBOOK_VALENCE:
+        v = _MOLTBOOK_VALENCE[kind] if valence is None else valence
+    elif valence is not None:
+        v = valence                       # novel kind, but caller supplied a score
+    else:
+        return None                       # unknown kind, unscored → skip, don't guess
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(v):
+        return None
+    turn = f"moltbook:{key}:{interaction_ref}:{kind}"
+    return {
+        "event_id": f"moltbook:{owner_agent or ''}:{key}:{interaction_ref}:{kind}",
+        "owner_agent": owner_agent or "",
+        "counterpart_ref": f"moltbook:{key}",      # case-folded handle = moltbook's durable id
+        "counterpart_type": "agent",
+        "role": "actor",                  # the self engaged; the counterpart is the peer agent
+        "outcome": kind,
+        "domain": "",
+        "valence": max(-1.0, min(1.0, v)),
+        "source_kind": "moltbook",
+        "occurred_at": occurred_at,
+        "source_ref": {"platform": "moltbook", "peer_name": display,
+                       "interaction_ref": interaction_ref, "turn_id": turn},
+        "metadata": {"name": display, "platform": "moltbook"},
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Ecological engagement producer (Step 1b, design §12) — agent-agnostic.
 #
 # Counterpart = any world-ENTITY the agent's cognition engaged (not a person/agent):
