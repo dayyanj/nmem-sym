@@ -73,6 +73,7 @@ PROBE_PROPOSALS_TABLE_SQL = (
     " candidate_score double precision,"          # unstable-middle score (for review/ranking)
     " confidence double precision,"               # the hunch's confidence at selection
     " failure_proximity double precision,"        # cosine proximity to a failure cluster
+    " interference text,"                         # low | high — could the probe mutate what it tests? (2.2a)
     " executed boolean NOT NULL DEFAULT false,"
     " outcome text,"                              # execution mode: the probe result summary
     " cause text,"                               # execution mode: confirmed|refuted|abstain (+reason)
@@ -129,6 +130,8 @@ async def _ensure_table(pool) -> None:
     # Phase 2.2 probe proposals (migration 053). One OPEN (un-executed) proposal per hunch — a re-proposal
     # refreshes it rather than spamming a new row each cycle.
     await pool.execute(PROBE_PROPOSALS_TABLE_SQL)
+    await pool.execute(                                   # self-heal: interference added after the table
+        "ALTER TABLE symbol_probe_proposals ADD COLUMN IF NOT EXISTS interference text")
     await pool.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_probe_open_unique ON symbol_probe_proposals "
         "(owner_agent, obs_kind, obs_subject) WHERE NOT executed")
@@ -1070,14 +1073,20 @@ _PROBE_SYSTEM = (
     "NARROWEST test that would confirm or refute that claim. PREFER a read-only check (inspect a file/repo, "
     "run a read query, search memory, re-examine the cited episodes) — the cleanest evidence is a test that "
     "changes nothing. Only propose an action with side effects if nothing read-only could settle it. Keep "
-    "each plan concrete and minimal — a scalpel, not a sweep."
+    "each plan concrete and minimal — a scalpel, not a sweep.\n"
+    "Also classify each probe's `interference`: 'low' if the test only OBSERVES and cannot change the state "
+    "of the very thing it's testing; 'high' if the action could MUTATE that state (write/create/delete/send, "
+    "or even a 'read' that bumps a last-accessed/lock/counter on the subject). This matters because a "
+    "high-interference probe risks FORCING its own hunch to look true by changing the environment it "
+    "measures — the observer effect. When unsure, say 'high'."
 )
 _PROBE_SCHEMA = {
     "type": "object",
     "properties": {"probes": {"type": "array", "items": {
         "type": "object",
-        "properties": {"i": {"type": "integer"}, "claim": {"type": "string"}, "plan": {"type": "string"}},
-        "required": ["i", "claim", "plan"],
+        "properties": {"i": {"type": "integer"}, "claim": {"type": "string"}, "plan": {"type": "string"},
+                       "interference": {"type": "string", "enum": ["low", "high"]}},
+        "required": ["i", "claim", "plan", "interference"],
     }}},
     "required": ["probes"],
 }
@@ -1124,8 +1133,11 @@ async def _llm_design_probes(backends: list, model: str, candidates: list[dict],
     for p in (data.get("probes") if isinstance(data, dict) else None) or []:
         if isinstance(p, dict) and isinstance(p.get("i"), int) and 0 <= p["i"] < n \
                 and (p.get("claim") or p.get("plan")):
+            # interference defaults to 'high' when missing/unrecognised — conservative: an unclassified
+            # probe is treated as observer-effect-risky and flagged for review (Michelle's Probe-to-State).
+            interference = "low" if p.get("interference") == "low" else "high"
             out[p["i"]] = {"claim": (p.get("claim") or "").strip()[:500],
-                           "plan": (p.get("plan") or "").strip()[:800]}
+                           "plan": (p.get("plan") or "").strip()[:800], "interference": interference}
     return out
 
 
@@ -1152,14 +1164,15 @@ async def run_probe_cycle(pool, owner_agent: str, backends: list, model: str, *,
             await pool.execute(
                 "INSERT INTO symbol_probe_proposals"
                 " (owner_agent, obs_kind, obs_subject, claim, probe_plan, candidate_score, confidence,"
-                "  failure_proximity, executed, created_at)"
-                " VALUES ($1,$2,$3,$4,$5,$6,$7,$8,false,$9)"
+                "  failure_proximity, interference, executed, created_at)"
+                " VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,false,$10)"
                 " ON CONFLICT (owner_agent, obs_kind, obs_subject) WHERE NOT executed DO UPDATE SET"
                 "  claim = EXCLUDED.claim, probe_plan = EXCLUDED.probe_plan,"
                 "  candidate_score = EXCLUDED.candidate_score, confidence = EXCLUDED.confidence,"
-                "  failure_proximity = EXCLUDED.failure_proximity, created_at = EXCLUDED.created_at",
+                "  failure_proximity = EXCLUDED.failure_proximity, interference = EXCLUDED.interference,"
+                "  created_at = EXCLUDED.created_at",
                 owner_agent, c["kind"], c["subject"], d["claim"], d["plan"], c["score"],
-                c["confidence"], c["failure_proximity"], now)
+                c["confidence"], c["failure_proximity"], d.get("interference", "high"), now)
             n += 1
         except Exception as e:  # noqa: BLE001
             log.debug("probe proposal record failed: %s", e)

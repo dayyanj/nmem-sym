@@ -48,10 +48,11 @@ class _Pool:
             if inf is not None:
                 inf.update(cause=cause, delta=delta, applied=applied, resolved_at=now)
         elif "INSERT INTO symbol_probe_proposals" in sql:                     # run_probe_cycle (upsert open)
-            owner, kind, subject, claim, plan, score, conf, prox, now = args
+            owner, kind, subject, claim, plan, score, conf, prox, interference, now = args
             self.proposals[(owner, kind, subject)] = {
                 "claim": claim, "probe_plan": plan, "candidate_score": score, "confidence": conf,
-                "failure_proximity": prox, "executed": False, "created_at": now}
+                "failure_proximity": prox, "interference": interference, "executed": False,
+                "created_at": now}
 
     async def fetchval(self, sql, *args):
         if "SELECT 1 FROM symbol_self_observations" in sql:                   # surface pre-check
@@ -757,7 +758,7 @@ async def test_probe_cycle_propose_only_logs_without_executing(monkeypatch):
                  "confidence": 0.5, "failure_proximity": 0.7, "score": 0.7}]
 
     async def fake_designs(be, model, cands, timeout_s):
-        return {0: {"claim": "repo X is empty", "plan": "read-only ls of X"}}
+        return {0: {"claim": "repo X is empty", "plan": "read-only ls of X", "interference": "low"}}
 
     monkeypatch.setattr(refl, "probe_candidates", fake_cands)
     monkeypatch.setattr(refl, "_llm_design_probes", fake_designs)
@@ -765,6 +766,27 @@ async def test_probe_cycle_propose_only_logs_without_executing(monkeypatch):
     assert n == 1
     prop = pool.proposals[("m", "calibration", "a")]
     assert prop["executed"] is False and "ls" in prop["probe_plan"] and prop["claim"].startswith("repo X")
+    assert prop["interference"] == "low"                 # a read-only probe classified low-interference
+
+
+@pytest.mark.asyncio
+async def test_probe_cycle_defaults_interference_high_when_unclassified(monkeypatch):
+    # Michelle's Probe-to-State gate: a probe the designer didn't classify defaults to HIGH (observer-effect
+    # risky → flagged for review), never silently low.
+    monkeypatch.setattr(config.settings, "reflection_probe_enabled", True)
+    pool = _Pool()
+
+    async def fake_cands(pool_, owner, **k):
+        return [{"kind": "drift", "subject": "z", "observation": "o", "reasoning": "r",
+                 "confidence": 0.5, "failure_proximity": 0.7, "score": 0.7}]
+
+    async def fake_designs(be, model, cands, timeout_s):
+        return {0: {"claim": "c", "plan": "mutating write to the subject"}}   # no interference field
+
+    monkeypatch.setattr(refl, "probe_candidates", fake_cands)
+    monkeypatch.setattr(refl, "_llm_design_probes", fake_designs)
+    await refl.run_probe_cycle(pool, "m", ["http://x"], "model")
+    assert pool.proposals[("m", "drift", "z")]["interference"] == "high"
 
 
 @pytest.mark.asyncio
