@@ -170,6 +170,21 @@ async def dispatch_pending(
     if exclude_ids:
         params.append([int(i) for i in exclude_ids])
         excl_clause = f" AND p.id <> ALL(${len(params)}::bigint[])"
+    # T084: when NO specific addressee is requested ("deliver to whoever's reachable"), restrict the
+    # batch to rows addressed to a recipient PRESENT RIGHT NOW — IN THE QUERY, before the LIMIT — so a
+    # prefix of oldest rows addressed to ABSENT recipients can't fill the batch and starve deliverable
+    # rows behind them (the per-row present_now check below would just discard that whole prefix,
+    # fetching no eligible rows this cycle). Mirrors the addressee/ask/relate in-query filters. A
+    # specific addressee already scopes the batch (addr_clause), so this only applies to the fan-out
+    # path. An empty present set yields `= ANY('{}')` → no rows (nothing is deliverable anyway), while
+    # the stale-lease sweep above still runs. Unaddressed rows (addressee defaults to '') are never
+    # delivered by this path regardless (by_id.get('') is None → per-row skip), so excluding them from
+    # the batch loses nothing.
+    present_clause = ""
+    if addressee is None:
+        present_ids = [r.id for r in recipients.get_recipients() if r.present_now]
+        params.append(present_ids)
+        present_clause = f" AND p.addressee = ANY(${len(params)}::text[])"
     # T085: reclaim EXPIRED in-flight leases first — a dispatch cancelled/killed mid-send leaves its
     # row 'delivering'; revert those older than the lease back to 'pending' so they retry (and become
     # visible to the fetch below). The lease is generous (longer than any compose+send), so a
@@ -198,6 +213,7 @@ async def dispatch_pending(
               {ask_clause}
               {addr_clause}
               {excl_clause}
+              {present_clause}
             ORDER BY {order_sql}
             LIMIT $2
             """,
