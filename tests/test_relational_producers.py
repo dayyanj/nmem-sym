@@ -687,6 +687,37 @@ def test_moltbook_distinct_interactions_are_distinct_episodes():
     assert a["event_id"] == a2["event_id"]
 
 
+@pytest.mark.asyncio
+async def test_bridge_records_moltbook_interaction(monkeypatch):
+    # both gates on → a moltbook interaction is recorded as a self_relates_to social event
+    monkeypatch.setattr(cfg.settings, "relational_self_enabled", True)
+    monkeypatch.setattr(cfg.settings, "moltbook_relational_enabled", True)
+    monkeypatch.setattr(ie, "_table_ready", False)
+    from nmem_sym.bridge import SymbolBridge
+    pool = FakePool()
+    ok = await SymbolBridge.record_moltbook_interaction(
+        _fake_self(None, pool), peer_name="Scout42", kind="replied", interaction_ref="post_9")
+    assert ok is True
+    assert len(pool.rows) == 1
+    row = pool.rows[0]
+    assert row["counterpart_ref"] == "moltbook:scout42"   # case-folded handle key
+    assert row["source_kind"] == "moltbook" and row["outcome"] == "replied"
+    assert row["owner_agent"] == "michelle"
+
+
+@pytest.mark.asyncio
+async def test_bridge_moltbook_gated_off_by_subflag(monkeypatch):
+    # relational master ON but the moltbook sub-gate OFF → no write, returns False (default posture)
+    monkeypatch.setattr(cfg.settings, "relational_self_enabled", True)
+    monkeypatch.setattr(cfg.settings, "moltbook_relational_enabled", False)
+    monkeypatch.setattr(ie, "_table_ready", False)
+    from nmem_sym.bridge import SymbolBridge
+    pool = FakePool()
+    ok = await SymbolBridge.record_moltbook_interaction(
+        _fake_self(None, pool), peer_name="scout42", kind="replied", interaction_ref="p1")
+    assert ok is False and pool.rows == []
+
+
 # ── conflict producer (design §15 #5) → self_conflicts_with (the NEGATIVE pole) ──
 
 from nmem_sym.relational_producers import conflict_event_kwargs  # noqa: E402

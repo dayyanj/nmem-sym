@@ -3607,6 +3607,42 @@ class SymbolBridge:
             log.debug("record_delegation_outcome failed (non-fatal)", exc_info=True)
             return False
 
+    async def record_moltbook_interaction(
+        self, *, peer_name: str, kind: str, interaction_ref: str = "",
+        valence: float | None = None, occurred_at=None,
+    ) -> bool:
+        """PUBLIC seam (T124 step d — SOCIAL, external network): record one moltbook interaction
+        with a peer agent as social-bond evidence (self_relates_to via source_kind 'moltbook').
+        The HOST calls this after a directed moltbook interaction — a comment/reply the agent sent
+        to a peer, a follow, or an inbound engagement it observed reading /home — since nmem-sym has
+        no organic moltbook signal (the transport lives in the host adapter).
+
+        ``kind`` ∈ {replied, commented, followed, mentioned, upvoted, blocked, reported, hostile}
+        (or any kind with an explicit ``valence``). ``peer_name`` is the moltbook handle (the
+        durable id there); ``interaction_ref`` names the specific interaction (a post/comment id or
+        timestamp) so distinct ones are distinct episodes and re-emitting one is idempotent.
+
+        Double-gated (it is a NEW writer of relational state): the relational master switch
+        ``relational_self_enabled`` AND the ``moltbook_relational_enabled`` sub-gate — both default
+        OFF. Best-effort: True when recorded (or de-duped), False on skip/disable; never raises."""
+        if not (config.settings.relational_self_enabled
+                and getattr(config.settings, "moltbook_relational_enabled", False)):
+            return False
+        try:
+            from nmem_sym.interaction_events import insert_event
+            from nmem_sym.relational_producers import moltbook_event_kwargs
+            kwargs = moltbook_event_kwargs(
+                peer_name=peer_name, kind=kind, interaction_ref=interaction_ref,
+                owner_agent=self.effective_owner(), valence=valence, occurred_at=occurred_at,
+            )
+            if kwargs is None:
+                return False
+            await insert_event(self._graph.pool, **kwargs)
+            return True
+        except Exception:  # noqa: BLE001 — a host-facing seam must never raise into the host
+            log.debug("record_moltbook_interaction failed (non-fatal)", exc_info=True)
+            return False
+
     async def _record_conflict_from_edge_pair(self, pool, ref: dict, strength) -> None:
         """Relational self (design §15 #5): record a FRAUGHT interaction toward the subject of
         an UNRESOLVED contradiction. Only 0 < strength < 1.0 (a real contradiction the reconcile
