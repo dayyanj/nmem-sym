@@ -539,7 +539,8 @@ REINFORCE_TOPIC_KINDS = frozenset({"curiosity_signal", "recall_query", "self_cov
 
 async def create_goal_from_intent(
     pool, embedder, intent: "Intent", *, objective: str | None = None,
-    owner_agent: str | None = None,
+    owner_agent: str | None = None, parent_id: int | None = None,
+    quest_root: bool = False,
 ) -> int:
     """Create a goal from a drive intent (A5 — reconnects the drives->goals edge).
 
@@ -551,6 +552,12 @@ async def create_goal_from_intent(
     ``objective`` optionally overrides the templated objective (DRIVES_GOAL_LLM_ENRICH
     passes an LLM-enriched, actuator-appropriate one); source_type/source_ref/priority
     are unchanged so concern-dedup and the drive linkage are preserved either way.
+
+    T128 slice 1 (lineage): ``parent_id`` attaches this mint as a CHILD of an existing
+    durable quest root so it traces back to the standing intent it serves;
+    ``quest_root`` stamps ``source_ref.is_quest_root`` when this mint IS the root of a
+    new topic quest. Both default to today's behaviour (parentless, unmarked) — the
+    producer only passes them when goal_lineage_enabled.
     """
     context = intent.context or {}
     objective = objective or f"Satisfy {intent.drive_name} drive: {context.get('reason', intent.action)}"
@@ -580,12 +587,17 @@ async def create_goal_from_intent(
             source_ref["target_emb"] = embedder.embed(desc)
         except Exception:  # noqa: BLE001 — embedding is best-effort; goal still created
             pass
+    # T128 slice 1: mark a first-on-topic mint as the durable quest root so subsequent
+    # firings (any drive) attach as its children rather than spawning fresh rootless goals.
+    if quest_root:
+        source_ref["is_quest_root"] = True
     return await create_goal(
         pool, embedder,
         objective=objective,
         priority=intent.pressure,
         source_type="drive_intent",
         source_ref=source_ref,
+        parent_id=parent_id,
         owner_agent=owner_agent,
     )
 
@@ -775,6 +787,26 @@ async def update_goal_progress(pool, goal_id: int, owner_agent: str | None = Non
     # passes ``require_status`` so the guard lives IN resolve_goal's UPDATE — atomic, no TOCTOU window
     # between a status SELECT and the resolving UPDATE (a parent completing concurrently can't be
     # overwritten).
+    #
+    # T128 slice 1: a QUEST ROOT (source_ref.is_quest_root, set by the drive-intent producer under
+    # goal_lineage_enabled) is a DURABLE standing intent — NOT an AND/OR rollup of its attempt-children.
+    # A single topically-related helper succeeding, or all current attempts terminalizing, must NOT
+    # auto-resolve the standing intent (Codex T128 review P1). Its completion is governed by explicit
+    # outcome-propagation (T128 slice 3), not child status. Progress is still recorded above. Gated on
+    # the flag so when lineage is OFF no marker is ever written and this is byte-identical (no extra
+    # query, no behaviour change); fail-open so a check error falls through to the normal rollup.
+    if config.settings.goal_lineage_enabled:
+        try:
+            is_quest_root = await pool.fetchval(
+                "SELECT COALESCE((source_ref->>'is_quest_root')::bool, false) "
+                "FROM symbol_goals WHERE id = $1", goal_id)
+        except Exception as e:  # noqa: BLE001 — FAIL CLOSED: we can't confirm this ISN'T a quest
+            # root, and auto-resolving a standing intent is the P1 harm we guard against, whereas a
+            # parent lingering open one tick is benign + recoverable on the next child resolution.
+            log.debug("quest-root progress guard failed (→ skip rollup this tick): %s", e)
+            return progress
+        if is_quest_root:
+            return progress
     if progress >= 1.0:
         # anything-but-'achieved' → 'achieved': completes an open parent AND recovers one the failure
         # branch below had marked failed/abandoned; a no-op on an already-achieved parent (no re-emit).

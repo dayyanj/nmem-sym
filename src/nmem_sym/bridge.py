@@ -5447,6 +5447,61 @@ class SymbolBridge:
             log.warning("goal-objective enrichment call failed: %s", e)
             return None
 
+    async def _resolve_quest_root(self, pool, *, owner, desc, drive, action) -> int | None:
+        """T128 slice 1: find the durable QUEST ROOT for a drive-intent topic so a new
+        mint attaches to the standing intent it serves instead of spawning rootless.
+
+        A root is an OPEN, owner-scoped, TOP-LEVEL goal (parent_id IS NULL) carrying a
+        target_emb topic anchor. Matches CROSS-drive (unlike goal_reinforce_similarity's
+        same-(drive,action) dedup) on cosine >= goal_lineage_similarity, preferring an
+        already-marked is_quest_root then the OLDEST row (lowest id = the original
+        intent). Returns the root id, or None (this topic has no open root → the caller
+        mints one and stamps it as the root). FAIL-OPEN: the caller catches exceptions.
+        (drive/action are unused here — the match is deliberately cross-drive — but kept
+        in the signature to document the topic's originating drive for future slices.)
+        """
+        thr = config.settings.goal_lineage_similarity
+        if thr >= 1.0:
+            return None
+        import json as _json
+        import math
+        q = self._graph._embedder.embed(desc)
+        qn = math.sqrt(sum(x * x for x in q)) or 1.0
+        rows = await pool.fetch(
+            """
+            SELECT id, source_ref->'target_emb' AS te,
+                   COALESCE((source_ref->>'is_quest_root')::bool, false) AS is_root
+            FROM symbol_goals
+            WHERE status NOT IN ('achieved', 'failed', 'abandoned')
+              AND parent_id IS NULL
+              AND source_ref ? 'target_emb'
+              AND ($1::text IS NULL OR owner_agent = $1)
+            """,
+            owner,
+        )
+        best_id, best_is_root = None, False
+        for r in rows:
+            te = r["te"]
+            if te is None:
+                continue
+            v = te if isinstance(te, list) else _json.loads(te)
+            if not v:
+                continue
+            vn = math.sqrt(sum(b * b for b in v)) or 1.0
+            sim = sum(a * b for a, b in zip(q, v)) / (qn * vn)
+            if sim < thr:
+                continue
+            is_root = bool(r["is_root"])
+            # Prefer an already-marked quest root; then the oldest (lowest id = original).
+            better = (
+                best_id is None
+                or (is_root and not best_is_root)
+                or (is_root == best_is_root and r["id"] < best_id)
+            )
+            if better:
+                best_id, best_is_root = r["id"], is_root
+        return best_id
+
     async def _maybe_create_goal_from_intent(self, intent) -> None:
         """A5: turn a persistent, TARGETED drive intent into a durable goal so the
         pressure gets a decomposable objective (and A2's goal-achievement reward can
@@ -5655,8 +5710,60 @@ class SymbolBridge:
             except Exception as e:  # noqa: BLE001 — dedup is best-effort; never block creation
                 log.warning("post-enrich goal dedup failed (→ create): %s", e)
         from .goals import create_goal_from_intent
+        # T128 slice 1 (lineage): give this mint a PARENT so it traces back to the standing
+        # intent it serves, instead of a fresh rootless top-level goal. Resolve the durable
+        # quest root for this topic (CROSS-drive) and attach as its child; if none exists,
+        # this mint becomes the root and is marked source_ref.is_quest_root. Purely additive —
+        # all dedup/suppression gates above are unchanged. Only topic-kind goals carry the
+        # target_emb anchor, so gate on the same condition. FAIL-OPEN: any error → rootless
+        # mint (today's behaviour). Default OFF → this block is skipped entirely.
+        parent_id, quest_root = None, False
+        if (config.settings.goal_lineage_enabled and desc
+                and kind in REINFORCE_TOPIC_KINDS):
+            root_id, resolved = None, False
+            try:
+                root_id = await self._resolve_quest_root(
+                    pool, owner=self.effective_owner(), desc=desc,
+                    drive=intent.drive_name, action=intent.action)
+                resolved = True
+            except Exception as e:  # noqa: BLE001 — a resolve error fails open to a ROOTLESS,
+                # UNMARKED mint (today's behaviour) — never a new root that could duplicate an
+                # existing-but-unfound one, and never blocking creation.
+                log.warning("goal lineage root-resolve failed (→ rootless mint): %s", e)
+            if root_id is not None:
+                # A matched root is a valid, open, owner-scoped goal. MARK it as a quest root
+                # FIRST: the marker is load-bearing (it gates update_goal_progress's child-rollup
+                # protection, Codex T128 P1) — an UNMARKED parent would still be auto-resolvable by
+                # a child, re-opening the P1 harm. So only attach (set parent_id) once the mark is
+                # persisted. Idempotent — the UPDATE writes only if not already marked, and an
+                # already-marked root matches 0 rows but succeeds (still protected → attach). On a
+                # mark failure we fall back to a ROOTLESS mint (today's behaviour) rather than
+                # attach to an unprotected parent.
+                try:
+                    await pool.execute(
+                        "UPDATE symbol_goals SET source_ref = jsonb_set("
+                        "COALESCE(source_ref, '{}'::jsonb), '{is_quest_root}', 'true'::jsonb), "
+                        "updated_at = now() WHERE id = $1 "
+                        "AND COALESCE((source_ref->>'is_quest_root')::bool, false) = false",
+                        root_id)
+                    parent_id = root_id
+                except Exception as e:  # noqa: BLE001 — no protected parent → rootless mint
+                    log.debug("goal lineage: quest-root mark failed (→ rootless mint): %s", e)
+                if parent_id is not None:
+                    log.info("goal lineage: attaching drive_intent mint to quest root #%d "
+                             "for '%s'", root_id, desc[:60])
+                    try:
+                        await viz_emit("goal.lineage_attached",
+                                       {"root_id": root_id, "drive": intent.drive_name})
+                    except Exception:  # noqa: BLE001 — viz is cosmetic; parent already set
+                        pass
+            elif resolved:
+                # genuine no-match: this mint becomes the new durable quest root for the topic.
+                quest_root = True
+            # else (resolve error): parent_id/quest_root stay defaults → rootless, unmarked mint.
         await create_goal_from_intent(pool, self._graph._embedder, intent, objective=objective,
-                                      owner_agent=self.effective_owner())
+                                      owner_agent=self.effective_owner(),
+                                      parent_id=parent_id, quest_root=quest_root)
 
     async def _handle_drive_intent(self, intent) -> float | None:
         """Execute an intent emitted by the drive system.
