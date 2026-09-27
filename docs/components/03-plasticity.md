@@ -31,17 +31,21 @@ Synaptic plasticity for the knowledge graph. Edges strengthen when useful, weake
 ## Data Flow
 
 ```
-ActivationResult (traversed_edge_ids)
-    |
-    ├── report_useful() ──> apply_ltp()
+Surfacing credit (plasticity.credit_surfacing, T048/T049 — the live "was it useful" loop)
+    |   per-turn participation ledger + echo-back used_ids + resolved outcome
+    ├── positive outcome ──> apply_ltp()
     |       |
     |       ├── ltp_score += LTP_INCREMENT (0.1)
     |       ├── Check myelination threshold (0.8)
     |       └── Update last_traversed, traversal_count
     |
-    ├── report_unused() ──> apply_ltd()
+    ├── negative outcome ──> apply_ltd()
     |       |
     |       └── ltd_score += LTD_INCREMENT (0.05)
+    |
+    |   (T082: the old explicit report_useful()/report_unused() API hooks were removed —
+    |    dead + superseded by credit_surfacing above; apply_ltp/apply_ltd are also driven by
+    |    prediction confirm/contradict, self-model, hypothesis grounding, and the circuit breaker.)
     |
     └── (during dreamstate) ──> run_hebbian_pass()
             |

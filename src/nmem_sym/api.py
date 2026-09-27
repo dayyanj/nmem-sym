@@ -38,8 +38,6 @@ from nmem_sym.hypothesis import (
     hypothesis_stats as _hypothesis_stats,
 )
 from nmem_sym.plasticity import (
-    apply_ltp,
-    apply_ltd,
     run_hebbian_pass,
     plasticity_stats as _plasticity_stats,
 )
@@ -467,14 +465,12 @@ class SymbolGraph:
         return await graph_stats(self.pool)
 
     # ── Plasticity ──────────────────────────────────────────
-
-    async def report_useful(self, result: ActivationResult):
-        """Report that activation results were used by the caller. Strengthens traversed edges (LTP)."""
-        await apply_ltp(self.pool, result.traversed_edge_ids)
-
-    async def report_unused(self, result: ActivationResult):
-        """Report that activation results were traversed but not used. Weakens edges (LTD)."""
-        await apply_ltd(self.pool, result.traversed_edge_ids)
+    # T082: report_useful()/report_unused() were REMOVED (2026-09-27). They applied LTP/LTD to a
+    # result's traversed edges on an explicit host "was/wasn't useful" flag, but had zero callers in
+    # any repo and were superseded by the surfacing-credit path: the per-turn participation ledger +
+    # echo-back attribution (which surfaced nodes the answer actually USED) + the resolved outcome feed
+    # plasticity.credit_surfacing (T048/T049), which does outcome-grounded LTP/LTD on the surfaced
+    # edges each dreamstate cycle. Wiring the old hooks would double-credit what credit_surfacing owns.
 
     async def run_hebbian(self) -> int:
         """Detect and create Hebbian shortcut edges. Returns count created."""

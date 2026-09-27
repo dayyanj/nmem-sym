@@ -286,7 +286,7 @@ One-shot (return immediately):
 - `activate(query)` — spreading activation; returns `ActivationResult`
 - `cluster(dry_run, since)` — entity resolution + alias edges
 - `stats()` — graph counts
-- `report_useful(result)` / `report_unused(result)` — LTP/LTD feedback
+- LTP/LTD feedback — automatic via the surfacing-credit path (`plasticity.credit_surfacing`, T048/T049): the per-turn participation ledger + echo-back attribution + resolved outcome drive edge LTP/LTD each dreamstate cycle. (The old explicit `report_useful`/`report_unused` API hooks were removed in T082 — dead + superseded by this path.)
 - `run_hebbian()` — manual shortcut creation
 - `generate_hypotheses(result, use_llm)` — manual hypothesis generation
 - `update_hypothesis(id, status, grounded_by)` — lifecycle transitions
