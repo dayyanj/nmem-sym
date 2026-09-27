@@ -75,6 +75,11 @@ class _Pool:
             for p in self.proposals.values():
                 if p.get("id") == pid:
                     p.update(executed=True, outcome=outcome, cause=cause)
+        elif "SET corrective_strategy" in sql:                               # derive_corrective_strategies
+            owner, kind, subject, strat, now = args
+            r = self.rows.get((owner, kind, subject))
+            if r is not None:
+                r.update(corrective_strategy=strat, corrective_strategy_at=now)
 
     async def fetchval(self, sql, *args):
         if "SELECT 1 FROM symbol_self_observations" in sql:                   # surface pre-check
@@ -138,6 +143,15 @@ class _Pool:
                      "claim": p.get("claim"), "probe_plan": p.get("probe_plan"),
                      "confidence": p.get("confidence"), "interference": p.get("interference")}
                     for p in props][:limit]
+        if "corrective_strategy IS NULL" in sql:                              # derive_corrective_strategies
+            owner, kinds, limit = args[0], args[1], args[2]
+            out = [{"kind": k[1], "subject": k[2], "observation": v.get("observation"),
+                    "reasoning": v.get("reasoning")}
+                   for k, v in self.rows.items()
+                   if k[0] == owner and v.get("status") == "integrated" and k[1] in kinds
+                   and v.get("reasoning") is not None and not v.get("corrective_strategy")]
+            out.sort(key=lambda r: -(self.rows[(owner, r["kind"], r["subject"])].get("strength") or 0.0))
+            return out[:limit]
         if "FROM symbol_self_observation_influences" in sql:                  # pending_influences
             owner, action_ref = args[0], args[1]
             return [{"id": inf["id"], "obs_kind": inf["obs_kind"], "obs_subject": inf["obs_subject"],
@@ -1134,3 +1148,77 @@ def test_probe_evidence_includes_confidence_and_verification_fields():
     verbose = {"episodes": [{"id": 1, "error_text": "x" * 5000, "confidence_before": 0.3}]}
     capped = refl._probe_evidence_episodes(verbose, field_cap=300)[0]
     assert len(capped["error_text"]) == 300 and capped["confidence_before"] == 0.3   # number untouched
+
+
+# ── Phase 2.3 Modulate — off-path corrective-strategy producer (D1(b), Michelle) ────────────────────
+def _seed_modulate_obs(pool, *, kind, subject, status="integrated", reasoning="acct", strength=0.55,
+              corrective_strategy=None):
+    pool.rows[("m", kind, subject)] = {
+        "strength": strength, "evidence_count": 2, "evidence_refs": "[]", "status": status,
+        "last_reinforced": time.time(), "observation": f"obs {subject}", "reasoning": reasoning,
+        "reasoning_embedding": [0.1] * 384, "corrective_strategy": corrective_strategy,
+        "corrective_strategy_at": None}
+
+
+@pytest.mark.asyncio
+async def test_modulate_producer_off_by_default(monkeypatch):
+    monkeypatch.setattr(config.settings, "reflection_modulate_enabled", False)
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="calibration", subject="under-confidence")
+    assert await refl.derive_corrective_strategies(pool, "m", ["http://x"], "model") == 0
+
+
+@pytest.mark.asyncio
+async def test_modulate_derives_and_stores_bespoke_strategy(monkeypatch):
+    monkeypatch.setattr(config.settings, "reflection_modulate_enabled", True)
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="calibration", subject="under-confidence", strength=0.6)
+    _seed_modulate_obs(pool, kind="bias", subject="path-fixation", strength=0.55)
+
+    async def fake_derive(backends, model, hunches, timeout_s):
+        # index-keyed; a bespoke strategy + primitive per hunch
+        return {i: {"strategy": f"do X for {h['subject']}",
+                    "primitive": "verify" if h["kind"] == "calibration" else "try-alternative"}
+                for i, h in enumerate(hunches)}
+
+    monkeypatch.setattr(refl, "_llm_derive_strategies", fake_derive)
+    n = await refl.derive_corrective_strategies(pool, "m", ["http://x"], "model")
+    assert n == 2
+    cs = pool.rows[("m", "calibration", "under-confidence")]["corrective_strategy"]
+    assert cs.startswith("[verify] do X for under-confidence")            # primitive prefix applied
+    assert pool.rows[("m", "bias", "path-fixation")]["corrective_strategy"].startswith("[try-alternative] ")
+    assert pool.rows[("m", "calibration", "under-confidence")]["corrective_strategy_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_modulate_skips_non_approach_forming_and_already_derived(monkeypatch):
+    monkeypatch.setattr(config.settings, "reflection_modulate_enabled", True)
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="strength", subject="high-recall")                 # not approach-bearing
+    _seed_modulate_obs(pool, kind="value", subject="honesty")                        # not approach-bearing
+    _seed_modulate_obs(pool, kind="drift", subject="assumption", status="forming")   # not integrated
+    _seed_modulate_obs(pool, kind="calibration", subject="already", corrective_strategy="[verify] already set")
+    seen = []
+
+    async def fake_derive(backends, model, hunches, timeout_s):
+        seen.extend(h["subject"] for h in hunches)
+        return {i: {"strategy": "x", "primitive": "verify"} for i in range(len(hunches))}
+
+    monkeypatch.setattr(refl, "_llm_derive_strategies", fake_derive)
+    n = await refl.derive_corrective_strategies(pool, "m", ["http://x"], "model")
+    assert n == 0 and seen == []                                            # nothing eligible was offered
+    assert pool.rows[("m", "calibration", "already")]["corrective_strategy"] == "[verify] already set"
+
+
+@pytest.mark.asyncio
+async def test_modulate_derive_failure_writes_nothing(monkeypatch):
+    monkeypatch.setattr(config.settings, "reflection_modulate_enabled", True)
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="drift", subject="assumption")
+
+    async def failed(*a, **k):
+        return None
+
+    monkeypatch.setattr(refl, "_llm_derive_strategies", failed)
+    assert await refl.derive_corrective_strategies(pool, "m", ["http://x"], "model") == 0
+    assert pool.rows[("m", "drift", "assumption")]["corrective_strategy"] is None

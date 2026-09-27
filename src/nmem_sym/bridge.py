@@ -7547,6 +7547,19 @@ class SymbolBridge:
                         log.info("[reflection] executed %d probe(s) for %s", x, self.effective_owner())
                 except Exception as e:  # noqa: BLE001
                     log.debug("probe execution failed: %s", e)
+        # Phase 2.3 Modulate (off-path producer): derive + store a bespoke corrective strategy for each
+        # integrated approach-bearing hunch, so the hot path can later inject it. Inert until the decision-
+        # time injection lands. Own gate; fail-open.
+        if config.settings.reflection_modulate_enabled:
+            try:
+                from nmem_sym import reflection
+                m = await reflection.derive_corrective_strategies(
+                    self._graph.pool, self.effective_owner(), backends, model)
+                if m:
+                    log.info("[reflection] derived %d corrective strateg(ies) for %s", m,
+                             self.effective_owner())
+            except Exception as e:  # noqa: BLE001
+                log.debug("modulate strategy derivation failed: %s", e)
 
     async def _do_dreamstate(self, target: dict | None = None) -> int | None:
         # B-ii: a contributor never runs dreamstate on the shared graph — this also catches the

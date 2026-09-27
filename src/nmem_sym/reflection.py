@@ -38,6 +38,8 @@ SELF_OBSERVATIONS_TABLE_SQL = (
     " first_seen double precision,"
     " last_reinforced double precision,"
     " created_at double precision NOT NULL DEFAULT 0,"
+    " corrective_strategy text,"                 # Modulate 2.3 (D1(b)): the bespoke off-path corrective step
+    " corrective_strategy_at double precision,"  # when it was derived (observability)
     " PRIMARY KEY (owner_agent, kind, subject))")
 
 # Phase 2.0 learning spine — the influence ledger. One row per (hunch, action) influence event: which
@@ -113,6 +115,11 @@ async def _ensure_table(pool) -> None:
     await pool.execute(
         "CREATE INDEX IF NOT EXISTS idx_self_obs_reasoning_vec ON symbol_self_observations "
         "USING hnsw (reasoning_embedding vector_cosine_ops)")
+    # Modulate 2.3 (migration 057): the off-path pre-derived corrective strategy (self-heal ALTER).
+    await pool.execute("ALTER TABLE symbol_self_observations "
+                       "ADD COLUMN IF NOT EXISTS corrective_strategy text")
+    await pool.execute("ALTER TABLE symbol_self_observations "
+                       "ADD COLUMN IF NOT EXISTS corrective_strategy_at double precision")
     # Phase 2.0 learning-spine ledger (migration 052 tracks the same).
     await pool.execute(INFLUENCES_TABLE_SQL)
     await pool.execute(
@@ -1402,4 +1409,136 @@ async def run_probe_execution(pool, owner_agent: str, backends: list, model: str
         # ledger row pending → later pruned) rather than risking a double belief-move — the conservative bias.
         await resolve_influence(pool, iid, verdict, refute_reason=reason)
         n += 1
+    return n
+
+
+# ── Phase 2.3: Modulate — pre-derive a bespoke corrective STRATEGY off the hot path (Michelle's D1(b)) ──
+# The primitives a corrective strategy embodies. "raise-effort" is DELIBERATELY absent (Michelle: "a
+# direction, not a strategy — a somatic command that leads to the very hollow-thinking we're avoiding");
+# effort stays a LATENT property of the other five, never a standalone instruction.
+_MODULATE_PRIMITIVES = ("verify", "decompose", "try-alternative", "ask", "constrain")
+
+_STRATEGY_SYSTEM = (
+    "You are preparing a BESPOKE corrective strategy for one of your OWN validated self-observations — a "
+    "concrete next-time step tailored to THIS specific failure pattern, derived now (in a calm, reflective "
+    "moment) so it is ready when the pattern recurs mid-task. For each hunch you are given its statement + "
+    "the reasoning account of why it holds; output ONE `strategy`: a single concrete, actionable sentence "
+    "saying what to DO differently when this pattern shows up. It MUST be actuation, not meta-commentary — "
+    "NOT 'think harder', 'be more careful', 'pay attention' (a direction is not a strategy, it's just the "
+    "frustration renamed). Ground it in the pattern's specifics. Also tag the closest `primitive`: 'verify' "
+    "(check the ground truth before committing), 'decompose' (break into smaller checked steps), "
+    "'try-alternative' (pivot to a different approach/tool/path instead of repeating), 'ask' (externalise — "
+    "get the missing input from a person/peer), 'constrain' (narrow the search space to cut entropy). If the "
+    "hunch is a FACTUAL uncertainty best settled by a read-only check, prefer 'verify' and phrase the "
+    "strategy as the specific check."
+)
+_STRATEGY_SCHEMA = {
+    "type": "object",
+    "properties": {"strategies": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"i": {"type": "integer"}, "strategy": {"type": "string"},
+                       "primitive": {"type": "string", "enum": list(_MODULATE_PRIMITIVES)}},
+        "required": ["i", "strategy"],
+    }}},
+    "required": ["strategies"],
+}
+
+
+async def _llm_derive_strategies(backends: list, model: str, hunches: list[dict],
+                                 timeout_s: float) -> dict | None:
+    """One LLM call → {index: {strategy, primitive}} deriving a bespoke corrective strategy per hunch,
+    index-keyed (robust to paraphrase). None on FAILURE (timeout/backend/parse) so the caller retries next
+    tick. Off the hot path (reflection tick). Conservative."""
+    import asyncio
+    import json as _json
+    import httpx
+    listing = [{"i": i, "kind": h["kind"], "subject": h["subject"], "observation": h.get("observation", ""),
+                "reasoning": h.get("reasoning", "")} for i, h in enumerate(hunches)]
+    prompt = ("HUNCHES TO DERIVE A CORRECTIVE STRATEGY FOR (one per `i`):\n" + _json.dumps(listing)[:4500])
+
+    async def _do() -> dict:
+        async with httpx.AsyncClient() as client:
+            resp = await client.post(
+                f"{backends[0]}/chat/completions",
+                json={"model": model,
+                      "messages": [{"role": "system", "content": _STRATEGY_SYSTEM},
+                                   {"role": "user", "content": prompt}],
+                      "temperature": 0.3, "max_tokens": 700,
+                      "chat_template_kwargs": {"enable_thinking": False},
+                      "response_format": {"type": "json_schema",
+                                          "json_schema": {"name": "strategies", "schema": _STRATEGY_SCHEMA}}},
+                timeout=timeout_s)
+            resp.raise_for_status()
+        return resp.json()
+
+    try:
+        payload = await asyncio.wait_for(_do(), timeout=timeout_s + 5.0)
+        content = (payload["choices"][0]["message"].get("content") or "").strip()
+        if content.startswith("```"):
+            content = content.strip("`")
+            content = content[4:] if content.startswith("json") else content
+        data = json.loads(content)
+    except Exception as e:  # noqa: BLE001
+        log.warning("strategy-derive LLM call failed (retried next tick): %s", e)
+        return None
+    out: dict = {}
+    n = len(hunches)
+    for s in (data.get("strategies") if isinstance(data, dict) else None) or []:
+        if isinstance(s, dict) and isinstance(s.get("i"), int) and 0 <= s["i"] < n and (s.get("strategy")):
+            prim = s.get("primitive")
+            out[s["i"]] = {"strategy": str(s.get("strategy") or "").strip()[:400],
+                           "primitive": prim if prim in _MODULATE_PRIMITIVES else None}
+    return out
+
+
+async def derive_corrective_strategies(pool, owner_agent: str, backends: list, model: str, *,
+                                       max_items: int | None = None) -> int:
+    """Phase 2.3 Modulate (off-path producer, Michelle's D1(b)): for INTEGRATED approach-bearing hunches
+    (the failure-derived kinds — bias/contradiction/calibration/drift) that carry a reasoning account but no
+    corrective strategy yet, derive a bespoke one-line corrective step in the calm reflection tick and STORE
+    it on the observation — so the HOT path can later inject something concrete-to-the-pattern (never a
+    hollow 'think harder') with no per-turn LLM call. Derive-once (only where the strategy is NULL); the
+    strategy is prefixed with its primitive for legible injection. Gated behind reflection_modulate_enabled;
+    INERT (nothing consumes corrective_strategy) until the decision-time injection lands. Bounded,
+    fail-open → 0. Returns strategies written."""
+    if not config.settings.reflection_modulate_enabled or not backends or not model:
+        return 0
+    cap = int(max_items if max_items is not None else config.settings.reflection_modulate_derive_cap)
+    try:
+        await _ensure_table(pool)
+        rows = await pool.fetch(
+            "SELECT kind, subject, observation, reasoning FROM symbol_self_observations "
+            "WHERE owner_agent=$1 AND status='integrated' AND kind = ANY($2::text[]) "
+            "  AND reasoning IS NOT NULL AND corrective_strategy IS NULL "
+            "ORDER BY strength DESC LIMIT $3",
+            owner_agent, list(_FAILURE_KINDS), cap)
+    except Exception as e:  # noqa: BLE001
+        log.debug("derive_corrective_strategies fetch failed: %s", e)
+        return 0
+    if not rows:
+        return 0
+    hunches = [{"kind": r["kind"], "subject": r["subject"], "observation": r["observation"],
+                "reasoning": r["reasoning"]} for r in rows]
+    designs = await _llm_derive_strategies(backends, model, hunches, 30.0)
+    if designs is None:                                  # derive call failed → retry next tick
+        return 0
+    now = time.time()
+    n = 0
+    for i, r in enumerate(rows):
+        d = designs.get(i)
+        if not d or not d.get("strategy"):
+            continue
+        strat = d["strategy"]
+        if d.get("primitive"):                           # legible primitive prefix for injection
+            strat = f"[{d['primitive']}] {strat}"
+        try:
+            await pool.execute(
+                "UPDATE symbol_self_observations SET corrective_strategy=$4, corrective_strategy_at=$5 "
+                # claim guard (codex): only write where still NULL, so a concurrent producer can't overwrite
+                # a strategy already derived — derive-once holds even without a serial-tick assumption.
+                "WHERE owner_agent=$1 AND kind=$2 AND subject=$3 AND corrective_strategy IS NULL",
+                owner_agent, r["kind"], r["subject"], strat[:500], now)
+            n += 1
+        except Exception as e:  # noqa: BLE001
+            log.debug("corrective-strategy store failed: %s", e)
     return n
