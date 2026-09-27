@@ -172,6 +172,11 @@ _DEFAULT_ON = {
     # on what it said; a mis-fire costs one deduped goal, not a breach. Set FALSE to keep chat out of
     # the goal queue.
     "chat_intent_goals_enabled",
+    # T099 GRADUATED default-on 2026-09-27: the volunteered-undertaking → relational-thread bootstrap
+    # (self_undertaking → note_self_undertaking → note_thread). Producer + wiring already existed; only
+    # the default was off, leaving the "remember + return" lane's only organic bootstrap dormant. STILL
+    # gated by companion_mode (default-OFF), so a business-only agent is byte-identical.
+    "companion_self_undertaking_enabled",
     # T123 lever B (b): keep a HOLD/PROTECT self-undertaking ("keep X safe/secret") OUT of the goal
     # queue — a protect promise minted as a pursuit goal turns into a locate/expose hunt (#1039 canary).
     # Default-ON (protective); a false skip costs one un-minted goal the human can re-ask for.
