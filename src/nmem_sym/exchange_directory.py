@@ -160,3 +160,191 @@ async def build_card(pool, *, agent_id: str, display_name: str = "",
         "issued_ts": issued_ts,
         "ttl_seconds": int(ttl_seconds),
     }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Peer directory cache (T130 increment 2) — the local store of OTHER agents' cards.
+# Owner-scoped, latest-card-per-peer, TTL'd. Fed by the host's inbound announce handler;
+# read by agent_search + the card→Recipient projection. Nothing here touches the network.
+# ─────────────────────────────────────────────────────────────────────────────
+
+import json  # noqa: E402  (kept local to the directory section)
+
+PEER_DIRECTORY_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS peer_directory (
+    owner_agent   TEXT NOT NULL,
+    peer_agent    TEXT NOT NULL,
+    display_name  TEXT NOT NULL DEFAULT '',
+    capabilities  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    reputation    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    card_v        INTEGER NOT NULL DEFAULT 1,
+    issued_ts     DOUBLE PRECISION,
+    ttl_seconds   INTEGER NOT NULL DEFAULT 3600,
+    received_at   DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (owner_agent, peer_agent)
+);
+CREATE INDEX IF NOT EXISTS idx_peer_directory_owner ON peer_directory (owner_agent, received_at DESC);
+"""
+
+_dir_ready = False
+
+
+async def _ensure_directory_table(pool) -> bool:
+    global _dir_ready
+    if _dir_ready:
+        return True
+    try:
+        await pool.execute(PEER_DIRECTORY_TABLE_SQL)
+        _dir_ready = True
+    except Exception as e:  # noqa: BLE001
+        log.warning("peer_directory table ensure failed: %s", e)
+        return False
+    return True
+
+
+def is_fresh(received_at, ttl_seconds, now) -> bool:
+    """Pure TTL check: a cached card is fresh while ``now <= received_at + ttl``. Uses OUR receive
+    clock (not the peer's issued_ts) so it's robust to cross-agent clock skew. A non-finite/garbage
+    value reads as STALE (fail-closed — a card we can't age is not trusted as current)."""
+    try:
+        return float(now) <= float(received_at) + max(0, int(ttl_seconds))
+    except (TypeError, ValueError):
+        return False
+
+
+async def upsert_peer_card(pool, *, owner_agent: str, card: dict, received_at: float) -> bool:
+    """Cache a peer's announced card (latest-card-per-peer, newer-wins). ``card`` is the announce
+    body; ``received_at`` is OUR clock (host-supplied). Newer-wins on the peer's ``issued_ts`` so a
+    replayed/stale card can't clobber a fresher one; when issued_ts is absent on either side the
+    incoming card is accepted (best-effort). Ignores a card without a peer agent_id or naming
+    ourselves. Best-effort True/False; never raises."""
+    if not isinstance(card, dict):
+        return False
+    peer = str(card.get("agent_id") or "").strip()
+    if not peer or peer == (owner_agent or ""):     # a card must name a peer, never ourselves
+        return False
+    if not await _ensure_directory_table(pool):
+        return False
+    try:
+        await pool.execute(
+            """
+            INSERT INTO peer_directory
+                (owner_agent, peer_agent, display_name, capabilities, reputation,
+                 card_v, issued_ts, ttl_seconds, received_at)
+            VALUES ($1,$2,$3,$4::jsonb,$5::jsonb,$6,$7,$8,$9)
+            ON CONFLICT (owner_agent, peer_agent) DO UPDATE SET
+                display_name = EXCLUDED.display_name,
+                capabilities = EXCLUDED.capabilities,
+                reputation   = EXCLUDED.reputation,
+                card_v       = EXCLUDED.card_v,
+                issued_ts    = EXCLUDED.issued_ts,
+                ttl_seconds  = EXCLUDED.ttl_seconds,
+                received_at  = EXCLUDED.received_at
+            WHERE EXCLUDED.issued_ts IS NULL OR peer_directory.issued_ts IS NULL
+               OR EXCLUDED.issued_ts >= peer_directory.issued_ts
+            """,
+            owner_agent or "", peer, str(card.get("display_name") or peer),
+            json.dumps(card.get("capabilities") or []),
+            json.dumps(card.get("reputation") or {}),
+            int(card.get("v") or CARD_VERSION),
+            card.get("issued_ts"), int(card.get("ttl_seconds") or 3600),
+            float(received_at),
+        )
+        return True
+    except Exception:  # noqa: BLE001
+        log.debug("upsert_peer_card failed for peer %s (non-fatal)", peer, exc_info=True)
+        return False
+
+
+def _row_to_card(r) -> dict:
+    d = dict(r)
+    for k in ("capabilities", "reputation"):
+        v = d.get(k)
+        if isinstance(v, str):
+            try:
+                d[k] = json.loads(v)
+            except (TypeError, ValueError):
+                d[k] = [] if k == "capabilities" else {}
+    return {
+        "v": d.get("card_v", CARD_VERSION), "agent_id": d.get("peer_agent"),
+        "display_name": d.get("display_name") or d.get("peer_agent"),
+        "capabilities": d.get("capabilities") or [],
+        "reputation": d.get("reputation") or {},
+        "issued_ts": d.get("issued_ts"), "ttl_seconds": d.get("ttl_seconds", 3600),
+        "received_at": d.get("received_at"),
+    }
+
+
+async def list_peer_cards(pool, *, owner_agent: str, now: float | None = None,
+                          fresh_only: bool = True, limit: int = 500) -> list[dict]:
+    """All cached peer cards for this owner (most-recently-received first). When ``fresh_only`` and
+    ``now`` is given, stale (expired-TTL) cards are filtered out in Python via ``is_fresh`` (so the
+    same rule governs reads and pruning). Best-effort → [] on failure."""
+    if not await _ensure_directory_table(pool):
+        return []
+    try:
+        rows = await pool.fetch(
+            """
+            SELECT owner_agent, peer_agent, display_name, capabilities, reputation,
+                   card_v, issued_ts, ttl_seconds, received_at
+            FROM peer_directory WHERE owner_agent = $1
+            ORDER BY received_at DESC LIMIT $2
+            """,
+            owner_agent or "", int(limit),
+        )
+    except Exception:  # noqa: BLE001
+        log.debug("list_peer_cards failed (non-fatal)", exc_info=True)
+        return []
+    cards = [_row_to_card(r) for r in rows]
+    if fresh_only and now is not None:
+        cards = [c for c in cards if is_fresh(c.get("received_at"), c.get("ttl_seconds"), now)]
+    return cards
+
+
+async def prune_stale_peers(pool, *, owner_agent: str, now: float) -> int:
+    """Delete expired (TTL-past) peer cards for this owner — keeps the cache bounded and drops peers
+    that stopped announcing. Uses received_at + ttl (our clock). Returns rows deleted; best-effort."""
+    if not await _ensure_directory_table(pool):
+        return 0
+    try:
+        status = await pool.execute(
+            "DELETE FROM peer_directory WHERE owner_agent = $1 "
+            "AND ($2::double precision) > received_at + ttl_seconds",
+            owner_agent or "", float(now))
+        return int((status or "DELETE 0").split()[-1])
+    except Exception:  # noqa: BLE001
+        log.debug("prune_stale_peers failed (non-fatal)", exc_info=True)
+        return 0
+
+
+def peer_recipient_from_card(card: dict):
+    """Project a cached peer card → a ``recipients.Recipient(kind='peer')`` so the EXISTING
+    ``recipients.resolve_request(task_type)`` can route a request to a discovered peer. ``can_do`` =
+    the advertised capability names. Returns None for a card without an agent_id. present_now=True:
+    a peer on the bus is reachable (delivery is the bus's job)."""
+    from nmem_sym.recipients import Recipient
+    peer = str((card or {}).get("agent_id") or "").strip()
+    if not peer:
+        return None
+    caps = card.get("capabilities") or []
+    can_do = [str(c.get("name")) for c in caps
+              if isinstance(c, dict) and str(c.get("name") or "").strip()]
+    return Recipient(id=peer, name=str(card.get("display_name") or peer),
+                     kind="peer", can_do=can_do, present_now=True)
+
+
+async def sync_peer_recipients(pool, *, owner_agent: str, now: float) -> int:
+    """Register every FRESH cached peer as a ``Recipient(kind='peer')`` so request routing sees the
+    discovered peers. Called by the host after a directory refresh. Returns the count registered;
+    best-effort (a bad card is skipped, never aborts the sync)."""
+    from nmem_sym.recipients import register_recipient
+    n = 0
+    for card in await list_peer_cards(pool, owner_agent=owner_agent, now=now, fresh_only=True):
+        r = peer_recipient_from_card(card)
+        if r is not None:
+            try:
+                register_recipient(r)
+                n += 1
+            except Exception:  # noqa: BLE001
+                log.debug("sync_peer_recipients: register failed for a card", exc_info=True)
+    return n

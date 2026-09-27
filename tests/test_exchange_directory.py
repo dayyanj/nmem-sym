@@ -130,3 +130,121 @@ async def test_build_card_opt_in_advertises_approval_required(monkeypatch):
     card = await build_card(None, agent_id="a", include_approval_required=True)
     assert [c["name"] for c in card["capabilities"]] == ["send_payment"]
     assert card["capabilities"][0]["approval_required"] is True
+
+
+# ── peer directory store (increment 2) ───────────────────────────────────────
+
+import json as _json  # noqa: E402
+
+
+class _DirPool:
+    """In-memory fake modeling peer_directory upsert (newer-wins), list, prune."""
+    def __init__(self):
+        self.rows: dict = {}   # (owner, peer) -> stored row dict
+
+    async def execute(self, sql, *a):
+        if "CREATE TABLE" in sql:
+            return None
+        if "INSERT INTO peer_directory" in sql:
+            owner, peer, name, caps, rep, cv, issued, ttl, recv = a
+            new = {"owner_agent": owner, "peer_agent": peer, "display_name": name,
+                   "capabilities": caps, "reputation": rep, "card_v": cv,
+                   "issued_ts": issued, "ttl_seconds": ttl, "received_at": recv}
+            key, old = (owner, peer), self.rows.get((owner, peer))
+            if old is None or issued is None or old.get("issued_ts") is None \
+                    or issued >= old["issued_ts"]:                 # newer-wins
+                self.rows[key] = new
+            return "INSERT 0 1"
+        if "DELETE FROM peer_directory" in sql:
+            owner, now = a
+            before = len(self.rows)
+            self.rows = {k: v for k, v in self.rows.items()
+                         if not (k[0] == owner and now > v["received_at"] + v["ttl_seconds"])}
+            return f"DELETE {before - len(self.rows)}"
+        return None
+
+    async def fetch(self, sql, *a):
+        if "FROM peer_directory" in sql:
+            owner, limit = a[0], a[1]
+            rows = [v for k, v in self.rows.items() if k[0] == owner]
+            rows.sort(key=lambda r: r["received_at"], reverse=True)
+            return rows[:limit]
+        return []
+
+
+def _card(agent_id, caps=None, issued_ts=100.0, ttl=3600):
+    return {"v": 1, "agent_id": agent_id, "display_name": agent_id.title(),
+            "capabilities": caps if caps is not None else [{"name": "web_search"}],
+            "reputation": {"collaborations": 1}, "issued_ts": issued_ts, "ttl_seconds": ttl}
+
+
+def test_is_fresh_pure():
+    assert xd.is_fresh(1000.0, 60, 1030.0) is True         # within ttl
+    assert xd.is_fresh(1000.0, 60, 1061.0) is False        # expired
+    assert xd.is_fresh(1000.0, 60, 1060.0) is True         # exactly at ttl edge
+    assert xd.is_fresh(None, 60, 1030.0) is False          # garbage → stale (fail-closed)
+
+
+def test_peer_recipient_from_card_projection():
+    r = xd.peer_recipient_from_card(_card("djai", caps=[{"name": "web_search"}, {"name": "summarize"}]))
+    assert r is not None and r.kind == "peer" and r.id == "djai"
+    assert r.can_do == ["web_search", "summarize"] and r.present_now is True
+    assert xd.peer_recipient_from_card({"capabilities": []}) is None   # no agent_id → None
+
+
+@pytest.mark.asyncio
+async def test_upsert_and_list_newer_wins(monkeypatch):
+    monkeypatch.setattr(xd, "_dir_ready", False)
+    pool = _DirPool()
+    assert await xd.upsert_peer_card(pool, owner_agent="michelle", card=_card("djai", issued_ts=100.0), received_at=1000.0) is True
+    # a STALER card (lower issued_ts) must NOT overwrite
+    await xd.upsert_peer_card(pool, owner_agent="michelle", card=_card("djai", caps=[{"name": "STALE"}], issued_ts=50.0), received_at=1001.0)
+    cards = await xd.list_peer_cards(pool, owner_agent="michelle", now=1010.0)
+    assert len(cards) == 1 and cards[0]["agent_id"] == "djai"
+    assert cards[0]["capabilities"] == [{"name": "web_search"}]     # stale card rejected
+    # a NEWER card overwrites
+    await xd.upsert_peer_card(pool, owner_agent="michelle", card=_card("djai", caps=[{"name": "fresh"}], issued_ts=200.0), received_at=1002.0)
+    cards = await xd.list_peer_cards(pool, owner_agent="michelle", now=1010.0)
+    assert cards[0]["capabilities"] == [{"name": "fresh"}]
+
+
+@pytest.mark.asyncio
+async def test_upsert_rejects_self_and_missing_id(monkeypatch):
+    monkeypatch.setattr(xd, "_dir_ready", False)
+    pool = _DirPool()
+    assert await xd.upsert_peer_card(pool, owner_agent="michelle", card=_card("michelle"), received_at=1.0) is False  # self
+    assert await xd.upsert_peer_card(pool, owner_agent="michelle", card={"capabilities": []}, received_at=1.0) is False  # no id
+    assert await xd.list_peer_cards(pool, owner_agent="michelle", now=1.0) == []
+
+
+@pytest.mark.asyncio
+async def test_list_filters_stale_and_prune_deletes(monkeypatch):
+    monkeypatch.setattr(xd, "_dir_ready", False)
+    pool = _DirPool()
+    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("fresh_peer", ttl=100), received_at=1000.0)
+    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("stale_peer", ttl=10), received_at=1000.0)
+    # at now=1050: fresh_peer (ttl 100) is fresh; stale_peer (ttl 10) expired
+    fresh = await xd.list_peer_cards(pool, owner_agent="m", now=1050.0, fresh_only=True)
+    assert {c["agent_id"] for c in fresh} == {"fresh_peer"}
+    # fresh_only=False (or no now) returns both
+    allc = await xd.list_peer_cards(pool, owner_agent="m", now=None)
+    assert {c["agent_id"] for c in allc} == {"fresh_peer", "stale_peer"}
+    # prune deletes the expired row
+    deleted = await xd.prune_stale_peers(pool, owner_agent="m", now=1050.0)
+    assert deleted == 1
+    assert {c["agent_id"] for c in await xd.list_peer_cards(pool, owner_agent="m", now=None)} == {"fresh_peer"}
+
+
+@pytest.mark.asyncio
+async def test_sync_peer_recipients_registers_fresh_peers(monkeypatch):
+    from nmem_sym import recipients
+    monkeypatch.setattr(xd, "_dir_ready", False)
+    recipients.clear_recipients()
+    pool = _DirPool()
+    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("djai", caps=[{"name": "web_search"}], ttl=100), received_at=1000.0)
+    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("timmy", caps=[{"name": "summarize"}], ttl=10), received_at=1000.0)
+    n = await xd.sync_peer_recipients(pool, owner_agent="m", now=1050.0)   # timmy expired
+    assert n == 1
+    peers = {r.id: r for r in recipients.get_recipients()}
+    assert set(peers) == {"djai"} and peers["djai"].kind == "peer" and peers["djai"].can_do == ["web_search"]
+    recipients.clear_recipients()
