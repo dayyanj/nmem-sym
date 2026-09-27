@@ -1531,6 +1531,26 @@ class SymbolBridge:
         return await self._drives.discharge(
             drive_name, outcome_strength=outcome_strength, concern_key=concern_key, diffuse=diffuse)
 
+    async def relax_drive(self, drive_name: str, outcome_strength: float = 1.0,
+                          *, concern_key: str | None = None, goal_id: int | None = None,
+                          diffuse: bool = True) -> bool:
+        """NON-CREDIT counterpart to discharge_drive: relax a drive's pressure WITHOUT crediting
+        genuine work (no maturity/`genuine_discharges`/EWMA bump — see DriveAccumulator.relax). For
+        pressure that should relax though no real outward work happened: a give-up/shelve's 'phantom
+        limb' pressure (B1), or softening a chronically-pinned host-actuated drive. Mirrors
+        discharge_drive's goal_id→concern_key resolution (skipped for the default diffuse path).
+        Fail-open: no-op False if the drive system isn't running / the drive is unknown."""
+        if self._drives is None:
+            return False
+        if not diffuse and concern_key is None and goal_id is not None and self._graph is not None:
+            try:
+                concern_key = await self._graph.pool.fetchval(
+                    "SELECT source_ref->>'target_key' FROM symbol_goals WHERE id = $1", goal_id)
+            except Exception as e:  # best-effort — fall back to top()-concern relief
+                log.debug("relax_drive: target_key lookup failed for goal %s: %s", goal_id, e)
+        return await self._drives.relax(
+            drive_name, outcome_strength=outcome_strength, concern_key=concern_key, diffuse=diffuse)
+
     async def consolidated_pattern(self, action_type: str, goal_id: int | None):
         """T027: the distilled track record for a ``(action_type, goal)`` situation — the READ side
         of the nightly consolidation ledger (``symbol_consolidated_patterns``), owner-scoped, for a
@@ -1605,11 +1625,12 @@ class SymbolBridge:
         acquisition sub-goal (the goal mint dedups by target_key); never state corruption. Full mutual
         exclusion needs a shared claim inside ``distill_failures`` (deferred — not this default-off path).
 
-        NOTE (Michelle's steer (E), DEFERRED): moving the drive pressure Active→Latent on a shelve is NOT
-        done here — ``discharge_drive`` credits GENUINE work (bumps maturity/`genuine_discharges`), which a
-        give-up must not. The correct primitive is a non-credit relief (``Drive.relieve``), which has no
-        bridge-level seam yet; ``drive_source`` is carried for that follow-up. The shelve already parks the
-        goal (plan_state='shelved' = a goal-level 'waiting state'); only the pressure-relaxation is deferred."""
+        (E) Active→Latent (Michelle's steer, now IMPLEMENTED): when the remedy SHELVES the goal (tag
+        ``boundary_shelved:*``) and a ``drive_source`` is known, partially relax that drive's diffuse
+        pressure via the NON-CREDIT ``relax_drive`` seam (NOT ``discharge_drive`` — a give-up did no
+        genuine work, so it must not bump maturity/`genuine_discharges`). The shelve parks the goal
+        (plan_state='shelved'); this stops the drive re-screaming for a walled goal (phantom-limb
+        relief). Fail-open; a no-op when no shelve fired or no drive_source is carried."""
         if self._graph is None or not isinstance(blocker, dict) or goal_id is None:
             return
         try:
@@ -1634,6 +1655,21 @@ class SymbolBridge:
                 self._graph.pool, embedder, backends=backends, model=model, agent_id=owner,
                 goal_id=int(goal_id), blocker=blocker, action_type=action_type or "",
                 block_kind=block_kind, episode_id=episode_id)
+            # (E) Active→Latent (Michelle's steer): a give-up SHELVED the goal (tag 'boundary_shelved:*')
+            # → PARTIALLY relax the DIFFUSE (execute-impulse) pressure of the drive that minted it,
+            # NON-CREDIT (relax_drive, not discharge_drive — a give-up earns no maturity), so the drive
+            # stops re-screaming to pursue a walled goal. Deliberately DIFFUSE-only: the motivating
+            # CONCERN is left intact — a coherence contradiction / uncertainty gap that couldn't be
+            # reached is a REAL unresolved problem that should keep colouring mood (Follow-up A's
+            # problem_tension = the 'stakes' of the failed pursuit), not be papered over; and a MIRRORED
+            # curiosity concern re-syncs from its source anyway (relaxing it is futile + would clear its
+            # guard → churn — codex). The topic-suppression (is_topic_given_up) is what stops the re-mint.
+            # Fail-open; no-op without a shelve / drive_source.
+            if drive_source and isinstance(tag, str) and tag.startswith("boundary_shelved"):
+                try:
+                    await self.relax_drive(drive_source, outcome_strength=0.5, diffuse=True)
+                except Exception as e:  # noqa: BLE001
+                    log.debug("remedy_blocker: drive relax failed (%s): %s", drive_source, e)
             # Retire the episode ONLY after a persisted, non-transient remedy — atomic (WHERE ... IS NULL)
             # so a concurrent distiller stamp is never clobbered; cancellation-safe (stamp is last).
             if episode_id is not None and tag != "transient_error" and lesson_persisted:

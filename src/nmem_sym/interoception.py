@@ -289,20 +289,42 @@ class Interoceptor:
         except Exception:
             signals['novelty_rate'] = 0.0
 
-        # Impasse rate (from goals)
+        # Impasse rate (from goals). Owner-scoped (codex P2): on a SHARED graph one agent's stuck
+        # pursuits must not lower ANOTHER agent's valence/dominance (or dilute its own tension via a
+        # cross-owner active-goal denominator). owner_agent=None (isolated/legacy) counts all —
+        # byte-identical. Mirrors the verified_advancement_events scoping below.
         try:
             impasse_count = await pool.fetchval("""
                 SELECT COUNT(*) FROM symbol_goals
                 WHERE impasse_cycles > 0
                   AND status IN ('active', 'decomposed', 'pursuing')
-            """)
+                  AND ($1::text IS NULL OR owner_agent = $1)
+            """, owner_agent)
             active_goals = await pool.fetchval("""
                 SELECT GREATEST(COUNT(*), 1) FROM symbol_goals
                 WHERE status IN ('active', 'decomposed', 'pursuing')
-            """)
+                  AND ($1::text IS NULL OR owner_agent = $1)
+            """, owner_agent)
             signals['impasse_rate'] = (impasse_count or 0) / (active_goals or 1)
         except Exception:
             signals['impasse_rate'] = 0.0
+
+        # Follow-up A: a single bounded [0,1] "unresolved problem tension" scalar for the valence/
+        # dominance drag — the WORSE of stuck pursuits (impasse_rate) and concern-backed dissonance on
+        # the DEFICIT drives (coherence/uncertainty/competence). EXCLUDES novelty (appetitive curiosity
+        # — not a 'problem'), social (relational), and guilt (already handled by guilt_pressure — no
+        # double-count). max (not sum) avoids double-counting when an impasse co-mints a concern and
+        # keeps it bounded. drive_concern_pressures is present under the default-on
+        # interoception_rich_signals; absent → falls back to impasse-only. Always recorded (diagnostic);
+        # consumed by _compute_valence/_compute_dominance only when emotion_concern_affect is on.
+        _concern = signals.get('drive_concern_pressures', {})
+        _problem_concern_peak = max(
+            (min(1.0, _concern.get(d, 0.0) / (drives.drives[d].params.max_pressure or 3.0))
+             for d in ('coherence', 'uncertainty', 'competence') if d in drives.drives),
+            default=0.0,
+        )
+        signals['problem_tension'] = max(
+            min(1.0, signals.get('impasse_rate', 0.0)), _problem_concern_peak)
 
         # Error rate (from bridge stats, in-memory)
         if bridge_stats is not None:
@@ -418,6 +440,13 @@ class Interoceptor:
         # Reckoning discharges the guilt → guilt_pressure falls → valence recovers (catharsis).
         raw -= (config.settings.emotion_valence_weight_epistemic_guilt
                 * config.settings.conscientiousness * signals.get('guilt_pressure', 0.0))
+        # Follow-up A: unresolved problem tension (stuck pursuits + deficit-drive dissonance) drags
+        # valence DOWN — the "sting of a failed pursuit" that makes her an agent WITH STAKES, not a
+        # curious observer of her own failures. Flat weight (this is frustration, not letting-others-
+        # down guilt, so NOT scaled by conscientiousness). Default-off flag → byte-identical.
+        if config.settings.emotion_concern_affect:
+            raw -= (config.settings.emotion_valence_weight_tension
+                    * signals.get('problem_tension', 0.0))
         # Center at 0.15 (neutral with default inputs), scale to [-1, +1]
         return (raw - 0.15) / 0.65  # maps ~-0.5→-1.0, ~0.8→+1.0
 
@@ -467,6 +496,14 @@ class Interoceptor:
         # moves toward the SHAME region (low valence + low dominance), distinct from guilt's
         # moderate dominance. Clamped to [0, 1].
         dom -= config.settings.emotion_dominance_weight_guilt * signals.get('guilt_pressure', 0.0)
+        # Follow-up A: the same unresolved tension modestly lowers agency — but the weight is SMALL
+        # relative to the valence drag, so a stuck pursuit lands in FRUSTRATION (negative valence +
+        # RETAINED dominance → action 'persist' = the productive 'agent with stakes' state) rather than
+        # anxiety/withdraw (which needs low dominance). Only severe, sustained tension craters dominance
+        # toward anxiety. Default-off → byte-identical.
+        if config.settings.emotion_concern_affect:
+            dom -= (config.settings.emotion_dominance_weight_tension
+                    * signals.get('problem_tension', 0.0))
         return max(0.0, min(1.0, dom))
 
     def _compute_energy(self, signals: dict) -> float:

@@ -756,31 +756,9 @@ class DriveAccumulator:
                        drive_name, list(self.drives.keys()))
             return False
         self._settle_for_event()             # fold in lazy drift so we relieve current pressure
-        # A6: settle the SPECIFIC concern the host is completing when it names one (concern_key,
-        # passed back from the dispatched intent's target key) — so async completion unguards and
-        # relieves the RIGHT concern even if a higher-pressure concern has since arrived for the
-        # same drive. Without a key, fall back to top() (legacy) but do NOT clear any guard blind:
-        # clearing top()'s guard could release a DIFFERENT concern whose own action is still
-        # running; that guard is left to the acting-timeout instead.
-        if diffuse:
-            # Relieve ONLY the drive's diffuse scalar, never a concern. The caller has already
-            # settled (or deliberately isn't settling) any specific concern and just wants the
-            # background relief — a concern-selecting discharge would otherwise misdirect it to
-            # top(), an UNRELATED concern (T051/codex): e.g. a warm relate reply resolves its OWN
-            # thread concern first, then relieves social's positive passive drift here without
-            # touching a sibling thread's still-open concern.
-            target_concern = None
-        elif concern_key is not None:
-            # The host named the concern it completed. If it was ALREADY resolved (e.g. a
-            # grounding event removed the link concern before this late/duplicate completion
-            # arrived), do NOT fall through to a diffuse relieve() — that would discharge unrelated
-            # pressure. A named-but-missing concern is simply a no-op.
-            target_concern = self.concerns.get(concern_key) if self.concerns is not None else None
-            if target_concern is None:
-                log.debug("discharge: named concern '%s' already resolved — no-op", concern_key)
-                return True
-        else:
-            target_concern = self.concerns.top(drive_name) if self.concerns is not None else None
+        target_concern, noop = self._select_relief_target(drive_name, diffuse, concern_key)
+        if noop:
+            return True
         # Law 1/6 seam (Phase 0.5): re-gate the host-reported strength through any registered
         # (drive, target_kind) predicate — verbatim in Phase 0 (byte-identical). Kept in lockstep
         # with tick()'s consult so the internal and host settlement paths honour the same authority.
@@ -789,15 +767,74 @@ class DriveAccumulator:
             target_concern.target_kind if target_concern is not None else None,
             outcome_strength, concern=target_concern)
         self._record_discharge(drive_name, outcome_strength)   # §7.3b maturity signals
+        await self._apply_relief(drive, target_concern, amount, outcome_strength, concern_key)
+        log.info("Drive discharged by host work: %s (strength=%.2f, concern=%s). Now: %.3f / %.3f",
+                drive_name, outcome_strength, target_concern is not None,
+                drive.pressure, drive.params.threshold)
+        return True
+
+    def _select_relief_target(self, drive_name: str, diffuse: bool,
+                              concern_key: str | None) -> tuple["Concern | None", bool]:
+        """Pick the concern a discharge/relax should relieve (or None for the diffuse scalar), shared by
+        ``discharge`` (credit) and ``relax`` (non-credit). Returns ``(target_concern, noop)`` — ``noop``
+        is True only for a named-but-already-resolved concern, which the caller treats as a success
+        no-op.
+
+        A6: settle the SPECIFIC concern the caller is completing when it names one (concern_key, passed
+        back from the dispatched intent's target key) — so async completion unguards and relieves the
+        RIGHT concern even if a higher-pressure concern has since arrived for the same drive. Without a
+        key, fall back to top() (legacy) but do NOT clear any guard blind: clearing top()'s guard could
+        release a DIFFERENT concern whose own action is still running; that guard is left to the
+        acting-timeout instead."""
+        if diffuse:
+            # Relieve ONLY the drive's diffuse scalar, never a concern. The caller has already
+            # settled (or deliberately isn't settling) any specific concern and just wants the
+            # background relief — a concern-selecting discharge would otherwise misdirect it to
+            # top(), an UNRELATED concern (T051/codex): e.g. a warm relate reply resolves its OWN
+            # thread concern first, then relieves social's positive passive drift here without
+            # touching a sibling thread's still-open concern.
+            return None, False
+        if concern_key is not None:
+            # The caller named the concern it completed. If it was ALREADY resolved (e.g. a
+            # grounding event removed the link concern before this late/duplicate completion
+            # arrived), do NOT fall through to a diffuse relieve() — that would discharge unrelated
+            # pressure. A named-but-missing concern is simply a no-op.
+            target = self.concerns.get(concern_key) if self.concerns is not None else None
+            if target is None:
+                log.debug("relief: named concern '%s' already resolved — no-op", concern_key)
+                return None, True
+            return target, False
+        return (self.concerns.top(drive_name) if self.concerns is not None else None), False
+
+    async def _apply_relief(self, drive: "Drive", target_concern: "Concern | None",
+                            amount: float | None, outcome_strength: float,
+                            concern_key: str | None, *, credit: bool = True) -> None:
+        """Apply the actual pressure drop for a discharge/relax — the concern-vs-diffuse branch shared
+        by both. Carries NO maturity credit itself (the CALLER decides whether to call
+        ``_record_discharge``); this is what lets ``relax`` relieve without advancing maturity.
+
+        ``credit`` marks whether GENUINE work happened. ``credit=True`` (discharge) is the full,
+        byte-identical settlement: bump ``times_acted``, authorize a contract's resolve, and emit
+        ``concern.resolved`` (which the bridge durably records as outcome='addressed'). ``credit=False``
+        (relax — a give-up / floor-leak that did NO work) must NOT do any of those: it silently reduces a
+        non-contract concern's pressure and leaves CONTRACT concerns untouched entirely (those move only
+        by authorized settlement), so nothing is falsely recorded as addressed (codex P2)."""
         if target_concern is not None:
+            # A CONTRACT concern is governed ONLY by its authorized settlement — a non-credit relax
+            # must never silently drain or resolve it.
+            if not credit and target_concern.is_contract:
+                return
             # Concern-backed: relieve/resolve the concern so _total_pressure actually
             # drops (mirrors the winner-drive concern branch in tick()).
             base = drive.params.satisfaction if amount is None else amount
-            target_concern.times_acted += 1
-            if concern_key is not None:          # the host identified what it completed → unguard it
-                self.concerns.clear_acting(target_concern.key)
+            if credit:
+                target_concern.times_acted += 1
+                if concern_key is not None:      # the caller identified what it COMPLETED → unguard it
+                    self.concerns.clear_acting(target_concern.key)
+            # (non-credit relax deliberately leaves the acting guard in place: a give-up did NOT complete
+            # the work, so the concern must not become re-selectable and churn — codex.)
             if outcome_strength > 0.0:
-                if target_concern.resolve_on_action and outcome_strength >= 1.0:
+                if credit and target_concern.resolve_on_action and outcome_strength >= 1.0:
                     # §10/R5: the contract's AUTHORIZED settlement (a genuine surface, not a legacy
                     # relief path) → may move a contract concern.
                     self.concerns.resolve(target_concern.key, authorized=True)
@@ -805,13 +842,40 @@ class DriveAccumulator:
                 else:
                     survived = self.concerns.relieve(
                         target_concern.key, base * max(0.0, min(1.0, outcome_strength)))
-                    if survived is None:          # drained below floor → resolved
+                    if survived is None and credit:   # only a CREDITED completion emits 'resolved'
                         await self._emit_concern_resolved(target_concern)
         else:
             drive.relieve(amount=amount, outcome_strength=outcome_strength)
-        log.info("Drive discharged by host work: %s (strength=%.2f, concern=%s). Now: %.3f / %.3f",
-                drive_name, outcome_strength, target_concern is not None,
-                drive.pressure, drive.params.threshold)
+
+    async def relax(self, drive_name: str, outcome_strength: float = 1.0,
+                    amount: float | None = None, *, concern_key: str | None = None,
+                    diffuse: bool = True) -> bool:
+        """NON-CREDIT relief: drop a drive's pressure WITHOUT crediting genuine work — no
+        ``_record_discharge`` (no maturity/`genuine_discharges`/EWMA bump) and no
+        ``authorize_discharge`` re-gate (the caller supplies the amount explicitly).
+
+        This is the sibling of ``discharge`` for cases where pressure should relax but NO real outward
+        work happened: (B1) a give-up/shelve — a shelved goal's 'phantom limb' drive pressure moves
+        Active→Latent so it stops re-screaming; (B2) softening a chronically-pinned host-actuated drive
+        (social) that never legitimately discharges. Defaults to ``diffuse=True`` (relax the diffuse
+        scalar) since those are the diffuse-backed cases; a concern_key relaxes a specific concern
+        instead. Returns True if the drive exists (a named-but-resolved concern is a success no-op).
+        Reducing pressure creates no new urgency, so — like ``discharge`` — this does NOT request a
+        wake."""
+        drive = self.drives.get(drive_name)
+        if not drive:
+            log.warning("relax: unknown drive '%s' — available: %s",
+                        drive_name, list(self.drives.keys()))
+            return False
+        self._settle_for_event()
+        target_concern, noop = self._select_relief_target(drive_name, diffuse, concern_key)
+        if noop:
+            return True
+        await self._apply_relief(drive, target_concern, amount, outcome_strength, concern_key,
+                                 credit=False)
+        log.info("Drive relaxed (non-credit): %s (strength=%.2f, concern=%s). Now: %.3f / %.3f",
+                 drive_name, outcome_strength, target_concern is not None,
+                 drive.pressure, drive.params.threshold)
         return True
 
     def _total_pressure(self, name: str, drive: "Drive") -> float:
@@ -1072,6 +1136,24 @@ class DriveAccumulator:
             if passive > 0:
                 drive.accumulate(passive * dt)
             drive.decay(dt)
+
+        # B2 (follow-up, CONTESTED — see config.drives_social_floor_relief): soften the SOCIAL drive's
+        # chronic arousal floor. social is host-actuated with net-positive drift and never self-
+        # discharges (honest-0 stub), so its DIFFUSE scalar pins at max_pressure and dominates the
+        # arousal peak, biasing mood toward the relational axis. When the flag is on, leak any diffuse
+        # pressure ABOVE the ceiling each tick via a NON-CREDIT relieve (Drive.relieve — no maturity
+        # credit, no _record_discharge), so the felt floor sits at the ceiling (still elevated, still
+        # signals a standing social need) instead of pinning at max. ⚠ This relaxes social WITHOUT
+        # reciprocation — contra the non-instrumentality invariant + Michelle's 'phantom > hallucinated'
+        # — hence default OFF, Michelle-validated. In practice not abrupt: diffuse resets to 0 on
+        # restart, so social re-accumulates UP to the ceiling and this just holds it there. The
+        # legitimate reciprocation discharge (warm reply → discharge_drive) is unaffected.
+        if config.settings.drives_social_floor_relief:
+            _soc = self.drives.get('social')
+            if _soc is not None:
+                _excess = _soc.pressure - config.settings.drives_social_floor_ceiling
+                if _excess > 0.0:
+                    _soc.relieve(amount=_excess)   # non-credit
 
         # Decay object-bound concerns too — unreinforced problems fade away.
         if self.concerns is not None:
