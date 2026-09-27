@@ -64,11 +64,12 @@ INFLUENCES_TABLE_SQL = (
     " cause text,"                                # NULL until resolved → confirmed | refuted | abstain
     " applied boolean NOT NULL DEFAULT false,"    # was the strength delta actually applied (vs shadow)
     " delta double precision,"                    # the strength change (computed even in shadow mode)
-    " efficacy text,"                             # 2.3c (modulate only): helped | neutral | hurt | untested
+    " efficacy text,"                             # 2.3c (modulate/guard): helped | neutral | hurt | untested
     " efficacy_reason text,"                      # the resolver's one-line why (observability)
     " efficacy_at double precision,"              # when efficacy was stamped
-    " created_at double precision NOT NULL DEFAULT 0,"
-    " resolved_at double precision)")
+    " injected_strategy text,"                    # 2.4a: the corrective step ACTUALLY injected at this decision
+    " created_at double precision NOT NULL DEFAULT 0,"   # (Guard may fire WITHOUT one → NULL → no efficacy);
+    " resolved_at double precision)")             # efficacy scores THIS, not the obs's later-changed strategy
 
 # Phase 2.2 Probe — the proposals log. One row per (hunch) the probe cycle picks: the claim it would test,
 # the designed probe, and its unstable-middle score — so PROPOSE-ONLY runs are fully reviewable before any
@@ -147,6 +148,9 @@ async def _ensure_table(pool) -> None:
                        "ADD COLUMN IF NOT EXISTS efficacy_reason text")
     await pool.execute("ALTER TABLE symbol_self_observation_influences "
                        "ADD COLUMN IF NOT EXISTS efficacy_at double precision")
+    # Guard 2.4a (migration 059): the corrective step actually injected at this decision (self-heal ALTER).
+    await pool.execute("ALTER TABLE symbol_self_observation_influences "
+                       "ADD COLUMN IF NOT EXISTS injected_strategy text")
     await pool.execute(
         "CREATE INDEX IF NOT EXISTS idx_self_obs_infl_hunch ON symbol_self_observation_influences "
         "(owner_agent, obs_kind, obs_subject)")
@@ -319,6 +323,17 @@ def _confidence(live_strength: float, evidence_count: int) -> tuple[float, str]:
     score = round(0.5 * max(0.0, min(1.0, live_strength)) + 0.5 * corrob, 3)
     label = "well-established" if score >= 0.7 else "moderately held" if score >= 0.55 else "tentative"
     return score, label
+
+
+def _live_confidence(h: dict) -> tuple[float, str]:
+    """``_confidence`` on the hit's LIVE (decayed-to-now) strength. ``find_similar_self_observations`` returns
+    the STORED strength column (it orders by embedding distance, not recency), but ``_confidence`` documents
+    that it wants live strength — so a hunch that integrated once and then FADED must not keep its old label
+    and, e.g., keep tripping Guard's `well-established` gate. Decays first, mirroring `_select_unstable_
+    middle`'s `live = _decayed(...)`. Used by every decision-time rung (Surface / Modulate / Guard)."""
+    tau_s = float(config.settings.reflection_decay_tau_s)
+    live = _decayed(float(h.get("strength") or 0.0), h.get("last_reinforced"), time.time(), tau_s)
+    return _confidence(live, int(h.get("evidence_count") or 0))
 
 
 async def self_model_for_boot(pool, owner_agent: str, *, cap: int | None = None) -> list[dict]:
@@ -724,7 +739,7 @@ async def surface_for_decision(pool, owner_agent: str, context, *, embedder=None
         action_ref = "surface:" + uuid.uuid4().hex
     out: list[dict] = []
     for h in hits[:cap]:
-        conf, label = _confidence(float(h.get("strength") or 0.0), int(h.get("evidence_count") or 0))
+        conf, label = _live_confidence(h)
         out.append({"kind": h["kind"], "subject": h["subject"], "observation": h["observation"],
                     "confidence": conf, "confidence_label": label, "similarity": h.get("similarity")})
     for o in out:                                       # provenance — one pending influence per surfaced hunch
@@ -737,14 +752,16 @@ async def surface_for_decision(pool, owner_agent: str, context, *, embedder=None
 
 
 async def modulate_for_decision(pool, owner_agent: str, context, *, embedder=None,
-                                action_ref=None) -> list[dict]:
+                                action_ref=None, exclude: set | None = None) -> list[dict]:
     """Phase 2.3 Modulate (front half): at decision time, find the MOST relevant INTEGRATED approach-bearing
     hunch (moderate+ confidence) that carries a pre-derived corrective_strategy, and return it as ONE
     concrete strategy PROPOSITION for the host to inject ('you've noted X; a concrete step that tends to
     help: Y'), recording a `modulate` influence for the spine to score. Unlike Surface's bare 'you've noted
     X', Modulate offers the bespoke corrective step derived off-path (2.3a) — still propositional, never
     imperative. ONE per turn (never a wall stacked on Surface). moderate+ only (tentative → Surface only).
-    Inert unless reflection_modulate_enabled; fail-open → [] (never blocks the turn)."""
+    ``exclude``: (kind, subject) keys the caller has already spoken to via a STRONGER rung this turn (Guard
+    2.4 supersedes Modulate for the same hunch and folds in its strategy — Michelle's G4) so Modulate never
+    double-injects the guarded hunch. Inert unless reflection_modulate_enabled; fail-open → []."""
     if not config.settings.reflection_modulate_enabled:
         return []
     if not context or not str(context).strip():
@@ -770,10 +787,13 @@ async def modulate_for_decision(pool, owner_agent: str, context, *, embedder=Non
         log.debug("modulate retrieve failed: %s", e)
         return []
     chosen = None
+    exclude = {_norm_key(k, s) for (k, s) in (exclude or set())}   # normalize both sides for the match
     for h in hits:                                       # top relevant approach-bearing, moderate+, with a strategy
         if h["kind"] not in _FAILURE_KINDS:
             continue
-        conf, label = _confidence(float(h.get("strength") or 0.0), int(h.get("evidence_count") or 0))
+        if _norm_key(h["kind"], h["subject"]) in exclude:   # a stronger rung (Guard) already spoke to it (G4)
+            continue
+        conf, label = _live_confidence(h)
         if label == "tentative":                         # Modulate needs moderate+ (design: moderately held+)
             continue
         try:
@@ -796,9 +816,81 @@ async def modulate_for_decision(pool, owner_agent: str, context, *, embedder=Non
         action_ref = "modulate:" + uuid.uuid4().hex
     try:
         await record_influence(pool, owner_agent, chosen["kind"], chosen["subject"],
-                               action_ref=action_ref, rung="modulate", confidence=chosen["confidence"])
+                               action_ref=action_ref, rung="modulate", confidence=chosen["confidence"],
+                               strategy=chosen.get("strategy"))     # Modulate always carries a step
     except Exception as e:  # noqa: BLE001
         log.debug("modulate influence record failed: %s", e)
+    return [chosen]
+
+
+async def guard_for_decision(pool, owner_agent: str, context, *, embedder=None,
+                             action_ref=None) -> list[dict]:
+    """Phase 2.4 Guard (front half) — the top of the propositional ladder, a GATE not a wall (Michelle's
+    line). At decision time, when a WELL-ESTABLISHED failure-kind hunch (confidence >= 0.7, the top band) is
+    relevant to the turn, return ONE HIGH-FRICTION proposition for the host to inject — 'you've failed this
+    way before (pattern X, well-established); pause & verify before proceeding, and if you go ahead, state
+    why' — CARRYING the hunch's pre-derived corrective_strategy when it has one (Michelle's G4: Guard =
+    *whether* to act, Modulate = *how*, fused into ONE voice so there's no double-friction). Records a
+    `guard` influence; the resolver scores it for ACCURACY like any rung — and that is where Michelle's G3
+    'quiet-it' falls out for FREE: a reasoned bypass that succeeds reads as 'the failure did NOT recur this
+    time' → refute → the hunch's strength drops out of the well-established band → the Guard stops firing (it
+    adapts to her growing competence). Never imperative — she can always proceed; the stated reason is
+    captured as evidence. ONE per turn; SUPERSEDES Modulate for the same hunch (the host passes this hunch's
+    key to modulate_for_decision's ``exclude``). Inert unless reflection_guard_enabled; fail-open → []."""
+    if not config.settings.reflection_guard_enabled:
+        return []
+    if not context or not str(context).strip():
+        return []
+    floor = float(config.settings.reflection_surface_sim_floor)   # reuse Surface's relevance floor
+    import asyncio
+    try:
+        await _ensure_table(pool)
+        # Cheap pre-check: skip the per-turn embed + vector search when there is NO integrated FAILURE-kind
+        # hunch at all (the well-established band is applied per-hit below — the SQL can't cheaply compute the
+        # corroboration-blended label, and a strategy is OPTIONAL for Guard, unlike Modulate).
+        has_any = await pool.fetchval(
+            "SELECT 1 FROM symbol_self_observations WHERE owner_agent=$1 AND status='integrated' "
+            "AND reasoning_embedding IS NOT NULL AND kind = ANY($2::text[]) LIMIT 1",
+            owner_agent, list(_FAILURE_KINDS))
+        if not has_any:
+            return []
+        qvec = await asyncio.to_thread(_embed, embedder, str(context)[:2000])   # embed OFF the event loop
+        if not qvec:
+            return []
+        hits = await find_similar_self_observations(
+            pool, owner_agent, qvec, limit=8, min_sim=floor, status="integrated")
+    except Exception as e:  # noqa: BLE001
+        log.debug("guard retrieve failed: %s", e)
+        return []
+    chosen = None
+    for h in hits:                                       # top relevant WELL-ESTABLISHED failure-kind hunch
+        if h["kind"] not in _FAILURE_KINDS:              # Guard gates only on FAILURE-derived patterns
+            continue
+        conf, label = _live_confidence(h)
+        if label != "well-established":                  # Guard needs the TOP band (>= 0.7); weaker → Modulate
+            continue
+        strat = None                                     # a strategy is a BONUS (G4), not a requirement
+        try:
+            strat = await pool.fetchval(
+                "SELECT corrective_strategy FROM symbol_self_observations "
+                "WHERE owner_agent=$1 AND kind=$2 AND subject=$3", owner_agent, h["kind"], h["subject"])
+        except Exception as e:  # noqa: BLE001
+            log.debug("guard strategy fetch failed: %s", e)     # non-fatal — gate still fires without a step
+        chosen = {"kind": h["kind"], "subject": h["subject"], "observation": h["observation"],
+                  "confidence": conf, "confidence_label": label, "strategy": strat,
+                  "similarity": h.get("similarity")}
+        break
+    if chosen is None:
+        return []
+    if action_ref is None:
+        import uuid
+        action_ref = "guard:" + uuid.uuid4().hex
+    try:
+        await record_influence(pool, owner_agent, chosen["kind"], chosen["subject"],
+                               action_ref=action_ref, rung="guard", confidence=chosen["confidence"],
+                               strategy=chosen.get("strategy"))    # may be None — Guard can gate stepless
+    except Exception as e:  # noqa: BLE001
+        log.debug("guard influence record failed: %s", e)
     return [chosen]
 
 
@@ -861,10 +953,14 @@ async def _compute_action_outcome(pool, owner_agent: str, kind: str, subject: st
 
 
 async def record_influence(pool, owner_agent: str, kind: str, subject: str, *, action_ref=None,
-                           rung: str, confidence: float | None = None) -> int | None:
+                           rung: str, confidence: float | None = None,
+                           strategy: str | None = None) -> int | None:
     """Log that a self-observation INFLUENCED an action (Phase 2.0 provenance) — the front half of the
-    loop. Returns the influence id (resolve it later with the outcome), or None. Always records (the
-    ledger is observability even in shadow mode). Fail-open."""
+    loop. Returns the influence id (resolve it later with the outcome), or None. ``strategy`` (2.4a): the
+    corrective step ACTUALLY injected at this decision (Modulate always has one; Guard may fire without) —
+    recorded on the row so efficacy scores what was SHOWN, not the observation's later-changed strategy, and
+    a strategyless injection is never credited a phantom step. Always records (the ledger is observability
+    even in shadow mode). Fail-open."""
     kind, subject = _norm_key(kind, subject)
     rung = (rung or "").strip().lower()
     if kind not in _VALID_KINDS or not subject or rung not in _VALID_RUNGS:
@@ -874,15 +970,18 @@ async def record_influence(pool, owner_agent: str, kind: str, subject: str, *, a
         await _ensure_table(pool)
         rid = await pool.fetchval(
             "INSERT INTO symbol_self_observation_influences"
-            " (owner_agent, obs_kind, obs_subject, action_ref, rung, confidence_at_decision, created_at)"
-            " VALUES ($1,$2,$3,$4,$5,$6,$7)"
+            " (owner_agent, obs_kind, obs_subject, action_ref, rung, confidence_at_decision,"
+            "  injected_strategy, created_at)"
+            " VALUES ($1,$2,$3,$4,$5,$6,$7,$8)"
             # a repeat for the same (hunch, action) upserts the SAME row (dedup) — never a 2nd that would
             # double-count one action's outcome; a still-pending row stays pending (cause untouched).
             " ON CONFLICT (owner_agent, obs_kind, obs_subject, action_ref) DO UPDATE SET"
-            "  rung = EXCLUDED.rung, confidence_at_decision = EXCLUDED.confidence_at_decision"
+            "  rung = EXCLUDED.rung, confidence_at_decision = EXCLUDED.confidence_at_decision,"
+            "  injected_strategy = EXCLUDED.injected_strategy"
             " RETURNING id",
             owner_agent, kind, subject, (str(action_ref) if action_ref is not None else None),
-            rung, (float(confidence) if confidence is not None else None), now)
+            rung, (float(confidence) if confidence is not None else None),
+            (str(strategy) if strategy else None), now)
         return int(rid) if rid is not None else None
     except Exception as e:  # noqa: BLE001
         log.debug("record_influence failed: %s", e)
@@ -965,8 +1064,9 @@ async def resolve_influence(pool, influence_id: int, cause: str, *, weight: floa
 
 async def record_efficacy(pool, influence_id: int, efficacy: str, *, reason: str | None = None,
                           count_trial: bool = True) -> bool:
-    """Modulate 2.3c (Michelle's D2): stamp the OPERATIONAL-UTILITY verdict on a `modulate` influence —
-    did applying the corrective strategy actually help? This NEVER touches the hunch's strength (that is
+    """Modulate 2.3c (Michelle's D2): stamp the OPERATIONAL-UTILITY verdict on a strategy-bearing influence
+    (`modulate` or `guard` — Guard carries the Modulate step, G4) — did applying the corrective strategy
+    actually help? This NEVER touches the hunch's strength (that is
     ACCURACY, resolved separately). ``efficacy``: helped | neutral | hurt | untested. When ``count_trial``
     and the verdict is a real trial (not `untested`), the strategy's durable rollup on the observation is
     incremented (trials+1; score += +1/0/-1) — this survives the ledger prune and feeds 2.5 Consolidation.
@@ -989,7 +1089,7 @@ async def record_efficacy(pool, influence_id: int, efficacy: str, *, reason: str
         res = await pool.execute(
             "WITH claim AS ("
             " UPDATE symbol_self_observation_influences SET efficacy=$2, efficacy_reason=$3, efficacy_at=$4"
-            " WHERE id=$1 AND rung='modulate' AND efficacy IS NULL"
+            " WHERE id=$1 AND rung IN ('modulate','guard') AND efficacy IS NULL"
             " RETURNING owner_agent, obs_kind, obs_subject) "
             "UPDATE symbol_self_observations o "
             " SET corrective_efficacy_trials = o.corrective_efficacy_trials + $5,"
@@ -1250,23 +1350,26 @@ async def _llm_judge_efficacy(backends: list, model: str, items: list[dict], dig
 
 async def resolve_surface_influences(pool, owner_agent: str, backends: list, model: str, *,
                                      max_items: int = 12, timeout_s: float = 30.0) -> int:
-    """Phase 2.1b / 2.3b (deliberation back half — closes the loop): judge recent PENDING DECISION-TIME
-    influences (rung 'surface' AND 'modulate') against the agent's reasoning record and resolve them
-    (confirmed / refuted / abstain, conservative). Both rungs score HUNCH ACCURACY the same way — Surface
-    asks 'did I heed/ignore X and did it bear out', Modulate 'did the pattern the corrective step targets
-    hold' — so one judgment per HUNCH scores it at most once even if it was surfaced AND modulated across
-    turns (the sibling influences resolve as provenance-only). Runs on the reflection cadence; the strength
-    change applies only when reflection_learning_enabled (else shadow). Bounded, fail-open → 0."""
+    """Phase 2.1b / 2.3b / 2.4a (deliberation back half — closes the loop): judge recent PENDING
+    DECISION-TIME influences (rung 'surface', 'modulate' AND 'guard') against the agent's reasoning record and
+    resolve them (confirmed / refuted / abstain, conservative). All three rungs score HUNCH ACCURACY the same
+    way — Surface asks 'did I heed/ignore X and did it bear out', Modulate 'did the pattern the corrective step
+    targets hold', Guard 'did the well-established failure recur, or did a reasoned bypass succeed' (Michelle's
+    G3 quiet-it: a bypass-success is 'the failure did NOT hold this time' → refute → the hunch fades out of the
+    well-established band, so an over-cautious Guard stops firing). One judgment per HUNCH scores it at most
+    once even if it was surfaced AND modulated AND guarded across turns (the sibling influences resolve as
+    provenance-only). Runs on the reflection cadence; the strength change applies only when
+    reflection_learning_enabled (else shadow). Bounded, fail-open → 0."""
     if not backends or not model:
         return 0
     try:
         await _ensure_table(pool)
         rows = await pool.fetch(
-            "SELECT i.id, i.obs_kind, i.obs_subject, i.rung, o.observation, o.reasoning, o.corrective_strategy "
+            "SELECT i.id, i.obs_kind, i.obs_subject, i.rung, i.injected_strategy, o.observation, o.reasoning "
             "FROM symbol_self_observation_influences i "
             "JOIN symbol_self_observations o ON o.owner_agent = i.owner_agent "
             "  AND o.kind = i.obs_kind AND o.subject = i.obs_subject "
-            "WHERE i.owner_agent = $1 AND i.rung IN ('surface','modulate') AND i.cause IS NULL "
+            "WHERE i.owner_agent = $1 AND i.rung IN ('surface','modulate','guard') AND i.cause IS NULL "
             "ORDER BY i.created_at ASC LIMIT $2", owner_agent, int(max_items))
     except Exception as e:  # noqa: BLE001
         log.debug("resolve_surface_influences fetch failed: %s", e)
@@ -1275,17 +1378,21 @@ async def resolve_surface_influences(pool, owner_agent: str, backends: list, mod
         return 0
     by_hunch: dict = {}
     details: dict = {}
-    modulate_ids: dict = {}                             # 2.3c: modulate influence ids per hunch (for efficacy)
+    strategy_ids: dict = {}                             # 2.3c/2.4a: strategy-bearing influence ids per hunch
     strategies: dict = {}                               # 2.3c: the injected corrective strategy per hunch
     for r in rows:
         key = _norm_key(r["obs_kind"], r["obs_subject"])
         by_hunch.setdefault(key, []).append(int(r["id"]))
         details.setdefault(key, {"kind": key[0], "subject": key[1],
                                  "observation": r["observation"], "reasoning": r["reasoning"]})
-        if r["rung"] == "modulate":
-            modulate_ids.setdefault(key, []).append(int(r["id"]))
-            if r["corrective_strategy"] and key not in strategies:
-                strategies[key] = r["corrective_strategy"]
+        # efficacy applies to any influence that ACTUALLY INJECTED a corrective step — Modulate (always) and
+        # Guard when it carried one (Michelle's G4). Keyed on the INFLUENCE's injected_strategy, not the
+        # observation's current one, so a stepless Guard is never credited a phantom step and a strategy
+        # derived AFTER this injection can't corrupt the rollup (the review's P2). Surface never has a step.
+        if r["rung"] in ("modulate", "guard") and r["injected_strategy"]:
+            strategy_ids.setdefault(key, []).append(int(r["id"]))
+            if key not in strategies:
+                strategies[key] = r["injected_strategy"]
     digest = await _gather_reasoning_digest(pool, owner_agent)
     if _digest_is_thin(digest):                         # nothing to judge against yet — leave pending (LOW-4)
         return 0
@@ -1314,11 +1421,12 @@ async def resolve_surface_influences(pool, owner_agent: str, backends: list, mod
             r = await resolve_influence(pool, iid, cause, score=(idx == 0), refute_reason=reason)
             if r is not None:
                 n += 1
-        # 2.3c: stamp EFFICACY on this hunch's modulate influences — count ONE trial per hunch per pass (the
-        # first modulate id), the rest provenance-only, so repeated injections don't inflate the track record.
+        # 2.3c: stamp EFFICACY on this hunch's strategy-bearing (modulate/guard) influences — count ONE trial
+        # per hunch per pass (the first id), the rest provenance-only, so repeated injections (across turns or
+        # via both rungs) don't inflate the track record.
         ev = eff_verdicts.get(key)
         if ev:
-            for midx, iid in enumerate(modulate_ids.get(key, [])):
+            for midx, iid in enumerate(strategy_ids.get(key, [])):
                 await record_efficacy(pool, iid, ev.get("efficacy", "untested"),
                                       reason=ev.get("reason"), count_trial=(midx == 0))
     return n

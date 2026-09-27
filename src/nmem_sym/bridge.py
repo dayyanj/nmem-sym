@@ -4479,11 +4479,12 @@ class SymbolBridge:
             log.debug("surface_for_decision failed: %s", e)
             return []
 
-    async def modulate_for_decision(self, context, *, action_ref=None) -> list[dict]:
+    async def modulate_for_decision(self, context, *, action_ref=None, exclude=None) -> list[dict]:
         """Phase 2.3 Modulate: the ONE most relevant approach-bearing hunch (moderate+) with a pre-derived
         corrective strategy, returned as a concrete strategy PROPOSITION the host injects into deliberation
-        (and recorded as a pending `modulate` influence for the learning spine). Owner-scoped, inert unless
-        reflection_modulate_enabled, fail-open → [] (never blocks a turn)."""
+        (and recorded as a pending `modulate` influence for the learning spine). ``exclude``: (kind, subject)
+        keys a stronger rung already spoke to this turn (Guard 2.4 supersedes Modulate + carries its step —
+        Michelle's G4). Owner-scoped, inert unless reflection_modulate_enabled, fail-open → []."""
         if not config.settings.reflection_modulate_enabled:
             return []
         try:
@@ -4491,9 +4492,27 @@ class SymbolBridge:
             embedder = getattr(self._graph, "_embedder", None) or getattr(self._graph, "embedder", None)
             return await reflection.modulate_for_decision(
                 self._graph.pool, self.effective_owner(), context,
-                embedder=embedder, action_ref=action_ref)
+                embedder=embedder, action_ref=action_ref, exclude=exclude)
         except Exception as e:  # noqa: BLE001
             log.debug("modulate_for_decision failed: %s", e)
+            return []
+
+    async def guard_for_decision(self, context, *, action_ref=None) -> list[dict]:
+        """Phase 2.4 Guard: the ONE most relevant WELL-ESTABLISHED failure-kind hunch, returned as a
+        HIGH-FRICTION gate PROPOSITION the host injects ('you've failed this way before — pause & verify;
+        state a reason to proceed') CARRYING the hunch's corrective step (Michelle's G4). A gate, not a wall
+        — never imperative. Recorded as a pending `guard` influence (the resolver scores accuracy incl. the
+        G3 quiet-it + efficacy). Owner-scoped, inert unless reflection_guard_enabled, fail-open → []."""
+        if not config.settings.reflection_guard_enabled:
+            return []
+        try:
+            from nmem_sym import reflection
+            embedder = getattr(self._graph, "_embedder", None) or getattr(self._graph, "embedder", None)
+            return await reflection.guard_for_decision(
+                self._graph.pool, self.effective_owner(), context,
+                embedder=embedder, action_ref=action_ref)
+        except Exception as e:  # noqa: BLE001
+            log.debug("guard_for_decision failed: %s", e)
             return []
 
     async def _recent_engaged_node_ids(self, *, rows: int = 20, cap: int = 60) -> list[int]:
@@ -7736,10 +7755,11 @@ class SymbolBridge:
                 log.info("[reflection] recorded %d self-observation(s) for %s", n, self.effective_owner())
         except Exception as e:  # noqa: BLE001 — reflection must never break the tick
             log.debug("reflection run failed: %s", e)
-        # Phase 2.1b / 2.3b: close the DELIBERATION loop — judge recent pending surface AND modulate
-        # influences against the record and resolve them (scores apply only when reflection_learning_enabled;
-        # else shadow). Fires when EITHER deliberation rung is on. Fail-open.
-        if config.settings.reflection_surface_enabled or config.settings.reflection_modulate_enabled:
+        # Phase 2.1b / 2.3b / 2.4a: close the DELIBERATION loop — judge recent pending surface, modulate AND
+        # guard influences against the record and resolve them (scores apply only when
+        # reflection_learning_enabled; else shadow). Fires when ANY deliberation rung is on. Fail-open.
+        if (config.settings.reflection_surface_enabled or config.settings.reflection_modulate_enabled
+                or config.settings.reflection_guard_enabled):
             try:
                 from nmem_sym import reflection
                 r = await reflection.resolve_surface_influences(

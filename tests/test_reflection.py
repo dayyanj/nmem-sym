@@ -44,7 +44,7 @@ class _Pool:
             # claim won AND the obs row exists (deltas may be 0 for untested/sibling), else "UPDATE 0".
             (iid, efficacy, reason, now, trials_delta, score_delta) = args
             inf = self.influences.get(iid)
-            if inf is not None and inf.get("rung") == "modulate" and inf.get("efficacy") is None:
+            if inf is not None and inf.get("rung") in ("modulate", "guard") and inf.get("efficacy") is None:
                 inf.update(efficacy=efficacy, efficacy_reason=reason, efficacy_at=now)
                 r = self.rows.get((inf["owner_agent"], inf["obs_kind"], inf["obs_subject"]))
                 if r is not None:
@@ -109,6 +109,13 @@ class _Pool:
             owner, kind, subject = args[0], args[1], args[2]
             r = self.rows.get((owner, kind, subject))
             return r.get("corrective_strategy") if r else None
+        if "SELECT 1 FROM symbol_self_observations" in sql and "kind = ANY" in sql:  # guard pre-check
+            owner, kinds = args[0], args[1]
+            for (o, k, _s), v in self.rows.items():
+                if (o == owner and v.get("status") == "integrated"
+                        and v.get("reasoning_embedding") is not None and k in kinds):
+                    return 1
+            return None
         if "SELECT 1 FROM symbol_self_observations" in sql:                   # surface pre-check
             owner = args[0]
             for (o, _k, _s), v in self.rows.items():
@@ -116,19 +123,21 @@ class _Pool:
                     return 1
             return None
         if "INSERT INTO symbol_self_observation_influences" in sql:           # record_influence (upsert)
-            owner, obs_kind, obs_subject, action_ref, rung, conf, now = args
+            owner, obs_kind, obs_subject, action_ref, rung, conf, injected, now = args
             if action_ref is not None:                   # dedup on (owner, kind, subject, action_ref)
                 for inf in self.influences.values():
                     if (inf["owner_agent"], inf["obs_kind"], inf["obs_subject"], inf["action_ref"]) \
                             == (owner, obs_kind, obs_subject, action_ref):
                         inf["rung"], inf["confidence_at_decision"] = rung, conf   # ON CONFLICT DO UPDATE
+                        inf["injected_strategy"] = injected
                         return inf["id"]
             iid = self._next_id
             self._next_id += 1
             self.influences[iid] = {
                 "id": iid, "owner_agent": owner, "obs_kind": obs_kind, "obs_subject": obs_subject,
                 "action_ref": action_ref, "rung": rung, "confidence_at_decision": conf,
-                "cause": None, "applied": False, "delta": None, "created_at": now, "resolved_at": None}
+                "injected_strategy": injected, "cause": None, "applied": False, "delta": None,
+                "created_at": now, "resolved_at": None}
             return iid
         return None
 
@@ -158,7 +167,7 @@ class _Pool:
             owner, limit = args[0], args[1]
             out = []
             for inf in self.influences.values():
-                if (inf["owner_agent"] == owner and inf["rung"] in ("surface", "modulate")
+                if (inf["owner_agent"] == owner and inf["rung"] in ("surface", "modulate", "guard")
                         and inf["cause"] is None):
                     obs = self.rows.get((owner, inf["obs_kind"], inf["obs_subject"]))
                     if obs is None:                                          # JOIN drops a missing hunch
@@ -166,7 +175,7 @@ class _Pool:
                     out.append({"id": inf["id"], "obs_kind": inf["obs_kind"],
                                 "obs_subject": inf["obs_subject"], "rung": inf["rung"],
                                 "observation": obs.get("observation"), "reasoning": obs.get("reasoning"),
-                                "corrective_strategy": obs.get("corrective_strategy")})
+                                "injected_strategy": inf.get("injected_strategy")})
             return sorted(out, key=lambda r: r["id"])[:limit]
         if "FROM symbol_probe_proposals" in sql and "interference = 'low'" in sql:   # run_probe_execution
             owner, limit = args[0], args[1]
@@ -1471,8 +1480,8 @@ async def test_resolver_captures_efficacy_alongside_accuracy(monkeypatch):
     pool = _Pool()
     _seed_modulate_obs(pool, kind="bias", subject="path-fixation", strength=0.6,
                        corrective_strategy="[try-alternative] pivot")
-    iid = await refl.record_influence(pool, "m", "bias", "path-fixation",
-                                      action_ref="turnM", rung="modulate", confidence=0.5)
+    iid = await refl.record_influence(pool, "m", "bias", "path-fixation", action_ref="turnM",
+                                      rung="modulate", confidence=0.5, strategy="[try-alternative] pivot")
 
     async def fake_judge(backends, model, hunches, digest, timeout_s):
         return {0: {"verdict": "confirmed", "reason": None}}           # accuracy: pattern held
@@ -1530,7 +1539,8 @@ async def test_resolver_efficacy_judge_failure_leaves_unstamped(monkeypatch):
     _seed_modulate_obs(pool, kind="bias", subject="path-fixation", strength=0.6,
                        corrective_strategy="[try-alternative] pivot")
     iid = await refl.record_influence(pool, "m", "bias", "path-fixation",
-                                      action_ref="turnM", rung="modulate", confidence=0.5)
+                                      action_ref="turnM", rung="modulate", confidence=0.5,
+                                      strategy="[try-alternative] pivot")
 
     async def fake_judge(backends, model, hunches, digest, timeout_s):
         return {0: {"verdict": "confirmed", "reason": None}}
@@ -1556,10 +1566,10 @@ async def test_resolver_efficacy_one_trial_across_repeat_injections(monkeypatch)
     pool = _Pool()
     _seed_modulate_obs(pool, kind="bias", subject="path-fixation", strength=0.6,
                        corrective_strategy="[try-alternative] pivot")
-    iid1 = await refl.record_influence(pool, "m", "bias", "path-fixation",
-                                       action_ref="turn1", rung="modulate", confidence=0.5)
-    iid2 = await refl.record_influence(pool, "m", "bias", "path-fixation",
-                                       action_ref="turn2", rung="modulate", confidence=0.5)
+    iid1 = await refl.record_influence(pool, "m", "bias", "path-fixation", action_ref="turn1",
+                                       rung="modulate", confidence=0.5, strategy="[try-alternative] pivot")
+    iid2 = await refl.record_influence(pool, "m", "bias", "path-fixation", action_ref="turn2",
+                                       rung="modulate", confidence=0.5, strategy="[try-alternative] pivot")
 
     async def fake_judge(backends, model, hunches, digest, timeout_s):
         return {0: {"verdict": "abstain", "reason": None}}
@@ -1578,3 +1588,201 @@ async def test_resolver_efficacy_one_trial_across_repeat_injections(monkeypatch)
     assert pool.influences[iid2]["efficacy"] == "helped"             # both stamped (provenance)
     track = await refl.corrective_efficacy(pool, "m", "bias", "path-fixation")
     assert track["trials"] == 1 and track["score"] == 1.0            # counted ONCE, not twice
+
+
+# ── Phase 2.4 Guard — the high-friction gate (Michelle's safety rung, co-designed 2026-09-27) ───────
+@pytest.mark.asyncio
+async def test_guard_off_by_default(monkeypatch):
+    monkeypatch.setattr(config.settings, "reflection_guard_enabled", False)
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="repeats a dead-end", corrective_strategy="[verify] x")
+    assert await refl.guard_for_decision(pool, "m", "some context", embedder=_Emb()) == []
+
+
+@pytest.mark.asyncio
+async def test_guard_fires_on_well_established_failure_carrying_the_step(monkeypatch):
+    # G4: a well-established failure hunch gates AND carries its corrective step; records a `guard` influence.
+    monkeypatch.setattr(config.settings, "reflection_guard_enabled", True)
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="repeats a dead-end",
+                       corrective_strategy="[try-alternative] pivot on repeat")
+
+    async def fake_similar(pool_, owner, query, **k):
+        return [_mod_hit("bias", "repeats a dead-end", 0.9, 5)]        # score 0.95 → well-established
+
+    monkeypatch.setattr(refl, "find_similar_self_observations", fake_similar)
+    out = await refl.guard_for_decision(pool, "m", "about to retry the same call", embedder=_Emb(),
+                                        action_ref="turnG")
+    assert len(out) == 1
+    assert out[0]["confidence_label"] == "well-established"
+    assert out[0]["strategy"] == "[try-alternative] pivot on repeat"   # carries the Modulate step (G4)
+    pend = await refl.pending_influences(pool, "m", "turnG")
+    assert len(pend) == 1 and pend[0]["rung"] == "guard"              # provenance recorded as GUARD
+
+
+@pytest.mark.asyncio
+async def test_guard_skips_moderate_and_nonfailure(monkeypatch):
+    # Only WELL-ESTABLISHED FAILURE-kind hunches gate. Moderate→Modulate's job; non-failure kind→never Guard.
+    monkeypatch.setattr(config.settings, "reflection_guard_enabled", True)
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="moderate-fail", corrective_strategy="[verify] a")
+    _seed_modulate_obs(pool, kind="strength", subject="well-est-strength", corrective_strategy="[verify] b")
+
+    async def fake_similar(pool_, owner, query, **k):
+        return [_mod_hit("strength", "well-est-strength", 0.9, 5),     # well-established but NOT a failure kind
+                _mod_hit("bias", "moderate-fail", 0.6, 3)]             # failure kind but only moderately held
+
+    monkeypatch.setattr(refl, "find_similar_self_observations", fake_similar)
+    out = await refl.guard_for_decision(pool, "m", "ctx", embedder=_Emb(), action_ref="t")
+    assert out == []
+    assert await refl.pending_influences(pool, "m", "t") == []
+
+
+@pytest.mark.asyncio
+async def test_guard_fires_without_a_strategy(monkeypatch):
+    # A strategy is a BONUS, not a requirement — the gate itself is the value (unlike Modulate).
+    monkeypatch.setattr(config.settings, "reflection_guard_enabled", True)
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="calibration", subject="overconfident-on-X", corrective_strategy=None)
+
+    async def fake_similar(pool_, owner, query, **k):
+        return [_mod_hit("calibration", "overconfident-on-X", 0.8, 5)]  # well-established, no strategy
+
+    monkeypatch.setattr(refl, "find_similar_self_observations", fake_similar)
+    out = await refl.guard_for_decision(pool, "m", "ctx", embedder=_Emb(), action_ref="t")
+    assert len(out) == 1 and out[0]["strategy"] is None                # gates anyway
+    assert (await refl.pending_influences(pool, "m", "t"))[0]["rung"] == "guard"
+
+
+@pytest.mark.asyncio
+async def test_modulate_excludes_a_guarded_hunch(monkeypatch):
+    # G4 supersession: when Guard already spoke to a hunch, Modulate must NOT double-inject it.
+    monkeypatch.setattr(config.settings, "reflection_modulate_enabled", True)
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="repeats a dead-end", strength=0.6,
+                       corrective_strategy="[try-alternative] pivot")
+
+    async def fake_similar(pool_, owner, query, **k):
+        return [_mod_hit("bias", "repeats a dead-end", 0.6, 3)]
+
+    monkeypatch.setattr(refl, "find_similar_self_observations", fake_similar)
+    # without exclude → Modulate fires
+    out1 = await refl.modulate_for_decision(pool, "m", "ctx", embedder=_Emb(), action_ref="t1")
+    assert len(out1) == 1
+    # with the hunch excluded (Guard took it) → Modulate stays silent
+    out2 = await refl.modulate_for_decision(pool, "m", "ctx", embedder=_Emb(), action_ref="t2",
+                                            exclude={("bias", "repeats a dead-end")})
+    assert out2 == []
+    assert await refl.pending_influences(pool, "m", "t2") == []
+
+
+@pytest.mark.asyncio
+async def test_resolver_scores_guard_accuracy_and_efficacy(monkeypatch):
+    # Guard reuses the whole back half: accuracy (confirmed here) + efficacy (2.3c), belief frozen in shadow.
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", False)
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="repeats a dead-end", strength=0.8,
+                       corrective_strategy="[try-alternative] pivot")
+    iid = await refl.record_influence(pool, "m", "bias", "repeats a dead-end", action_ref="turnG",
+                                      rung="guard", confidence=0.9, strategy="[try-alternative] pivot")
+
+    async def fake_judge(backends, model, hunches, digest, timeout_s):
+        return {0: {"verdict": "confirmed", "reason": None}}          # the failure recurred → hunch holds
+
+    async def fake_eff(backends, model, items, digest, timeout_s):
+        return {0: {"efficacy": "helped", "reason": "pausing avoided the loop"}}
+
+    async def fat_digest(pool_, owner, **k):
+        return {"episodes": [{"id": i} for i in range(5)], "calibration": {"confirmed": {"n": 3}}}
+
+    monkeypatch.setattr(refl, "_llm_judge_hunches", fake_judge)
+    monkeypatch.setattr(refl, "_llm_judge_efficacy", fake_eff)
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", fat_digest)
+    n = await refl.resolve_surface_influences(pool, "m", ["http://x"], "model")
+    assert n == 1
+    assert pool.influences[iid]["cause"] == "confirmed"              # accuracy scored
+    assert pool.influences[iid]["applied"] is False                  # shadow: belief frozen
+    assert pool.influences[iid]["efficacy"] == "helped"             # efficacy captured on the guard influence
+    track = await refl.corrective_efficacy(pool, "m", "bias", "repeats a dead-end")
+    assert track["trials"] == 1 and track["score"] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_resolver_guard_quiet_it_refute(monkeypatch):
+    # G3 quiet-it: a reasoned bypass that SUCCEEDS reads as 'the failure did NOT recur' → refute. In shadow it
+    # records the refute (applied=False); with learning on this is what drops the hunch out of well-established.
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", False)
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="repeats a dead-end", strength=0.8,
+                       corrective_strategy="[try-alternative] pivot")
+    iid = await refl.record_influence(pool, "m", "bias", "repeats a dead-end",
+                                      action_ref="turnG", rung="guard", confidence=0.9)
+
+    async def fake_judge(backends, model, hunches, digest, timeout_s):
+        return {0: {"verdict": "refuted", "reason": "data_drift"}}    # bypassed with reason, succeeded
+
+    async def fat_digest(pool_, owner, **k):
+        return {"episodes": [{"id": i} for i in range(5)], "calibration": {"confirmed": {"n": 3}}}
+
+    monkeypatch.setattr(refl, "_llm_judge_hunches", fake_judge)
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", fat_digest)
+    n = await refl.resolve_surface_influences(pool, "m", ["http://x"], "model")
+    assert n == 1
+    assert pool.influences[iid]["cause"] == "refuted"               # quiet-it: the over-cautious guard fades
+
+
+@pytest.mark.asyncio
+async def test_strategyless_guard_is_never_credited_efficacy(monkeypatch):
+    # Review P2: a Guard that fired WITHOUT a step must not be scored for efficacy — even if the observation
+    # later gains a corrective_strategy (derived after the injection). Efficacy keys on the INFLUENCE's
+    # injected_strategy (NULL here), not the obs's current one, so no phantom trial corrupts the rollup.
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", False)
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="repeats a dead-end", strength=0.8,
+                       corrective_strategy=None)                     # no strategy at injection time
+    iid = await refl.record_influence(pool, "m", "bias", "repeats a dead-end", action_ref="turnG",
+                                      rung="guard", confidence=0.9, strategy=None)   # stepless gate
+    assert pool.influences[iid]["injected_strategy"] is None
+    # a strategy is derived LATER (simulating derive_corrective_strategies between injection and resolution)
+    pool.rows[("m", "bias", "repeats a dead-end")]["corrective_strategy"] = "[verify] added-after-the-fact"
+
+    async def fake_judge(backends, model, hunches, digest, timeout_s):
+        return {0: {"verdict": "confirmed", "reason": None}}
+
+    async def boom_eff(backends, model, items, digest, timeout_s):
+        raise AssertionError("efficacy must NOT run for a strategyless injection")
+
+    async def fat_digest(pool_, owner, **k):
+        return {"episodes": [{"id": i} for i in range(5)], "calibration": {"confirmed": {"n": 3}}}
+
+    monkeypatch.setattr(refl, "_llm_judge_hunches", fake_judge)
+    monkeypatch.setattr(refl, "_llm_judge_efficacy", boom_eff)
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", fat_digest)
+    n = await refl.resolve_surface_influences(pool, "m", ["http://x"], "model")
+    assert n == 1 and pool.influences[iid]["cause"] == "confirmed"   # accuracy still scores
+    assert pool.influences[iid].get("efficacy") is None             # NO phantom efficacy trial
+    track = await refl.corrective_efficacy(pool, "m", "bias", "repeats a dead-end")
+    assert track["trials"] == 0                                      # rollup uncorrupted
+
+
+@pytest.mark.asyncio
+async def test_faded_hunch_no_longer_trips_guard(monkeypatch):
+    # Review P2: confidence is graded on LIVE (decayed) strength — a once-well-established failure hunch that
+    # has since faded must drop below the well-established band and stop gating.
+    import time as _t
+    monkeypatch.setattr(config.settings, "reflection_guard_enabled", True)
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="stale-fixation", corrective_strategy="[verify] x")
+    tau = float(config.settings.reflection_decay_tau_s)
+    old = _t.time() - 2.0 * tau                                     # ~2 decay constants ago → strength * e^-2
+
+    async def fake_similar(pool_, owner, query, **k):
+        # stored strength 0.9 + 5 corroborations reads 0.95 (well-established) ONLY if not decayed;
+        # last_reinforced 2*tau ago drags live strength to ~0.12 → score well below 0.7.
+        return [{"kind": "bias", "subject": "stale-fixation", "observation": "o", "reasoning": "r",
+                 "status": "integrated", "strength": 0.9, "evidence_count": 5,
+                 "last_reinforced": old, "similarity": 0.6}]
+
+    monkeypatch.setattr(refl, "find_similar_self_observations", fake_similar)
+    out = await refl.guard_for_decision(pool, "m", "ctx", embedder=_Emb(), action_ref="t")
+    assert out == []                                                # faded → no longer well-established → no gate
