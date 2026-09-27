@@ -453,24 +453,35 @@ _REFLECT_SCHEMA = {
 }
 
 
-async def _gather_reasoning_digest(pool, owner_agent: str, *, limit: int = 25) -> dict:
+async def _gather_reasoning_digest(pool, owner_agent: str, *, limit: int = 25,
+                                   isolated: bool = False) -> dict:
     """A compact digest of the agent's OWN recent reasoning — the 'curriculum' the reflection reads:
     recent episodes (predicted vs actual, status, lessons, dead-ends), prediction calibration (confidence
     vs outcome), and the top surprise sources. Owner-scoped where the column exists; predictions/surprise
-    are global (isolated-agent assumption, like the rest of report-back/postmortem). Fail-open per part."""
+    are global (isolated-agent assumption, like the rest of report-back/postmortem). Fail-open per part.
+    ``isolated``: on a single-tenant DB, read owner-stamped AND NULL-owned episodes in ONE ordered window
+    (postmortem_mode='off' writes NULL owners; a stale owner-stamped row must not hide newer NULL-owned
+    outcomes — the review's P2), so the resolver judges a 2.4b thrash influence against the SAME evidence the
+    gate saw. Default False preserves the legacy owner-then-unscoped-fallback for existing callers."""
     digest: dict = {"episodes": [], "calibration": {}, "surprises": []}
     _EP_COLS = ("SELECT id, source, action_type, status, predicted_outcome, actual_outcome, "
                 "confidence_before, confidence_after, lessons, error_text, verification_reason "
                 "FROM symbol_episodes ")
     try:
-        rows = await pool.fetch(
-            _EP_COLS + "WHERE owner_agent = $1 ORDER BY created_at DESC LIMIT $2",
-            owner_agent, int(limit))
+        if isolated:                                    # single-tenant: owner-stamped OR NULL-owned, one window
+            rows = await pool.fetch(
+                _EP_COLS + "WHERE owner_agent = $1 OR owner_agent IS NULL ORDER BY created_at DESC LIMIT $2",
+                owner_agent, int(limit))
+        else:
+            rows = await pool.fetch(
+                _EP_COLS + "WHERE owner_agent = $1 ORDER BY created_at DESC LIMIT $2",
+                owner_agent, int(limit))
         # Fallback: under postmortem_mode="off" episodes are written with owner_agent NULL, so the
         # owner-scoped read comes back empty and reflection would be a silent no-op forever (adversarial
         # finding #1). On an isolated single-agent DB (michelle) every episode is this agent's regardless,
         # so read unscoped when scoping yields nothing. On a shared graph reflection is default-OFF, so
-        # this fallback never mixes agents there.
+        # this fallback never mixes agents there. (When isolated the combined query above already covers
+        # NULL-owned, so this only trips for a truly empty owner+NULL isolated DB — a harmless no-op.)
         if not rows:
             rows = await pool.fetch(_EP_COLS + "ORDER BY created_at DESC LIMIT $1", int(limit))
         digest["episodes"] = [dict(r) for r in rows]
@@ -505,9 +516,13 @@ def _build_reflect_prompt(digest: dict, affect: str | None) -> str:
     import json as _json
     eps = []
     for e in (digest.get("episodes") or [])[:25]:
+        # verification_reason carries the falsification signal the resolver needs — notably the 'thrash:'
+        # no-progress marker that a 2.4b guard influence is attributed to (else the judge can't tell thrashing
+        # from an ordinary blocked outcome and can't substantiate the hunch — the review's P2).
         eps.append({k: e.get(k) for k in ("id", "action_type", "status", "predicted_outcome",
                                           "actual_outcome", "confidence_before", "confidence_after",
-                                          "lessons", "error_text") if e.get(k) not in (None, "")})
+                                          "lessons", "error_text", "verification_reason")
+                    if e.get(k) not in (None, "")})
     parts = ["MY RECENT REASONING EPISODES (id → what/outcome):\n" + _json.dumps(eps, default=str)[:6000]]
     if digest.get("calibration"):
         parts.append("MY PREDICTION CALIBRATION (confidence vs outcome): "
@@ -892,6 +907,164 @@ async def guard_for_decision(pool, owner_agent: str, context, *, embedder=None,
     except Exception as e:  # noqa: BLE001
         log.debug("guard influence record failed: %s", e)
     return [chosen]
+
+
+# ── Phase 2.4b: the verification-availability gate — the hunch-independent 'dark room' (Michelle's G1) ──
+_THRASH_MARKER = "repeated attempts made no progress"   # the phrase UNIQUE to thrash reasons — the Unknown
+                                                        # Unknown; auth/capability 'walls' never carry it.
+
+
+def _thrash_task(reason: str) -> str:
+    """The TASK portion of a thrash verification_reason (the topic she's stuck on), stripped of the constant
+    'Blocked… thrash:' / '. What would unblock it…' boilerplate so topic-matching sees the task, not the frame."""
+    r = reason or ""
+    if "thrash:" in r:
+        r = r.split("thrash:", 1)[1]
+    return r.split(". What would unblock", 1)[0].strip()
+
+
+def _cosine(a, b) -> float:
+    """Cosine similarity of two equal-length vectors. 0.0 on any degenerate input."""
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    import math
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    return (dot / (na * nb)) if na and nb else 0.0
+
+
+def _embed_raw(embedder, text: str):
+    """Embed to a RAW float list (for in-process cosine), not the pgvector-text string ``_embed`` returns for
+    binding. Fail-open → None."""
+    if embedder is None or not text:
+        return None
+    try:
+        vec = embedder.embed(text)
+        return vec.tolist() if hasattr(vec, "tolist") else list(vec)
+    except Exception as e:  # noqa: BLE001
+        log.debug("raw embed failed: %s", e)
+        return None
+
+
+async def _recent_thrash(pool, owner_agent: str, window: int,
+                         *, isolated: bool = False) -> tuple[int, int, list]:
+    """Recent THRASH episodes (Michelle's 'dark room' — no-progress-no-clear-reason) over the last ``window``
+    episodes: returns (thrash_count, total_count, task_list) — the DISTINCT recent thrash TASK texts, each
+    individually bounded (so a burst of unrelated long tasks can't truncate a still-in-window repeated topic
+    out of the match — the review's P2; matched one-by-one, not as a truncated concatenation). The phrase
+    ``_THRASH_MARKER`` appears ONLY on thrash reasons, so auth/capability 'walls' (verified, actionable — a
+    Known Unknown) are naturally EXCLUDED (H1). The task text lets the caller check whether THIS turn is about
+    what's been thrashing (scoped, not just 'some failure hunch is relevant'). OWNERSHIP: an isolated agent's
+    episodes may be owner-stamped OR NULL-owned (postmortem_mode='off' writes NULL) — sometimes MIXED — so for
+    ``isolated`` we read owner-OR-NULL in ONE ordered window (a stale owner-stamped row must not hide newer
+    NULL-owned outcomes — the review's P2). On a SHARED graph we read STRICTLY the owner (never another
+    agent's episodes); if that DB writes NULL-owned episodes the gate is intentionally inert there (safe, not
+    operational — enabling it on a shared graph additionally needs postmortem owner-stamping). Read-only,
+    fail-open → (0,0,'')."""
+    try:
+        if isolated:                                    # single-tenant: owner-stamped AND NULL-owned are hers
+            rows = await pool.fetch(
+                "SELECT verification_reason FROM symbol_episodes "
+                "WHERE owner_agent = $1 OR owner_agent IS NULL ORDER BY created_at DESC LIMIT $2",
+                owner_agent, int(window))
+        else:                                           # shared graph: STRICTLY this owner (no cross-agent read)
+            rows = await pool.fetch(
+                "SELECT verification_reason FROM symbol_episodes WHERE owner_agent = $1 "
+                "ORDER BY created_at DESC LIMIT $2", owner_agent, int(window))
+        total = len(rows)
+        thrash_reasons = [r["verification_reason"] for r in rows
+                          if _THRASH_MARKER in (r["verification_reason"] or "").lower()]
+        tasks: list = []                                # DISTINCT tasks, most-recent-first, each bounded
+        seen: set = set()
+        for r in thrash_reasons:
+            t = _thrash_task(r)[:300]
+            if t and t not in seen:
+                seen.add(t)
+                tasks.append(t)
+            if len(tasks) >= 8:                         # bound the per-task embeds (topics, not repeats)
+                break
+        return len(thrash_reasons), total, tasks
+    except Exception as e:  # noqa: BLE001
+        log.debug("recent thrash count failed: %s", e)
+        return 0, 0, []
+
+
+async def thrash_gate_for_decision(pool, owner_agent: str, context, *, embedder=None,
+                                   action_ref=None, isolated: bool = False) -> list[dict]:
+    """Phase 2.4b Guard (Michelle's G1) — the hunch-INDEPENDENT verification-availability gate. When recent
+    episodes show a run of THRASH (the 'dark room': no progress, no clear reason — distinct from an
+    auth/capability 'wall', which is a verified, actionable Known Unknown), return ONE high-friction gate
+    PROPOSITION for the host ('you've been going in circles here with no way to confirm progress — pause; a
+    read-only check, or a different move?'). Fires SCOPED (a failure-kind hunch is relevant to THIS turn = you
+    are re-entering the SAME dark room) or GLOBAL (thrash density over a threshold = 'dizzy', regardless of
+    topic). H3(b): attributes a `guard` influence to that failure hunch so the live thrash becomes evidence
+    that STRENGTHENS the learned belief — over ticks it crosses the well-established band and the 2.4a
+    hunch-gate takes over (reactive circuit-breaker → proactive governor). Never imperative; the host runs
+    2.4a FIRST (one guard voice/turn). Inert unless reflection_guard_thrash_enabled; fail-open → []."""
+    if not config.settings.reflection_guard_thrash_enabled:
+        return []
+    if not context or not str(context).strip():
+        return []
+    window = int(config.settings.reflection_guard_thrash_window)
+    thrash_n, total_n, thrash_tasks = await _recent_thrash(pool, owner_agent, window, isolated=isolated)
+    if thrash_n < int(config.settings.reflection_guard_thrash_min):   # not enough dark-room signal to arm
+        return []
+    density = (thrash_n / total_n) if total_n else 0.0
+    glob = density >= float(config.settings.reflection_guard_thrash_global_ratio)   # 'dizzy' — topic-agnostic
+    floor = float(config.settings.reflection_surface_sim_floor)
+    import asyncio
+    # SCOPED (Michelle's primary): is THIS turn about what she's been THRASHING on? Compare the current
+    # context to EACH distinct recent thrash task (individually, so an unrelated burst can't hide a relevant
+    # repeated topic — the review's P2) and take the max. Genuinely ties the trigger to the thrashing episodes
+    # (not merely 'some failure hunch is relevant to the turn'). Embeds OFF the event loop.
+    qraw = await asyncio.to_thread(_embed_raw, embedder, str(context)[:2000])
+    topic_match = False
+    if qraw:
+        for _task in thrash_tasks:
+            traw = await asyncio.to_thread(_embed_raw, embedder, _task)
+            if traw and _cosine(qraw, traw) >= floor:
+                topic_match = True
+                break
+    if not (topic_match or glob):                       # armed, but neither trigger met → stay silent
+        return []
+    out = {"trigger": "scoped" if topic_match else "global", "thrash_n": thrash_n, "total_n": total_n,
+           "density": round(density, 3)}
+    # ATTRIBUTION (H3b) ONLY on a SCOPED trigger: the live thrash is evidence for a failure hunch relevant to
+    # THIS (thrash-matched) topic. A GLOBAL 'dizzy' trigger fires the warning REACTIVELY with NO attribution —
+    # attaching an unrelated belief by strength would misattribute + corrupt scoring (the review's P2b; and
+    # the documented H3 decision to skip attribution when nothing is close enough).
+    if topic_match:
+        chosen = None
+        try:
+            await _ensure_table(pool)
+            if qraw:                                    # reuse the context embedding (json form) for retrieval
+                hits = await find_similar_self_observations(
+                    pool, owner_agent, json.dumps(qraw), limit=8, min_sim=floor)
+                chosen = next((h for h in hits if h["kind"] in _FAILURE_KINDS), None)
+        except Exception as e:  # noqa: BLE001
+            log.debug("thrash gate retrieve failed: %s", e)
+        if chosen is not None:                          # H3(b): the live thrash is EVIDENCE for this hunch
+            conf, _label = _live_confidence(chosen)
+            strat = None
+            try:
+                strat = await pool.fetchval(
+                    "SELECT corrective_strategy FROM symbol_self_observations "
+                    "WHERE owner_agent=$1 AND kind=$2 AND subject=$3",
+                    owner_agent, chosen["kind"], chosen["subject"])
+            except Exception as e:  # noqa: BLE001
+                log.debug("thrash gate strategy fetch failed: %s", e)
+            if action_ref is None:
+                import uuid
+                action_ref = "thrash:" + uuid.uuid4().hex
+            try:
+                await record_influence(pool, owner_agent, chosen["kind"], chosen["subject"],
+                                       action_ref=action_ref, rung="guard", confidence=conf, strategy=strat)
+            except Exception as e:  # noqa: BLE001
+                log.debug("thrash gate influence record failed: %s", e)
+            out.update(kind=chosen["kind"], subject=chosen["subject"],
+                       observation=chosen.get("observation"), strategy=strat)
+    return [out]
 
 
 # ── Phase 2.0: the learning spine — acting on a hunch scores the hunch ─────────────────────────────
@@ -1349,7 +1522,8 @@ async def _llm_judge_efficacy(backends: list, model: str, items: list[dict], dig
 
 
 async def resolve_surface_influences(pool, owner_agent: str, backends: list, model: str, *,
-                                     max_items: int = 12, timeout_s: float = 30.0) -> int:
+                                     max_items: int = 12, timeout_s: float = 30.0,
+                                     isolated: bool = False) -> int:
     """Phase 2.1b / 2.3b / 2.4a (deliberation back half — closes the loop): judge recent PENDING
     DECISION-TIME influences (rung 'surface', 'modulate' AND 'guard') against the agent's reasoning record and
     resolve them (confirmed / refuted / abstain, conservative). All three rungs score HUNCH ACCURACY the same
@@ -1393,7 +1567,7 @@ async def resolve_surface_influences(pool, owner_agent: str, backends: list, mod
             strategy_ids.setdefault(key, []).append(int(r["id"]))
             if key not in strategies:
                 strategies[key] = r["injected_strategy"]
-    digest = await _gather_reasoning_digest(pool, owner_agent)
+    digest = await _gather_reasoning_digest(pool, owner_agent, isolated=isolated)
     if _digest_is_thin(digest):                         # nothing to judge against yet — leave pending (LOW-4)
         return 0
     keys = list(by_hunch.keys())                        # stable order; verdicts come back index-keyed

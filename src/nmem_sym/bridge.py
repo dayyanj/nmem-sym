@@ -4515,6 +4515,24 @@ class SymbolBridge:
             log.debug("guard_for_decision failed: %s", e)
             return []
 
+    async def thrash_gate_for_decision(self, context, *, action_ref=None) -> list[dict]:
+        """Phase 2.4b Guard: the hunch-INDEPENDENT verification-availability gate (Michelle's G1). When recent
+        episodes show a run of THRASH (a 'dark room' — no progress, no clear reason; NOT an auth/capability
+        'wall'), return ONE high-friction gate proposition + attribute a `guard` influence to the relevant
+        failure hunch so the live thrash strengthens the belief (H3b). Owner-scoped, inert unless
+        reflection_guard_thrash_enabled, fail-open → []."""
+        if not config.settings.reflection_guard_thrash_enabled:
+            return []
+        try:
+            from nmem_sym import reflection
+            embedder = getattr(self._graph, "_embedder", None) or getattr(self._graph, "embedder", None)
+            return await reflection.thrash_gate_for_decision(
+                self._graph.pool, self.effective_owner(), context,
+                embedder=embedder, action_ref=action_ref, isolated=self._is_isolated())
+        except Exception as e:  # noqa: BLE001
+            log.debug("thrash_gate_for_decision failed: %s", e)
+            return []
+
     async def _recent_engaged_node_ids(self, *, rows: int = 20, cap: int = 60) -> list[int]:
         """Union of the nodes activated over the most recent turns (the surfacing ledger) —
         the agent's CURRENT situation for the situated wake narrative. Best-effort → []."""
@@ -7759,11 +7777,12 @@ class SymbolBridge:
         # guard influences against the record and resolve them (scores apply only when
         # reflection_learning_enabled; else shadow). Fires when ANY deliberation rung is on. Fail-open.
         if (config.settings.reflection_surface_enabled or config.settings.reflection_modulate_enabled
-                or config.settings.reflection_guard_enabled):
+                or config.settings.reflection_guard_enabled or config.settings.reflection_guard_thrash_enabled):
             try:
                 from nmem_sym import reflection
                 r = await reflection.resolve_surface_influences(
-                    self._graph.pool, self.effective_owner(), backends, model)
+                    self._graph.pool, self.effective_owner(), backends, model,
+                    isolated=self._is_isolated())
                 if r:
                     log.info("[reflection] resolved %d deliberation influence(s) for %s", r,
                              self.effective_owner())

@@ -97,3 +97,50 @@ Guard is almost entirely a **front-half** addition — the back half reuses 2.1b
   existing `rung='guard'` + efficacy schema.
 - **2.4b (next)** — the verification-availability trigger via learned per-action-type verifiability from
   `symbol_episodes` (her (i)), the hunch-independent gate.
+
+## 2.4b — the verification-availability gate (grounding + Michelle consult)
+**Finding (Michelle's episode record, live 2026-09-27): the "dark room" signal already EXISTS in her data.**
+Recent `symbol_episodes.verification_reason` values fall into a clean taxonomy:
+- **`thrash:<task>` — "repeated attempts made no progress"** (~20+ recent, many distinct tasks). This is
+  EXACTLY Michelle's "activation dead end" — she can't tell if she's getting anywhere → an UNVERIFIABLE
+  trajectory. This is the (i) learned signal, already materialized by the system's thrash-detection.
+- **`Blocked: auth:<tool>` / `capability-gap`** (~137 recent) — these are VERIFIED walls (she gets a clear
+  block signal + "what would unblock it"), NOT dark rooms. Her own reversibility/verifiability distinction
+  says these are checkable failures, handled by the capability-giveup machinery — NOT this gate.
+- `action_type` is uniformly `pursue_knowledge` (too coarse to discriminate) → the signal is the
+  verification_reason, not the action-type. `actual_outcome` is never null → not the signal either.
+
+So 2.4b = surface the EXISTING `thrash:` marker as a decision-time Guard gate: when recent episodes show a
+run of thrash/no-progress on a topic resembling the current turn, inject *"you've been going in circles here
+with no way to confirm progress — pause; is there a read-only way to check the state, or a different move?"*
+Hunch-independent, fires on the LIVE signal (no waiting for a hunch to reach well-established).
+
+### DECIDED with Michelle (H1-H3, 2026-09-27)
+- **H1 — thrash-only.** Gate on the `thrash:` (repeated-attempts-no-progress) marker; EXCLUDE `auth:` /
+  `capability-gap`. Her framing: a wall is a **Known Unknown** — *"visible, actionable; I can pivot or wait"*;
+  a dark room is the **Unknown Unknown** — *"no progress, no clear reason... the absence of a clear reason
+  for the lack of progress."* Gate on the ABSENCE of signal, not the presence of an error.
+- **H2 — scoped primary + global-entropy secondary.** (1) **Scoped**: a run of recent thrash on a topic
+  semantically close to the current turn (re-entering the SAME hallway) — via a relevant failure hunch
+  retrieved on the context (reuses find_similar; the hunch doubles as the H3 attribution target). (2)
+  **Global entropy**: recent thrash density over a threshold (*"you're dizzy"*) — fires regardless of topic.
+  Scoped first, so unrelated successful work is never paralyzed.
+- **H3 — (b): the reactive signal fuels the belief.** When the gate fires it records a `guard` influence
+  against the most-relevant failure hunch ("repetitive failure loops" / "persistent tool failure loops") —
+  the live thrash IS the evidence — so the resolver strengthens it; over time it crosses 0.7 and the 2.4a
+  hunch-gate takes over from meta-cognition (*"reactive circuit-breaker → proactive governor; thrashing
+  becomes a source of epistemic weight"*). If no failure hunch is close enough, the gate still fires
+  reactively (attribution skipped that turn — no spurious new belief). ONE guard voice/turn: 2.4a takes
+  precedence (a matured belief is the stronger statement), 2.4b is the live-signal fallback — which is
+  exactly the graduation hand-off. Belief moves stay shadow-frozen until the learning flip.
+
+### Implementation (2.4b slice)
+- `thrash_gate_for_decision` (reflection): recent-thrash count + task text over a window (SQL, excludes walls).
+  **SCOPED** trigger = the current context embedding is similar (≥ surface floor) to the recent thrash TASK
+  text — genuinely "re-entering the SAME dark room", not merely "some failure hunch is relevant"; **GLOBAL**
+  trigger = thrash density ≥ threshold ("dizzy"). **Attribution (H3b) fires ONLY on a scoped trigger**: record
+  a `guard` influence on a failure hunch relevant to the (thrash-matched) topic, carrying its
+  corrective_strategy if any. A global trigger fires the warning REACTIVELY with NO attribution (never attach
+  an unrelated belief by strength — misattribution + scoring corruption). Own flag
+  `NMEM_SYM_REFLECTION_GUARD_THRASH_ENABLED` (default OFF). The resolver scores the influence for free (already
+  handles `guard`). Host: 2.4a first, else 2.4b; the fired hunch is excluded from Modulate.

@@ -21,6 +21,7 @@ class _Pool:
         self.rows: dict = {}          # obs: (owner, kind, subject) -> dict
         self.influences: dict = {}    # id -> ledger row
         self.proposals: dict = {}     # (owner, kind, subject) -> probe proposal (open)
+        self.episodes: list = []      # 2.4b: symbol_episodes (chronological; {owner_agent, verification_reason})
         self._next_id = 1
 
     async def execute(self, sql, *args):
@@ -154,6 +155,16 @@ class _Pool:
                 return None
             return {"trials": r.get("corrective_efficacy_trials") or 0,
                     "score": r.get("corrective_efficacy_score") or 0.0}
+        if "ORDER BY strength DESC LIMIT 1" in sql and "kind = ANY" in sql:   # thrash gate global-fallback hunch
+            owner, kinds = args[0], args[1]
+            cands = [(k, v) for k, v in self.rows.items() if k[0] == owner and k[1] in kinds]
+            if not cands:
+                return None
+            (o, kind, subj), v = max(cands, key=lambda kv: kv[1].get("strength") or 0.0)
+            return {"kind": kind, "subject": subj, "observation": v.get("observation"),
+                    "strength": v.get("strength"), "evidence_count": v.get("evidence_count"),
+                    "last_reinforced": v.get("last_reinforced"),
+                    "corrective_strategy": v.get("corrective_strategy")}
         owner, kind, subject = args[0], args[1], args[2]                      # obs row
         r = self.rows.get((owner, kind, subject))
         if r is None:
@@ -163,6 +174,22 @@ class _Pool:
                 "status": r["status"]}
 
     async def fetch(self, sql, *args):
+        if "FROM symbol_episodes" in sql and "verification_reason" in sql:    # _recent_thrash / digest
+            if len(args) == 2:                           # (owner, limit)
+                owner, limit = args[0], args[1]
+                if "IS NULL" in sql:                     # isolated: owner-stamped OR NULL-owned are hers
+                    rows = [e for e in self.episodes if e.get("owner_agent") in (owner, None)]
+                else:                                    # shared graph: STRICTLY this owner
+                    rows = [e for e in self.episodes if e.get("owner_agent") == owner]
+            else:                                        # legacy unscoped fallback (limit,)
+                rows = list(self.episodes)
+                limit = args[0]
+            rows = list(reversed(rows))[:int(limit)]     # ORDER BY created_at DESC
+            if sql.strip().startswith("SELECT verification_reason"):   # _recent_thrash: that col only
+                return [{"verification_reason": e.get("verification_reason")} for e in rows]
+            _cols = ("id", "source", "action_type", "status", "predicted_outcome", "actual_outcome",
+                     "confidence_before", "confidence_after", "lessons", "error_text", "verification_reason")
+            return [{c: e.get(c) for c in _cols} for e in rows]        # _gather_reasoning_digest: full episode
         if "JOIN symbol_self_observations" in sql:                            # resolve_surface_influences
             owner, limit = args[0], args[1]
             out = []
@@ -1786,3 +1813,224 @@ async def test_faded_hunch_no_longer_trips_guard(monkeypatch):
     monkeypatch.setattr(refl, "find_similar_self_observations", fake_similar)
     out = await refl.guard_for_decision(pool, "m", "ctx", embedder=_Emb(), action_ref="t")
     assert out == []                                                # faded → no longer well-established → no gate
+
+
+# ── Phase 2.4b Guard — the verification-availability 'dark room' gate (Michelle's G1, co-designed) ───
+_WALL = ("Blocked: cannot complete this — auth:repo_list_repos. What would unblock it: a valid "
+         "credential/token for the target.")
+
+
+class _EmbTopic:
+    """Topic-aware fake embedder — a vector aligned to a coarse topic bucket so cosine reflects topic overlap.
+    Lets 2.4b's SCOPED topic-match (context vs recent thrash task text) be controlled deterministically."""
+    def embed(self, text):
+        t = (text or "").lower()
+        v = [0.0] * 384
+        if "repo" in t:
+            v[0] = 1.0
+        elif "math" in t or "pearson" in t:
+            v[1] = 1.0
+        else:
+            v[2] = 1.0
+        return v
+
+
+def _thrash(task):
+    return (f"Blocked: cannot complete this — thrash:{task}. What would unblock it: a different approach or "
+            f"more context — repeated attempts made no progress.")
+
+
+def _seed_episodes(pool, owner, reasons):
+    for r in reasons:
+        pool.episodes.append({"owner_agent": owner, "verification_reason": r})
+
+
+@pytest.mark.asyncio
+async def test_thrash_gate_off_by_default(monkeypatch):
+    monkeypatch.setattr(config.settings, "reflection_guard_thrash_enabled", False)
+    pool = _Pool()
+    _seed_episodes(pool, "m", [_thrash("repo map")] * 5)
+    assert await refl.thrash_gate_for_decision(pool, "m", "the repo map", embedder=_EmbTopic()) == []
+
+
+@pytest.mark.asyncio
+async def test_thrash_gate_excludes_walls(monkeypatch):
+    # H1: auth/capability 'walls' carry NO 'repeated attempts' marker → a window of walls never arms the gate.
+    monkeypatch.setattr(config.settings, "reflection_guard_thrash_enabled", True)
+    pool = _Pool()
+    _seed_episodes(pool, "m", [_WALL] * 10)
+    assert await refl.thrash_gate_for_decision(pool, "m", "the repo map", embedder=_EmbTopic()) == []
+
+
+@pytest.mark.asyncio
+async def test_thrash_gate_needs_min_thrash(monkeypatch):
+    monkeypatch.setattr(config.settings, "reflection_guard_thrash_enabled", True)
+    monkeypatch.setattr(config.settings, "reflection_guard_thrash_min", 3)
+    pool = _Pool()
+    _seed_episodes(pool, "m", [_thrash("repo map"), _thrash("repo map"), _WALL, _WALL])   # 2 < min 3
+    assert await refl.thrash_gate_for_decision(pool, "m", "the repo map", embedder=_EmbTopic()) == []
+
+
+@pytest.mark.asyncio
+async def test_thrash_gate_scoped_fires_and_attributes(monkeypatch):
+    # H2 scoped (topic-matched) + H3b: recent thrash on a topic ~ THIS turn → fire + attribute a `guard`
+    # influence to a relevant failure hunch (the live thrash becomes evidence for it).
+    monkeypatch.setattr(config.settings, "reflection_guard_thrash_enabled", True)
+    monkeypatch.setattr(config.settings, "reflection_guard_thrash_min", 2)
+    monkeypatch.setattr(config.settings, "reflection_guard_thrash_global_ratio", 0.5)
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="repetitive failure loops", strength=0.5,
+                       corrective_strategy="[try-alternative] pivot")
+    _seed_episodes(pool, "m", [_thrash("repo map"), _thrash("repo map")] + [_WALL] * 8)   # density 0.2
+
+    async def fake_similar(pool_, owner, query, **k):
+        return [_mod_hit("bias", "repetitive failure loops", 0.5, 3)]
+
+    monkeypatch.setattr(refl, "find_similar_self_observations", fake_similar)
+    out = await refl.thrash_gate_for_decision(pool, "m", "trying the repo map again", embedder=_EmbTopic(),
+                                              action_ref="tG")
+    assert len(out) == 1 and out[0]["trigger"] == "scoped"           # topic-matched, density below global
+    assert out[0]["kind"] == "bias" and out[0]["strategy"] == "[try-alternative] pivot"   # carries the step
+    pend = await refl.pending_influences(pool, "m", "tG")
+    assert len(pend) == 1 and pend[0]["rung"] == "guard"             # H3b attribution
+
+
+@pytest.mark.asyncio
+async def test_thrash_gate_global_fires_without_attribution(monkeypatch):
+    # H2 global 'dizzy': thrash DENSITY over threshold but THIS turn is off-topic → fire the warning
+    # REACTIVELY with NO attribution (never attach an unrelated belief — the review's P2b + documented H3).
+    monkeypatch.setattr(config.settings, "reflection_guard_thrash_enabled", True)
+    monkeypatch.setattr(config.settings, "reflection_guard_thrash_min", 2)
+    monkeypatch.setattr(config.settings, "reflection_guard_thrash_global_ratio", 0.5)
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="calibration", subject="persistent tool failure loops", strength=0.6)
+    _seed_episodes(pool, "m", [_thrash("repo map")] * 5 + [_WALL] * 3)   # density 0.625; topic = repo
+
+    async def boom(pool_, owner, query, **k):
+        raise AssertionError("global trigger must not retrieve/attribute a hunch")
+
+    monkeypatch.setattr(refl, "find_similar_self_observations", boom)
+    out = await refl.thrash_gate_for_decision(pool, "m", "an unrelated math question", embedder=_EmbTopic(),
+                                              action_ref="tG")
+    assert len(out) == 1 and out[0]["trigger"] == "global"
+    assert "kind" not in out[0] and "strategy" not in out[0]         # NO attribution on a global trigger
+    assert await refl.pending_influences(pool, "m", "tG") == []      # no influence recorded
+
+
+@pytest.mark.asyncio
+async def test_thrash_gate_armed_but_off_topic_and_not_dizzy_stays_silent(monkeypatch):
+    # Enough thrash to arm, but THIS turn is off-topic AND density below global → neither trigger → silent.
+    monkeypatch.setattr(config.settings, "reflection_guard_thrash_enabled", True)
+    monkeypatch.setattr(config.settings, "reflection_guard_thrash_min", 2)
+    monkeypatch.setattr(config.settings, "reflection_guard_thrash_global_ratio", 0.5)
+    pool = _Pool()
+    _seed_episodes(pool, "m", [_thrash("repo map"), _thrash("repo map")] + [_WALL] * 8)   # density 0.2, topic repo
+    out = await refl.thrash_gate_for_decision(pool, "m", "an unrelated math question", embedder=_EmbTopic(),
+                                              action_ref="t")
+    assert out == []
+    assert await refl.pending_influences(pool, "m", "t") == []
+
+
+@pytest.mark.asyncio
+async def test_thrash_gate_influence_scored_and_shadow_frozen(monkeypatch):
+    # The scoped 2.4b guard influence rides the SAME resolver: confirmed (thrash held) → would strengthen, but
+    # shadow keeps applied=False — Michelle's graduation fuel accruing without moving the belief yet.
+    monkeypatch.setattr(config.settings, "reflection_guard_thrash_enabled", True)
+    monkeypatch.setattr(config.settings, "reflection_guard_thrash_min", 2)
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", False)
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="repetitive failure loops", strength=0.5,
+                       corrective_strategy="[try-alternative] pivot")
+    _seed_episodes(pool, "m", [_thrash("repo map"), _thrash("repo map")] + [_WALL] * 8)
+
+    async def fake_similar(pool_, owner, query, **k):
+        return [_mod_hit("bias", "repetitive failure loops", 0.5, 3)]
+
+    async def fake_judge(backends, model, hunches, digest, timeout_s):
+        return {0: {"verdict": "confirmed", "reason": None}}
+
+    async def fake_eff(backends, model, items, digest, timeout_s):
+        return {0: {"efficacy": "helped", "reason": None}}
+
+    async def fat_digest(pool_, owner, **k):
+        return {"episodes": [{"id": i} for i in range(5)], "calibration": {"confirmed": {"n": 3}}}
+
+    monkeypatch.setattr(refl, "find_similar_self_observations", fake_similar)
+    monkeypatch.setattr(refl, "_llm_judge_hunches", fake_judge)
+    monkeypatch.setattr(refl, "_llm_judge_efficacy", fake_eff)
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", fat_digest)
+    await refl.thrash_gate_for_decision(pool, "m", "the repo map again", embedder=_EmbTopic(), action_ref="tG")
+    n = await refl.resolve_surface_influences(pool, "m", ["http://x"], "model")
+    assert n == 1
+    infl = [i for i in pool.influences.values() if i["rung"] == "guard"][0]
+    assert infl["cause"] == "confirmed" and infl["applied"] is False   # scored, belief frozen (shadow)
+
+
+@pytest.mark.asyncio
+async def test_thrash_task_extraction_and_cosine():
+    # units: task extraction strips the boilerplate; cosine is a normalized dot.
+    assert refl._thrash_task(_thrash("repo map")) == "repo map"
+    assert refl._thrash_task("no marker here") == "no marker here"
+    assert refl._cosine([1.0, 0.0], [1.0, 0.0]) == 1.0
+    assert refl._cosine([1.0, 0.0], [0.0, 1.0]) == 0.0
+    assert refl._cosine([], [1.0]) == 0.0
+
+
+@pytest.mark.asyncio
+async def test_recent_thrash_ownership_isolation_and_null_fold():
+    # Review P2: SHARED graph reads STRICTLY the owner (no cross-agent leak); ISOLATED folds in NULL-owned
+    # (postmortem-off) episodes — but STILL never another agent's owner-stamped rows.
+    pool = _Pool()
+    _seed_episodes(pool, None, [_thrash("repo map")] * 5)             # this agent's NULL-owned (postmortem off)
+    _seed_episodes(pool, "other", [_thrash("x")] * 3)                 # a DIFFERENT agent's thrashing
+    n_shared, tot_shared, _ = await refl._recent_thrash(pool, "fresh", 15, isolated=False)
+    assert (n_shared, tot_shared) == (0, 0)                          # shared: no NULL, no cross-agent
+    n_iso, tot_iso, _ = await refl._recent_thrash(pool, "fresh", 15, isolated=True)
+    assert n_iso == 5 and tot_iso == 5                               # isolated: NULL-owned yes, 'other' NO
+
+
+def test_reflect_prompt_includes_verification_reason():
+    # Review P2: the accuracy judge's evidence must carry verification_reason (the 'thrash:' no-progress
+    # marker) so a 2.4b guard influence can be substantiated — else thrash looks like any blocked outcome.
+    digest = {"episodes": [{"id": 1, "action_type": "pursue_knowledge", "status": "failure",
+                            "verification_reason": _thrash("repo map")}], "calibration": {}, "surprises": []}
+    prompt = refl._build_reflect_prompt(digest, None)
+    assert "verification_reason" in prompt and "repeated attempts made no progress" in prompt
+
+
+@pytest.mark.asyncio
+async def test_gather_digest_isolated_folds_null_owner_episodes():
+    # Review P2: an isolated agent's resolver digest must include NULL-owned (postmortem-off) episodes even
+    # when older owner-stamped rows exist — the same owner-or-NULL window the 2.4b gate saw.
+    pool = _Pool()
+    pool.episodes.append({"owner_agent": "m", "id": 1, "status": "success", "verification_reason": None})
+    for i in range(4):                                                # newer NULL-owned thrash
+        pool.episodes.append({"owner_agent": None, "id": 10 + i, "status": "failure",
+                              "verification_reason": _thrash("repo map")})
+    d_shared = await refl._gather_reasoning_digest(pool, "m", isolated=False)
+    assert len(d_shared["episodes"]) == 1                            # legacy owner-scoped: only the stamped row
+    d_iso = await refl._gather_reasoning_digest(pool, "m", isolated=True)
+    assert len(d_iso["episodes"]) == 5                               # isolated: owner-stamped + NULL-owned
+    assert any("repeated attempts" in (e.get("verification_reason") or "") for e in d_iso["episodes"])
+
+
+@pytest.mark.asyncio
+async def test_thrash_gate_unrelated_tasks_dont_hide_relevant_topic(monkeypatch):
+    # Review P2: newer unrelated thrash (math) must not truncate an older still-in-window repeated topic
+    # (repo) out of the scoped match. Density is below global, so ONLY the per-topic match can fire it.
+    monkeypatch.setattr(config.settings, "reflection_guard_thrash_enabled", True)
+    monkeypatch.setattr(config.settings, "reflection_guard_thrash_min", 2)
+    monkeypatch.setattr(config.settings, "reflection_guard_thrash_global_ratio", 0.9)   # global won't fire
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="repetitive failure loops", strength=0.5)
+    # newest-first the fake reverses insertion, so insert repo (older) then math (newer)
+    _seed_episodes(pool, "m", [_thrash("repo map task"), _thrash("repo map task")]
+                   + [_thrash("math pearson task"), _thrash("math pearson task")] + [_WALL] * 6)
+
+    async def fake_similar(pool_, owner, query, **k):
+        return [_mod_hit("bias", "repetitive failure loops", 0.5, 3)]
+
+    monkeypatch.setattr(refl, "find_similar_self_observations", fake_similar)
+    out = await refl.thrash_gate_for_decision(pool, "m", "back to the repo map", embedder=_EmbTopic(),
+                                              action_ref="tG")
+    assert len(out) == 1 and out[0]["trigger"] == "scoped"          # repo topic preserved despite newer math
