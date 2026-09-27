@@ -163,3 +163,96 @@ async def test_flush_does_not_backdate_concern_reinforced_after_decay(monkeypatc
     before = time.time()
     saved_at = await _flush_capture_saved_at(store, monkeypatch, owed=100.0)
     assert saved_at == pytest.approx(before, abs=2.0)            # ~now, NOT now − 100
+
+
+# ── T074 — a failed first load must not latch _concerns_loaded, and the flush must
+#          not prune the durable snapshot it never loaded ──────────────────────────
+
+@pytest.mark.asyncio
+async def test_failed_load_does_not_latch_loaded_flag(monkeypatch):
+    """A transient fetch failure (e.g. DB not ready at boot) must leave _concerns_loaded
+    False so a later tick retries — the old code latched it True before the fetch, so the
+    load was skipped forever."""
+    monkeypatch.setattr(sym_config.settings, "concern_persistence_enabled", True)
+    b = SymbolBridge(make_mock_graph())
+    store = ConcernStore(floor=0.05, max_per_drive=50, decay_rate=0.001)
+    b._drives = SimpleNamespace(concerns=store)
+    b._graph.pool.execute = AsyncMock(return_value=None)          # CONCERNS_TABLE_SQL ok
+    b._graph.pool.fetch = AsyncMock(side_effect=RuntimeError("db not ready"))
+    await b._maybe_load_concerns()
+    assert getattr(b, "_concerns_loaded", False) is False         # NOT latched → will retry
+    assert not store.native_keys()                                # nothing rehydrated
+
+
+@pytest.mark.asyncio
+async def test_flush_before_successful_load_withholds_prune(monkeypatch):
+    """Defense-in-depth: while the snapshot has not been loaded, the flush must NOT issue the
+    destructive prune DELETE (every persisted key would look 'departed' against the empty store)."""
+    monkeypatch.setattr(sym_config.settings, "concern_persistence_enabled", True)
+    b = SymbolBridge(make_mock_graph())
+    store = ConcernStore(floor=0.05, max_per_drive=50, decay_rate=0.001)
+    b._drives = SimpleNamespace(concerns=store, seconds_since_concern_decay=lambda: 0.0)
+    b._concerns_loaded = False                                    # load never succeeded
+    deletes = []
+    fetches = []
+    async def fake_execute(sql, *args):
+        if sql.strip().lower().startswith("delete"):
+            deletes.append(args)
+    async def fake_fetch(sql, *args):
+        fetches.append(sql)
+        return [{"key": "orphan-never-loaded"}]                   # DB still holds a row
+    b._graph.pool.execute = fake_execute
+    b._graph.pool.fetch = fake_fetch
+    b._last_concern_flush = 0.0
+    await b._maybe_flush_concerns()
+    assert deletes == []                                          # snapshot preserved
+    assert fetches == []                                          # prune scan never even ran
+
+
+@pytest.mark.asyncio
+async def test_post_fetch_processing_failure_does_not_latch_flag(monkeypatch):
+    """The flag must latch only AFTER rehydrate populates the store — not right after the fetch.
+    A row that raises during processing (here: pressure_saved_at AND last_reinforced both NULL →
+    float(None)) must leave _concerns_loaded False so the load retries and the flush withholds the
+    prune, rather than latching True with an empty store and wiping the snapshot on the next flush."""
+    monkeypatch.setattr(sym_config.settings, "concern_persistence_enabled", True)
+    b = SymbolBridge(make_mock_graph())
+    store = ConcernStore(floor=0.05, max_per_drive=50, decay_rate=0.001)
+    b._drives = SimpleNamespace(concerns=store)
+    b._graph.pool.execute = AsyncMock(return_value=None)
+    bad = _row(pressure_saved_at=None, last_reinforced=None)      # float(None) mid-loop
+    b._graph.pool.fetch = AsyncMock(return_value=[bad])
+    # In production _safe(...) swallows this; here we call directly, so the raise propagates.
+    with pytest.raises(TypeError):
+        await b._maybe_load_concerns()
+    assert getattr(b, "_concerns_loaded", False) is False         # NOT latched → retries
+    assert not store.native_keys()                                # nothing rehydrated
+
+
+@pytest.mark.asyncio
+async def test_transient_failure_then_recovery_rehydrates(monkeypatch):
+    """End-to-end: tick-1 load fails (flag stays False, flush withholds prune); tick-2 the DB
+    recovers, load succeeds, latches the flag, and rehydrates the persisted concern."""
+    monkeypatch.setattr(sym_config.settings, "concern_persistence_enabled", True)
+    b = SymbolBridge(make_mock_graph())
+    store = ConcernStore(floor=0.05, max_per_drive=50, decay_rate=0.001)
+    b._drives = SimpleNamespace(concerns=store, seconds_since_concern_decay=lambda: 0.0)
+
+    # Tick 1 — DB down: load fails, flush withholds prune.
+    deletes = []
+    async def fake_execute(sql, *args):
+        if sql.strip().lower().startswith("delete"):
+            deletes.append(args)
+    b._graph.pool.execute = fake_execute
+    b._graph.pool.fetch = AsyncMock(side_effect=RuntimeError("db down"))
+    await b._maybe_load_concerns()
+    assert getattr(b, "_concerns_loaded", False) is False
+    b._last_concern_flush = 0.0
+    await b._maybe_flush_concerns()
+    assert deletes == []                                          # nothing wiped while unloaded
+
+    # Tick 2 — DB recovers: the persisted concern loads and the flag latches.
+    b._graph.pool.fetch = AsyncMock(return_value=[_row()])
+    await b._maybe_load_concerns()
+    assert getattr(b, "_concerns_loaded", False) is True
+    assert store.get(concern_key("novelty", "region", {"r": "x"})) is not None

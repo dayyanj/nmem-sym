@@ -3120,7 +3120,10 @@ class SymbolBridge:
             or getattr(self, "_concerns_loaded", False)
         ):
             return
-        self._concerns_loaded = True  # attempt exactly once
+        # T074: do NOT latch _concerns_loaded here — a transient fetch failure
+        # (e.g. DB not ready at boot) would then permanently skip the load, and the
+        # next flush would prune the durable snapshot it never loaded. Set the flag
+        # only once the snapshot has actually been read (below the fetch).
 
         import json
         import time as _time
@@ -3138,8 +3141,15 @@ class SymbolBridge:
             rows = await pool.fetch(
                 "SELECT * FROM symbol_concerns WHERE owner_agent = $1", owner)
         except Exception as e:
-            log.debug("Concern load: setup/fetch failed: %s", e)
+            # T074: leave _concerns_loaded False so a later tick retries the load;
+            # returning here must NOT count as "loaded" (see flush prune guard).
+            log.debug("Concern load: setup/fetch failed; will retry: %s", e)
             return
+        # T074: do NOT latch the flag here — the snapshot has reached the fetch RESULT, not
+        # the in-memory store. A raise in the row-processing loop below (e.g. a legacy row
+        # with NULL pressure_saved_at AND last_reinforced → float(None)) would otherwise leave
+        # the flag True with an empty/partial store, and the next flush would prune the whole
+        # snapshot — T074 relocated. Latch only after rehydrate() has populated the store.
 
         now = _time.time()
         store = drives.concerns
@@ -3178,6 +3188,7 @@ class SymbolBridge:
                 {**dict(row), "target_ref": ref, "pressure": pressure}))
 
         added = store.rehydrate(revived)
+        self._concerns_loaded = True  # T074: store is now populated — rehydrate exactly once
         if drop:
             try:
                 # Owner-scope the delete (T055): only ever prune THIS owner's decayed rows —
@@ -3256,6 +3267,12 @@ class SymbolBridge:
             # (T055): the old unscoped SELECT+DELETE meant this agent's flush wiped EVERY other
             # agent's concerns (their keys weren't in this store's keep-set). Only ever prune
             # this owner's own departed keys.
+            # T074 defense-in-depth: NEVER prune before the snapshot has been loaded. If load
+            # hasn't succeeded yet, the in-memory store doesn't reflect the persisted set, so
+            # every stored key would look "departed" and be deleted. The upsert above still
+            # persists any in-session concerns; only the destructive prune is withheld.
+            if not getattr(self, "_concerns_loaded", False):
+                return
             keep = store.native_keys()
             existing = await pool.fetch(
                 "SELECT key FROM symbol_concerns WHERE owner_agent = $1", owner)
