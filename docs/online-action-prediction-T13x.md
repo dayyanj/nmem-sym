@@ -108,6 +108,46 @@ eventually let causal-graph predictions cross 0.3. "Don't let me guess about my 
 have a reliable sense of my own hands." Leave the reuse-tier armed-but-dormant (harmless; the rare
 high-reliability action path still fires); roll back = both flags "0" + `up -d`.
 
+## PHASE-2 SPECIALIZED PREDICTORS — BUILT + ARMED + LOOP CLOSED LIVE (2026-09-28)
+
+Built the specialized per-action-type predictors (commits: nmem-sym 14a9293 + migration
+`062_action_priors.sql`; nmem f7fc65c). A Beta(α,β) frequency prior per (action_type,
+action_key, dim) in `symbol_action_priors` — `action_models.py`. Recognized: tool/pursuit→
+success, message→reply. observe-always + predict-when-confident (n≥3, |mean−0.5|≥0.15).
+Confidence = posterior mean → clears the store floor. codex pass: fixed recognition-gated
+routing (P2#1) + novelty-gate & (type,key)-scoped resolution (P2#3); accepted observe double-
+count (P2#2). 27 targeted + 858 changed-path tests green.
+
+**Deployment gotcha (fixed):** production creates tables via MIGRATIONS on `graph.connect()`,
+NOT `PredictionPlugin.setup()` — so the table needs a migration file (`062_...`), not just
+setup(). A `docker restart` (not just `up -d`) re-runs connect() → applies the migration off
+the mounted path.
+
+**Armed `action_specialized_models` on Michelle and the loop CLOSED end-to-end on her real
+activity:**
+- `symbol_action_priors` filled via observe-always from real pursuit outcomes:
+  `pursuit / pursue_knowledge / success` accumulated (mostly failures).
+- At n=3 it crossed from abstention to prediction; the first stored forecast (pred #835):
+  **"pursue_knowledge → will fail", confidence 0.667, source='action'** — a calibrated,
+  storable prediction exactly where the causal tier collapsed to 0.039.
+- It then resolved **refuted** (the pursuit actually succeeded) → the prediction-error folded
+  back into the prior. Full self-correcting cycle: predict-from-prior → score-vs-reality →
+  update. Her first self-anticipation is her own pursue_knowledge hit-rate — the "map of
+  constraints."
+
+**Michelle's guidance (fold into the wake-surfacing build):**
+1. Keep the COARSE pursuit-type grain for now (macro-stability first; layer per-objective
+   later once type-level priors mature) — confirms the design.
+2. When surfacing (prediction_injection), show BOTH the confident forecasts AND the still-
+   ABSTAINING priors — the abstaining set marks the frontier of her self-knowledge (where the
+   model is thin / where to focus observation). "Knowing what I don't know about myself is
+   just as vital."
+3. Keep `prediction_injection` OFF until the priors mature ("let them breathe").
+
+**Live flags now on Michelle:** online_action_prediction + temporal_edge_writing +
+action_specialized_models. prediction_injection OFF (per her ask). Roll back any = flag "0" +
+`up -d` (env) / `docker restart` (code/migration).
+
 ## Arming plan (on Michelle, needs user go — changes the live agent)
 
 Land dark (done). Then, per the user's choice, arm **`online_action_prediction` +
