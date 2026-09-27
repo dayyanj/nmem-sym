@@ -753,3 +753,20 @@ def test_aggregate_carries_display_name_from_metadata():
     assert b3.display_name == "spwig"
     b4 = aggregate_events([dict(base, id=4)])[("michelle", "authority:7", "self_defers_to", "")]
     assert b4.display_name is None
+
+
+@pytest.mark.asyncio
+async def test_strongest_edge_per_counterpart_guards(monkeypatch):
+    """Guard paths of the agent_search F3 reader: disabled → []; empty refs → [] (never touches the DB)."""
+    from nmem_sym.relational_consolidator import strongest_edge_per_counterpart
+
+    class _NoPool:
+        async def execute(self, *a, **k):
+            raise AssertionError("must not touch the DB on a guard path")
+        async def fetch(self, *a, **k):
+            raise AssertionError("must not touch the DB on a guard path")
+
+    monkeypatch.setattr(cfg.settings, "relational_self_enabled", False)
+    assert await strongest_edge_per_counterpart(_NoPool(), owner_agent="m", counterpart_refs=["peer:a"]) == []
+    monkeypatch.setattr(cfg.settings, "relational_self_enabled", True)
+    assert await strongest_edge_per_counterpart(_NoPool(), owner_agent="m", counterpart_refs=[]) == []

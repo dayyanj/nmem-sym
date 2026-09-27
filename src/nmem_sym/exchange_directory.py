@@ -119,7 +119,8 @@ def summarize_reputation(edges: list[dict]) -> dict:
     }
 
 
-async def build_card(pool, *, agent_id: str, owner: str | None = None, display_name: str = "",
+async def build_card(pool, *, agent_id: str, owner: str | None = None,
+                     reputation_owner: str | None = None, display_name: str = "",
                      include_approval_required: bool = False,
                      issued_ts: float | None = None, ttl_seconds: int = 3600) -> dict:
     """Build this agent's capability card for gossip over the exchange. Composes the agent's own
@@ -127,14 +128,14 @@ async def build_card(pool, *, agent_id: str, owner: str | None = None, display_n
     relational edges. Best-effort: a read failure yields an empty capabilities / reputation section
     rather than raising, so a transient DB hiccup never breaks the announce loop.
 
-    ``agent_id`` is the ADVERTISED, routable identity peers reach us by (the exchange identity) — it
-    is only the card's ``agent_id`` field. ``owner`` is the COGNITION scope both the capabilities
-    (``capability_registry``) and the reputation edges (``symbol_relational_edges``) are stored under,
-    which is the host's goal/actuator owner (``hive.agent_id`` — an EMPTY string for an isolated
-    appliance, since actuators register under NULL≡'' and edges under ``owner_agent or ''``). It is
-    DISTINCT from the routable id: passing the route id here would read an empty registry/edge set for
-    an isolated agent whose data lives under '' (codex). Defaults to ``agent_id`` when omitted so a
-    caller that doesn't split the two (and the unit tests) is unchanged.
+    THREE ids, because the two data stores are owned under DIFFERENT scopes in this codebase (codex):
+    - ``agent_id`` — the ADVERTISED, routable identity peers reach us by (the card's ``agent_id`` field).
+    - ``owner`` — the CAPABILITY scope: what ``capability_registry`` rows are keyed under (the host's
+      goal/actuator owner ``hive.agent_id`` — NULL≡'' for an isolated appliance). Defaults to agent_id.
+    - ``reputation_owner`` — the RELATIONAL scope: what ``symbol_relational_edges`` are keyed under,
+      i.e. the bridge's ``effective_owner()`` (``hive.agent_id or recall_agent_id or ''`` — often
+      ``'default'`` for an isolated appliance, DIFFERENT from ``owner``). Reading reputation under the
+      capability owner would return an EMPTY summary on such an agent. Defaults to ``owner``.
 
     ``issued_ts``/``ttl_seconds`` are stamped by the caller (the host loop passes a real clock; the
     sym layer has no wall clock of its own by house rule — pass it in). Returns the card dict; the
@@ -142,11 +143,12 @@ async def build_card(pool, *, agent_id: str, owner: str | None = None, display_n
     from nmem_sym.planning import live_descriptors
     from nmem_sym.relational_consolidator import relational_edges_for_owner
 
-    scope = agent_id if owner is None else owner
+    cap_scope = agent_id if owner is None else owner
+    rep_scope = cap_scope if reputation_owner is None else reputation_owner
 
     caps: list[dict] = []
     try:
-        for d in await live_descriptors(pool, scope):
+        for d in await live_descriptors(pool, cap_scope):
             if is_advertisable(d, include_approval_required=include_approval_required):
                 caps.append(capability_entry(d))
     except Exception:  # noqa: BLE001
@@ -157,7 +159,7 @@ async def build_card(pool, *, agent_id: str, owner: str | None = None, display_n
         # Filter to SOCIAL counterparts IN THE QUERY so ecological edges can't fill the top-N
         # window and starve the social ones before we ever see them (codex).
         edges = await relational_edges_for_owner(
-            pool, owner_agent=scope, grounded_only=True,
+            pool, owner_agent=rep_scope, grounded_only=True,
             counterpart_types=_SOCIAL_COUNTERPART_TYPES)
         reputation = summarize_reputation(edges)
     except Exception:  # noqa: BLE001
@@ -314,29 +316,45 @@ def _row_to_card(r) -> dict:
 
 
 async def list_peer_cards(pool, *, owner_agent: str, now: float | None = None,
-                          fresh_only: bool = True, limit: int = 500) -> list[dict]:
+                          fresh_only: bool = True, limit: int = 500,
+                          peer_agent: str | None = None, strict: bool = False,
+                          provision: bool = True) -> list[dict]:
     """Cached peer cards for this owner (most-recently-received first). When ``fresh_only`` and
     ``now`` is given, expired-TTL cards are filtered IN THE QUERY (before the LIMIT) — so a batch of
     recently-received but short-TTL expired cards can't consume the window and hide older still-fresh
-    peers (codex). Best-effort → [] on failure."""
-    if not await _ensure_directory_table(pool):
-        return []
-    fresh_clause = ""
+    peers (codex). ``peer_agent`` restricts to a single peer (a targeted profile lookup, so an exact
+    id is never lost behind the LIMIT). ``strict`` re-raises a DB failure instead of returning [] — so
+    a CALLER (e.g. agent_search) can tell a genuine outage from a genuinely-empty directory rather than
+    silently reporting "no peers" during a DB blip (codex); the default best-effort path is unchanged.
+    ``provision=False`` skips the lazy table initializer entirely — a READ-ONLY caller (the discovery
+    tools) must never run DDL (codex): if the table doesn't exist the fetch fails, which with ``strict``
+    surfaces as unavailable. The owning directory loop keeps ``provision=True`` (it MAY provision)."""
+    if provision:
+        if not await _ensure_directory_table(pool):
+            if strict:
+                raise RuntimeError("peer_directory unavailable (table ensure failed)")
+            return []
+    clauses = ""
     args: list = [owner_agent or "", int(limit)]
     if fresh_only and now is not None:
-        fresh_clause = "AND $3::double precision <= received_at + ttl_seconds"
         args.append(float(now))
+        clauses += f" AND ${len(args)}::double precision <= received_at + ttl_seconds"
+    if peer_agent:
+        args.append(str(peer_agent))
+        clauses += f" AND peer_agent = ${len(args)}"
     try:
         rows = await pool.fetch(
             f"""
             SELECT owner_agent, peer_agent, display_name, capabilities, reputation,
                    card_v, issued_ts, ttl_seconds, received_at
-            FROM peer_directory WHERE owner_agent = $1 {fresh_clause}
+            FROM peer_directory WHERE owner_agent = $1 {clauses}
             ORDER BY received_at DESC LIMIT $2
             """,
             *args,
         )
     except Exception:  # noqa: BLE001
+        if strict:
+            raise
         log.debug("list_peer_cards failed (non-fatal)", exc_info=True)
         return []
     return [_row_to_card(r) for r in rows]
@@ -356,6 +374,106 @@ async def prune_stale_peers(pool, *, owner_agent: str, now: float) -> int:
     except Exception:  # noqa: BLE001
         log.debug("prune_stale_peers failed (non-fatal)", exc_info=True)
         return 0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# agent_search / agent_profile helpers (T130 increment 5) — pure matching + reputation ranking over
+# cached cards. agent_search finds peers advertising a capability, ranked so the searcher's OWN
+# experience of a peer (a grounded relational edge toward it) outweighs the peer's self-reported card
+# reputation (design F3: trust your own memory over a stranger's claim). No I/O — the host reads the
+# cache + own edges and passes them in.
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _finite(value) -> float:
+    """Coerce ``value`` to a FINITE float, or 0.0 for anything non-numeric / NaN / ±inf / overflowing.
+    Used on peer-supplied card fields before they enter a sort key, so a hostile/garbage value can't
+    crash ranking or produce a NaN that corrupts ordering (codex)."""
+    try:
+        f = float(value or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return f if math.isfinite(f) else 0.0
+
+
+def card_capability_names(card: dict) -> list[str]:
+    """The advertised capability NAMES of a card — lowercased, de-duped, order-preserving. Tolerant of
+    a malformed ``capabilities`` (non-list / non-dict entries skipped)."""
+    caps = (card or {}).get("capabilities")
+    if not isinstance(caps, list):
+        return []
+    seen: set = set()
+    out: list[str] = []
+    for c in caps:
+        if isinstance(c, dict):
+            name = str(c.get("name") or "").strip().lower()
+            if name and name not in seen:
+                seen.add(name)
+                out.append(name)
+    return out
+
+
+def card_matches_capability(card: dict, capability: str) -> bool:
+    """True if ``capability`` matches an advertised capability name — case-insensitive, substring EITHER
+    way (query 'search' matches 'web_search'; query 'web_search' matches 'search'), so the model needn't
+    know the exact actuator name. An empty query matches every card (list-all)."""
+    q = (capability or "").strip().lower()
+    if not q:
+        return True
+    for name in card_capability_names(card):
+        if q == name or q in name or name in q:
+            return True
+    return False
+
+
+def reputation_score(reputation: dict) -> int:
+    """A coarse, interpretable reputation proxy for ranking/thresholding a self-reported card summary:
+    the count of GROUNDED social relationships. Deliberately shallow — a self-report is weak evidence
+    (the searcher's own edge outweighs it in :func:`rank_peer_matches`). Non-dict/garbage → 0."""
+    if not isinstance(reputation, dict):
+        return 0
+    try:
+        return max(0, int(reputation.get("grounded_relationships") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def rank_peer_matches(cards, *, capability: str = "", min_reputation: int = 0,
+                      own_edges: dict | None = None) -> list[dict]:
+    """Pure: from cached peer ``cards``, the ones advertising ``capability`` whose
+    :func:`reputation_score` ≥ ``min_reputation``, ranked best-first. ``own_edges`` (optional) maps a
+    peer id → the SEARCHER's own grounded edge toward it (``{'valence': float, 'relation': str}``). Rank
+    key = (own valence, reputation_score, self-reported mean_valence), descending — so a peer the
+    searcher has POSITIVE first-hand experience with outranks a stranger with a glossier self-report,
+    and one the searcher DISPUTES (negative own valence) sinks below unknowns (design F3). Returns match
+    dicts: ``{agent_id, display_name, capabilities, reputation, reputation_score, own_edge}``."""
+    own = own_edges or {}
+    matches: list[dict] = []
+    for card in cards or []:
+        if not isinstance(card, dict) or not card_matches_capability(card, capability):
+            continue
+        rep = card.get("reputation") if isinstance(card.get("reputation"), dict) else {}
+        score = reputation_score(rep)
+        if score < int(min_reputation or 0):
+            continue
+        pid = str(card.get("agent_id") or "").strip()
+        edge = own.get(pid) if isinstance(own.get(pid), dict) else None
+        # Finite-safe: a card is attacker/peer-controllable, so a garbage/NaN/inf/overflowing valence
+        # must NOT crash the search nor corrupt the sort — coerce any non-finite value to 0.0 (codex).
+        own_val = _finite(edge.get("valence")) if edge is not None else 0.0
+        mean_val = _finite(rep.get("mean_valence"))
+        matches.append({
+            "agent_id": pid,
+            "display_name": str(card.get("display_name") or pid),
+            "capabilities": card_capability_names(card),
+            "reputation": rep,
+            "reputation_score": score,
+            "own_edge": edge,
+            "_sort": (own_val, score, mean_val),
+        })
+    matches.sort(key=lambda m: m["_sort"], reverse=True)
+    for m in matches:
+        m.pop("_sort", None)
+    return matches
 
 
 def peer_recipient_from_card(card: dict):

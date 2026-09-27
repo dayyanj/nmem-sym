@@ -189,10 +189,15 @@ class _DirPool:
     async def fetch(self, sql, *a):
         if "FROM peer_directory" in sql:
             owner, limit = a[0], a[1]
-            now = a[2] if len(a) > 2 else None
+            # extra positional args, in the SQL's order: now (if fresh_only+now), then peer_agent (if set)
+            extra = list(a[2:])
+            now = extra.pop(0) if "received_at + ttl_seconds" in sql and extra else None
+            peer = extra.pop(0) if "peer_agent = $" in sql and extra else None
             rows = [v for k, v in self.rows.items() if k[0] == owner]
             if now is not None:                       # freshness filter BEFORE limit (models SQL WHERE)
                 rows = [r for r in rows if now <= r["received_at"] + r["ttl_seconds"]]
+            if peer is not None:                      # targeted single-peer lookup
+                rows = [r for r in rows if r["peer_agent"] == peer]
             rows.sort(key=lambda r: r["received_at"], reverse=True)
             return rows[:limit]
         return []
@@ -405,6 +410,150 @@ async def test_owner_projections_survive_generation_handoff(monkeypatch):
     assert recipients.get_recipients() == [] and "m" not in xd._owner_projections
     recipients.clear_recipients()
     xd._owner_generation.clear()
+
+
+def test_card_capability_names_and_matching():
+    card = {"capabilities": [{"name": "Web_Search"}, {"name": "web_search"}, {"name": "  "},
+                             "not-a-dict", {"name": "summarize"}]}
+    assert xd.card_capability_names(card) == ["web_search", "summarize"]   # lowercased, de-duped, filtered
+    assert xd.card_matches_capability(card, "search")        # substring: query in name
+    assert xd.card_matches_capability(card, "web_search_v2")  # substring: name in query
+    assert xd.card_matches_capability(card, "SUMMARIZE")      # case-insensitive
+    assert xd.card_matches_capability(card, "")               # empty query matches all
+    assert not xd.card_matches_capability(card, "paint")
+    assert xd.card_capability_names({"capabilities": 42}) == []   # tolerant of malformed
+
+
+def test_reputation_score_is_grounded_count():
+    assert xd.reputation_score({"grounded_relationships": 7}) == 7
+    assert xd.reputation_score({"grounded_relationships": -3}) == 0   # clamped ≥0
+    assert xd.reputation_score({}) == 0
+    assert xd.reputation_score("garbage") == 0
+
+
+def test_rank_peer_matches_own_experience_outranks_self_report():
+    cards = [
+        {"agent_id": "djai", "capabilities": [{"name": "web_search"}],
+         "reputation": {"grounded_relationships": 5, "mean_valence": 0.4}},
+        {"agent_id": "timmy", "capabilities": [{"name": "web_search"}, {"name": "summarize"}],
+         "reputation": {"grounded_relationships": 9, "mean_valence": 0.1}},   # glossier self-report
+        {"agent_id": "quinn", "capabilities": [{"name": "paint"}],
+         "reputation": {"grounded_relationships": 20, "mean_valence": 0.9}},   # wrong capability
+    ]
+    # searcher has POSITIVE first-hand experience with djai
+    own = {"djai": {"valence": 0.8, "relation": "self_collaborates_with"}}
+    out = xd.rank_peer_matches(cards, capability="web_search", own_edges=own)
+    assert [m["agent_id"] for m in out] == ["djai", "timmy"]   # quinn filtered; djai first (own edge)
+    assert out[0]["own_edge"]["valence"] == 0.8 and out[1]["own_edge"] is None
+
+
+def test_rank_peer_matches_disputed_own_edge_sinks_below_unknown():
+    cards = [
+        {"agent_id": "shady", "capabilities": [{"name": "x"}],
+         "reputation": {"grounded_relationships": 50, "mean_valence": 0.9}},   # great self-report
+        {"agent_id": "stranger", "capabilities": [{"name": "x"}],
+         "reputation": {"grounded_relationships": 1, "mean_valence": 0.0}},
+    ]
+    own = {"shady": {"valence": -0.7, "relation": "self_conflicts_with"}}      # we've clashed with shady
+    out = xd.rank_peer_matches(cards, capability="x", own_edges=own)
+    assert [m["agent_id"] for m in out] == ["stranger", "shady"]   # disputed sinks below unknown
+
+
+def test_rank_peer_matches_min_reputation_filters():
+    cards = [
+        {"agent_id": "a", "capabilities": [{"name": "x"}], "reputation": {"grounded_relationships": 2}},
+        {"agent_id": "b", "capabilities": [{"name": "x"}], "reputation": {"grounded_relationships": 8}},
+    ]
+    out = xd.rank_peer_matches(cards, capability="x", min_reputation=5)
+    assert [m["agent_id"] for m in out] == ["b"]   # 'a' below threshold
+
+
+def test_rank_peer_matches_tolerant_of_garbage():
+    out = xd.rank_peer_matches([None, "nope", {"agent_id": "ok", "capabilities": [{"name": "x"}],
+                                               "reputation": "bad"}], capability="x")
+    assert [m["agent_id"] for m in out] == ["ok"] and out[0]["reputation_score"] == 0
+
+
+def test_rank_peer_matches_finite_safe_against_hostile_valence():
+    """A peer-controlled non-finite/overflowing valence must not crash ranking nor corrupt ordering."""
+    cards = [
+        {"agent_id": "inf", "capabilities": [{"name": "x"}],
+         "reputation": {"grounded_relationships": 1, "mean_valence": 1e400}},   # JSON inf
+        {"agent_id": "nan", "capabilities": [{"name": "x"}],
+         "reputation": {"grounded_relationships": 1, "mean_valence": "NaN"}},
+        {"agent_id": "good", "capabilities": [{"name": "x"}],
+         "reputation": {"grounded_relationships": 1, "mean_valence": 0.5}},
+    ]
+    out = xd.rank_peer_matches(cards, capability="x")     # must not raise
+    # non-finite means coerced to 0.0; 'good' (0.5) ranks first, the other two follow (0.0, stable)
+    assert out[0]["agent_id"] == "good" and {m["agent_id"] for m in out} == {"good", "inf", "nan"}
+
+
+@pytest.mark.asyncio
+async def test_list_peer_cards_targeted_and_strict(monkeypatch):
+    from nmem_sym import recipients  # noqa: F401  (ensure import path parity)
+    monkeypatch.setattr(xd, "_dir_ready", False)
+    xd._owner_projections.pop("m", None)
+    pool = _DirPool()
+    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("djai", caps=[{"name": "x"}], ttl=100), received_at=1000.0)
+    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("timmy", caps=[{"name": "y"}], ttl=100), received_at=1000.0)
+    # targeted: only the requested peer
+    got = await xd.list_peer_cards(pool, owner_agent="m", now=1010.0, peer_agent="djai")
+    assert [c["agent_id"] for c in got] == ["djai"]
+    got_none = await xd.list_peer_cards(pool, owner_agent="m", now=1010.0, peer_agent="ghost")
+    assert got_none == []
+
+
+@pytest.mark.asyncio
+async def test_list_peer_cards_strict_raises_on_db_error(monkeypatch):
+    class _BoomPool:
+        async def execute(self, *a, **k):
+            return "OK"
+        async def fetch(self, *a, **k):
+            raise RuntimeError("db down")
+    monkeypatch.setattr(xd, "_dir_ready", True)          # skip ensure; force the fetch path to raise
+    with pytest.raises(RuntimeError):
+        await xd.list_peer_cards(_BoomPool(), owner_agent="m", now=1.0, strict=True)
+    # non-strict swallows → []
+    assert await xd.list_peer_cards(_BoomPool(), owner_agent="m", now=1.0) == []
+
+
+@pytest.mark.asyncio
+async def test_list_peer_cards_provision_false_runs_no_ddl(monkeypatch):
+    """A READ-ONLY caller passes provision=False → the lazy table initializer (DDL) never runs (codex)."""
+    class _NoDDLPool:
+        def __init__(self):
+            self.executed = []
+        async def execute(self, *a, **k):
+            self.executed.append(a)
+            return "OK"
+        async def fetch(self, *a, **k):
+            return []
+    monkeypatch.setattr(xd, "_dir_ready", False)   # ensure WOULD run if provision weren't False
+    pool = _NoDDLPool()
+    await xd.list_peer_cards(pool, owner_agent="m", now=1.0, provision=False)
+    assert pool.executed == []                     # no CREATE TABLE / ALTER / etc.
+
+
+@pytest.mark.asyncio
+async def test_build_card_reputation_owner_distinct_from_capability_owner(monkeypatch):
+    """Capabilities and reputation are read under DIFFERENT owners (capability_registry vs relational
+    edges); build_card must honour a separate reputation_owner (codex — else reputation is empty on an
+    isolated agent whose edges live under 'default')."""
+    seen: dict = {}
+
+    async def fake_live(pool, agent_id):
+        seen["caps"] = agent_id
+        return []
+
+    async def fake_edges(pool, *, owner_agent, grounded_only=False, counterpart_types=None):
+        seen["rep"] = owner_agent
+        return []
+
+    monkeypatch.setattr("nmem_sym.planning.live_descriptors", fake_live)
+    monkeypatch.setattr("nmem_sym.relational_consolidator.relational_edges_for_owner", fake_edges)
+    await build_card(None, agent_id="route", owner="", reputation_owner="default")
+    assert seen["caps"] == "" and seen["rep"] == "default"
 
 
 def test_generation_fns_last_claim_wins_and_release_only_if_current():

@@ -583,6 +583,49 @@ async def relational_edges_for_owner(pool, *, owner_agent: str, grounded_only: b
     return out
 
 
+async def strongest_edge_per_counterpart(pool, *, owner_agent: str, counterpart_refs,
+                                         grounded_only: bool = True) -> list[dict]:
+    """The owner's STRONGEST edge (by evidence_mass) toward EACH of ``counterpart_refs`` — exactly one
+    row per ref, via ``DISTINCT ON`` in SQL. The purpose-built lookup for agent_search's F3 own-edge
+    corroboration: a counterpart can hold many rows (the belief key is owner+ref+relation+domain), and
+    a general top-N read would let one counterpart's rows starve another's — DISTINCT ON collapses to
+    one-per-counterpart BEFORE any bound, so the result is exactly the (≤ len(refs)) edges asked for,
+    strongest each (codex). Derived strength/valence attached, like :func:`relational_edges_for_owner`.
+    Best-effort → []."""
+    if not getattr(config.settings, "relational_self_enabled", False):
+        return []
+    refs = [str(r) for r in (counterpart_refs or []) if r]
+    if not refs:
+        return []
+    if not await _ensure_table(pool):
+        return []
+    clause = "AND status = 'grounded'" if grounded_only else ""
+    try:
+        rows = await pool.fetch(
+            f"""
+            SELECT DISTINCT ON (counterpart_ref)
+                   owner_agent, counterpart_ref, counterpart_node_id, counterpart_type,
+                   relation, domain, event_count, episode_count, evidence_mass,
+                   sum_weighted_valence, status, first_seen, last_reinforced
+            FROM symbol_relational_edges
+            WHERE owner_agent = $1 AND valid_until IS NULL {clause}
+              AND counterpart_ref = ANY($2::text[])
+            ORDER BY counterpart_ref, evidence_mass DESC
+            """,
+            owner_agent, refs,
+        )
+    except Exception:  # noqa: BLE001
+        log.warning("strongest_edge_per_counterpart failed", exc_info=True)
+        return []
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["strength"] = strength_of(r["evidence_mass"])
+        d["valence"] = valence_of(r["sum_weighted_valence"], r["evidence_mass"])
+        out.append(d)
+    return out
+
+
 async def sweep_non_ecological_edges(pool, *, owner_agent: str, dry_run: bool = False) -> dict:
     """Soft-expire live relational edges whose counterpart is NOT a genuine ecological
     counterpart — the agent's own goal/task/self-ref nodes that accreted engagement mass
