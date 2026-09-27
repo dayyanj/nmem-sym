@@ -269,7 +269,7 @@ class SymbolGraph:
         )
 
     async def activate(self, query: str, *, directive=None, params=None,
-                       emotion=None) -> ActivationResult:
+                       emotion=None, extra_seed_ids=None) -> ActivationResult:
         """Run spreading activation for a query.
 
         When `config.settings.trace_persist_enabled` is true and the call is sampled
@@ -297,7 +297,8 @@ class SymbolGraph:
         collector: TraceCollector | None = None
         if config.settings.trace_persist_enabled and random.random() < config.settings.trace_sample_rate:
             collector = TraceCollector(query=query)
-        result = await spread_activation(self.pool, emb, query, params=params, observer=collector)
+        result = await spread_activation(self.pool, emb, query, params=params,
+                                         observer=collector, extra_seed_ids=extra_seed_ids)
         if collector is not None:
             asyncio.create_task(self._persist_activation_trace(collector, result))
         return result

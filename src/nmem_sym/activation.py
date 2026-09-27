@@ -254,6 +254,32 @@ def _somatic_modulation(marker: float) -> float:
     return 2.0 / (1.0 + math.exp(-3.0 * marker))
 
 
+async def _merge_extra_seeds(pool, seeds, extra_seed_ids, p):
+    """Union trajectory-provided seed node-ids into the query-derived seeds (T13x active
+    memory). Fetched nodes get a fixed synthetic similarity (≥ the seed cutoff) so they
+    actually seed activation; query seeds are never overridden (dedup by id), and archived
+    or missing ids are silently skipped. Fail-open: any error returns the seeds unchanged."""
+    try:
+        have = {s["id"] for s in seeds}
+        want = [int(i) for i in extra_seed_ids if i is not None and int(i) not in have]
+        if not want:
+            return seeds
+        sim = max(p.min_seed_similarity, 0.85)
+        rows = await pool.fetch(
+            """SELECT id, label, node_type, salience FROM symbol_nodes
+               WHERE id = ANY($1::bigint[]) AND NOT archived""",
+            want,
+        )
+        for r in rows:
+            seeds.append({
+                "id": r["id"], "label": r["label"], "node_type": r["node_type"],
+                "salience": r["salience"], "similarity": sim,
+            })
+    except Exception as e:  # noqa: BLE001 — trajectory seeding is additive, never a blocker
+        log.debug("extra-seed merge failed (fail-open): %s", e)
+    return seeds
+
+
 async def spread_activation(
     pool: asyncpg.Pool,
     query_embedding: list[float],
@@ -261,6 +287,7 @@ async def spread_activation(
     params: ActivationParams | None = None,
     skip_plasticity: bool = False,
     observer=None,
+    extra_seed_ids: list[int] | None = None,
 ) -> ActivationResult:
     """Spreading activation from seed nodes through the symbol graph.
 
@@ -271,10 +298,16 @@ async def spread_activation(
                          Used by prediction plugin to avoid inflating counts.
         observer: Optional ActivationObserver for metacognitive self-observation.
                   Observer failures are isolated — they never crash activation.
+        extra_seed_ids: T13x active memory. Trajectory node-ids (goals / open-prediction
+                  outcomes / recent events) to UNION into the query-derived seeds, so
+                  activation spreads from where the agent is GOING, not just the query
+                  text. None → byte-identical to the query-only path.
     """
     p = params or QUERY_PARAMS
     t0 = time.monotonic()
     seeds = await find_seed_nodes(pool, query_embedding, top_k=p.seed_top_k)
+    if extra_seed_ids:
+        seeds = await _merge_extra_seeds(pool, seeds, extra_seed_ids, p)
 
     if not seeds:
         return ActivationResult(

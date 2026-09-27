@@ -4831,6 +4831,44 @@ class SymbolBridge:
             except Exception as e:  # noqa: BLE001
                 log.debug("continuity_inputs: temporal self failed: %s", e)
 
+        # Online prediction loop (T13x): make the forward model VISIBLE in the wake — what
+        # the agent is currently EXPECTING (open) and what RESOLVED while it was away. The
+        # loop otherwise runs entirely outside the prompt (a large part of the "amnesia").
+        # Gated on prediction_injection → keys stay absent when off (byte-identical wake).
+        # Resolved rows carry the OUTCOME + verdict, not just a confirm bit, so a refuted
+        # expectation reads as "expected X → it did NOT hold" and can't feed an over-
+        # optimistic re-attempt (the michelle caveat). Each read fail-open.
+        if config.settings.prediction_injection:
+            try:
+                rows = await self._graph.pool.fetch(
+                    """
+                    SELECT action_description, outcome_label, confidence
+                    FROM symbol_predictions
+                    WHERE status = 'pending'
+                    ORDER BY confidence DESC NULLS LAST
+                    LIMIT 6
+                    """)
+                out["open_predictions"] = [
+                    {"action": r["action_description"], "outcome": r["outcome_label"],
+                     "confidence": float(r["confidence"] or 0.0)} for r in rows]
+            except Exception as e:  # noqa: BLE001
+                log.debug("continuity_inputs: open-predictions read failed: %s", e)
+            try:
+                rows = await self._graph.pool.fetch(
+                    """
+                    SELECT action_description, outcome_label, status
+                    FROM symbol_predictions
+                    WHERE status IN ('confirmed', 'refuted')
+                      AND resolved_at > NOW() - INTERVAL '24 hours'
+                    ORDER BY resolved_at DESC
+                    LIMIT 6
+                    """)
+                out["resolved_predictions"] = [
+                    {"action": r["action_description"], "outcome": r["outcome_label"],
+                     "verdict": r["status"]} for r in rows]
+            except Exception as e:  # noqa: BLE001
+                log.debug("continuity_inputs: resolved-predictions read failed: %s", e)
+
         return out
 
     async def surface_for_decision(self, context, *, action_ref=None) -> list[dict]:
@@ -9053,6 +9091,41 @@ class SymbolBridge:
 
     # ── Search augmentation (manual, not automatic) ─────────
 
+    async def _trajectory_seed_ids(self, limit: int = 8) -> list[int]:
+        """T13x active memory: node-ids the CURRENT TRAJECTORY points at — the outcome
+        nodes of the agent's open predictions (what it's expecting) + its most recent
+        event nodes (what it just did) — so per-turn activation spreads from where it is
+        GOING, not only from the incoming query. Bounded + fail-open (each read degrades
+        to nothing independently)."""
+        ids: list[int] = []
+        try:
+            rows = await self._graph.pool.fetch(
+                """SELECT outcome_node_id AS id FROM symbol_predictions
+                   WHERE status = 'pending' AND outcome_node_id IS NOT NULL
+                   ORDER BY confidence DESC NULLS LAST LIMIT $1""",
+                limit,
+            )
+            ids.extend(r["id"] for r in rows)
+        except Exception as e:  # noqa: BLE001
+            log.debug("trajectory seeds (predictions) read failed: %s", e)
+        try:
+            rows = await self._graph.pool.fetch(
+                """SELECT id FROM symbol_nodes
+                   WHERE node_type = 'event' AND NOT archived
+                   ORDER BY created_at DESC LIMIT $1""",
+                limit,
+            )
+            ids.extend(r["id"] for r in rows)
+        except Exception as e:  # noqa: BLE001
+            log.debug("trajectory seeds (events) read failed: %s", e)
+        seen: set = set()
+        out: list[int] = []
+        for i in ids:
+            if i is not None and i not in seen:
+                seen.add(i)
+                out.append(int(i))
+        return out
+
     async def augment_search(
         self, query: str, turn_id: str | None = None, agent_id: str | None = None
     ) -> str:
@@ -9085,7 +9158,13 @@ class SymbolBridge:
         try:
             # T003/T004: let the current affect steer retrieval breadth (the graph's emotion gate
             # applies it, bounded, only in 'active'; None/off → byte-identical).
-            result = await self._graph.activate(query, emotion=self._retrieval_emotion())
+            # T13x active memory: seed activation from the TRAJECTORY (open-prediction outcomes +
+            # recent events), not just the query text, so retrieval follows where the agent is
+            # going. Gated on trajectory_seeded_activation → None (byte-identical) when off.
+            extra_seeds = (await self._trajectory_seed_ids()
+                           if config.settings.trajectory_seeded_activation else None)
+            result = await self._graph.activate(
+                query, emotion=self._retrieval_emotion(), extra_seed_ids=extra_seeds)
             if not result.activated_nodes:
                 return ""
 
