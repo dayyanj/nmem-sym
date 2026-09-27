@@ -228,7 +228,8 @@ async def test_quest_root_not_autoresolved_by_children(monkeypatch):
     pool = MagicMock()
     pool.fetch = AsyncMock(return_value=[{"status": "achieved"}])   # all children achieved
     pool.execute = AsyncMock()
-    pool.fetchval = AsyncMock(return_value=True)                    # goal IS a quest root
+    pool.fetchrow = AsyncMock(return_value={"is_quest_root": True, "frame": None,
+                                            "source_type": "drive_intent"})   # goal IS a quest root
     progress = await goals.update_goal_progress(pool, 42, owner_agent="alice")
     assert progress == 1.0            # progress still recorded
     rg.assert_not_awaited()           # ...but the standing intent is NOT resolved
@@ -244,7 +245,7 @@ async def test_quest_root_guard_fails_closed(monkeypatch):
     pool = MagicMock()
     pool.fetch = AsyncMock(return_value=[{"status": "achieved"}])
     pool.execute = AsyncMock()
-    pool.fetchval = AsyncMock(side_effect=RuntimeError("db blip"))
+    pool.fetchrow = AsyncMock(side_effect=RuntimeError("db blip"))
     progress = await goals.update_goal_progress(pool, 42, owner_agent="alice")
     assert progress == 1.0
     rg.assert_not_awaited()           # no rollup on an unverifiable goal
@@ -275,7 +276,8 @@ async def test_non_quest_root_still_autoresolves(monkeypatch):
     pool = MagicMock()
     pool.fetch = AsyncMock(return_value=[{"status": "achieved"}])
     pool.execute = AsyncMock()
-    pool.fetchval = AsyncMock(return_value=False)                  # NOT a quest root
+    pool.fetchrow = AsyncMock(return_value={"is_quest_root": False, "frame": None,
+                                            "source_type": "drive_intent"})   # NOT a quest root
     await goals.update_goal_progress(pool, 7, owner_agent="alice")
     rg.assert_awaited_once()
     assert rg.await_args.args[2] == "achieved"

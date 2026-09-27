@@ -169,6 +169,12 @@ class _ProgressPool:
             return self._parent_status
         return None
 
+    async def fetchrow(self, sql, *a):
+        # T128 protection guard reads frame/source_type/is_quest_root before a rollup resolution.
+        if "is_quest_root" in sql:
+            return {"is_quest_root": False, "frame": None, "source_type": "drive_intent"}
+        return None
+
     async def execute(self, sql, *a):
         pass
 

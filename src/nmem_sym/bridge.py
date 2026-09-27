@@ -1628,6 +1628,264 @@ class SymbolBridge:
         return await self._drives.relax(
             drive_name, outcome_strength=outcome_strength, concern_key=concern_key, diffuse=diffuse)
 
+    async def goal_map(self, *, limit: int = 20) -> dict:
+        """T128: a real-time map of the agent's OWN active intentions — the read substrate for the
+        `my_goals` tool AND the goal-admission gate (so neither has to guess at goal state; Michelle:
+        'else I'm navigating my own mind through a fog'). Owner-scoped, READ-ONLY, fail-open ({} on
+        error / no graph).
+
+        Returns:
+          - ``quests``: open TOP-LEVEL goals (parent_id IS NULL), each with its attempt count (open +
+            terminal children) and failed-child count — so a caller sees 'quest X: 40 attempts, 28
+            failed' at a glance. Ordered by attempts desc (the obsessions surface first). Quest roots
+            (T128 slice 1 ``is_quest_root``) are flagged.
+          - ``graveyard``: topics already GIVEN UP (T123 ``symbol_giveup_topics``) — what NOT to re-mint.
+          - ``totals``: active-goal + quest counts for a quick sense of load.
+        """
+        if self._graph is None:
+            return {}
+        owner = self.effective_owner() or ""
+        pool = self._graph.pool
+        out: dict = {"quests": [], "graveyard": [], "totals": {}}
+        try:
+            rows = await pool.fetch(
+                """
+                SELECT g.id, g.objective, g.status, g.plan_state, g.priority,
+                       COALESCE((g.source_ref->>'is_quest_root')::bool, false) AS is_quest_root,
+                       round((extract(epoch FROM (now() - g.created_at)) / 86400.0)::numeric, 1) AS age_days,
+                       (SELECT count(*) FROM symbol_goals c WHERE c.parent_id = g.id) AS attempts,
+                       (SELECT count(*) FROM symbol_goals c
+                          WHERE c.parent_id = g.id AND c.status = 'failed') AS failed
+                FROM symbol_goals g
+                WHERE g.parent_id IS NULL
+                  AND g.status NOT IN ('achieved', 'failed', 'abandoned')
+                  AND ($1 = '' OR g.owner_agent = $1)
+                ORDER BY attempts DESC, g.priority DESC, g.id DESC
+                LIMIT $2
+                """,
+                owner, int(max(1, min(100, limit))),
+            )
+            out["quests"] = [
+                {"id": r["id"], "objective": (r["objective"] or "")[:200], "status": r["status"],
+                 "plan_state": r["plan_state"], "priority": round(float(r["priority"] or 0.0), 2),
+                 "attempts": int(r["attempts"]), "failed": int(r["failed"]),
+                 "age_days": float(r["age_days"] or 0.0), "is_quest_root": bool(r["is_quest_root"])}
+                for r in rows]
+        except Exception as e:  # noqa: BLE001 — read map is best-effort; never raise into a tool/gate
+            log.debug("goal_map: quest query failed: %s", e)
+        try:
+            from nmem_sym import giveup as _giveup
+            gy = await _giveup.active_giveups(pool, owner=owner)
+            out["graveyard"] = [
+                {"boundary": g.get("boundary_key"),
+                 "topic": (g.get("representative_objective") or "")[:120],
+                 "seen": g.get("seen_count")}
+                for g in (gy or [])][:limit]
+        except Exception as e:  # noqa: BLE001
+            log.debug("goal_map: graveyard query failed: %s", e)
+        try:
+            trow = await pool.fetchrow(
+                """
+                SELECT count(*) AS active,
+                       count(*) FILTER (WHERE parent_id IS NULL) AS quests
+                FROM symbol_goals
+                WHERE status NOT IN ('achieved', 'failed', 'abandoned')
+                  AND ($1 = '' OR owner_agent = $1)
+                """,
+                owner,
+            )
+            if trow is not None:
+                out["totals"] = {"active_goals": int(trow["active"]),
+                                 "open_quests": int(trow["quests"]),
+                                 "given_up_topics": len(out["graveyard"])}
+        except Exception as e:  # noqa: BLE001
+            log.debug("goal_map: totals query failed: %s", e)
+        return out
+
+    async def manage_goal(self, *, action: str, goal_id: int, reason: str = "",
+                          priority: float | None = None, note: str = "",
+                          cascade: bool = True) -> dict:
+        """T128: agent-invoked goal MANAGEMENT — the write half of the goal tool, so a steer like
+        "stop chasing X" becomes a real state change (chat steers alone don't retire autonomous
+        goals — the T123 gap). Owner-scoped, PROVENANCE-routed (reversible/audited, never a raw
+        delete), PROTECTED-set guarded. Returns ``{ok, message}``; fail-open (never raises).
+
+        Actions:
+          - ``abandon``     — resolve the goal 'abandoned' (no A2 credit); with ``cascade`` also
+                              abandons its open children. Blocked on a protected goal.
+          - ``give_up``     — abandon AND wall the topic (T123 symbol_giveup_topics) so the producer
+                              stops re-minting it. Falls back to abandon if the goal has no topic
+                              anchor. Blocked on a protected goal.
+          - ``reprioritize``— set ``priority`` (allowed on any goal, incl. protected).
+          - ``annotate``    — attach a ``note`` to source_ref (allowed on any goal).
+          - ``mark_done``   — resolve 'achieved' WITHOUT crediting procedures (so a self-asserted
+                              completion never trains the reward/maturity signal). Blocked on a
+                              protected goal.
+
+        PROTECTED SET (never abandon/give_up/mark_done): a HOLD/PROTECT undertaking
+        (source_ref.frame='PROTECT' — the "keep the vault PIN safe" class) or an imposed obligation
+        (source_type='obligation'). Reprioritize/annotate are always allowed."""
+        if self._graph is None:
+            return {"ok": False, "message": "no goal system running"}
+        owner = self.effective_owner() or ""
+        if not owner:
+            # NEVER mutate on an unscoped owner: the SQL uses ($2='' OR owner_agent=$2), so an empty
+            # owner matches EVERY row → on a shared graph a write would reach other agents' goals
+            # (Codex). Isolation is mandatory for a mutation. (goal_map, read-only, may stay unscoped.)
+            return {"ok": False, "message": "goal management needs an owner scope"}
+        pool = self._graph.pool
+        act = (action or "").strip().lower()
+        try:
+            row = await pool.fetchrow(
+                "SELECT id, objective, status, source_type, parent_id, source_ref "
+                "FROM symbol_goals WHERE id = $1 AND owner_agent = $2",
+                int(goal_id), owner)
+        except Exception as e:  # noqa: BLE001
+            log.warning("manage_goal: lookup failed for #%s: %s", goal_id, e)
+            return {"ok": False, "message": f"couldn't read goal #{goal_id}"}
+        if row is None:
+            return {"ok": False, "message": f"goal #{goal_id} not found (or not yours)"}
+        sref = row["source_ref"]
+        if isinstance(sref, str):
+            try:
+                sref = json.loads(sref) if sref else {}
+            except (ValueError, TypeError):
+                sref = {}
+        if not isinstance(sref, dict):   # a non-object JSONB (e.g. a bare list) → treat as no metadata
+            sref = {}
+        protected = (sref.get("frame") == "PROTECT" or row["source_type"] == "obligation")
+        is_open = row["status"] not in ('achieved', 'failed', 'abandoned')
+        objective = (row["objective"] or "")[:80]
+        from nmem_sym import goals as _goals
+
+        async def _stamp(extra: dict) -> bool:
+            # Record provenance on source_ref (auditable / recoverable) — merge, don't clobber.
+            # Returns whether the write landed (so annotate can report honestly — Codex).
+            try:
+                await pool.execute(
+                    "UPDATE symbol_goals SET source_ref = "
+                    "jsonb_set(COALESCE(source_ref,'{}'::jsonb), '{managed}', $2::jsonb), "
+                    "updated_at = now() WHERE id = $1",
+                    int(goal_id), json.dumps({"action": act, "reason": (reason or "")[:300], **extra}))
+                return True
+            except Exception as e:  # noqa: BLE001 — provenance is best-effort
+                log.debug("manage_goal: provenance stamp failed: %s", e)
+                return False
+
+        try:
+            if act == "reprioritize":
+                if priority is None:
+                    return {"ok": False, "message": "reprioritize needs a priority (0.0-2.0)"}
+                pri = max(0.0, min(2.0, float(priority)))
+                await pool.execute(
+                    "UPDATE symbol_goals SET priority = $2, updated_at = now() WHERE id = $1",
+                    int(goal_id), pri)
+                await _stamp({"priority": pri})
+                await viz_emit("goal.managed", {"action": act, "goal_id": goal_id, "priority": pri})
+                return {"ok": True, "message": f"reprioritized #{goal_id} to {pri:.2f}"}
+
+            if act == "annotate":
+                if not (note or "").strip():
+                    return {"ok": False, "message": "annotate needs a note"}
+                if not await _stamp({"note": note.strip()[:500]}):
+                    return {"ok": False, "message": f"couldn't write the note on #{goal_id}"}
+                await viz_emit("goal.managed", {"action": act, "goal_id": goal_id})
+                return {"ok": True, "message": f"noted on #{goal_id}"}
+
+            if act in ("abandon", "give_up"):
+                # (mark_done deliberately NOT offered: resolving 'achieved' propagates UP and would
+                #  train ancestor procedures despite credit_procedures=False — Codex. Deferred.)
+                if protected:
+                    kind = "obligation" if row["source_type"] == "obligation" else "hold/protect promise"
+                    return {"ok": False, "message":
+                            f"#{goal_id} is a protected {kind} — reprioritize or annotate it, don't {act}"}
+                if not is_open:
+                    # Don't cascade/wall behind a no-op: resolve_goal's status guard would silently
+                    # skip an already-terminal goal, yet we'd still abandon its children + install a
+                    # wall and claim success (Codex). Refuse up front.
+                    return {"ok": False, "message": f"#{goal_id} is already {row['status']} — nothing to {act}"}
+                # ATOMIC CLAIM: flip to abandoned ONLY if still open, and gate everything downstream on
+                # whether THIS statement changed the row (RETURNING id). A concurrent terminalization —
+                # achieved OR abandoned by another path between our lookup and here — leaves no row to
+                # claim, so we never wall the topic or cascade behind a resolution we didn't cause
+                # (Codex P2). Mirrors resolve_goal's abandon effects (status + executing→failed +
+                # resolved_at); A2 is untouched (abandon never rewards); procedure_ids preserved.
+                claimed = await pool.fetchrow(
+                    "UPDATE symbol_goals SET status = 'abandoned', "
+                    "plan_state = CASE WHEN plan_state = 'executing' THEN 'failed' ELSE plan_state END, "
+                    "resolved_at = now(), updated_at = now() "
+                    "WHERE id = $1 AND owner_agent = $2 "
+                    "AND status IN ('pending','active','decomposed','pursuing') RETURNING id",
+                    int(goal_id), owner)
+                if claimed is None:
+                    now_status = await pool.fetchval(
+                        "SELECT status FROM symbol_goals WHERE id = $1 AND owner_agent = $2",
+                        int(goal_id), owner)
+                    return {"ok": False, "message":
+                            f"#{goal_id} was resolved concurrently ({now_status}) — nothing to {act}"}
+                # Propagate to a parent (update_goal_progress is guarded against auto-resolving a
+                # protected / quest-root ancestor).
+                if row["parent_id"] is not None:
+                    try:
+                        await _goals.update_goal_progress(pool, int(row["parent_id"]), owner_agent=owner)
+                    except Exception as e:  # noqa: BLE001 — propagation is best-effort
+                        log.debug("manage_goal: parent propagation failed: %s", e)
+                # give_up: NOW wall the topic (only after the abandon is confirmed ours) so the
+                # producer stops re-minting it.
+                walled, wall_attempted = False, False
+                if act == "give_up":
+                    temb = sref.get("target_emb")
+                    if temb:
+                        wall_attempted = True
+                        try:
+                            from nmem_sym import giveup as _giveup
+                            ttl = int(getattr(config.settings, "capability_giveup_ttl_days", 30) or 30)
+                            walled = await _giveup.record_giveup_topic(
+                                pool, owner=owner, boundary_key=f"manual_giveup:{goal_id}",
+                                topic_emb=temb, objective=(row["objective"] or ""), ttl_days=ttl)
+                        except Exception as e:  # noqa: BLE001 — walling is best-effort
+                            log.debug("manage_goal: give_up topic record failed: %s", e)
+                await _stamp({"walled": walled})
+                # Cascade to open children — but NOT protected ones (don't retire a hold/obligation
+                # descendant, Codex) and NOT in-flight 'pursuing' ones (a raw status flip would skip
+                # resolve_goal's executing→terminal transition; let a running attempt finish).
+                n_children = 0
+                if cascade:
+                    try:
+                        res = await pool.execute(
+                            "UPDATE symbol_goals SET status = 'abandoned', "
+                            "source_ref = jsonb_set(COALESCE(source_ref,'{}'::jsonb), '{managed}', "
+                            "$3::jsonb), resolved_at = now(), updated_at = now() "
+                            "WHERE parent_id = $1 AND owner_agent = $2 "
+                            "AND status IN ('pending','active','decomposed') "
+                            "AND source_ref->>'frame' IS DISTINCT FROM 'PROTECT' "
+                            "AND source_type <> 'obligation'",
+                            int(goal_id), owner,
+                            json.dumps({"action": "abandon", "reason": f"parent #{goal_id} {act}"}))
+                        n_children = int((res or "UPDATE 0").split()[-1])   # 'UPDATE N'
+                    except Exception as e:  # noqa: BLE001 — cascade is best-effort
+                        log.debug("manage_goal: cascade failed: %s", e)
+                await viz_emit("goal.managed",
+                               {"action": act, "goal_id": goal_id, "walled": walled,
+                                "children_abandoned": n_children})
+                msg = f"{'gave up on' if act == 'give_up' else 'abandoned'} #{goal_id}: {objective}"
+                if n_children:
+                    msg += f" (+{n_children} open attempt{'s' if n_children != 1 else ''})"
+                if act == "give_up":
+                    if walled:
+                        msg += " — recorded a give-up on the topic (suppresses re-mints while it holds)"
+                    elif wall_attempted:
+                        msg += " (topic-wall write didn't land; the abandon still stands)"
+                    else:
+                        msg += " (no topic anchor to wall — just abandoned)"
+                return {"ok": True, "message": msg}
+
+            return {"ok": False, "message":
+                    f"unknown action '{action}' (use abandon/give_up/reprioritize/annotate)"}
+        except Exception as e:  # noqa: BLE001 — a management op must never raise into a tool/gate
+            log.warning("manage_goal(%s, #%s) failed: %s", act, goal_id, e, exc_info=True)
+            return {"ok": False, "message": f"couldn't {act} #{goal_id}: {e}"}
+
     async def consolidated_pattern(self, action_type: str, goal_id: int | None):
         """T027: the distilled track record for a ``(action_type, goal)`` situation — the READ side
         of the nightly consolidation ledger (``symbol_consolidated_patterns``), owner-scoped, for a

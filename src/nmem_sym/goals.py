@@ -795,18 +795,28 @@ async def update_goal_progress(pool, goal_id: int, owner_agent: str | None = Non
     # outcome-propagation (T128 slice 3), not child status. Progress is still recorded above. Gated on
     # the flag so when lineage is OFF no marker is ever written and this is byte-identical (no extra
     # query, no behaviour change); fail-open so a check error falls through to the normal rollup.
-    if config.settings.goal_lineage_enabled:
+    # Only goals about to be RESOLVED by rollup need the protection check — gate the extra read on
+    # that (rare) condition so quiet progress updates stay cheap.
+    if (progress >= 1.0) or (terminal == total):
         try:
-            is_quest_root = await pool.fetchval(
-                "SELECT COALESCE((source_ref->>'is_quest_root')::bool, false) "
+            grow = await pool.fetchrow(
+                "SELECT COALESCE((source_ref->>'is_quest_root')::bool, false) AS is_quest_root, "
+                "source_ref->>'frame' AS frame, source_type "
                 "FROM symbol_goals WHERE id = $1", goal_id)
-        except Exception as e:  # noqa: BLE001 — FAIL CLOSED: we can't confirm this ISN'T a quest
-            # root, and auto-resolving a standing intent is the P1 harm we guard against, whereas a
+        except Exception as e:  # noqa: BLE001 — FAIL CLOSED: we can't confirm this ISN'T protected,
+            # and auto-resolving a standing/protected intent is the harm we guard against, whereas a
             # parent lingering open one tick is benign + recoverable on the next child resolution.
-            log.debug("quest-root progress guard failed (→ skip rollup this tick): %s", e)
+            log.debug("goal-resolution protection guard failed (→ skip rollup this tick): %s", e)
             return progress
-        if is_quest_root:
-            return progress
+        if grow is not None:
+            # A PROTECT-frame goal or an imposed obligation is a standing/protected commitment (T128
+            # manage_goal protected set, Codex) — child rollup must NEVER auto-resolve it, independent
+            # of any flag. A quest root is a durable standing intent (T128 slice 1) — guarded when
+            # lineage is on. Their completion is not an AND/OR of attempt-children. (.get so a Record
+            # missing the columns is treated as non-protected, not an error.)
+            if (grow.get("frame") == "PROTECT" or grow.get("source_type") == "obligation"
+                    or (config.settings.goal_lineage_enabled and bool(grow.get("is_quest_root")))):
+                return progress
     if progress >= 1.0:
         # anything-but-'achieved' → 'achieved': completes an open parent AND recovers one the failure
         # branch below had marked failed/abandoned; a no-op on an already-achieved parent (no re-emit).
