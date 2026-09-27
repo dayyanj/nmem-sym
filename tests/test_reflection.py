@@ -37,12 +37,24 @@ class _Pool:
                 "reasoning": reasoning if reasoning is not None else prev.get("reasoning"),
                 "reasoning_embedding": (reasoning_emb if reasoning is not None
                                         else prev.get("reasoning_embedding"))}
-        elif "UPDATE symbol_self_observations SET strength" in sql:           # _apply_action_outcome
+        elif "WITH belief AS" in sql:                                         # resolve_influence (ATOMIC)
+            # belief-write + ledger-mark in ONE statement — the fake applies BOTH or (on a raised
+            # exception before this point) NEITHER, mirroring the real single-statement atomicity. Checked
+            # BEFORE the legacy branch: the combined SQL also CONTAINS "UPDATE symbol_self_observations SET
+            # strength" as a substring, so this must win the match.
+            (new, count, status, now, owner, kind, subject, cause, delta, resolved_at, iid) = args
+            r = self.rows.get((owner, kind, subject))
+            if r is not None:
+                r.update(strength=new, evidence_count=count, status=status, last_reinforced=now)
+            inf = self.influences.get(iid)
+            if inf is not None:
+                inf.update(cause=cause, delta=delta, applied=True, resolved_at=resolved_at)
+        elif "UPDATE symbol_self_observations SET strength" in sql:           # (legacy solo write path)
             owner, kind, subject, new, count, status, now = args
             r = self.rows.get((owner, kind, subject))
             if r is not None:
                 r.update(strength=new, evidence_count=count, status=status, last_reinforced=now)
-        elif "UPDATE symbol_self_observation_influences SET cause" in sql:    # resolve_influence
+        elif "UPDATE symbol_self_observation_influences SET cause" in sql:    # resolve_influence (ledger-only)
             iid, cause, delta, applied, now = args
             inf = self.influences.get(iid)
             if inf is not None:
@@ -1055,4 +1067,47 @@ async def test_probe_execution_mark_failure_leaves_open_and_scores_exactly_once(
 
     # tick 3: proposal executed → not re-selected → no further belief move
     assert await refl.run_probe_execution(pool, "m", ["http://x"], "model") == 0
+    assert pool.rows[("m", "calibration", "s")]["strength"] == after
+
+
+@pytest.mark.asyncio
+async def test_resolve_influence_atomic_belief_and_ledger(monkeypatch):
+    """Shared-spine hardening: under LIVE learning the belief-write and the ledger-mark are ATOMIC. If the
+    write fails, NEITHER lands — the belief must not move while the influence stays pending, so a retry can
+    re-score exactly once (never double). Protects the Surface rung, which has no external idempotency token."""
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", True)   # LIVE
+    pool = _Pool()
+    pool.rows[("m", "calibration", "s")] = {
+        "strength": 0.55, "evidence_count": 2, "evidence_refs": "[]", "status": "integrated",
+        "last_reinforced": time.time(), "observation": "o", "reasoning": "r",
+        "reasoning_embedding": [0.1] * 384}
+    iid = await refl.record_influence(pool, "m", "calibration", "s", action_ref="a1", rung="probe", confidence=0.5)
+    before = pool.rows[("m", "calibration", "s")]["strength"]
+
+    orig = pool.execute
+    boom = {"n": 1}                                       # fail the FIRST atomic write, then recover
+
+    async def flaky(sql, *args):
+        if "WITH belief AS" in sql and boom["n"]:
+            boom["n"] -= 1
+            raise RuntimeError("atomic write failed")     # models the whole statement rolling back
+        return await orig(sql, *args)
+
+    pool.execute = flaky
+
+    # write fails → transient (None); belief UNMOVED and influence STILL pending (both rolled back together)
+    r = await refl.resolve_influence(pool, iid, "confirmed")
+    assert r is None
+    assert pool.rows[("m", "calibration", "s")]["strength"] == before
+    assert pool.influences[iid]["cause"] is None
+
+    # retry succeeds → belief moves EXACTLY once, influence resolved+applied
+    r2 = await refl.resolve_influence(pool, iid, "confirmed")
+    assert r2 is not None and r2["applied"] is True
+    assert pool.rows[("m", "calibration", "s")]["strength"] > before
+    assert pool.influences[iid]["cause"] == "confirmed" and pool.influences[iid]["applied"] is True
+
+    # a THIRD resolve is a no-op (already resolved) — no further belief move
+    after = pool.rows[("m", "calibration", "s")]["strength"]
+    assert await refl.resolve_influence(pool, iid, "confirmed") is None
     assert pool.rows[("m", "calibration", "s")]["strength"] == after

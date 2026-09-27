@@ -705,26 +705,25 @@ async def surface_for_decision(pool, owner_agent: str, context, *, embedder=None
 
 
 # ── Phase 2.0: the learning spine — acting on a hunch scores the hunch ─────────────────────────────
-async def _apply_action_outcome(pool, owner_agent: str, kind: str, subject: str, *, confirmed: bool,
-                                weight: float = 1.0, apply: bool = True,
-                                refute_reason: str | None = None) -> dict | None:
-    """Score a self-observation from an ACTION outcome. CONFIRMED → EWMA up with an action-weighted alpha
-    (acting-and-being-right is stronger evidence than re-observing) + one corroboration; REFUTED →
-    multiplicative strength decrement. The Falsification Vector (2.2b): a ``refute_reason`` of 'data_drift'
-    (the hunch WAS accurate, the world moved) applies the GENTLER decrement — a slow lapse, not a punishment
-    for correct reasoning; 'logic_error' (or unspecified) applies the FULL decrement (the inference was
-    flawed). A refute can drop a well-established hunch below the integrate threshold → de-integrate.
-    Computed from the decayed-to-now prior; written only when ``apply`` (shadow reports the delta without
-    moving the belief). Returns {delta, applied, strength, status, evidence_count} or None. Fail-open."""
+async def _compute_action_outcome(pool, owner_agent: str, kind: str, subject: str, *, confirmed: bool,
+                                  weight: float = 1.0, refute_reason: str | None = None) -> dict | None:
+    """COMPUTE (no write) the belief update a confirm/refute outcome WOULD make to a self-observation.
+    CONFIRMED → EWMA up with an action-weighted alpha (acting-and-being-right is stronger evidence than
+    re-observing) + one corroboration; REFUTED → multiplicative strength decrement. The Falsification
+    Vector (2.2b): a ``refute_reason`` of 'data_drift' (the hunch WAS accurate, the world moved) applies the
+    GENTLER decrement — a slow lapse, not a punishment for correct reasoning; 'epistemic_gap' (sound
+    reasoning, sparse data) the MEDIUM decrement; 'logic_error' (or unspecified) the FULL decrement. A refute
+    can drop a well-established hunch below the integrate threshold → de-integrate. Computed from the
+    decayed-to-now prior. The WRITE is the CALLER's job, applied ATOMICALLY with the ledger mark (so a
+    failure can't leave the belief moved but the influence still pending — a double-count on retry).
+    Return contract: {delta, strength, status, evidence_count} → the target values to write; {missing:True}
+    → the hunch row is gone (resolve the ledger, no belief write); None → a TRANSIENT fetch error (leave the
+    influence pending, retryable)."""
     kind, subject = _norm_key(kind, subject)
     tau_s = float(config.settings.reflection_decay_tau_s)
     thresh = float(config.settings.reflection_integrate_threshold)
     w = max(0.0, min(1.0, float(weight)))
     now = time.time()
-    # Return contract (so resolve_influence can distinguish TERMINAL from TRANSIENT — finding MED-1):
-    #   {..., "missing": True} → the hunch row is gone (pruned): nothing to score, resolve the ledger.
-    #   None                    → a TRANSIENT DB error: DON'T consume the ledger token, leave it retryable.
-    #   {"applied": bool, ...}  → scored (and written iff apply).
     try:
         await _ensure_table(pool)
         row = await pool.fetchrow(
@@ -734,7 +733,7 @@ async def _apply_action_outcome(pool, owner_agent: str, kind: str, subject: str,
         log.debug("action-outcome fetch failed (transient): %s", e)
         return None
     if row is None:
-        return {"delta": None, "applied": False, "status": None, "evidence_count": None, "missing": True}
+        return {"missing": True}
     prior = _decayed(float(row["strength"] or 0.0), row["last_reinforced"], now, tau_s)
     count = int(row["evidence_count"] or 0)
     if confirmed:
@@ -756,20 +755,10 @@ async def _apply_action_outcome(pool, owner_agent: str, kind: str, subject: str,
         new = prior * (1.0 - decr * w)
     new = max(0.0, min(1.0, new))
     status = "integrated" if (new >= thresh and count >= 2) else "forming"
-    delta = round(new - prior, 4)
-    if apply:
-        try:
-            # last_reinforced=now on BOTH confirm and refute: `new` is computed as-of-now (prior was
-            # decayed to now first), so the stored value MUST carry now as its anchor or the next read
-            # would decay it a second time over the already-elapsed span.
-            await pool.execute(
-                "UPDATE symbol_self_observations SET strength=$4, evidence_count=$5, status=$6, "
-                "last_reinforced=$7 WHERE owner_agent=$1 AND kind=$2 AND subject=$3",
-                owner_agent, kind, subject, round(new, 4), count, status, now)
-        except Exception as e:  # noqa: BLE001
-            log.debug("action-outcome apply failed (transient): %s", e)
-            return None
-    return {"delta": delta, "applied": bool(apply), "strength": round(new, 4),
+    # last_reinforced (written by the caller) will be now on BOTH confirm and refute: `new` is computed
+    # as-of-now (prior decayed to now first), so the stored value MUST carry now as its anchor or the next
+    # read would decay it a second time over the already-elapsed span.
+    return {"delta": round(new - prior, 4), "strength": round(new, 4),
             "status": status, "evidence_count": count}
 
 
@@ -810,8 +799,10 @@ async def resolve_influence(pool, influence_id: int, cause: str, *, weight: floa
     was never tested, so NOTHING is applied and the hunch is not punished. ``score=False`` resolves the
     ledger row (provenance) WITHOUT applying the strength delta — used when ONE judgment about a hunch
     resolves several of its influences (surfaced across turns), so the hunch is scored at most once. The
-    strength change is applied only when reflection_learning_enabled (else shadow). Idempotent (a resolved
-    id is skipped). Fail-open → None."""
+    strength change is applied only when reflection_learning_enabled (else shadow), and — when it IS applied
+    — the belief-write and the ledger-mark commit ATOMICALLY (one data-modifying statement), so a failure
+    can never leave the belief moved with the influence still pending (which a retry would then re-score).
+    Idempotent (a resolved id is skipped). Fail-open → None."""
     cause = (cause or "").strip().lower()
     if cause not in _VALID_CAUSES:
         return None
@@ -826,28 +817,47 @@ async def resolve_influence(pool, influence_id: int, cause: str, *, weight: floa
         return None
     if inf is None:
         return None                                     # unknown or already resolved
+    owner = inf["owner_agent"]
+    kind, subject = _norm_key(inf["obs_kind"], inf["obs_subject"])
     delta = None
-    applied = False
     scored = None
-    if cause in ("confirmed", "refuted") and score:     # abstain applies nothing (claim untested)
-        scored = await _apply_action_outcome(
-            pool, inf["owner_agent"], inf["obs_kind"], inf["obs_subject"],
-            confirmed=(cause == "confirmed"), weight=weight,
-            apply=bool(config.settings.reflection_learning_enabled),
+    if cause in ("confirmed", "refuted") and score:     # abstain / sibling apply nothing (claim untested)
+        scored = await _compute_action_outcome(
+            pool, owner, kind, subject, confirmed=(cause == "confirmed"), weight=weight,
             refute_reason=(refute_reason if cause == "refuted" else None))
         if scored is None:
-            # TRANSIENT apply failure — do NOT consume the idempotency token; leave the influence pending
+            # TRANSIENT fetch failure — do NOT consume the idempotency token; leave the influence pending
             # so the outcome can be re-attributed later, rather than silently losing the evidence (MED-1).
             return None
-        delta, applied = scored["delta"], scored["applied"]   # (may be a terminal 'missing' row → NULL/False)
+        if not scored.get("missing"):
+            delta = scored["delta"]
+    apply_belief = (scored is not None and not scored.get("missing")
+                    and bool(config.settings.reflection_learning_enabled))
     try:
-        await pool.execute(
-            "UPDATE symbol_self_observation_influences SET cause=$2, delta=$3, applied=$4, resolved_at=$5 "
-            "WHERE id=$1", int(influence_id), cause, delta, applied, now)
+        if apply_belief:
+            # ATOMIC belief-write + ledger-mark in ONE data-modifying statement: either BOTH land or
+            # NEITHER (a failure returns None → the influence stays pending, cleanly retryable). This closes
+            # the window where the belief moved but the ledger stayed pending — a retry would then re-score
+            # and double-count (the review HIGH). It also shields the Surface rung, which re-fetches pending
+            # influences with no external idempotency token (unlike Probe, whose executed-proposal is one).
+            await pool.execute(
+                "WITH belief AS ("
+                " UPDATE symbol_self_observations SET strength=$1, evidence_count=$2, status=$3,"
+                " last_reinforced=$4 WHERE owner_agent=$5 AND kind=$6 AND subject=$7 RETURNING 1) "
+                "UPDATE symbol_self_observation_influences SET cause=$8, delta=$9, applied=true,"
+                " resolved_at=$10 WHERE id=$11",
+                scored["strength"], scored["evidence_count"], scored["status"], now,
+                owner, kind, subject, cause, delta, now, int(influence_id))
+        else:
+            # Shadow (learning off) / abstain / provenance-only sibling / pruned hunch: mark the ledger
+            # ONLY — no belief moves. One statement, atomic on its own.
+            await pool.execute(
+                "UPDATE symbol_self_observation_influences SET cause=$2, delta=$3, applied=$4, "
+                "resolved_at=$5 WHERE id=$1", int(influence_id), cause, delta, False, now)
     except Exception as e:  # noqa: BLE001
-        log.debug("resolve_influence update failed: %s", e)
+        log.debug("resolve_influence write failed: %s", e)
         return None
-    return {"cause": cause, "delta": delta, "applied": applied, "scored": scored}
+    return {"cause": cause, "delta": delta, "applied": bool(apply_belief), "scored": scored}
 
 
 async def prune_influences(pool, owner_agent: str, *, max_age_s: float = 2592000.0) -> int:
