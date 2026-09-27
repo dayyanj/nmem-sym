@@ -1111,3 +1111,26 @@ async def test_resolve_influence_atomic_belief_and_ledger(monkeypatch):
     after = pool.rows[("m", "calibration", "s")]["strength"]
     assert await refl.resolve_influence(pool, iid, "confirmed") is None
     assert pool.rows[("m", "calibration", "s")]["strength"] == after
+
+
+def test_probe_evidence_includes_confidence_and_verification_fields():
+    """The evidence-surface fix (#2): the executor's projection must carry confidence_before/after +
+    verification_reason — dropping them left calibration/verification probes with no data and every probe
+    ABSTAINED. Empty/None fields are still pruned to bound the prompt; the window is respected."""
+    digest = {"episodes": [
+        {"id": 1, "action_type": "predict", "status": "success", "confidence_before": 0.2,
+         "confidence_after": 0.9, "verification_reason": "checked", "lessons": "", "error_text": None},
+        {"id": 2, "action_type": "search", "status": "empty", "confidence_before": None},
+    ]}
+    ev = refl._probe_evidence_episodes(digest)
+    assert len(ev) == 2
+    assert ev[0]["confidence_before"] == 0.2 and ev[0]["confidence_after"] == 0.9
+    assert ev[0]["verification_reason"] == "checked"
+    assert "lessons" not in ev[0] and "error_text" not in ev[0]      # empty/None pruned
+    assert "confidence_before" not in ev[1]                          # None pruned
+    big = {"episodes": [{"id": i, "action_type": "x"} for i in range(50)]}
+    assert len(refl._probe_evidence_episodes(big, limit=40)) == 40   # window respected
+    # per-field cap: a verbose field is truncated so one episode can't blow the prompt budget
+    verbose = {"episodes": [{"id": 1, "error_text": "x" * 5000, "confidence_before": 0.3}]}
+    capped = refl._probe_evidence_episodes(verbose, field_cap=300)[0]
+    assert len(capped["error_text"]) == 300 and capped["confidence_before"] == 0.3   # number untouched

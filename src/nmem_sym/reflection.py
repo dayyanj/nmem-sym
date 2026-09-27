@@ -1080,10 +1080,17 @@ _PROBE_SYSTEM = (
     "You are designing FALSIFICATION experiments for your OWN provisional self-observations — small, "
     "purposeful tests to check whether each hunch's CLAIM actually holds, before you rely on it. For each "
     "hunch: state the `claim` (the specific, checkable assertion it makes) in one line, then a `plan` — the "
-    "NARROWEST test that would confirm or refute that claim. PREFER a read-only check (inspect a file/repo, "
-    "run a read query, search memory, re-examine the cited episodes) — the cleanest evidence is a test that "
-    "changes nothing. Only propose an action with side effects if nothing read-only could settle it. Keep "
-    "each plan concrete and minimal — a scalpel, not a sweep.\n"
+    "NARROWEST test that would confirm or refute that claim.\n"
+    "The probe is EXECUTED by RE-READING your recent reasoning record: a list of recent episodes, each "
+    "carrying {action_type, status, predicted_outcome, actual_outcome, confidence_before, confidence_after, "
+    "verification_reason, lessons, error_text}. So write the `plan` as a read-only check of a PATTERN over "
+    "THAT record — the cleanest evidence is a test that changes nothing. Do NOT cite specific past episode "
+    "ids or ranges (they scroll out of the window before the probe runs), do NOT rely on fields the record "
+    "lacks (there are no per-episode free-text 'thought'/'plan'/'reasoning' blocks), and do NOT propose "
+    "inspecting external files/repos/tools — the executor sees ONLY this record. Examples: for a calibration "
+    "/under-confidence hunch — 'across recent episodes, is confidence_before/after systematically low while "
+    "status=success?'; for a fixation hunch — 'after a failure, does the next action's type/target CHANGE, "
+    "or repeat the same one?'. Keep each plan concrete and minimal — a scalpel, not a sweep.\n"
     "Also classify each probe's `interference`: 'low' if the test only OBSERVES and cannot change the state "
     "of the very thing it's testing; 'high' if the action could MUTATE that state (write/create/delete/send, "
     "or even a 'read' that bumps a last-accessed/lock/counter on the subject). This matters because a "
@@ -1215,8 +1222,9 @@ async def prune_probe_proposals(pool, owner_agent: str, *, max_age_s: float = 25
 _PROBE_RUN_SYSTEM = (
     "You are CARRYING OUT a pre-registered falsification test on one of your OWN provisional "
     "self-observations, then returning a verdict. You are given the hunch, the specific CLAIM the probe "
-    "tests, the read-only PLAN, and a digest of your recent reasoning record (episodes: what you attempted, "
-    "predicted vs actual, errors, lessons). Execute the plan STRICTLY as a read-only inspection of that "
+    "tests, the read-only PLAN, and a digest of your recent reasoning record — a list of recent episodes, "
+    "each with {action_type, status, predicted_outcome, actual_outcome, confidence_before, confidence_after, "
+    "verification_reason, lessons, error_text}. Execute the plan STRICTLY as a read-only inspection of that "
     "record — you cannot take any action or change anything; reason only over the evidence provided.\n"
     "Return one `verdict`: 'confirmed' — the evidence CLEARLY shows the claim HOLDS; 'refuted' — the "
     "evidence CLEARLY shows the claim is FALSE (e.g. the record shows you DID the thing the claim says you "
@@ -1237,26 +1245,60 @@ _PROBE_RUN_SCHEMA = {
 }
 
 
+# The falsifiable episode fields a probe adjudicates against — the FULL set the digest carries, INCLUDING
+# confidence_before/after + verification_reason. The executor used to drop these, so calibration/verification
+# claims had no data to test and every probe ABSTAINED (observed live 2026-09-27). There are NO per-episode
+# free-text thought/plan/reasoning blocks — the designer is told not to reference them, and this is exactly
+# the surface it must design against.
+_PROBE_EVIDENCE_FIELDS = ("id", "action_type", "status", "predicted_outcome", "actual_outcome",
+                          "confidence_before", "confidence_after", "verification_reason",
+                          "lessons", "error_text")
+
+
+def _probe_evidence_episodes(digest: dict, *, limit: int = 40, field_cap: int = 300) -> list[dict]:
+    """The episode rows a probe is adjudicated against — projected to the falsifiable fields (incl. the
+    confidence + verification signals calibration/verification claims need), populated-only and with each
+    free-text field capped so a single verbose episode can't blow the prompt budget. Pure, so the
+    executor's evidence surface is unit-testable independent of the LLM."""
+    out = []
+    for e in (digest.get("episodes") or [])[:limit]:
+        row = {}
+        for k in _PROBE_EVIDENCE_FIELDS:
+            v = e.get(k)
+            if v in (None, ""):
+                continue
+            row[k] = v[:field_cap] if isinstance(v, str) else v
+        out.append(row)
+    return out
+
+
 async def _llm_run_probe(backends: list, model: str, proposal: dict, digest: dict,
                          timeout_s: float) -> dict | None:
     """Execute ONE read-only probe: adjudicate its CLAIM against the reasoning record (a pre-registered
     falsification test) → {verdict, reason, finding} | None. None on FAILURE (timeout/backend/parse/invalid
     verdict) — leave the proposal OPEN for the next tick rather than burning it. The probe changes NOTHING;
     it reasons only over the digest handed in. Conservative abstain-default. Scope (documented): the evidence
-    surface is the agent's own reasoning digest — a faithful execution of read-only 'inspect the record'
-    probes; anything the digest can't reach → abstain (never a fabricated confirm/refute)."""
+    surface is the agent's own reasoning record — the falsifiable episode fields (_PROBE_EVIDENCE_FIELDS),
+    which the DESIGNER is told to design against; anything outside it → abstain (never a fabricated verdict).
+    Tool-grounded probes (search memory, inspect a repo) are a later increment that widens BOTH ends."""
     import asyncio
     import json as _json
     import httpx
+    # Keep WHOLE episodes within a char budget so the serialized record is ALWAYS valid JSON — never a
+    # mid-structure slice that hands the model a corrupt tail (codex). hunch/claim/plan are small; at least
+    # the first episode is always kept.
     eps = []
-    for e in (digest.get("episodes") or [])[:40]:
-        eps.append({k: e.get(k) for k in ("id", "action_type", "status", "predicted_outcome",
-                                          "actual_outcome", "lessons", "error_text")
-                    if e.get(k) not in (None, "")})
+    size = 0
+    for e in _probe_evidence_episodes(digest):
+        s = len(_json.dumps(e, default=str))
+        if eps and size + s > 6500:
+            break
+        eps.append(e)
+        size += s
     body = {"hunch": {"kind": proposal.get("obs_kind"), "subject": proposal.get("obs_subject")},
             "claim": proposal.get("claim") or "", "plan": proposal.get("probe_plan") or "",
             "record": eps}
-    prompt = "PROBE TO CARRY OUT (read-only) + YOUR RECORD:\n" + _json.dumps(body, default=str)[:6000]
+    prompt = "PROBE TO CARRY OUT (read-only) + YOUR RECORD:\n" + _json.dumps(body, default=str)
 
     async def _do() -> dict:
         async with httpx.AsyncClient() as client:
