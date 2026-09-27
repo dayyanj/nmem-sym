@@ -758,6 +758,77 @@ async def test_bridge_mint_moltbook_reply_gating(monkeypatch):
     assert rid2 is None and len(calls) == 1     # not called when the sub-gate is off
 
 
+@pytest.mark.asyncio
+async def test_bridge_record_moltbook_response_credits_our_reply(monkeypatch):
+    # A peer responded on a thread WE replied to → close our delivered reply's loop with a warm
+    # score (credit binds to the response). A thread we never replied to → no-op (a cold contact).
+    from nmem_sym import pending
+    from nmem_sym.bridge import SymbolBridge
+    monkeypatch.setattr(cfg.settings, "relational_self_enabled", True)
+    monkeypatch.setattr(cfg.settings, "moltbook_relational_enabled", True)
+
+    async def fake_find(pool, *, post_id):
+        return {"id": 7, "peer_name": "scout"} if post_id == "p1" else None
+    monkeypatch.setattr(pending, "find_delivered_moltbook_reply", fake_find)
+
+    captured: dict = {}
+    async def fake_rcr(**kw):
+        captured.update(kw)
+    me = _fake_self(None, FakePool())
+    me.record_comms_response = fake_rcr
+
+    ok = await SymbolBridge.record_moltbook_response(me, post_id="p1", kind="replied",
+                                                     peer_name="scout")
+    assert ok is True
+    assert captured["utterance_id"] == 7
+    assert captured["source"] == "drive:social" and captured["action_type"] == "moltbook_reply"
+    assert captured["answered"] is True
+    assert 0.5 < captured["outcome_strength"] <= 1.0      # 'replied' (v=0.3) → warm score
+
+    # never replied on this thread → no delivered reply found → no-op, returns False, no close
+    captured.clear()
+    ok2 = await SymbolBridge.record_moltbook_response(me, post_id="other", kind="replied")
+    assert ok2 is False and captured == {}
+
+
+@pytest.mark.asyncio
+async def test_bridge_record_moltbook_response_hostile_scores_cold(monkeypatch):
+    # A negative/hostile "response" still closes the row (answered) but scores 0 — relieves nothing.
+    from nmem_sym import pending
+    from nmem_sym.bridge import SymbolBridge
+    monkeypatch.setattr(cfg.settings, "relational_self_enabled", True)
+    monkeypatch.setattr(cfg.settings, "moltbook_relational_enabled", True)
+
+    async def fake_find(pool, *, post_id):
+        return {"id": 3, "peer_name": "troll"}
+    monkeypatch.setattr(pending, "find_delivered_moltbook_reply", fake_find)
+    captured: dict = {}
+    async def fake_rcr(**kw):
+        captured.update(kw)
+    me = _fake_self(None, FakePool())
+    me.record_comms_response = fake_rcr
+    ok = await SymbolBridge.record_moltbook_response(me, post_id="p1", kind="hostile")
+    assert ok is True and captured["outcome_strength"] == 0.0 and captured["answered"] is True
+
+
+@pytest.mark.asyncio
+async def test_bridge_record_moltbook_response_gated_off(monkeypatch):
+    # Sub-gate OFF → never looks up or closes anything (default posture).
+    from nmem_sym import pending
+    from nmem_sym.bridge import SymbolBridge
+    monkeypatch.setattr(cfg.settings, "relational_self_enabled", True)
+    monkeypatch.setattr(cfg.settings, "moltbook_relational_enabled", False)
+    calls = []
+    async def fake_find(pool, *, post_id):
+        calls.append(post_id); return {"id": 1, "peer_name": "x"}
+    monkeypatch.setattr(pending, "find_delivered_moltbook_reply", fake_find)
+    me = _fake_self(None, FakePool())
+    async def fake_rcr(**kw): calls.append(kw)
+    me.record_comms_response = fake_rcr
+    ok = await SymbolBridge.record_moltbook_response(me, post_id="p1", kind="replied")
+    assert ok is False and calls == []      # gated before any lookup/close
+
+
 # ── conflict producer (design §15 #5) → self_conflicts_with (the NEGATIVE pole) ──
 
 from nmem_sym.relational_producers import conflict_event_kwargs  # noqa: E402

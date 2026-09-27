@@ -196,6 +196,35 @@ async def test_mint_moltbook_reply_broadcast_and_guards():
     assert len(pool.rows) == 1
 
 
+# ── find_delivered_moltbook_reply (T124 reciprocation return-loop) ─────────
+
+@pytest.mark.asyncio
+async def test_find_delivered_moltbook_reply():
+    from nmem_sym import pending
+    from nmem_sym.pending import find_delivered_moltbook_reply
+    pending._table_ready = True                      # skip DDL; exercise the lookup only
+
+    class _Pool:
+        async def execute(self, sql, *a):
+            return None
+        async def fetchrow(self, sql, *a):
+            # the query targets OUR delivered moltbook replies, keyed by the post we replied on
+            assert "recipient_kind = 'moltbook'" in sql and "status = 'delivered'" in sql
+            assert "action_type = 'moltbook_reply'" in sql
+            if a[0] == "p9":
+                return {"id": 7,
+                        "substance": '{"moltbook_peer": "Scout42", "moltbook_post_id": "p9"}'}
+            return None
+
+    pool = _Pool()
+    found = await find_delivered_moltbook_reply(pool, post_id="p9")
+    assert found == {"id": 7, "peer_name": "Scout42"}
+    # a thread we never replied to → None (a cold contact, not a response to us)
+    assert await find_delivered_moltbook_reply(pool, post_id="nope") is None
+    # empty post_id → None (no query attempted)
+    assert await find_delivered_moltbook_reply(pool, post_id="") is None
+
+
 # ── consider_utterance (store) ───────────────────────────────────
 
 @pytest.mark.asyncio

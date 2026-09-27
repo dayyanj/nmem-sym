@@ -3841,6 +3841,45 @@ class SymbolBridge:
             log.debug("mint_moltbook_reply failed (non-fatal)", exc_info=True)
             return None
 
+    async def record_moltbook_response(self, *, post_id: str, kind: str = "replied",
+                                       peer_name: str = "", interaction_ref: str = "") -> bool:
+        """PUBLIC seam (T124 reciprocation — the positive-signal COMPLEMENT to the inbound
+        reciprocity gate): a peer RESPONDED to our moltbook outreach on ``post_id`` (a reply to our
+        comment, or a comment on our post). Close the return loop on OUR delivered reply so that
+        credit binds to the RESPONSE, not to sending (desire-to-communicate decision #2): it
+        transitions the delivered utterance answered and folds a warmth score into the comms-value
+        EWMA the dispatch reads forward — so a peer who engages back makes future outreach to them
+        more worth-it, while outreach that goes unanswered stays 'delivered' and earns no credit.
+
+        The warmth score is derived from the interaction ``kind`` (the producer's valence map,
+        [-1,1] → [0,1]); a hostile/negative response scores 0 (answered but cold — closes the row,
+        relieves nothing). Does NOT itself record the bond — the ingest already records the inbound
+        interaction as a bond; this adds only the reciprocation credit on our own reply.
+
+        Best-effort, double-gated (``relational_self_enabled`` AND ``moltbook_relational_enabled``,
+        both default OFF). Returns True iff it closed one of our delivered replies (False — a no-op —
+        when we never replied on that thread: a COLD inbound contact, not a response to us)."""
+        if not (config.settings.relational_self_enabled
+                and getattr(config.settings, "moltbook_relational_enabled", False)):
+            return False
+        if self._graph is None:
+            return False
+        try:
+            from nmem_sym.pending import find_delivered_moltbook_reply
+            from nmem_sym.relational_producers import _MOLTBOOK_VALENCE
+            found = await find_delivered_moltbook_reply(self._graph.pool, post_id=post_id)
+            if found is None:
+                return False       # we never replied on this thread → a cold contact, not a response
+            v = _MOLTBOOK_VALENCE.get(kind, 0.3)
+            strength = max(0.0, min(1.0, (v + 1.0) / 2.0)) if v >= 0 else 0.0
+            await self.record_comms_response(
+                utterance_id=int(found["id"]), source="drive:social",
+                action_type="moltbook_reply", outcome_strength=strength, answered=True)
+            return True
+        except Exception:  # noqa: BLE001 — a host-facing seam must never raise into the host
+            log.debug("record_moltbook_response failed (non-fatal)", exc_info=True)
+            return False
+
     async def _record_conflict_from_edge_pair(self, pool, ref: dict, strength) -> None:
         """Relational self (design §15 #5): record a FRAUGHT interaction toward the subject of
         an UNRESOLVED contradiction. Only 0 < strength < 1.0 (a real contradiction the reconcile

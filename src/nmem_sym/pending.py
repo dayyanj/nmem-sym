@@ -759,6 +759,42 @@ async def mint_moltbook_reply(pool, *, peer_name: str, text: str, post_id: str =
         return None
 
 
+async def find_delivered_moltbook_reply(pool, *, post_id: str) -> dict | None:
+    """Return the most-recent DELIVERED moltbook reply the agent posted on ``post_id`` (our own
+    outreach still awaiting a response), or ``None``. The T124 reciprocation return-loop uses this:
+    when a peer responds on a thread we replied to, this locates OUR utterance to close
+    (bridge.record_moltbook_response). Matches the substance target the sink delivered against;
+    a still-'delivered' row only (a row already closed by an earlier response is skipped, so a
+    second peer reply on the same thread doesn't re-credit)."""
+    pid = str(post_id or "").strip()
+    if not pid or not await _ensure_table(pool):
+        return None
+    try:
+        row = await pool.fetchrow(
+            """
+            SELECT id, substance FROM symbol_pending_utterances
+            WHERE recipient_kind = 'moltbook' AND action_type = 'moltbook_reply'
+              AND status = 'delivered'
+              AND substance->>'moltbook_post_id' = $1
+            ORDER BY delivered_at DESC NULLS LAST, id DESC
+            LIMIT 1
+            """,
+            pid,
+        )
+    except Exception as e:  # noqa: BLE001
+        log.warning("find_delivered_moltbook_reply failed for post %s: %s", pid, e)
+        return None
+    if row is None:
+        return None
+    sub = row["substance"]
+    if isinstance(sub, str):
+        try:
+            sub = json.loads(sub)
+        except (ValueError, TypeError):
+            sub = {}
+    return {"id": row["id"], "peer_name": (sub or {}).get("moltbook_peer", "")}
+
+
 async def record_response(pool, utterance_id: int, outcome_strength: float,
                           *, answered: bool) -> bool:
     """Phase 1 return-loop: record how the human's reply to a delivered utterance landed.
