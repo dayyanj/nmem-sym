@@ -1752,7 +1752,7 @@ class SymbolBridge:
                   AND ($1 = '' OR owner_agent = $1)
                   AND source_ref->>'for_capability' = ANY($2::text[])
                   AND resolved_at IS NOT NULL
-                  AND resolved_at > NOW() - make_interval(days => $3)
+                  AND resolved_at > NOW() - make_interval(secs => $3::float8 * 86400)
                 GROUP BY 1, 2
                 """,
                 owner, list(weak), ttl_days)
