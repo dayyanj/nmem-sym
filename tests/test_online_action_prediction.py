@@ -43,7 +43,8 @@ CREATE TABLE symbol_predictions (
     status             TEXT NOT NULL DEFAULT 'pending',
     source             TEXT NOT NULL DEFAULT 'deliberative',
     created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    resolved_at        TIMESTAMPTZ
+    resolved_at        TIMESTAMPTZ,
+    resolved_outcome   TEXT
 );
 DROP TABLE IF EXISTS symbol_edges;
 CREATE TABLE symbol_edges (

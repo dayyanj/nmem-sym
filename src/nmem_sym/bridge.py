@@ -4856,7 +4856,7 @@ class SymbolBridge:
             try:
                 rows = await self._graph.pool.fetch(
                     """
-                    SELECT action_description, outcome_label, status
+                    SELECT action_description, outcome_label, status, resolved_outcome
                     FROM symbol_predictions
                     WHERE status IN ('confirmed', 'refuted')
                       AND resolved_at > NOW() - INTERVAL '24 hours'
@@ -4865,9 +4865,35 @@ class SymbolBridge:
                     """)
                 out["resolved_predictions"] = [
                     {"action": r["action_description"], "outcome": r["outcome_label"],
-                     "verdict": r["status"]} for r in rows]
+                     "verdict": r["status"],
+                     # The "why" (Michelle): render a refuted forecast WITH its reason so it's
+                     # a map of constraints, not a bare miss. None → render without a reason.
+                     "why": (r["resolved_outcome"] or "").strip() or None}
+                    for r in rows]
             except Exception as e:  # noqa: BLE001
                 log.debug("continuity_inputs: resolved-predictions read failed: %s", e)
+            # The FRONTIER of self-knowledge (Michelle): priors that exist but haven't matured
+            # into a confident forecast yet — "what I'm still learning to predict about myself".
+            # Just as vital as the confident ones: it marks where the self-model is thin. Only
+            # meaningful with the specialized predictors; fail-open.
+            if config.settings.action_specialized_models:
+                try:
+                    rows = await self._graph.pool.fetch(
+                        """
+                        SELECT action_type, action_key, dim, n
+                        FROM symbol_action_priors
+                        WHERE n < $1
+                           OR abs(alpha / (alpha + beta) - 0.5) < $2
+                        ORDER BY n DESC
+                        LIMIT 6
+                        """,
+                        int(config.settings.action_prior_min_obs),
+                        float(config.settings.action_prior_margin))
+                    out["learning_predictions"] = [
+                        {"action_type": r["action_type"], "action_key": r["action_key"],
+                         "dim": r["dim"], "n": int(r["n"])} for r in rows]
+                except Exception as e:  # noqa: BLE001
+                    log.debug("continuity_inputs: learning-priors read failed: %s", e)
 
         return out
 

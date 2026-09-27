@@ -1975,7 +1975,7 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
 
     async def _resolve_specialized(
         self, action: str, action_type: str, action_key: str, success: bool,
-        stats: GroundingStats,
+        outcome_text: str, stats: GroundingStats,
     ) -> None:
         """observe-always + score. (1) Fold the outcome into the Beta prior so it keeps
         learning even when the forecaster abstained. (2) Score any stored specialized
@@ -2015,10 +2015,12 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                 ap = ap if isinstance(ap, dict) else json.loads(ap or "{}")
                 predicted = bool(ap.get("predicted"))
                 verdict = "confirmed" if predicted == bool(success) else "refuted"
+                # Store the "why" (the authoritative outcome text) so the wake can render a
+                # refuted forecast WITH its reason (Michelle: pivot-vs-repeat).
                 updated = await self.pool.fetchval(
-                    "UPDATE symbol_predictions SET status=$2, resolved_at=NOW() "
-                    "WHERE id=$1 AND status='pending' RETURNING id",
-                    r["id"], verdict,
+                    "UPDATE symbol_predictions SET status=$2, resolved_at=NOW(), "
+                    "resolved_outcome=$3 WHERE id=$1 AND status='pending' RETURNING id",
+                    r["id"], verdict, (outcome_text or "")[:500],
                 )
                 if updated is None:
                     continue
@@ -2075,7 +2077,7 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
         # + score the stored forecast. Unrecognized types fall through to the causal tier.
         if config.settings.action_specialized_models and _action_dim(action_type):
             await self._resolve_specialized(action, action_type, action_key or "",
-                                            success, stats)
+                                            success, outcome_text, stats)
             return stats
 
         try:
@@ -2132,8 +2134,9 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                 if verdict == "confirmed":
                     updated = await self.pool.fetchval(
                         "UPDATE symbol_predictions SET status='confirmed', "
-                        "resolved_at=NOW() WHERE id=$1 AND status='pending' RETURNING id",
-                        pred["id"],
+                        "resolved_at=NOW(), resolved_outcome=$2 "
+                        "WHERE id=$1 AND status='pending' RETURNING id",
+                        pred["id"], (outcome_text or "")[:500],
                     )
                     if updated is None:
                         continue  # a concurrent worker already resolved it — no double LTP
@@ -2152,8 +2155,9 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                 elif verdict == "refuted":
                     updated = await self.pool.fetchval(
                         "UPDATE symbol_predictions SET status='refuted', "
-                        "resolved_at=NOW() WHERE id=$1 AND status='pending' RETURNING id",
-                        pred["id"],
+                        "resolved_at=NOW(), resolved_outcome=$2 "
+                        "WHERE id=$1 AND status='pending' RETURNING id",
+                        pred["id"], (outcome_text or "")[:500],
                     )
                     if updated is None:
                         continue

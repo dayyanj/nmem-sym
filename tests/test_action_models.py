@@ -97,6 +97,7 @@ CREATE TABLE symbol_predictions (
     activation_strength FLOAT, path_reliability FLOAT, confidence FLOAT,
     status TEXT NOT NULL DEFAULT 'pending', source TEXT NOT NULL DEFAULT 'deliberative',
     activation_params JSONB, expected_by TIMESTAMPTZ, resolved_at TIMESTAMPTZ,
+    resolved_outcome TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 """
@@ -147,6 +148,11 @@ async def test_wrong_prediction_is_refuted(plugin):
         await p.resolve_against_outcome(act, "ok", success=True,
                                         action_type="tool", action_key="deploy")
     await p.predict_online_action(act, action_type="tool", action_key="deploy")   # predicts success
-    st = await p.resolve_against_outcome(act, "boom", success=False,              # but it FAILED
+    st = await p.resolve_against_outcome(act, "boom: permission denied", success=False,  # but it FAILED
                                          action_type="tool", action_key="deploy")
     assert st.refuted == 1                                      # predicted success, got failure
+    # the "why" is stored so the wake can render the reason, not a bare miss
+    why = await conn.fetchval(
+        "SELECT resolved_outcome FROM symbol_predictions WHERE status='refuted' "
+        "ORDER BY resolved_at DESC LIMIT 1")
+    assert why == "boom: permission denied"
