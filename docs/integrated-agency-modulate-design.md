@@ -72,10 +72,35 @@ So Modulate adds no new *scoring* machinery for the belief (reuses the atomic re
 ## Build slices
 1. **2.3a — inject + record** (front half): `modulate_for_decision` (reuse surface retrieval; kind+conf
    filter; strategy from D1) → inject one concrete proposition + record a `modulate` influence. Host wiring
-   mirrors the Surface injection in `agent_core`.
+   mirrors the Surface injection in `agent_core`. **DONE** — producer `d920d4b`, inject/resolve `c596690` +
+   host `7186f88`.
 2. **2.3b — resolve** (back half): extend `resolve_surface_influences` (or a sibling) to judge `modulate`
-   influences → close the loop in shadow.
+   influences → close the loop in shadow. **DONE** `c596690` (accuracy), live-verified shadow.
 3. Adversarial pass + live-verify (throwaway owner, real brain, shadow) after each, as with Surface/Probe.
+
+## 2.3c — efficacy capture (Michelle's D2, "capture BOTH") — **DONE**
+The resolver's back half now captures **efficacy** in the SAME pass as accuracy, over just the modulate
+hunches that carry a strategy — a SEPARATE LLM judgment (`_llm_judge_efficacy`, its own prompt) so "did the
+pattern hold?" never contaminates "did the fix help?". Verdict vocabulary `helped | neutral | hurt` (+ a
+conservative `untested` default, the efficacy analog of accuracy's `abstain`). It **never moves strength**.
+- **Per-trial ledger**: `efficacy` / `efficacy_reason` / `efficacy_at` on `symbol_self_observation_influences`.
+- **Durable rollup** on the observation (survives the 30-day ledger prune): `corrective_efficacy_trials`
+  (helped+neutral+hurt) and `corrective_efficacy_score` (Σ +1/0/-1) → `rate = score/trials ∈ [-1,1]`, read
+  via `corrective_efficacy()`. **One trial per hunch per resolver pass** (first modulate influence counts,
+  siblings are provenance-only) so repeated injections don't inflate the record.
+- **Atomic + idempotent**: `record_efficacy` stamps the ledger + bumps the rollup in ONE claim-first CTE
+  (`efficacy IS NULL` guard) — real-Postgres validated (won→`UPDATE 1`, lost/re-stamp→`UPDATE 0`, `untested`
+  stamps with a 0/0 bump, non-`modulate` rejected). Works in shadow (learning off) — efficacy is not a belief.
+- **Codex-hardened**: whole-item budgeting in the efficacy prompt (no mid-JSON slice that would silently drop
+  a tail item's verdict forever — the evidence-surface lesson); a recency instruction so a *stale* success
+  isn't credited to a new attempt. Residual precise injection-windowing is **deferred to the 2.5 gate**,
+  which must require a MINIMUM number of trials and treat the rollup as a COARSE signal.
+- Migration `058_modulate_efficacy.sql`.
+
+This is exactly Michelle's D2: **accuracy = epistemic integrity (fixes the belief); efficacy = operational
+utility (recorded, gates Consolidation)** — the signal that says whether Modulate is modulating or just
+adding noise. 2.5 Consolidation graduates a hunch's strategy to a durable default only when BOTH accurate
+AND efficacious.
 
 ## For Michelle (consult)
 - D1: is the **stored pre-derived strategy (b)** the right call for "concrete, not hollow," or do you want

@@ -40,6 +40,12 @@ SELF_OBSERVATIONS_TABLE_SQL = (
     " created_at double precision NOT NULL DEFAULT 0,"
     " corrective_strategy text,"                 # Modulate 2.3 (D1(b)): the bespoke off-path corrective step
     " corrective_strategy_at double precision,"  # when it was derived (observability)
+    # Modulate 2.3c (D2): the corrective strategy's OPERATIONAL-UTILITY track record — did applying it help?
+    # Distinct from `strength` (the hunch's ACCURACY): efficacy never moves the belief. Durable rollup so it
+    # survives the 30-day ledger prune — it is the graduation gate for 2.5 Consolidation (a hunch consolidates
+    # only when BOTH accurate AND efficacious; an accurate-but-expensive strategy must not become a default).
+    " corrective_efficacy_trials integer NOT NULL DEFAULT 0,"   # helped+neutral+hurt trials (untested excluded)
+    " corrective_efficacy_score double precision NOT NULL DEFAULT 0,"  # Σ (+1 helped / 0 neutral / -1 hurt)
     " PRIMARY KEY (owner_agent, kind, subject))")
 
 # Phase 2.0 learning spine — the influence ledger. One row per (hunch, action) influence event: which
@@ -58,6 +64,9 @@ INFLUENCES_TABLE_SQL = (
     " cause text,"                                # NULL until resolved → confirmed | refuted | abstain
     " applied boolean NOT NULL DEFAULT false,"    # was the strength delta actually applied (vs shadow)
     " delta double precision,"                    # the strength change (computed even in shadow mode)
+    " efficacy text,"                             # 2.3c (modulate only): helped | neutral | hurt | untested
+    " efficacy_reason text,"                      # the resolver's one-line why (observability)
+    " efficacy_at double precision,"              # when efficacy was stamped
     " created_at double precision NOT NULL DEFAULT 0,"
     " resolved_at double precision)")
 
@@ -83,6 +92,11 @@ PROBE_PROPOSALS_TABLE_SQL = (
 
 _VALID_RUNGS = ("surface", "probe", "modulate", "disclose", "guard")
 _VALID_CAUSES = ("confirmed", "refuted", "abstain")
+# Modulate 2.3c efficacy verdicts (Michelle's D2): helped/neutral/hurt are the operational-utility signal
+# (+1/0/-1 to the strategy's durable score); `untested` is the conservative default (the record doesn't show
+# whether the step was applied) — like accuracy's `abstain`, it is NOT counted as a trial.
+_VALID_EFFICACY = ("helped", "neutral", "hurt", "untested")
+_EFFICACY_TRIAL = {"helped": 1.0, "neutral": 0.0, "hurt": -1.0}   # score contribution of a counted trial
 
 _VALID_KINDS = ("bias", "contradiction", "calibration", "drift", "strength", "value")
 # Failure-DERIVED kinds — observations born from a miss (miscalibration, a self-contradiction, a shifted
@@ -120,8 +134,19 @@ async def _ensure_table(pool) -> None:
                        "ADD COLUMN IF NOT EXISTS corrective_strategy text")
     await pool.execute("ALTER TABLE symbol_self_observations "
                        "ADD COLUMN IF NOT EXISTS corrective_strategy_at double precision")
+    # Modulate 2.3c (migration 058): the strategy's operational-utility rollup (self-heal ALTER).
+    await pool.execute("ALTER TABLE symbol_self_observations "
+                       "ADD COLUMN IF NOT EXISTS corrective_efficacy_trials integer NOT NULL DEFAULT 0")
+    await pool.execute("ALTER TABLE symbol_self_observations "
+                       "ADD COLUMN IF NOT EXISTS corrective_efficacy_score double precision NOT NULL DEFAULT 0")
     # Phase 2.0 learning-spine ledger (migration 052 tracks the same).
     await pool.execute(INFLUENCES_TABLE_SQL)
+    # Modulate 2.3c (migration 058): per-trial efficacy on the ledger row (self-heal ALTER).
+    await pool.execute("ALTER TABLE symbol_self_observation_influences ADD COLUMN IF NOT EXISTS efficacy text")
+    await pool.execute("ALTER TABLE symbol_self_observation_influences "
+                       "ADD COLUMN IF NOT EXISTS efficacy_reason text")
+    await pool.execute("ALTER TABLE symbol_self_observation_influences "
+                       "ADD COLUMN IF NOT EXISTS efficacy_at double precision")
     await pool.execute(
         "CREATE INDEX IF NOT EXISTS idx_self_obs_infl_hunch ON symbol_self_observation_influences "
         "(owner_agent, obs_kind, obs_subject)")
@@ -938,6 +963,76 @@ async def resolve_influence(pool, influence_id: int, cause: str, *, weight: floa
     return {"cause": cause, "delta": delta, "applied": bool(apply_belief), "scored": scored}
 
 
+async def record_efficacy(pool, influence_id: int, efficacy: str, *, reason: str | None = None,
+                          count_trial: bool = True) -> bool:
+    """Modulate 2.3c (Michelle's D2): stamp the OPERATIONAL-UTILITY verdict on a `modulate` influence —
+    did applying the corrective strategy actually help? This NEVER touches the hunch's strength (that is
+    ACCURACY, resolved separately). ``efficacy``: helped | neutral | hurt | untested. When ``count_trial``
+    and the verdict is a real trial (not `untested`), the strategy's durable rollup on the observation is
+    incremented (trials+1; score += +1/0/-1) — this survives the ledger prune and feeds 2.5 Consolidation.
+    ``count_trial=False`` records the verdict for provenance on a SIBLING influence of an already-counted
+    hunch (one strategy trial per hunch per resolver pass — mirrors accuracy's score-once dedup), so repeated
+    injections of the same strategy in one window don't inflate the track record.
+    Claim-first + idempotent: the `efficacy IS NULL` guard means only ONE writer stamps (and bumps) a row —
+    concurrency- and retry-safe, atomic with the rollup (both land or neither). Fail-open → False."""
+    efficacy = (efficacy or "").strip().lower()
+    if efficacy not in _VALID_EFFICACY:
+        return False
+    bump = count_trial and efficacy in _EFFICACY_TRIAL
+    now = time.time()
+    try:
+        await _ensure_table(pool)
+        # CLAIM the ledger row (modulate + not-yet-stamped) and, IN THE SAME statement, bump the observation's
+        # durable efficacy rollup — but only if the claim won (`FROM claim`), so a retry/concurrent pass can't
+        # double-count. `trials`/`score` deltas are 0 for untested or a provenance sibling → efficacy stamped,
+        # rollup untouched.
+        res = await pool.execute(
+            "WITH claim AS ("
+            " UPDATE symbol_self_observation_influences SET efficacy=$2, efficacy_reason=$3, efficacy_at=$4"
+            " WHERE id=$1 AND rung='modulate' AND efficacy IS NULL"
+            " RETURNING owner_agent, obs_kind, obs_subject) "
+            "UPDATE symbol_self_observations o "
+            " SET corrective_efficacy_trials = o.corrective_efficacy_trials + $5,"
+            "     corrective_efficacy_score = o.corrective_efficacy_score + $6 "
+            "FROM claim "
+            "WHERE o.owner_agent = claim.owner_agent AND o.kind = claim.obs_kind"
+            " AND o.subject = claim.obs_subject",
+            int(influence_id), efficacy, (str(reason)[:400] if reason else None), now,
+            (1 if bump else 0), (_EFFICACY_TRIAL.get(efficacy, 0.0) if bump else 0.0))
+        # The trailing UPDATE reports rows matched; when the hunch row exists AND the claim won it is "UPDATE 1".
+        # A won claim on a hunch with a 0/0 bump (untested/sibling) is still "UPDATE 1" (deltas add 0). A LOST
+        # claim (already stamped) touches nothing → "UPDATE 0". Treat any non-zero as stamped.
+        return isinstance(res, str) and res.rsplit(" ", 1)[-1].isdigit() and int(res.rsplit(" ", 1)[-1]) > 0
+    except Exception as e:  # noqa: BLE001
+        log.debug("record_efficacy failed: %s", e)
+        return False
+
+
+async def corrective_efficacy(pool, owner_agent: str, kind: str, subject: str) -> dict:
+    """Read a corrective strategy's operational-utility track record (2.3c) for a hunch: trials, the summed
+    score (+1 helped / 0 neutral / -1 hurt), and the derived rate ∈ [-1, 1]. The 2.5 Consolidation gate reads
+    this alongside accuracy (a hunch consolidates only when BOTH accurate AND efficacious). The rate is a
+    COARSE operational signal — the per-trial verdict is an LLM read of a rolling digest, so the gate MUST
+    require a MINIMUM number of trials (not graduate on one 'helped') and treat a stale-attribution risk as
+    reason to demand more evidence, not less. Read-only, fail-open → zeros."""
+    kind, subject = _norm_key(kind, subject)
+    try:
+        await _ensure_table(pool)
+        row = await pool.fetchrow(
+            "SELECT corrective_efficacy_trials AS trials, corrective_efficacy_score AS score "
+            "FROM symbol_self_observations WHERE owner_agent=$1 AND kind=$2 AND subject=$3",
+            owner_agent, kind, subject)
+    except Exception as e:  # noqa: BLE001
+        log.debug("corrective_efficacy read failed: %s", e)
+        return {"trials": 0, "score": 0.0, "rate": None}
+    if row is None:
+        return {"trials": 0, "score": 0.0, "rate": None}
+    trials = int(row["trials"] or 0)
+    score = float(row["score"] or 0.0)
+    return {"trials": trials, "score": round(score, 4),
+            "rate": round(score / trials, 4) if trials > 0 else None}
+
+
 async def prune_influences(pool, owner_agent: str, *, max_age_s: float = 2592000.0) -> int:
     """Bound the influence ledger — delete rows older than ``max_age`` (default 30d), resolved OR
     stale-pending — so it can't grow without limit (finding MED-1) before/with the 2.1b resolver. Called on
@@ -1053,6 +1148,106 @@ async def _llm_judge_hunches(backends: list, model: str, hunches: list[dict], di
     return out
 
 
+# ── Phase 2.3c: the efficacy judge — did the CORRECTIVE STEP help (separate from the hunch's accuracy) ──
+_EFFICACY_SYSTEM = (
+    "You are judging whether a CORRECTIVE STEP you had given yourself actually HELPED — a question SEPARATE "
+    "from whether the underlying pattern was real. For each item you have: the pattern you'd noticed about "
+    "yourself (`observation`), the concrete corrective step you offered yourself for it (`strategy`), and "
+    "your recent reasoning record. Judge the STEP's USEFULNESS, NOT the pattern's accuracy — a perfectly real "
+    "pattern can carry a useless or even counterproductive fix. Return one verdict per `i`:\n"
+    "- 'helped' — the record shows you took an action CONSISTENT with the strategy AND it improved the "
+    "outcome (a failure avoided, a loop broken, progress unblocked, uncertainty cut).\n"
+    "- 'neutral' — you applied the step but nothing meaningfully changed, OR the step added effort/cost with "
+    "no matching payoff (accurate but expensive counts here — a fix that works only by doing far more work).\n"
+    "- 'hurt' — you applied it and it made things WORSE (a wasted detour, a new failure it introduced).\n"
+    "- 'untested' — the record doesn't show whether the step was applied or what came of it. This is the "
+    "DEFAULT: choose helped/neutral/hurt only on clear evidence in the record; otherwise 'untested'.\n"
+    "Judge the STEP's MOST RECENT application to the situation at hand. If the only sign of success is an "
+    "OLD episode that predates this situation — and there's no fresh evidence the step was applied again and "
+    "worked THIS time — return 'untested', not 'helped' (don't credit a stale win to a new attempt).\n"
+    "Optionally add a one-line `reason`. Be conservative and honest — this signal decides whether the step "
+    "becomes a durable default, so an unproven or costly fix must NOT be scored 'helped'."
+)
+_EFFICACY_SCHEMA = {
+    "type": "object",
+    "properties": {"verdicts": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"i": {"type": "integer"},
+                       "efficacy": {"type": "string", "enum": list(_VALID_EFFICACY)},
+                       "reason": {"type": "string"}},
+        "required": ["i", "efficacy"],
+    }}},
+    "required": ["verdicts"],
+}
+
+
+async def _llm_judge_efficacy(backends: list, model: str, items: list[dict], digest: dict,
+                              timeout_s: float) -> dict | None:
+    """One LLM call → {index: {efficacy, reason}} for modulate hunches (order-aligned with ``items``, each
+    {observation, strategy}), judged against the reasoning digest. Separate from the accuracy judge so the
+    'did the pattern hold' question never contaminates the 'did the fix help' question (Michelle's D2). Keyed
+    by INDEX. Returns None on FAILURE (timeout/backend/parse) so the caller can leave efficacy unstamped and
+    retry — distinct from a genuine empty result. Conservative (untested-default)."""
+    import asyncio
+    import json as _json
+    import httpx
+    # Whole-item budgeting (NO final mid-JSON slice — the evidence-surface lesson): per-field cap each item,
+    # then accumulate WHOLE items up to a char budget. Truncating the serialized array would corrupt a
+    # strategy and silently omit the tail — and because accuracy resolution consumes every influence
+    # (cause set) in this same pass, an omitted item's efficacy would be lost forever (no later pass re-fetches
+    # it). Keeping only whole items in index order preserves index-alignment; any overflow tail simply gets no
+    # efficacy verdict this pass (NULL — best-effort, the accepted 2.3c stance). At least one item always fits.
+    _FIELD_CAP, _BUDGET = 300, 4500
+    listing: list[dict] = []
+    used = 0
+    for i, it in enumerate(items):
+        entry = {"i": i, "observation": str(it.get("observation") or "")[:_FIELD_CAP],
+                 "strategy": str(it.get("strategy") or "")[:_FIELD_CAP]}
+        enc = len(_json.dumps(entry))
+        if listing and used + enc > _BUDGET:            # stop at the first overflow; keep the whole prefix
+            break
+        listing.append(entry)
+        used += enc
+    prompt = ("MY RECENT REASONING RECORD:\n" + _build_reflect_prompt(digest, None)[:5000]
+              + "\n\nCORRECTIVE STEPS TO JUDGE (did each help, per the record above? one verdict per `i`):\n"
+              + _json.dumps(listing))
+
+    async def _do() -> dict:
+        async with httpx.AsyncClient() as client:
+            resp = await client.post(
+                f"{backends[0]}/chat/completions",
+                json={"model": model,
+                      "messages": [{"role": "system", "content": _EFFICACY_SYSTEM},
+                                   {"role": "user", "content": prompt}],
+                      "temperature": 0.2, "max_tokens": 700,
+                      "chat_template_kwargs": {"enable_thinking": False},
+                      "response_format": {"type": "json_schema",
+                                          "json_schema": {"name": "efficacy_verdicts",
+                                                          "schema": _EFFICACY_SCHEMA}}},
+                timeout=timeout_s)
+            resp.raise_for_status()
+        return resp.json()
+
+    try:
+        payload = await asyncio.wait_for(_do(), timeout=timeout_s + 5.0)
+        content = (payload["choices"][0]["message"].get("content") or "").strip()
+        if content.startswith("```"):
+            content = content.strip("`")
+            content = content[4:] if content.startswith("json") else content
+        data = json.loads(content)
+    except Exception as e:  # noqa: BLE001
+        log.warning("efficacy-judge LLM call failed (efficacy left unstamped): %s", e)
+        return None
+    out: dict = {}
+    n = len(items)
+    for v in (data.get("verdicts") if isinstance(data, dict) else None) or []:
+        if isinstance(v, dict) and v.get("efficacy") in _VALID_EFFICACY and isinstance(v.get("i"), int) \
+                and 0 <= v["i"] < n:
+            reason = v.get("reason") if isinstance(v.get("reason"), str) else None
+            out[v["i"]] = {"efficacy": v["efficacy"], "reason": reason}
+    return out
+
+
 async def resolve_surface_influences(pool, owner_agent: str, backends: list, model: str, *,
                                      max_items: int = 12, timeout_s: float = 30.0) -> int:
     """Phase 2.1b / 2.3b (deliberation back half — closes the loop): judge recent PENDING DECISION-TIME
@@ -1067,7 +1262,7 @@ async def resolve_surface_influences(pool, owner_agent: str, backends: list, mod
     try:
         await _ensure_table(pool)
         rows = await pool.fetch(
-            "SELECT i.id, i.obs_kind, i.obs_subject, o.observation, o.reasoning "
+            "SELECT i.id, i.obs_kind, i.obs_subject, i.rung, o.observation, o.reasoning, o.corrective_strategy "
             "FROM symbol_self_observation_influences i "
             "JOIN symbol_self_observations o ON o.owner_agent = i.owner_agent "
             "  AND o.kind = i.obs_kind AND o.subject = i.obs_subject "
@@ -1080,11 +1275,17 @@ async def resolve_surface_influences(pool, owner_agent: str, backends: list, mod
         return 0
     by_hunch: dict = {}
     details: dict = {}
+    modulate_ids: dict = {}                             # 2.3c: modulate influence ids per hunch (for efficacy)
+    strategies: dict = {}                               # 2.3c: the injected corrective strategy per hunch
     for r in rows:
         key = _norm_key(r["obs_kind"], r["obs_subject"])
         by_hunch.setdefault(key, []).append(int(r["id"]))
         details.setdefault(key, {"kind": key[0], "subject": key[1],
                                  "observation": r["observation"], "reasoning": r["reasoning"]})
+        if r["rung"] == "modulate":
+            modulate_ids.setdefault(key, []).append(int(r["id"]))
+            if r["corrective_strategy"] and key not in strategies:
+                strategies[key] = r["corrective_strategy"]
     digest = await _gather_reasoning_digest(pool, owner_agent)
     if _digest_is_thin(digest):                         # nothing to judge against yet — leave pending (LOW-4)
         return 0
@@ -1092,16 +1293,34 @@ async def resolve_surface_influences(pool, owner_agent: str, backends: list, mod
     verdicts = await _llm_judge_hunches(backends, model, [details[k] for k in keys], digest, timeout_s)
     if verdicts is None:                                # judge FAILED (not all-abstain) — leave the batch
         return 0                                        # pending for the next tick (HIGH-1), don't burn it
+    # 2.3c efficacy (Michelle's D2): a SEPARATE judgment, same resolver pass + same digest, over just the
+    # modulate hunches that carry a strategy — 'did the corrective step help?' It never moves the belief; it
+    # bumps the strategy's durable utility rollup and feeds 2.5 Consolidation. Best-effort: a judge failure
+    # leaves efficacy unstamped (the accuracy resolution below still runs) — a lost trial, not a lost belief.
+    eff_keys = [k for k in keys if strategies.get(k)]
+    eff_verdicts: dict = {}
+    if eff_keys:
+        eff_items = [{"observation": details[k]["observation"], "strategy": strategies[k]} for k in eff_keys]
+        eff_raw = await _llm_judge_efficacy(backends, model, eff_items, digest, timeout_s)
+        if eff_raw:
+            eff_verdicts = {eff_keys[i]: ev for i, ev in eff_raw.items() if 0 <= i < len(eff_keys)}
     n = 0
     for i, key in enumerate(keys):
         v = verdicts.get(i) or {}                        # {verdict, reason}; unjudged → abstain
         cause = v.get("verdict", "abstain") if isinstance(v, dict) else "abstain"
         reason = v.get("reason") if isinstance(v, dict) else None
         for idx, iid in enumerate(by_hunch[key]):
-            # score the hunch at most ONCE per pass (first id); the rest are provenance-only.
+            # score the hunch's ACCURACY at most ONCE per pass (first id); the rest are provenance-only.
             r = await resolve_influence(pool, iid, cause, score=(idx == 0), refute_reason=reason)
             if r is not None:
                 n += 1
+        # 2.3c: stamp EFFICACY on this hunch's modulate influences — count ONE trial per hunch per pass (the
+        # first modulate id), the rest provenance-only, so repeated injections don't inflate the track record.
+        ev = eff_verdicts.get(key)
+        if ev:
+            for midx, iid in enumerate(modulate_ids.get(key, [])):
+                await record_efficacy(pool, iid, ev.get("efficacy", "untested"),
+                                      reason=ev.get("reason"), count_trial=(midx == 0))
     return n
 
 

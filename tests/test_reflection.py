@@ -37,6 +37,21 @@ class _Pool:
                 "reasoning": reasoning if reasoning is not None else prev.get("reasoning"),
                 "reasoning_embedding": (reasoning_emb if reasoning is not None
                                         else prev.get("reasoning_embedding"))}
+        elif "WITH claim AS" in sql and "SET efficacy" in sql:                # record_efficacy (ATOMIC stamp + rollup)
+            # Claim the modulate ledger row (efficacy IS NULL) and, iff won, bump the obs rollup — mirroring
+            # the single-statement atomicity. Checked BEFORE the resolve_influence CTE (both start "WITH claim
+            # AS"). Returns the OUTER update's status string (record_efficacy reads it): "UPDATE 1" iff the
+            # claim won AND the obs row exists (deltas may be 0 for untested/sibling), else "UPDATE 0".
+            (iid, efficacy, reason, now, trials_delta, score_delta) = args
+            inf = self.influences.get(iid)
+            if inf is not None and inf.get("rung") == "modulate" and inf.get("efficacy") is None:
+                inf.update(efficacy=efficacy, efficacy_reason=reason, efficacy_at=now)
+                r = self.rows.get((inf["owner_agent"], inf["obs_kind"], inf["obs_subject"]))
+                if r is not None:
+                    r["corrective_efficacy_trials"] = (r.get("corrective_efficacy_trials") or 0) + trials_delta
+                    r["corrective_efficacy_score"] = (r.get("corrective_efficacy_score") or 0.0) + score_delta
+                    return "UPDATE 1"
+            return "UPDATE 0"
         elif "WITH claim AS" in sql:                                          # resolve_influence (ATOMIC, claim-first)
             # CLAIM the influence conditionally (cause IS NULL), then write the belief ONLY if the claim
             # won — mirrors the real single-statement atomicity + concurrency safety. Applies BOTH or
@@ -124,6 +139,12 @@ class _Pool:
                 return {"owner_agent": inf["owner_agent"], "obs_kind": inf["obs_kind"],
                         "obs_subject": inf["obs_subject"]}
             return None
+        if "corrective_efficacy_trials AS trials" in sql:                     # corrective_efficacy read (2.3c)
+            r = self.rows.get((args[0], args[1], args[2]))
+            if r is None:
+                return None
+            return {"trials": r.get("corrective_efficacy_trials") or 0,
+                    "score": r.get("corrective_efficacy_score") or 0.0}
         owner, kind, subject = args[0], args[1], args[2]                      # obs row
         r = self.rows.get((owner, kind, subject))
         if r is None:
@@ -143,8 +164,9 @@ class _Pool:
                     if obs is None:                                          # JOIN drops a missing hunch
                         continue
                     out.append({"id": inf["id"], "obs_kind": inf["obs_kind"],
-                                "obs_subject": inf["obs_subject"],
-                                "observation": obs.get("observation"), "reasoning": obs.get("reasoning")})
+                                "obs_subject": inf["obs_subject"], "rung": inf["rung"],
+                                "observation": obs.get("observation"), "reasoning": obs.get("reasoning"),
+                                "corrective_strategy": obs.get("corrective_strategy")})
             return sorted(out, key=lambda r: r["id"])[:limit]
         if "FROM symbol_probe_proposals" in sql and "interference = 'low'" in sql:   # run_probe_execution
             owner, limit = args[0], args[1]
@@ -1321,3 +1343,238 @@ async def test_resolver_scores_modulate_influences_too(monkeypatch):
     assert n == 1                                                      # the modulate influence was resolved
     assert pool.influences[iid]["cause"] == "confirmed"
     assert pool.influences[iid]["applied"] is False                    # shadow: recorded, belief frozen
+
+
+# ── Phase 2.3c Modulate efficacy — the operational-utility signal (Michelle's D2) ───────────────────
+@pytest.mark.asyncio
+async def test_record_efficacy_stamps_and_bumps_rollup():
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="path-fixation",
+                       corrective_strategy="[try-alternative] pivot")
+    iid = await refl.record_influence(pool, "m", "bias", "path-fixation",
+                                      action_ref="t", rung="modulate", confidence=0.5)
+    assert await refl.record_efficacy(pool, iid, "helped", reason="pivoted, unblocked") is True
+    inf = pool.influences[iid]
+    assert inf["efficacy"] == "helped" and inf["efficacy_reason"] == "pivoted, unblocked"
+    track = await refl.corrective_efficacy(pool, "m", "bias", "path-fixation")
+    assert track == {"trials": 1, "score": 1.0, "rate": 1.0}           # helped → +1
+
+
+@pytest.mark.asyncio
+async def test_efficacy_never_moves_belief():
+    # The whole point of D2: efficacy is operational utility, NOT epistemic accuracy — strength is untouched.
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="path-fixation", strength=0.6,
+                       corrective_strategy="[try-alternative] pivot")
+    before = pool.rows[("m", "bias", "path-fixation")]["strength"]
+    iid = await refl.record_influence(pool, "m", "bias", "path-fixation",
+                                      action_ref="t", rung="modulate", confidence=0.5)
+    await refl.record_efficacy(pool, iid, "hurt")
+    assert pool.rows[("m", "bias", "path-fixation")]["strength"] == before   # belief frozen
+    track = await refl.corrective_efficacy(pool, "m", "bias", "path-fixation")
+    assert track["trials"] == 1 and track["score"] == -1.0 and track["rate"] == -1.0   # hurt → -1
+
+
+@pytest.mark.asyncio
+async def test_record_efficacy_idempotent_no_double_count():
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="drift", subject="x", corrective_strategy="[verify] y")
+    iid = await refl.record_influence(pool, "m", "drift", "x",
+                                      action_ref="t", rung="modulate", confidence=0.5)
+    assert await refl.record_efficacy(pool, iid, "helped") is True
+    assert await refl.record_efficacy(pool, iid, "hurt") is False       # already stamped → claim lost
+    inf = pool.influences[iid]
+    assert inf["efficacy"] == "helped"                                  # first verdict stands
+    track = await refl.corrective_efficacy(pool, "m", "drift", "x")
+    assert track["trials"] == 1 and track["score"] == 1.0              # NOT double-counted
+
+
+@pytest.mark.asyncio
+async def test_record_efficacy_untested_stamps_but_is_not_a_trial():
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="drift", subject="x", corrective_strategy="[verify] y")
+    iid = await refl.record_influence(pool, "m", "drift", "x",
+                                      action_ref="t", rung="modulate", confidence=0.5)
+    await refl.record_efficacy(pool, iid, "untested")
+    assert pool.influences[iid]["efficacy"] == "untested"              # stamped for observability
+    track = await refl.corrective_efficacy(pool, "m", "drift", "x")
+    assert track["trials"] == 0 and track["rate"] is None              # untested ≠ a trial (like abstain)
+
+
+@pytest.mark.asyncio
+async def test_record_efficacy_sibling_stamps_without_counting():
+    # One strategy trial per hunch per pass — a sibling influence records the verdict but does NOT re-count.
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="x", corrective_strategy="[verify] y")
+    iid1 = await refl.record_influence(pool, "m", "bias", "x",
+                                       action_ref="t1", rung="modulate", confidence=0.5)
+    iid2 = await refl.record_influence(pool, "m", "bias", "x",
+                                       action_ref="t2", rung="modulate", confidence=0.5)
+    await refl.record_efficacy(pool, iid1, "helped", count_trial=True)
+    await refl.record_efficacy(pool, iid2, "helped", count_trial=False)
+    assert pool.influences[iid1]["efficacy"] == "helped" and pool.influences[iid2]["efficacy"] == "helped"
+    track = await refl.corrective_efficacy(pool, "m", "bias", "x")
+    assert track["trials"] == 1 and track["score"] == 1.0             # counted once, not twice
+
+
+@pytest.mark.asyncio
+async def test_record_efficacy_rejects_non_modulate_and_bad_verdict():
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="x", corrective_strategy="[verify] y")
+    surf = await refl.record_influence(pool, "m", "bias", "x",
+                                       action_ref="s", rung="surface", confidence=0.5)
+    assert await refl.record_efficacy(pool, surf, "helped") is False   # surface carries no strategy → no efficacy
+    assert pool.influences[surf].get("efficacy") is None
+    mod = await refl.record_influence(pool, "m", "bias", "x",
+                                      action_ref="m1", rung="modulate", confidence=0.5)
+    assert await refl.record_efficacy(pool, mod, "bogus") is False      # invalid verdict rejected
+    assert pool.influences[mod].get("efficacy") is None
+
+
+@pytest.mark.asyncio
+async def test_efficacy_judge_prompt_never_truncates_an_item(monkeypatch):
+    # P2(b) regression: a big batch of oversized items must serialize as WHOLE, valid JSON — never a
+    # mid-array slice that corrupts a strategy or silently omits the tail (efficacy loss is permanent).
+    import json as _json
+    import httpx
+    captured = {}
+
+    class _Resp:
+        def raise_for_status(self): pass
+        def json(self):
+            return {"choices": [{"message": {"content": _json.dumps({"verdicts": []})}}]}
+
+    class _Client:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def post(self, url, **kw):
+            captured["prompt"] = kw["json"]["messages"][1]["content"]
+            return _Resp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: _Client())
+    items = [{"observation": "obs " + "o" * 800, "strategy": "[verify] " + "s" * 800} for _ in range(12)]
+    await refl._llm_judge_efficacy(["http://x"], "model", items, {"episodes": [{"id": 1}]}, 5.0)
+    # the serialized listing (after the marker) parses cleanly — no mid-item cut
+    marker = "one verdict per `i`):\n"
+    blob = captured["prompt"].split(marker, 1)[1]
+    parsed = _json.loads(blob)                                        # would raise if truncated mid-JSON
+    assert parsed and all(set(e) == {"i", "observation", "strategy"} for e in parsed)   # every item whole
+    assert [e["i"] for e in parsed] == list(range(len(parsed)))       # index-aligned prefix
+    assert all(len(e["observation"]) <= 300 and len(e["strategy"]) <= 300 for e in parsed)   # per-field cap
+
+
+@pytest.mark.asyncio
+async def test_resolver_captures_efficacy_alongside_accuracy(monkeypatch):
+    # End-to-end 2.3c: one resolver pass scores ACCURACY (moves belief when live) AND, separately, EFFICACY
+    # (never moves belief). Accuracy 'confirmed' but efficacy 'neutral' — the two signals are independent.
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", False)   # shadow
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="path-fixation", strength=0.6,
+                       corrective_strategy="[try-alternative] pivot")
+    iid = await refl.record_influence(pool, "m", "bias", "path-fixation",
+                                      action_ref="turnM", rung="modulate", confidence=0.5)
+
+    async def fake_judge(backends, model, hunches, digest, timeout_s):
+        return {0: {"verdict": "confirmed", "reason": None}}           # accuracy: pattern held
+
+    eff_calls = {"n": 0}
+
+    async def fake_eff(backends, model, items, digest, timeout_s):
+        eff_calls["n"] += 1
+        assert items[0]["strategy"].startswith("[try-alternative]")    # judge sees the injected step
+        return {0: {"efficacy": "neutral", "reason": "applied, no clear gain"}}
+
+    async def fat_digest(pool_, owner, **k):
+        return {"episodes": [{"id": i} for i in range(5)], "calibration": {"confirmed": {"n": 3}}}
+
+    monkeypatch.setattr(refl, "_llm_judge_hunches", fake_judge)
+    monkeypatch.setattr(refl, "_llm_judge_efficacy", fake_eff)
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", fat_digest)
+    n = await refl.resolve_surface_influences(pool, "m", ["http://x"], "model")
+    assert n == 1 and eff_calls["n"] == 1
+    assert pool.influences[iid]["cause"] == "confirmed"               # accuracy resolved
+    assert pool.influences[iid]["efficacy"] == "neutral"             # efficacy captured, independent
+    track = await refl.corrective_efficacy(pool, "m", "bias", "path-fixation")
+    assert track["trials"] == 1 and track["score"] == 0.0            # neutral → a trial worth 0
+
+
+@pytest.mark.asyncio
+async def test_resolver_skips_efficacy_when_no_strategy(monkeypatch):
+    # A surface-only hunch (no strategy) is scored for accuracy but the efficacy judge is NEVER called.
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", False)
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="plain", strength=0.6, corrective_strategy=None)
+    await refl.record_influence(pool, "m", "bias", "plain",
+                                action_ref="s", rung="surface", confidence=0.5)
+
+    async def fake_judge(backends, model, hunches, digest, timeout_s):
+        return {0: {"verdict": "confirmed", "reason": None}}
+
+    async def boom_eff(backends, model, items, digest, timeout_s):
+        raise AssertionError("efficacy judge must not run without a strategy")
+
+    async def fat_digest(pool_, owner, **k):
+        return {"episodes": [{"id": i} for i in range(5)], "calibration": {"confirmed": {"n": 3}}}
+
+    monkeypatch.setattr(refl, "_llm_judge_hunches", fake_judge)
+    monkeypatch.setattr(refl, "_llm_judge_efficacy", boom_eff)
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", fat_digest)
+    assert await refl.resolve_surface_influences(pool, "m", ["http://x"], "model") == 1
+
+
+@pytest.mark.asyncio
+async def test_resolver_efficacy_judge_failure_leaves_unstamped(monkeypatch):
+    # A failed efficacy judge must NOT block accuracy resolution — a lost trial, not a lost belief.
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", False)
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="path-fixation", strength=0.6,
+                       corrective_strategy="[try-alternative] pivot")
+    iid = await refl.record_influence(pool, "m", "bias", "path-fixation",
+                                      action_ref="turnM", rung="modulate", confidence=0.5)
+
+    async def fake_judge(backends, model, hunches, digest, timeout_s):
+        return {0: {"verdict": "confirmed", "reason": None}}
+
+    async def failed_eff(backends, model, items, digest, timeout_s):
+        return None                                                   # judge FAILED
+
+    async def fat_digest(pool_, owner, **k):
+        return {"episodes": [{"id": i} for i in range(5)], "calibration": {"confirmed": {"n": 3}}}
+
+    monkeypatch.setattr(refl, "_llm_judge_hunches", fake_judge)
+    monkeypatch.setattr(refl, "_llm_judge_efficacy", failed_eff)
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", fat_digest)
+    assert await refl.resolve_surface_influences(pool, "m", ["http://x"], "model") == 1
+    assert pool.influences[iid]["cause"] == "confirmed"              # accuracy still resolved
+    assert pool.influences[iid].get("efficacy") is None             # efficacy left for a future tick
+
+
+@pytest.mark.asyncio
+async def test_resolver_efficacy_one_trial_across_repeat_injections(monkeypatch):
+    # The same hunch modulated across TWO turns = 2 efficacy stamps but ONE counted trial (no inflation).
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", False)
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="path-fixation", strength=0.6,
+                       corrective_strategy="[try-alternative] pivot")
+    iid1 = await refl.record_influence(pool, "m", "bias", "path-fixation",
+                                       action_ref="turn1", rung="modulate", confidence=0.5)
+    iid2 = await refl.record_influence(pool, "m", "bias", "path-fixation",
+                                       action_ref="turn2", rung="modulate", confidence=0.5)
+
+    async def fake_judge(backends, model, hunches, digest, timeout_s):
+        return {0: {"verdict": "abstain", "reason": None}}
+
+    async def fake_eff(backends, model, items, digest, timeout_s):
+        return {0: {"efficacy": "helped", "reason": None}}
+
+    async def fat_digest(pool_, owner, **k):
+        return {"episodes": [{"id": i} for i in range(5)], "calibration": {"confirmed": {"n": 3}}}
+
+    monkeypatch.setattr(refl, "_llm_judge_hunches", fake_judge)
+    monkeypatch.setattr(refl, "_llm_judge_efficacy", fake_eff)
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", fat_digest)
+    await refl.resolve_surface_influences(pool, "m", ["http://x"], "model")
+    assert pool.influences[iid1]["efficacy"] == "helped"
+    assert pool.influences[iid2]["efficacy"] == "helped"             # both stamped (provenance)
+    track = await refl.corrective_efficacy(pool, "m", "bias", "path-fixation")
+    assert track["trials"] == 1 and track["score"] == 1.0            # counted ONCE, not twice
