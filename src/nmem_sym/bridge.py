@@ -1418,38 +1418,51 @@ class SymbolBridge:
         if not self._keeper_permits_global():
             return None
         pool = self._graph.pool
+        # Normalise for dedup: collapse whitespace runs, lowercase, strip trailing
+        # punctuation — so wording/punctuation drift across turns ("…is shared." vs
+        # "…is shared") doesn't slip a duplicate past the check. Mirrors nmem.accuracy._norm.
+        norm = " ".join(statement.split()).lower().rstrip(".!?,;: ")
         try:
-            # Dedup: an equivalent claim already open or already borne out → return it
-            # instead of piling up duplicates every time the agent repeats the belief.
-            existing = await pool.fetchval(
-                "SELECT id FROM symbol_hypotheses "
-                "WHERE lower(btrim(description)) = lower(btrim($1)) "
-                "AND status IN ('speculative', 'grounded') ORDER BY id LIMIT 1",
-                statement)
-            if existing is not None:
-                return int(existing)
-            from nmem_sym.hypothesis import (
-                HypothesisCandidate, store_hypotheses, _normalise_test_predicate)
-            # A FALSIFIABLE ltm-observation test: accrue confirming evidence FOR the claim
-            # and refuting evidence AGAINST it; windowed with a horizon so an unevidenced
-            # belief expires rather than living forever as speculative (the 95%-stale trap).
-            predicate = _normalise_test_predicate(
-                {"kind": "ltm_observation", "watch_for": statement, "polarity": "confirms",
-                 "temporal_scope": "windowed", "horizon_days": 30,
-                 "refute_when": f"an observation contradicting: {statement}"},
-                fallback_anchors=[], fallback_watch_for=statement)
-            cand = HypothesisCandidate(
-                path_node_ids=[], path_labels=[], path_edge_types=[], path_edge_ids=[],
-                hop_count=0, description=statement, hypothesis_type="chat_belief",
-                seed_query=(seed_query or f"{source} reply"), domain=self._graph.domain,
-                confidence=0.2, plausibility=0.5, novelty_score=0.0,
-                test_predicate=predicate)
-            ids = await store_hypotheses(pool, [cand])
-            if ids:
-                log.info("P3: proposed chat belief as speculative hypothesis #%s: %s",
-                         ids[0], statement[:120])
-                return int(ids[0])
-            return None
+            # Atomic check-then-insert. There is NO unique constraint on description, so a
+            # bare SELECT-then-INSERT would race two identical rows in under concurrent turns
+            # (the goal-runaway class). A transaction-scoped advisory lock keyed on the
+            # normalised claim serialises concurrent proposals of the SAME belief; the INSERT
+            # runs on the SAME connection inside that lock, so the dedup guarantee holds
+            # without needing a schema migration.
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", norm)
+                    existing = await conn.fetchval(
+                        "SELECT id FROM symbol_hypotheses WHERE regexp_replace("
+                        "btrim(regexp_replace(lower(description), '[[:space:]]+', ' ', 'g')), "
+                        "'[.!?,;: ]+$', '') = $1 "
+                        "AND status IN ('speculative', 'grounded') ORDER BY id LIMIT 1",
+                        norm)
+                    if existing is not None:
+                        return int(existing)
+                    from nmem_sym.hypothesis import (
+                        HypothesisCandidate, store_hypotheses, _normalise_test_predicate)
+                    # A FALSIFIABLE ltm-observation test: accrue confirming evidence FOR the
+                    # claim and refuting evidence AGAINST it; windowed with a horizon so an
+                    # unevidenced belief expires rather than living forever as speculative.
+                    predicate = _normalise_test_predicate(
+                        {"kind": "ltm_observation", "watch_for": statement, "polarity": "confirms",
+                         "temporal_scope": "windowed", "horizon_days": 30,
+                         "refute_when": f"an observation contradicting: {statement}"},
+                        fallback_anchors=[], fallback_watch_for=statement)
+                    cand = HypothesisCandidate(
+                        path_node_ids=[], path_labels=[], path_edge_types=[], path_edge_ids=[],
+                        hop_count=0, description=statement, hypothesis_type="chat_belief",
+                        seed_query=(seed_query or f"{source} reply"), domain=self._graph.domain,
+                        confidence=0.2, plausibility=0.5, novelty_score=0.0,
+                        test_predicate=predicate)
+                    # INSERT on `conn` (not the pool) so it commits inside this locked txn.
+                    ids = await store_hypotheses(conn, [cand])
+                    if ids:
+                        log.info("P3: proposed chat belief as speculative hypothesis #%s: %s",
+                                 ids[0], statement[:120])
+                        return int(ids[0])
+                    return None
         except Exception:  # noqa: BLE001 — belief routing is additive; never raises to the host
             log.warning("propose_belief_hypothesis failed (non-fatal)", exc_info=True)
             return None
