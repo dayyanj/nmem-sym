@@ -128,6 +128,10 @@ _DEFAULT_ON = {
     # self_capability_stats AND a capability is weak; the remedy action arm additionally needs
     # postmortem_remedy_goals (else improve_capability → 'disabled', backoff-bounded). Safe default.
     "drives_contract_competence",
+    # T075 default-on (2026-09-27): a weak capability's competence concern is SUSPENDED (backed off,
+    # re-validating) while a durable available workaround covers it — closes an otherwise-unclosable
+    # loop without a false 'recovered' or maturity credit. Gated by drives_contract_competence.
+    "competence_workaround_suspend",
     # Drive-homeostasis Phase-2 balance — §7.3b situational-maturity schedule: GRADUATED default-on.
     # Modulates the per-drive arbitration setpoints by developmental stage (graph size × cumulative
     # genuine discharges) + per-drive discharge success; clamped in-band (never uncaps). It REQUIRES

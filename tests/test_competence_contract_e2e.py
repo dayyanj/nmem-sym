@@ -27,6 +27,9 @@ rather than the whole ``tick_drives`` — that exercises the real projection + a
 (the contract's entire surface) without the unrelated temporal/curiosity/emotion/meta-arbiter
 machinery that ``tick_drives`` also runs. ``tick()`` invokes the registered intent handler itself.
 """
+import time
+from datetime import datetime, timedelta, timezone
+
 import pytest
 from unittest.mock import AsyncMock
 
@@ -49,6 +52,102 @@ def _set_caps(b, caps: dict):
     """Point the projection's self_capability_stats read at `caps` (capability -> mean_task_success)."""
     b._graph.pool.fetch = AsyncMock(return_value=[
         {"capability": c, "mean_task_success": r} for c, r in caps.items()])
+
+
+def _set_caps_and_workarounds(b, caps: dict, workarounds: list, available=None,
+                              resolved_age_days=1.0):
+    """Route the projection's three reads: self_capability_stats (→ `caps`), the T075 worked-around
+    goals read, and the registry-availability read (→ `available` actuator names; defaults to the alts).
+    `workarounds` = list of (for_capability, alt) or (for_capability, alt, reason). The mock mirrors the
+    real query's recency + reason WHERE (only recent competence-reason rows come back), and stamps each
+    row's resolved_at at `resolved_age_days` ago."""
+    ttl = sym_config.settings.competence_workaround_ttl_days
+    avail = available if available is not None else [w[1] for w in workarounds]
+    ts = datetime.now(timezone.utc) - timedelta(days=resolved_age_days)
+    recent = resolved_age_days < ttl
+
+    async def _fetch(sql, *a):
+        if "self_capability_stats" in sql:
+            return [{"capability": c, "mean_task_success": r} for c, r in caps.items()]
+        if "source_type = 'workaround'" in sql:
+            rows = []
+            for w in workarounds:
+                fc, alt = w[0], w[1]
+                reason = w[2] if len(w) > 2 else "competence"
+                if recent and reason == "competence":       # mirror the query's recency + reason WHERE
+                    rows.append({"for_cap": fc, "alt": alt, "resolved_at": ts})
+            return rows
+        if "capability_registry" in sql:
+            return [{"name": n} for n in avail]
+        return []
+    b._graph.pool.fetch = _fetch
+
+
+def _suspended(b, cap):
+    """True iff the competence concern for `cap` exists but is currently suspended (backed off)."""
+    c = _cap_concern(b, cap)
+    return c is not None and (c.suspended_until or 0) > time.time()
+
+
+async def test_worked_around_capability_is_suspended(e2e, monkeypatch):
+    """T075: a weak capability with a durable available workaround is MINTED but SUSPENDED (backed off,
+    not resolved/discharged) — pressure stops while the coverage holds; the concern still exists."""
+    b = e2e
+    _set_caps_and_workarounds(b, {"decompose": 0.1, "plan_multistep": 0.1},
+                              [("decompose", "repo_search")])
+    await b._refresh_competence_projection()
+    assert _suspended(b, "decompose")                          # covered → suspended (present, backed off)
+    c2 = _cap_concern(b, "plan_multistep")
+    assert c2 is not None and not (c2.suspended_until or 0)     # no workaround → firing-eligible
+
+
+async def test_existing_concern_suspended_when_workaround_appears(e2e, monkeypatch):
+    """T075: an already-firing competence concern gets suspended once a durable workaround appears."""
+    b = e2e
+    _set_caps_and_workarounds(b, {"decompose": 0.1}, [])        # weak, no workaround yet
+    await b._refresh_competence_projection()
+    assert not _suspended(b, "decompose")                      # firing-eligible
+    _set_caps_and_workarounds(b, {"decompose": 0.1}, [("decompose", "repo_search")])
+    await b._refresh_competence_projection()
+    assert _suspended(b, "decompose")                          # now suspended
+
+
+async def test_stale_workaround_re_fires_to_revalidate(e2e, monkeypatch):
+    """T075: once the workaround is older than competence_workaround_ttl_days its coverage is stale →
+    the concern re-fires (no longer suspended) so the drive re-validates / seeks a real fix."""
+    b = e2e
+    _set_caps_and_workarounds(b, {"decompose": 0.1}, [("decompose", "repo_search")],
+                              resolved_age_days=10.0)           # > ttl (7d default) → excluded by recency
+    await b._refresh_competence_projection()
+    assert not _suspended(b, "decompose")                      # stale coverage → firing-eligible again
+
+
+async def test_workaround_via_unavailable_alt_still_pressures(e2e, monkeypatch):
+    """T075 (codex): an alt that has become UNAVAILABLE (actuator lost access) does not cover cap —
+    availability is checked independently, else the concern stays wrongly suspended after the route died."""
+    b = e2e
+    _set_caps_and_workarounds(b, {"decompose": 0.1}, [("decompose", "repo_search")],
+                              available=[])                     # repo_search NOT currently available
+    await b._refresh_competence_projection()
+    assert not _suspended(b, "decompose")
+
+
+async def test_maintain_reason_workaround_does_not_suspend_competence(e2e, monkeypatch):
+    """T075 (codex P3): a MAINTAIN-drive workaround (reason='maintain') must not relieve a COMPETENCE
+    concern — the query filters reason='competence'."""
+    b = e2e
+    _set_caps_and_workarounds(b, {"decompose": 0.1}, [("decompose", "repo_search", "maintain")])
+    await b._refresh_competence_projection()
+    assert not _suspended(b, "decompose")                      # maintain workaround → competence unaffected
+
+
+async def test_workaround_suspend_flag_off_still_pressures(e2e, monkeypatch):
+    """T075: with the feature off, a worked-around cap is ignored (pre-T075 improve-or-backoff-only)."""
+    monkeypatch.setattr(sym_config.settings, "competence_workaround_suspend", False)
+    b = e2e
+    _set_caps_and_workarounds(b, {"decompose": 0.1}, [("decompose", "repo_search")])
+    await b._refresh_competence_projection()
+    assert not _suspended(b, "decompose")                      # feature off → workaround ignored
 
 
 @pytest.fixture

@@ -1717,6 +1717,60 @@ class SymbolBridge:
             elif c.suspended_until:
                 c.suspended_until = 0.0   # expired / reopened → firing-eligible again
 
+    async def _competence_worked_around(self, weak: set, owner: str) -> dict:
+        """T075: map each WEAK capability that a DURABLE WORKAROUND covers → the epoch until which its
+        competence concern should be SUSPENDED (backed off, not resolved). Coverage = an ACHIEVED
+        source_type='workaround' reason='competence' goal ``for_capability=<cap>``, resolved within
+        ``competence_workaround_ttl_days``, whose alternate (``source_ref->>'capability'``) is CURRENTLY
+        AVAILABLE in the capability_registry. suspend_until = resolved_at + ttl, ANCHORED to the
+        workaround (not NOW), so the concern re-fires and re-validates once the coverage goes stale —
+        the window IS the recency/re-mint mechanism, independent of goal_retention.
+
+        We deliberately do NOT read the alt's success rate: self_capability_stats is keyed by
+        action_type while the alt is a registry NAME (different namespaces), so a success-rate compare
+        would be a no-op; availability + recency + periodic re-validation are the sound signals. The
+        reason filter keeps a MAINTAIN-drive workaround from relieving a COMPETENCE concern. Empty dict
+        (byte-identical) when off / nothing weak / table absent. Best-effort — never raises into the tick."""
+        if not (weak and config.settings.competence_workaround_suspend):
+            return {}
+        ttl_days = float(config.settings.competence_workaround_ttl_days)
+        out: dict = {}
+        try:
+            avail = await self._graph.pool.fetch(
+                "SELECT name FROM capability_registry "
+                "WHERE availability = 'available' AND superseded_at IS NULL "
+                "AND ($1 = '' OR agent_id = $1)", owner)
+            available = {r["name"] for r in avail}
+            rows = await self._graph.pool.fetch(
+                """
+                SELECT source_ref->>'for_capability' AS for_cap,
+                       source_ref->>'capability'     AS alt,
+                       MAX(resolved_at)              AS resolved_at
+                FROM symbol_goals
+                WHERE source_type = 'workaround' AND status = 'achieved'
+                  AND COALESCE(source_ref->>'reason', 'competence') = 'competence'
+                  AND ($1 = '' OR owner_agent = $1)
+                  AND source_ref->>'for_capability' = ANY($2::text[])
+                  AND resolved_at IS NOT NULL
+                  AND resolved_at > NOW() - make_interval(days => $3)
+                GROUP BY 1, 2
+                """,
+                owner, list(weak), ttl_days)
+            for r in rows:
+                fcap, alt, resolved_at = r["for_cap"], r["alt"], r["resolved_at"]
+                # The alt must be a CURRENTLY-AVAILABLE actuator: one that lost access (403/removed/
+                # disabled) goes UNAVAILABLE without its historical success rate dropping, so an
+                # availability check is the only reliable "the route still works" signal (codex).
+                if not fcap or not alt or alt not in available or resolved_at is None:
+                    continue
+                suspend_until = resolved_at.timestamp() + ttl_days * 86400.0
+                out[fcap] = max(out.get(fcap, 0.0), suspend_until)  # latest anchor across alts
+        except Exception as e:  # noqa: BLE001 — lazily-created table / transient / odd row: treat as none
+            if getattr(e, "sqlstate", None) != "42P01":
+                log.debug("competence worked-around detection failed (non-fatal): %s", e)
+            return {}
+        return out
+
     async def _refresh_competence_projection(self) -> None:
         """§6.4 competence contract: source-derived STANDING pressure (the §8.6 projection path —
         no event/envelope). Re-derived each tick from the live source (self_capability_stats) so it
@@ -1751,6 +1805,14 @@ class SymbolBridge:
                 return
             raise
         measured = {r["capability"]: float(r["mean_task_success"]) for r in rows}
+        # T075: a weak capability whose agency loss is routed around by a DURABLE workaround should not
+        # keep PRESSURING competence forever (the relief action routes around it via a DIFFERENT
+        # capability, which never re-measures this one → it can never verify-recover). Compute, per
+        # worked-around cap, the epoch until which its concern should be SUSPENDED (below) — we mint the
+        # concern normally (the capability IS still weak) but back it off, so it re-fires + re-validates
+        # once the coverage goes stale. NOT resolved/discharged: no false 'recovered', no maturity credit.
+        weak = {cap for cap, rate in measured.items() if rate < thr}
+        worked_around = await self._competence_worked_around(weak, owner)
         drive = drives.drives.get('competence')
         max_p = drive.params.max_pressure if drive is not None else 3.0
         for cap, rate in measured.items():
@@ -1798,13 +1860,19 @@ class SymbolBridge:
                 # succeed and would classify it as chronically churning. Record the recovery.
                 drives._record_discharge('competence', 1.0)
                 continue
+            # Suspend firing until the LATER of the backoff retry-clock and the T075 worked-around window
+            # (a durable available workaround covers the cap → back off + re-validate, WITHOUT resolving
+            # or recording a discharge — the capability is still weak). max() so neither shortens the other.
             retry = susp.get(cap)
-            if retry is not None:
-                # Stamp suspended_until (wall-clock epoch) — preserved, excluded from firing, never
-                # decay-evicted until this instant; then firing-eligible again (R5 isolation + R4).
-                c.suspended_until = retry.timestamp() if hasattr(retry, "timestamp") else float(retry)
+            backoff_until = ((retry.timestamp() if hasattr(retry, "timestamp") else float(retry))
+                             if retry is not None else 0.0)
+            suspend_until = max(backoff_until, worked_around.get(cap, 0.0) if cap is not None else 0.0)
+            if suspend_until:
+                # Preserved, excluded from firing/aggregate, never decay-evicted until this instant; then
+                # firing-eligible again to re-validate (R5 isolation + R4).
+                c.suspended_until = suspend_until
             elif c.suspended_until:
-                c.suspended_until = 0.0   # backoff expired → firing-eligible again
+                c.suspended_until = 0.0   # backoff + workaround window both elapsed → firing-eligible again
 
     # nmem's generic requester fallback (agent_core.obligation_extraction.DEFAULT_REQUESTER) — a
     # commitment whose speaker wasn't identified. Skipped by the producer: it isn't a specific person
