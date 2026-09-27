@@ -5782,6 +5782,147 @@ class SymbolBridge:
             log.warning("goal-objective enrichment call failed: %s", e)
             return None
 
+    async def _admit_goal(self, intent, desc: str) -> dict:
+        """T128 admission gate: REASON about whether a new goal is warranted BEFORE minting — the
+        reasoning counterpart to the cosine dedup, catching the paraphrase re-mints a threshold
+        misses. Folds enrichment IN (one LLM call): given the topic's ALREADY-open quests (with
+        attempt/failed counts) + the given-up graveyard, returns a DECISION and, on mint, the
+        concrete objective.
+
+        Decisions: 'mint' (genuinely new — INCLUDING a PIVOT to the obstacle) | 'reinforce' (the
+        SAME quest re-detected → bump reinforce_goal_id, don't spawn) | 'suppress' (given up /
+        unreachable) | 'defer'. Michelle's steer: distinguish REPETITION of action from EVOLUTION
+        of strategy; bias toward MINT, never over-smooth a pivot into a re-mint. A hallucinated
+        reinforce_goal_id (not among the quests shown) falls back to mint. FAIL-OPEN →
+        {'decision':'mint','objective':None} (mint with the template, today's behaviour)."""
+        import json
+        import math
+        import httpx
+        backends = self._graph.vllm_backends or config.settings.vllm_backends
+        model = self._graph.vllm_model or config.settings.vllm_model
+        if not backends:
+            return {"decision": "mint", "objective": None}
+        owner = self.effective_owner() or ""
+        pool = self._graph.pool
+        # ── the context a cosine threshold can't see: open quests on THIS topic + the graveyard ──
+        quests_ctx: list = []
+        try:
+            q = self._graph._embedder.embed(desc)
+            qn = math.sqrt(sum(x * x for x in q)) or 1.0
+            # LOWER than the lineage/reinforce cutoff (0.85): SHOW the paraphrase spread (same quest
+            # embeds 0.58-0.64) so the LLM can reason reinforce-vs-mint — a high cutoff would hide the
+            # very duplicates the gate exists to catch (Codex). The LLM does the precise call.
+            thr = config.settings.goal_admission_context_similarity
+            rows = await pool.fetch(
+                """
+                SELECT g.id, g.objective, g.source_ref->'target_emb' AS te,
+                       (SELECT count(*) FROM symbol_goals c WHERE c.parent_id = g.id) AS attempts,
+                       (SELECT count(*) FROM symbol_goals c
+                          WHERE c.parent_id = g.id AND c.status = 'failed') AS failed
+                FROM symbol_goals g
+                WHERE g.status NOT IN ('achieved', 'failed', 'abandoned')
+                  AND g.parent_id IS NULL AND g.source_ref ? 'target_emb'
+                  AND ($1 = '' OR g.owner_agent = $1)
+                """,
+                owner,
+            )
+            for r in rows:
+                te = r["te"]
+                v = te if isinstance(te, list) else (json.loads(te) if te else None)
+                if not v:
+                    continue
+                vn = math.sqrt(sum(b * b for b in v)) or 1.0
+                sim = sum(a * b for a, b in zip(q, v)) / (qn * vn)
+                if sim >= thr:
+                    quests_ctx.append((sim, int(r["id"]), (r["objective"] or "")[:80],
+                                       int(r["attempts"]), int(r["failed"])))
+            quests_ctx.sort(reverse=True)
+            quests_ctx = quests_ctx[:6]
+        except Exception as e:  # noqa: BLE001 — context is best-effort; the gate still reasons
+            log.debug("admission gate: topic-quest context failed: %s", e)
+        graveyard_ctx: list = []
+        try:
+            from nmem_sym import giveup as _giveup
+            gy = await _giveup.active_giveups(pool, owner=owner)
+            graveyard_ctx = [(g.get("representative_objective") or "")[:80] for g in (gy or [])][:8]
+        except Exception as e:  # noqa: BLE001
+            log.debug("admission gate: graveyard context failed: %s", e)
+        valid_ids = {qid for _s, qid, _o, _a, _f in quests_ctx}
+        quests_txt = "\n".join(
+            f"  - quest #{qid}: \"{obj}\" — {att} attempts, {fail} failed"
+            for _s, qid, obj, att, fail in quests_ctx) or "  (none — this topic is new to you)"
+        grave_txt = "\n".join(f"  - {t}" for t in graveyard_ctx) or "  (none)"
+        ctx = self._goal_enrich_ctx or {}
+        system = (
+            "You are the admission gate on an agent's OWN goal creation. A drive wants to create a "
+            "goal; decide whether a NEW one is actually warranted given what the agent is ALREADY "
+            "pursuing and what it has GIVEN UP on. Return ONE decision:\n"
+            "- mint: genuinely new work — INCLUDING a PIVOT where the target shifts from the object to "
+            "the OBSTACLE blocking it (e.g. 'find the config' -> 'identify the permission model "
+            "blocking the config'). A pivot is NEW, not a repeat.\n"
+            "- reinforce: the SAME quest already open — mere repetition of the same action/target. "
+            "Give reinforce_goal_id of the quest to bump instead of spawning a duplicate.\n"
+            "- suppress: the topic is already GIVEN UP, or plainly unreachable given repeated failures.\n"
+            "Bias toward MINT when unsure: only reinforce/suppress a CLEAR repetition or a given-up / "
+            "unreachable topic. NEVER fold a genuine change of strategy into a re-mint. On mint, also "
+            "write ONE concrete, independently-verifiable objective. No preamble.")
+        user = (
+            f"Drive: {intent.drive_name}\nThe concern that fired it: {desc}\n\n"
+            f"Open quests you ALREADY have on this topic:\n{quests_txt}\n\n"
+            f"Topics you've GIVEN UP on (do not re-pursue):\n{grave_txt}\n\n"
+            f"Your standing objectives:\n{ctx.get('objectives') or '(seek and verify knowledge)'}\n\n"
+            "Decide: mint / reinforce / suppress / defer.")
+        schema = {"type": "object", "properties": {
+            "decision": {"type": "string", "enum": ["mint", "reinforce", "suppress"]},
+            "reinforce_goal_id": {"type": ["integer", "null"]},
+            "objective": {"type": ["string", "null"]},
+            "reason": {"type": "string"}}, "required": ["decision"]}
+        try:
+            timeout_s = getattr(self._config, "llm_reasoning_timeout_ms", 8000) / 1000
+        except Exception:  # noqa: BLE001
+            timeout_s = 8.0
+        try:
+            async with httpx.AsyncClient() as client:
+                async with viz_llm("goal_admission", REGION_PREFRONTAL, model=model):
+                    resp = await client.post(
+                        f"{backends[0]}/chat/completions",
+                        json={
+                            "model": model,
+                            "messages": [{"role": "system", "content": system},
+                                         {"role": "user", "content": user}],
+                            "temperature": 0.2, "max_tokens": 220,
+                            "chat_template_kwargs": {"enable_thinking": False},
+                            "response_format": {"type": "json_schema", "json_schema": {
+                                "name": "goal_admission", "schema": schema}},
+                        },
+                        timeout=timeout_s,
+                    )
+                    resp.raise_for_status()
+                    await viz_record_usage(resp.json().get("usage"), model=model)
+            content = resp.json()["choices"][0]["message"].get("content", "").strip()
+            if content.startswith("```"):
+                content = content.strip("`")
+                if content.startswith("json"):
+                    content = content[4:]
+            d = json.loads(content)
+            dec = (d.get("decision") or "mint").strip().lower()
+            if dec not in ("mint", "reinforce", "suppress"):
+                dec = "mint"   # anything unexpected (incl. a stray 'defer') → mint, never drop
+            rid = d.get("reinforce_goal_id")
+            # Never trust a hallucinated id: reinforce only a quest we actually SHOWED it; else fall
+            # back to MINT (bias-to-mint — never silently drop a real need on a bad id).
+            if dec == "reinforce" and rid not in valid_ids:
+                dec, rid = "mint", None
+            # Coerce the objective: a non-string (e.g. a number) or whitespace → None, so create falls
+            # back to the template instead of crashing on a bad type (Codex).
+            obj = d.get("objective")
+            obj = obj.strip() if isinstance(obj, str) else None
+            return {"decision": dec, "reinforce_goal_id": rid,
+                    "objective": (obj or None), "reason": (d.get("reason") or "")[:200]}
+        except Exception as e:  # noqa: BLE001 — FAIL OPEN to mint (today's behaviour)
+            log.warning("goal admission gate call failed (→ mint): %s", e)
+            return {"decision": "mint", "objective": None}
+
     async def _resolve_quest_root(self, pool, *, owner, desc, drive, action) -> int | None:
         """T128 slice 1: find the durable QUEST ROOT for a drive-intent topic so a new
         mint attaches to the standing intent it serves instead of spawning rootless.
@@ -5985,7 +6126,58 @@ class SymbolBridge:
         # actuator-appropriate one (best-effort; None → create_goal_from_intent uses
         # its template). Isolated so an enrichment failure never blocks goal creation.
         objective = None
-        if config.settings.drives_goal_llm_enrich:
+        gate_minted = False   # set when the admission gate explicitly decided MINT (a reasoned pivot)
+        # T128 admission gate: when on, REASON about whether to mint at all (folding the enrich call)
+        # over the topic's open quests + graveyard, instead of relying on the cosine dedup that misses
+        # the paraphrase spread. Only topic-kind intents (which carry a target_emb the gate reasons
+        # over); everything else keeps the plain enrich path. FAIL-OPEN to mint. Default OFF → the
+        # elif runs exactly as before (byte-identical).
+        if (config.settings.goal_admission_gate and desc and kind in REINFORCE_TOPIC_KINDS):
+            try:
+                verdict = await self._admit_goal(intent, desc)
+            except Exception as e:  # noqa: BLE001 — never block creation on a gate error
+                verdict = {"decision": "mint", "objective": None}
+                log.warning("goal admission gate failed (→ mint): %s", e)
+            _dec = verdict.get("decision", "mint")
+            if _dec == "reinforce" and verdict.get("reinforce_goal_id"):
+                # The same quest re-detected → bump it instead of spawning a duplicate.
+                try:
+                    await pool.execute(
+                        "UPDATE symbol_goals SET priority = GREATEST(priority, $2), updated_at = now() "
+                        "WHERE id = $1 AND ($3 = '' OR owner_agent = $3)",
+                        int(verdict["reinforce_goal_id"]), float(intent.pressure), self.effective_owner())
+                    log.info("goal admission: reinforced quest #%s instead of minting — %s",
+                             verdict["reinforce_goal_id"], (verdict.get("reason") or "")[:80])
+                    await viz_emit("goal.admission",
+                                   {"decision": "reinforce", "goal_id": verdict["reinforce_goal_id"]})
+                except Exception as e:  # noqa: BLE001 — if the bump fails, fall through to mint
+                    log.debug("goal admission: reinforce bump failed (→ mint): %s", e)
+                else:
+                    return
+            elif _dec == "suppress":
+                # Don't mint — but give the drive pressure a HOME so it doesn't just re-fire next tick:
+                # reinforce the topic's quest root (a no-op if none exists → the concern persists, which
+                # is honest; T123/giveup handles durable walling). Only for given-up/unreachable topics.
+                log.info("goal admission: suppress (not minting) — %s", (verdict.get("reason") or "")[:80])
+                await viz_emit("goal.admission", {"decision": "suppress", "drive": intent.drive_name})
+                try:
+                    _root = await self._resolve_quest_root(
+                        pool, owner=self.effective_owner(), desc=desc,
+                        drive=intent.drive_name, action=intent.action)
+                    if _root is not None:
+                        await pool.execute(
+                            "UPDATE symbol_goals SET priority = GREATEST(priority, $2), updated_at = now() "
+                            "WHERE id = $1 AND ($3 = '' OR owner_agent = $3)",
+                            _root, float(intent.pressure), self.effective_owner())
+                except Exception as e:  # noqa: BLE001 — pressure-home is best-effort
+                    log.debug("goal admission: pressure-home reinforce failed: %s", e)
+                return
+            # mint → use the objective the gate produced (folded enrichment); fall through to create.
+            # The gate already reasoned reinforce-vs-mint (incl. pivots), so its MINT SUPERSEDES the
+            # post-enrich cosine dedup below — else that 0.90 gate could fold a genuine pivot (Codex).
+            objective = verdict.get("objective")
+            gate_minted = True
+        elif config.settings.drives_goal_llm_enrich:
             try:
                 objective = await self._enrich_goal_objective(intent)
             except Exception as e:  # noqa: BLE001
@@ -5998,7 +6190,7 @@ class SymbolBridge:
         # >= goal_reinforce_objective_similarity. Same owner + REINFORCE_TOPIC_KINDS scope as the
         # pre-check. OFF (default) → byte-identical. Enrichment cost is already paid (the alternative
         # was wasting it on a duplicate). Best-effort: any error falls through to create.
-        if (config.settings.goal_reinforce_post_enrich and objective
+        if (config.settings.goal_reinforce_post_enrich and objective and not gate_minted
                 and kind in REINFORCE_TOPIC_KINDS
                 and config.settings.goal_reinforce_objective_similarity < 1.0):
             try:
