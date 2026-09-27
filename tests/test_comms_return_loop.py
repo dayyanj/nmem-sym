@@ -233,11 +233,15 @@ async def test_ask_answer_integrated_as_attributed_claim(ask_on, monkeypatch):
     await b.record_comms_response(utterance_id=7, source="how do refunds clear",
                                   action_type="ask", outcome_strength=0.8, answered=True,
                                   answer_text="Refunds clear on the next nightly batch.")
-    # (a) answer stored as an ATTRIBUTED, source-material claim (not ground truth)
+    # (a) answer stored as an ATTRIBUTED, UNVERIFIED claim (not ground truth). T129 axes:
+    #     origin='human' (a person asserted it) + grounding='inferred' (the retired
+    #     `source_material` value is gone).
     assert len(mem.journal.added) == 1
     j = mem.journal.added[0]
     assert j["record_type"] == "evidence"
-    assert j["grounding"] == "source_material"
+    assert j["origin"] == "human"
+    assert j["grounding"] == "inferred"
+    assert j["grounding"] != "source_material"
     assert "Refunds clear on the next nightly batch." in j["content"]
     assert "from:dj" in j["tags"] and "curiosity:71" in j["tags"]
     # (b) originating uncertainty discharged via resolve_curiosity (signal id from the substance)

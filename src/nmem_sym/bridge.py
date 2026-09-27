@@ -1213,10 +1213,12 @@ class SymbolBridge:
 
     async def _ingest_ask_answer(self, question_text: str, answer_text: str | None,
                                  addressee: str, sid) -> None:
-        """§6B quarantine-as-claim: store the human's answer as an ATTRIBUTED, source-material
-        claim — NOT ground truth. record_type='evidence' + grounding='source_material' mean normal
-        consolidation decides what (if anything) graduates to belief; the source is named in the
-        content + tags so provenance survives. Best-effort; no-op without a journal or a reply."""
+        """§6B quarantine-as-claim: store the human's answer as an ATTRIBUTED, UNVERIFIED claim
+        — NOT ground truth. T129 axes: origin='human' (a PERSON asserted it) + grounding='inferred'
+        (unverified confidence; the retired `source_material` value is gone). record_type='evidence'
+        means normal consolidation decides what (if anything) graduates to belief; the source is
+        named in the content + tags so provenance survives. Best-effort; no-op without a journal or
+        a reply."""
         ans = (answer_text or "").strip()
         if not ans or self._memory is None or not hasattr(self._memory, "journal"):
             return
@@ -1229,7 +1231,8 @@ class SymbolBridge:
                 title=f"Answer from {who}",
                 content=f"I asked: {question_text}\n{who} answered: {ans}",
                 record_type="evidence",        # a claim from someone, not a confirmed fact
-                grounding="source_material",    # external, unverified — consolidation may graduate it
+                origin="human",                # T129 provenance: a person asserted it
+                grounding="inferred",          # unverified confidence — consolidation may graduate it
                 tags=tags,
             )
             log.info("ASK answer integrated as a claim (from %s, curiosity #%s)", who, sid)
