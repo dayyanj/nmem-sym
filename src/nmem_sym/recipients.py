@@ -85,6 +85,20 @@ def unregister_recipient(recipient_id: str) -> bool:
     return _recipients.pop(recipient_id, None) is not None
 
 
+def unregister_recipient_identity(recipient: Recipient) -> bool:
+    """Remove a recipient ONLY if the currently-registered object for its id IS this exact object
+    (identity-checked). Returns True iff removed. This is the generation-safe retract: a manager
+    (e.g. a stopping exchange-directory service) can drop the projections IT registered without
+    clobbering an entry a REPLACEMENT manager has since installed under the same id — mirroring the
+    identity-checked handler detach on the peer bus. A None/absent/superseded entry is a no-op."""
+    if recipient is None:
+        return False
+    if _recipients.get(recipient.id) is recipient:
+        del _recipients[recipient.id]
+        return True
+    return False
+
+
 def set_present(recipient_id: str, present: bool) -> None:
     """Update a recipient's reachability (e.g. host sets True while a live channel is open)."""
     r = _recipients.get(recipient_id)

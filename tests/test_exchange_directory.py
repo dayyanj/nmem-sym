@@ -105,6 +105,29 @@ async def test_build_card_composes_filtered_caps_and_reputation(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_build_card_owner_scopes_reads_distinct_from_advertised_id(monkeypatch):
+    """The card advertises the ROUTABLE id, but capabilities + reputation are read under ``owner`` —
+    the cognition scope (e.g. '' for an isolated agent whose registry/edges live under NULL≡''). A
+    route id != owner must NOT read the wrong (empty) scope (codex)."""
+    seen: dict = {}
+
+    async def fake_live(pool, agent_id):
+        seen["caps_scope"] = agent_id
+        return [{"name": "ask", "availability": "available", "approval_required": False}]
+
+    async def fake_edges(pool, *, owner_agent, grounded_only=False, counterpart_types=None):
+        seen["rep_scope"] = owner_agent
+        return []
+
+    monkeypatch.setattr("nmem_sym.planning.live_descriptors", fake_live)
+    monkeypatch.setattr("nmem_sym.relational_consolidator.relational_edges_for_owner", fake_edges)
+    card = await build_card(None, agent_id="michelle-route", owner="")
+    assert card["agent_id"] == "michelle-route"           # advertised = routable id
+    assert seen["caps_scope"] == "" and seen["rep_scope"] == ""   # both reads scoped to owner, not id
+    assert [c["name"] for c in card["capabilities"]] == ["ask"]
+
+
+@pytest.mark.asyncio
 async def test_build_card_survives_read_failures(monkeypatch):
     async def boom_live(pool, agent_id):
         raise RuntimeError("db down")
@@ -280,7 +303,7 @@ async def test_list_filters_freshness_before_limit(monkeypatch):
 async def test_sync_registers_fresh_and_retracts_expired(monkeypatch):
     from nmem_sym import recipients
     monkeypatch.setattr(xd, "_dir_ready", False)
-    xd._synced_peer_ids.pop("m", None)
+    xd._owner_projections.pop("m", None)
     recipients.clear_recipients()
     pool = _DirPool()
     await xd.upsert_peer_card(pool, owner_agent="m", card=_card("djai", caps=[{"name": "web_search"}], ttl=100), received_at=1000.0)
@@ -300,7 +323,7 @@ async def test_sync_skips_malformed_card_and_keeps_healthy(monkeypatch):
     # a card with a non-list `capabilities` must be skipped inside the per-card boundary, not abort the sync
     from nmem_sym import recipients
     monkeypatch.setattr(xd, "_dir_ready", False)
-    xd._synced_peer_ids.pop("m", None)
+    xd._owner_projections.pop("m", None)
     recipients.clear_recipients()
     pool = _DirPool()
     await xd.upsert_peer_card(pool, owner_agent="m", card={"agent_id": "bad", "capabilities": 42,
@@ -312,3 +335,88 @@ async def test_sync_skips_malformed_card_and_keeps_healthy(monkeypatch):
     # The key property: the sync did NOT crash and 'good' IS registered.
     assert "good" in ids and n >= 1
     recipients.clear_recipients()
+
+
+@pytest.mark.asyncio
+async def test_retract_owner_projections_unregisters_only_directory_ids(monkeypatch):
+    """retract_owner_projections drops every directory peer for an owner (current-gen teardown),
+    leaving host-registered recipients and other owners untouched (codex)."""
+    from nmem_sym import recipients
+    monkeypatch.setattr(xd, "_dir_ready", False)
+    xd._owner_projections.pop("m", None)
+    recipients.clear_recipients()
+    pool = _DirPool()
+    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("djai", caps=[{"name": "x"}], ttl=100), received_at=1000.0)
+    await xd.sync_peer_recipients(pool, owner_agent="m", now=1010.0)
+    # a host-registered (non-directory) recipient must survive teardown
+    recipients.register_recipient(recipients.Recipient(id="host_tool", name="host", kind="tool", can_do=["y"]))
+    assert {r.id for r in recipients.get_recipients()} == {"djai", "host_tool"}
+
+    removed = xd.retract_owner_projections("m")
+    assert removed == 1
+    assert {r.id for r in recipients.get_recipients()} == {"host_tool"}   # only the directory peer retracted
+    assert "m" not in xd._owner_projections                               # forgotten
+    recipients.clear_recipients()
+
+
+@pytest.mark.asyncio
+async def test_sync_active_guard_skips_all_mutation_when_inactive(monkeypatch):
+    """If ``active()`` is False after the DB read (service superseded/stopping mid-read), sync mutates
+    NOTHING — no registration, no owner-projection entry (codex R3/R6)."""
+    from nmem_sym import recipients
+    monkeypatch.setattr(xd, "_dir_ready", False)
+    xd._owner_projections.pop("m", None)
+    recipients.clear_recipients()
+    pool = _DirPool()
+    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("djai", caps=[{"name": "x"}], ttl=100), received_at=1000.0)
+    n = await xd.sync_peer_recipients(pool, owner_agent="m", now=1010.0, active=lambda: False)
+    assert n == 0 and recipients.get_recipients() == [] and "m" not in xd._owner_projections
+    recipients.clear_recipients()
+
+
+@pytest.mark.asyncio
+async def test_owner_projections_survive_generation_handoff(monkeypatch):
+    """Projections are OWNER-scoped, so a replacement generation INHERITS what an earlier one
+    registered — nothing is stranded across a handoff (codex R8). The superseded generation's sync is
+    active-gated off (mutates nothing); the replacement keeps managing the shared owner map and can
+    retract the inherited peer in full at its own teardown."""
+    from nmem_sym import recipients
+    monkeypatch.setattr(xd, "_dir_ready", False)
+    xd._owner_projections.pop("m", None)
+    xd._owner_generation.clear()
+    recipients.clear_recipients()
+    pool = _DirPool()
+    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("djai", caps=[{"name": "x"}], ttl=100), received_at=1000.0)
+    old_gen, new_gen = object(), object()
+
+    xd.claim_owner_generation("m", old_gen)
+    await xd.sync_peer_recipients(pool, owner_agent="m", now=1010.0,
+                                  active=lambda: xd.is_current_generation("m", old_gen))
+    assert set(xd._owner_projections["m"]) == {"djai"}
+
+    xd.claim_owner_generation("m", new_gen)              # replacement supersedes old
+    # old's late refresh: superseded → active False → mutates nothing
+    n = await xd.sync_peer_recipients(pool, owner_agent="m", now=1010.0,
+                                      active=lambda: xd.is_current_generation("m", old_gen))
+    assert n == 0
+    # replacement INHERITS the owner-scoped projection and retracts it fully at its (current) teardown
+    assert set(xd._owner_projections["m"]) == {"djai"}
+    assert xd.retract_owner_projections("m") == 1
+    assert recipients.get_recipients() == [] and "m" not in xd._owner_projections
+    recipients.clear_recipients()
+    xd._owner_generation.clear()
+
+
+def test_generation_fns_last_claim_wins_and_release_only_if_current():
+    """Generation primitives: last claim wins; release clears only when still current."""
+    xd._owner_generation.clear()
+    a, b = object(), object()
+    xd.claim_owner_generation("m", a)
+    assert xd.is_current_generation("m", a)
+    xd.claim_owner_generation("m", b)                    # supersedes a
+    assert xd.is_current_generation("m", b) and not xd.is_current_generation("m", a)
+    xd.release_owner_generation("m", a)                  # no-op (a not current)
+    assert xd.is_current_generation("m", b)
+    xd.release_owner_generation("m", b)                  # releases
+    assert not xd.is_current_generation("m", b)
+    xd._owner_generation.clear()

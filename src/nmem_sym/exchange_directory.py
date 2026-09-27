@@ -119,7 +119,7 @@ def summarize_reputation(edges: list[dict]) -> dict:
     }
 
 
-async def build_card(pool, *, agent_id: str, display_name: str = "",
+async def build_card(pool, *, agent_id: str, owner: str | None = None, display_name: str = "",
                      include_approval_required: bool = False,
                      issued_ts: float | None = None, ttl_seconds: int = 3600) -> dict:
     """Build this agent's capability card for gossip over the exchange. Composes the agent's own
@@ -127,15 +127,26 @@ async def build_card(pool, *, agent_id: str, display_name: str = "",
     relational edges. Best-effort: a read failure yields an empty capabilities / reputation section
     rather than raising, so a transient DB hiccup never breaks the announce loop.
 
+    ``agent_id`` is the ADVERTISED, routable identity peers reach us by (the exchange identity) — it
+    is only the card's ``agent_id`` field. ``owner`` is the COGNITION scope both the capabilities
+    (``capability_registry``) and the reputation edges (``symbol_relational_edges``) are stored under,
+    which is the host's goal/actuator owner (``hive.agent_id`` — an EMPTY string for an isolated
+    appliance, since actuators register under NULL≡'' and edges under ``owner_agent or ''``). It is
+    DISTINCT from the routable id: passing the route id here would read an empty registry/edge set for
+    an isolated agent whose data lives under '' (codex). Defaults to ``agent_id`` when omitted so a
+    caller that doesn't split the two (and the unit tests) is unchanged.
+
     ``issued_ts``/``ttl_seconds`` are stamped by the caller (the host loop passes a real clock; the
     sym layer has no wall clock of its own by house rule — pass it in). Returns the card dict; the
     host seals it into a signed ``directory.announce`` envelope."""
     from nmem_sym.planning import live_descriptors
     from nmem_sym.relational_consolidator import relational_edges_for_owner
 
+    scope = agent_id if owner is None else owner
+
     caps: list[dict] = []
     try:
-        for d in await live_descriptors(pool, agent_id):
+        for d in await live_descriptors(pool, scope):
             if is_advertisable(d, include_approval_required=include_approval_required):
                 caps.append(capability_entry(d))
     except Exception:  # noqa: BLE001
@@ -146,7 +157,7 @@ async def build_card(pool, *, agent_id: str, display_name: str = "",
         # Filter to SOCIAL counterparts IN THE QUERY so ecological edges can't fill the top-N
         # window and starve the social ones before we ever see them (codex).
         edges = await relational_edges_for_owner(
-            pool, owner_agent=agent_id, grounded_only=True,
+            pool, owner_agent=scope, grounded_only=True,
             counterpart_types=_SOCIAL_COUNTERPART_TYPES)
         reputation = summarize_reputation(edges)
     except Exception:  # noqa: BLE001
@@ -201,6 +212,13 @@ async def _ensure_directory_table(pool) -> bool:
         log.warning("peer_directory table ensure failed: %s", e)
         return False
     return True
+
+
+async def ensure_directory(pool) -> bool:
+    """Public provisioning hook: create the peer_directory table if absent (idempotent). The host's
+    directory loop calls this once at setup so a first inbound announce never races table creation;
+    the store fns also ensure lazily, so calling this is belt-and-suspenders, not required."""
+    return await _ensure_directory_table(pool)
 
 
 def is_fresh(received_at, ttl_seconds, now) -> bool:
@@ -359,34 +377,94 @@ def peer_recipient_from_card(card: dict):
                      kind="peer", can_do=can_do, present_now=True)
 
 
-# Directory-managed recipient ids we registered, per owner — so a later sync can RETRACT peers whose
-# cards expired/were pruned (they must stop being routing targets) WITHOUT touching host-registered
-# recipients. Per-process; keyed by owner for hive correctness.
-_synced_peer_ids: dict[str, set] = {}
+# The directory-managed peer projections, keyed by OWNER (not by service instance): {owner: {id: Recipient}}.
+# OWNER-scoped, so it SURVIVES a hot-reload handoff — a replacement service for the same owner inherits
+# the projections the old one registered and keeps managing/retracting them (an instance-scoped tracker
+# would strand them: the old service forgets them and the new one never learns them → a leak, codex R8).
+# Mutation is GENERATION-GATED (only the current generation ever writes/retracts — see the service's
+# `active` predicate + is_current), which is what keeps a superseded old service from touching it.
+_owner_projections: dict[str, dict] = {}
+
+# The CURRENTLY-ACTIVE directory service token per owner. The recipient registry + _owner_projections are
+# process-global, so if two directory services share an owner in one process (a hot-reload handoff), the
+# LATER one to go live claims ownership; the earlier one's reconciliations then defer (see the service's
+# `active` predicate) — so it can never overwrite, then retract, the replacement's projection (codex).
+_owner_generation: dict[str, object] = {}
 
 
-async def sync_peer_recipients(pool, *, owner_agent: str, now: float) -> int:
-    """Reconcile the recipient registry with the FRESH cached peers: register the current fresh set
-    and RETRACT any peer we previously registered that is no longer fresh (expired/pruned) — else
+def claim_owner_generation(owner_agent: str, token: object) -> None:
+    """A directory service going live claims itself the CURRENT generation for ``owner_agent``. A
+    later claim supersedes an earlier one (last-writer-wins = the replacement is authoritative)."""
+    _owner_generation[owner_agent or ""] = token
+
+
+def is_current_generation(owner_agent: str, token: object) -> bool:
+    """True iff ``token`` is still the current generation for ``owner_agent`` (identity). A superseded
+    service reads False and must not mutate the shared recipient registry."""
+    return _owner_generation.get(owner_agent or "") is token
+
+
+def release_owner_generation(owner_agent: str, token: object) -> None:
+    """Relinquish ownership on teardown — but ONLY if still current, so a stopping OLD service never
+    clears the generation a replacement has since claimed."""
+    owner = owner_agent or ""
+    if _owner_generation.get(owner) is token:
+        _owner_generation.pop(owner, None)
+
+
+async def sync_peer_recipients(pool, *, owner_agent: str, now: float, active=None) -> int:
+    """Reconcile the recipient registry with the FRESH cached peers for ``owner_agent``: register the
+    current fresh set and RETRACT any directory peer no longer fresh (expired/pruned) — else
     ``resolve_request`` would keep routing to a dead peer forever (codex). Host-registered recipients
-    are untouched (we only retract ids WE added). Returns the count of fresh peers registered;
-    best-effort (a bad card is skipped inside the per-card boundary, never aborts the sync)."""
-    from nmem_sym.recipients import register_recipient, unregister_recipient
+    are untouched (only ids tracked in ``_owner_projections[owner]`` are retracted). Returns the count
+    of fresh peers registered; best-effort (a bad card is skipped inside the per-card boundary).
+
+    Projections are OWNER-scoped (``_owner_projections[owner]``), so a replacement service inherits and
+    keeps managing what an earlier generation registered (no handoff leak — codex R8). ``active`` is an
+    optional predicate re-checked AFTER the (only) DB read and BEFORE any mutation — with NO await
+    between, so it's race-free. The directory passes ``lambda: not stopping AND is_current``: a service
+    that is stopping OR has been SUPERSEDED aborts before mutating, so only the current generation ever
+    writes the shared registry/projection map (codex R3/R6)."""
+    from nmem_sym.recipients import register_recipient, unregister_recipient_identity
     owner = owner_agent or ""
     fresh_ids: set = set()
-    for card in await list_peer_cards(pool, owner_agent=owner, now=now, fresh_only=True):
+    cards = await list_peer_cards(pool, owner_agent=owner, now=now, fresh_only=True)
+    # Last await is done; from here the reconciliation is fully synchronous. Bail BEFORE mutating if
+    # we're no longer the active generation (race-free: no await between this check and the writes).
+    if active is not None and not active():
+        return 0
+    proj = _owner_projections.setdefault(owner, {})
+    for card in cards:
         try:
             r = peer_recipient_from_card(card)   # inside the boundary: a malformed card can raise
             if r is not None:
                 register_recipient(r)
+                proj[r.id] = r                   # owner-scoped: survives a generation handoff
                 fresh_ids.add(r.id)
         except Exception:  # noqa: BLE001 — skip the bad card, keep syncing the healthy ones
             log.debug("sync_peer_recipients: skipped a bad card", exc_info=True)
-    # Retract previously-synced peers that dropped out of the fresh set.
-    for gone in (_synced_peer_ids.get(owner, set()) - fresh_ids):
+    # Retract projections that dropped out of the fresh set (identity-checked → never a host recipient).
+    for gone in [i for i in proj if i not in fresh_ids]:
         try:
-            unregister_recipient(gone)
+            unregister_recipient_identity(proj.pop(gone))
         except Exception:  # noqa: BLE001
             log.debug("sync_peer_recipients: retract failed for %s", gone, exc_info=True)
-    _synced_peer_ids[owner] = fresh_ids
     return len(fresh_ids)
+
+
+def retract_owner_projections(owner_agent: str) -> int:
+    """Unregister EVERY directory peer projection for ``owner_agent`` and forget them — called on the
+    CURRENT generation's teardown (a genuine shutdown / discovery-off), AFTER the loop terminated and
+    inbound handlers drained, so a discovered peer stops being a routing target once discovery is off
+    (``resolve_request`` does no TTL check). Owner-scoped, so it clears projections this generation
+    inherited from an earlier one too (no handoff leak — codex R8). Identity-checked (a host recipient
+    sharing an id is preserved). Best-effort; returns the count removed."""
+    from nmem_sym.recipients import unregister_recipient_identity
+    n = 0
+    for obj in list(_owner_projections.pop(owner_agent or "", {}).values()):
+        try:
+            if unregister_recipient_identity(obj):
+                n += 1
+        except Exception:  # noqa: BLE001
+            log.debug("retract_owner_projections: failed for %s", getattr(obj, "id", "?"), exc_info=True)
+    return n
