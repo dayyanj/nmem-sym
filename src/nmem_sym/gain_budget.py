@@ -132,8 +132,8 @@ ALTER TABLE dreamstate_op_gain
 _RAN_SQL = """
 INSERT INTO dreamstate_op_gain
     (op_name, gain_ewma, runs, consecutive_skips, last_ran_at, yield_basis,
-     measured_runs)
-VALUES ($1, $2, 1, 0, NOW(), $4, 1)
+     measured_runs, run_times)
+VALUES ($1, $2, 1, 0, NOW(), $4, 1, jsonb_build_array(to_jsonb(NOW())))
 ON CONFLICT (op_name) DO UPDATE SET
     -- Blend only when the stored average is in the SAME units. A basis change
     -- makes the old value meaningless, and blending would let it dominate for
@@ -193,14 +193,28 @@ ON CONFLICT (op_name) DO UPDATE SET
 _RAN_UNMEASURED_SQL = """
 INSERT INTO dreamstate_op_gain
     (op_name, gain_ewma, runs, consecutive_skips, consecutive_unmeasured,
-     last_ran_at)
-VALUES ($1, $2, 1, 0, 1, NOW())
+     last_ran_at, run_times)
+VALUES ($1, $2, 1, 0, 1, NOW(), jsonb_build_array(to_jsonb(NOW())))
 ON CONFLICT (op_name) DO UPDATE SET
     runs = dreamstate_op_gain.runs + 1,
     consecutive_skips = 0,
     consecutive_unmeasured = dreamstate_op_gain.consecutive_unmeasured + 1,
     updated_at = NOW(),
-    last_ran_at = NOW()
+    last_ran_at = NOW(),
+    -- T103: an unmeasured run is STILL a real run — record it in run_times so the value-per-cost
+    -- denominator (runs_in_window) counts it, not just measured runs. Append NOW() + prune >30d,
+    -- mirroring _RAN_SQL; only a SKIP (never ran) is excluded.
+    run_times = (
+        SELECT COALESCE(jsonb_agg(ts), '[]'::jsonb)
+        FROM (
+            SELECT ts FROM jsonb_array_elements_text(
+                     COALESCE(dreamstate_op_gain.run_times, '[]'::jsonb)
+                   ) AS old(ts)
+            WHERE ts::timestamptz > NOW() - interval '30 days'
+            UNION ALL
+            SELECT to_jsonb(NOW())::text
+        ) kept
+    )
     -- DELIBERATELY does not touch yield_basis. Stamping the new units here while
     -- leaving gain_ewma alone defeated the basis-change replace outright: one
     -- unmeasured run relabelled Michelle's stale 24.26 as the new basis, so the
