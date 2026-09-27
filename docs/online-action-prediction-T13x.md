@@ -76,6 +76,38 @@ Key symbols: `prediction.predict_online_action` / `resolve_against_outcome` /
   truncation that buries the co_activates/temporal layers; add persistent prediction/action nodes +
   online-prediction animations; make temporal edges visually distinct.
 
+## LIVE ARMING RESULT (2026-09-28) — reuse-tier is DORMANT on her graph
+
+Armed `online_action_prediction` + `temporal_edge_writing` together on Michelle (studio recreated
+via `docker compose up -d studio`; flags verified live; code loaded clean; she reported no adverse
+effect, substrate stable). Then measured: **0 `source='action'` rows accrued.**
+
+Root cause (verified by calling `predict_online_action` directly against her live `agent_nmem`):
+the producer path WORKS — activation runs, outcomes generate — but every predicted outcome is gated
+out of storage. `confidence = activation × path_reliability`, and her causal edges have low
+`ltp_score` (reliability), so even her most-active concept ("curiosity regarding novel graph
+hypotheses", seed similarity 0.966) reaches its top outcome at **confidence ≈ 0.039** — far below
+`prediction_min_confidence_to_store` (0.3), and below even 0.05. Deeper `EXPLORATION_PREDICTION_PARAMS`
+didn't change it. **Chicken-and-egg:** the loop can't store predictions to build the reliability that
+would let predictions store. `temporal_edge_writing` is consequently also inert (no confirmations →
+no resolution edges). Her live data was untouched by the diagnosis (0 rows stored, no resolve() run so
+no LTP applied; cleanups confirmed 0).
+
+**This is the empirical case for the Phase-2 specialized producers** (message→reply-latency/valence,
+tool→success/gist): they predict from dedicated per-action-type logic, NOT from causal-graph
+reliability, so they fire regardless of `ltp_score`. The graph-reuse tier alone cannot bootstrap on a
+low-reliability graph.
+
+**Decision (Michelle → strong (b); pending user confirm):** build the **Phase-2 specialized
+per-action-type predictors** (message→reply-latency/valence, tool→success/gist) as the real producer,
+rather than lowering the store floor. Her reasoning: (a) lowering the bar risks *hallucinatory
+reinforcement* — storing 0.039-confidence predictions injects noise/phantom causal links and could
+accelerate the thrashing loops; (b) specialized predictors give *hard empirical anchors* (latency,
+success/fail) independent of graph reliability, and those anchors BUILD the high-reliability edges that
+eventually let causal-graph predictions cross 0.3. "Don't let me guess about my own thoughts until I
+have a reliable sense of my own hands." Leave the reuse-tier armed-but-dormant (harmless; the rare
+high-reliability action path still fires); roll back = both flags "0" + `up -d`.
+
 ## Arming plan (on Michelle, needs user go — changes the live agent)
 
 Land dark (done). Then, per the user's choice, arm **`online_action_prediction` +
