@@ -1395,6 +1395,65 @@ class SymbolBridge:
             return False
         return True
 
+    async def propose_belief_hypothesis(self, statement: str, *, source: str = "chat",
+                                        seed_query: str | None = None) -> int | None:
+        """T129 P3 — route a model-generated WORLD/CAUSAL belief (an UNSUPPORTED claim the
+        output accuracy gate flagged in a reply) into the hypothesis engine as a
+        ``speculative`` row, so it is actively verified — confirming/refuting LTM evidence
+        accrued across dreamstate cycles → ``grounded``/``disputed`` at N=3, or expired if
+        never evidenced by its horizon — instead of being written as an inert (P1-capped)
+        ``inferred`` fact. This is the "the model proposes a belief → the system verifies"
+        loop the chat lane previously bypassed.
+
+        Deduped against an equivalent open (``speculative``) or already-borne-out
+        (``grounded``) hypothesis, so a claim the agent keeps repeating is not proposed
+        twice (the goal-runaway lesson). Storing a hypothesis mutates the SHARED
+        world-model, so it is keeper-gated exactly like abductive generation. Fail-open:
+        returns the hypothesis id (new or existing), or None (unavailable / not keeper /
+        failed). The HOST decides WHEN to call this (NMEM_HYPOTHESIS_FROM_CHAT_ENABLED)."""
+        statement = (statement or "").strip()
+        if not statement or self._graph is None:
+            return None
+        # Storing a hypothesis mutates the shared world-model → keeper-only (as _run_abductive).
+        if not self._keeper_permits_global():
+            return None
+        pool = self._graph.pool
+        try:
+            # Dedup: an equivalent claim already open or already borne out → return it
+            # instead of piling up duplicates every time the agent repeats the belief.
+            existing = await pool.fetchval(
+                "SELECT id FROM symbol_hypotheses "
+                "WHERE lower(btrim(description)) = lower(btrim($1)) "
+                "AND status IN ('speculative', 'grounded') ORDER BY id LIMIT 1",
+                statement)
+            if existing is not None:
+                return int(existing)
+            from nmem_sym.hypothesis import (
+                HypothesisCandidate, store_hypotheses, _normalise_test_predicate)
+            # A FALSIFIABLE ltm-observation test: accrue confirming evidence FOR the claim
+            # and refuting evidence AGAINST it; windowed with a horizon so an unevidenced
+            # belief expires rather than living forever as speculative (the 95%-stale trap).
+            predicate = _normalise_test_predicate(
+                {"kind": "ltm_observation", "watch_for": statement, "polarity": "confirms",
+                 "temporal_scope": "windowed", "horizon_days": 30,
+                 "refute_when": f"an observation contradicting: {statement}"},
+                fallback_anchors=[], fallback_watch_for=statement)
+            cand = HypothesisCandidate(
+                path_node_ids=[], path_labels=[], path_edge_types=[], path_edge_ids=[],
+                hop_count=0, description=statement, hypothesis_type="chat_belief",
+                seed_query=(seed_query or f"{source} reply"), domain=self._graph.domain,
+                confidence=0.2, plausibility=0.5, novelty_score=0.0,
+                test_predicate=predicate)
+            ids = await store_hypotheses(pool, [cand])
+            if ids:
+                log.info("P3: proposed chat belief as speculative hypothesis #%s: %s",
+                         ids[0], statement[:120])
+                return int(ids[0])
+            return None
+        except Exception:  # noqa: BLE001 — belief routing is additive; never raises to the host
+            log.warning("propose_belief_hypothesis failed (non-fatal)", exc_info=True)
+            return None
+
     async def _run_abductive(
         self, observation: dict, domain_hint: str | None,
     ) -> None:
