@@ -30,8 +30,10 @@ def test_descriptor_hash_is_order_stable_and_content_sensitive():
 # ── pure: plan validation ──────────────────────────────────
 
 def _desc(name, required=None, id=1):
+    # A generic SAFE actuator: positively reversible, no approval — so the T110 gate never interferes
+    # with the validation-logic tests below (invented actuator / args / cycles).
     return {"id": id, "name": name, "descriptor_hash": f"h_{name}",
-            "action_schema": {"required": required or []}}
+            "action_schema": {"required": required or []}, "reversibility": "reversible"}
 
 
 def _by_name(*descs):
@@ -74,7 +76,7 @@ def test_validate_rejects_wrong_type_enum_and_extra_args():
     sch = {"properties": {"mode": {"type": "string", "enum": ["r", "w"]},
                           "n": {"type": "integer", "minimum": 0}},
            "additionalProperties": False}
-    by_name = {"act": {"id": 1, "name": "act", "descriptor_hash": "h", "action_schema": sch}}
+    by_name = {"act": {"id": 1, "name": "act", "descriptor_hash": "h", "action_schema": sch, "reversibility": "reversible"}}
     # wrong type
     v, r = validate_plan([{"step_index": 0, "actuator": "act", "args": {"n": "oops"}, "depends_on": []}], by_name)
     assert v is None and "must be integer" in r
@@ -99,7 +101,7 @@ def test_validate_recurses_into_array_items_and_nested_objects():
         "tags": {"type": "array", "items": {"type": "string"}},
         "cfg": {"type": "object", "properties": {"k": {"type": "integer"}}, "required": ["k"]},
     }}
-    by_name = {"act": {"id": 1, "name": "act", "descriptor_hash": "h", "action_schema": sch}}
+    by_name = {"act": {"id": 1, "name": "act", "descriptor_hash": "h", "action_schema": sch, "reversibility": "reversible"}}
     # array item wrong type
     v, r = validate_plan([{"step_index": 0, "actuator": "act",
                            "args": {"tags": [1]}, "depends_on": []}], by_name)
@@ -131,6 +133,63 @@ def test_validate_accepts_and_binds():
     assert [s["step_index"] for s in valid] == [0, 1]         # sorted
     assert valid[0]["capability_id"] == 7 and valid[0]["expected_hash"] == "h_web_search"
     assert valid[0]["invocation"]["args"] == {"query": "x"}
+
+
+# ── T110: planning-time safety gate (approval_required / irreversible) ──
+
+def test_validate_rejects_approval_required_actuator_by_default():
+    by_name = {"deploy": {"id": 1, "name": "deploy", "descriptor_hash": "h",
+                          "action_schema": {}, "approval_required": True}}
+    steps = [{"step_index": 0, "actuator": "deploy", "args": {}, "depends_on": []}]
+    v, r = validate_plan(steps, by_name)
+    assert v is None and "approval" in r
+
+
+def test_validate_rejects_irreversible_actuator_by_default():
+    by_name = {"wipe": {"id": 1, "name": "wipe", "descriptor_hash": "h",
+                        "action_schema": {}, "reversibility": "irreversible"}}
+    steps = [{"step_index": 0, "actuator": "wipe", "args": {}, "depends_on": []}]
+    v, r = validate_plan(steps, by_name)
+    assert v is None and "irreversible" in r
+
+
+def test_validate_rejects_unknown_or_undeclared_reversibility_by_default():
+    # absent/typo reversibility → 'unknown', whose contract is "treat as irreversible" — must be
+    # POSITIVELY 'reversible' to be autonomously plannable (a typo must not buy unattended permission).
+    for by_name in (
+        {"mystery": {"id": 1, "name": "mystery", "descriptor_hash": "h", "action_schema": {}}},
+        {"typo": {"id": 1, "name": "typo", "descriptor_hash": "h", "action_schema": {},
+                  "reversibility": "irreversble"}},   # misspelled → 'unknown'
+    ):
+        name = next(iter(by_name))
+        v, r = validate_plan([{"step_index": 0, "actuator": name, "args": {}, "depends_on": []}], by_name)
+        assert v is None and "unknown" in r
+
+
+def test_validate_accepts_safe_actuator():
+    by_name = {"read": {"id": 1, "name": "read", "descriptor_hash": "h", "action_schema": {},
+                        "approval_required": False, "reversibility": "reversible"}}
+    steps = [{"step_index": 0, "actuator": "read", "args": {}, "depends_on": []}]
+    v, r = validate_plan(steps, by_name)
+    assert r == "" and v is not None
+
+
+def test_validate_allows_unsafe_actuators_when_flag_on(monkeypatch):
+    from nmem_sym import config
+    monkeypatch.setattr(config.settings, "goal_plan_allow_unsafe_actuators", True)
+    by_name = {"deploy": {"id": 1, "name": "deploy", "descriptor_hash": "h", "action_schema": {},
+                          "approval_required": True, "reversibility": "irreversible"}}
+    steps = [{"step_index": 0, "actuator": "deploy", "args": {}, "depends_on": []}]
+    v, r = validate_plan(steps, by_name)
+    assert r == "" and v is not None
+
+
+def test_planner_prompt_clause_honors_override():
+    # The LLM prompt half must track the flag: restrict by default, drop the restriction when the
+    # operator opts in (else LLM-path goals stay deferred despite the override).
+    from nmem_sym.planning import _planner_safety_clause
+    assert "rejected" in _planner_safety_clause(False)      # default: instruct avoidance
+    assert _planner_safety_clause(True) == ""               # override: no restriction
 
 
 # ── mock pool (acquire/transaction + substring-routed fetchval) ──
@@ -219,7 +278,7 @@ def _reg_descriptor(name, required=None, id=1):
     return {"id": id, "name": name, "descriptor_hash": f"h_{name}",
             "action_schema": {"required": required or []},
             "parameters": {}, "quota": {}, "authority": "", "approval_required": False,
-            "availability": "available", "outcome_verifier": ""}
+            "availability": "available", "outcome_verifier": "", "reversibility": "reversible"}
 
 
 async def _ok_planner(objective, descriptors):
@@ -381,8 +440,11 @@ async def test_register_actuators_supersedes_on_change():
 # ── G2-integration (§30): catch-all eligibility + conditional claim/resolve transitions ──
 
 def _catch_all_desc(accepts, id=9):
+    # Mirrors the real register_computer_use_capability descriptor: an explicitly reversible,
+    # no-approval read-only knowledge actuator (so the T110 gate passes it, as in production).
     return {"id": id, "name": "pursue_knowledge", "descriptor_hash": "h_ck", "catch_all": True,
             "parameters": {"accepts_source_types": accepts},
+            "approval_required": False, "reversibility": "reversible",
             "action_schema": {"properties": {"objective": {"type": "string"}},
                               "required": ["objective"]}}
 

@@ -353,6 +353,23 @@ def validate_plan(steps: list[dict], by_name: dict[str, dict],
             if source_type not in accepts:
                 return None, (f"catch-all actuator {actuator!r} not eligible for source_type "
                               f"{source_type!r} (accepts {accepts})")
+        # T110 (§7.4 reversibility axis): a `planned` goal is pursued AUTONOMOUSLY (no execution-time
+        # approval gate yet — T111), so a plan must not silently bind an actuator that REQUIRES APPROVAL
+        # or is IRREVERSIBLE. Reject deterministically here (covers the LLM, catch-all, AND injected
+        # planner paths — "never trust the planner") unless the operator has opted in. The goal then
+        # defers, honestly unplanned, rather than being written `planned` with an ungated mutation.
+        if not config.settings.goal_plan_allow_unsafe_actuators:
+            if desc.get("approval_required"):
+                return None, (f"step {s.get('step_index')} ({actuator}): actuator requires approval — "
+                              "not autonomously plannable (goal_plan_allow_unsafe_actuators is off)")
+            rev = _norm_reversibility(desc.get("reversibility"))
+            if rev != "reversible":
+                # Require a POSITIVE 'reversible': _norm_reversibility maps absent/typo/unknown to
+                # 'unknown', whose contract is "treat as IRREVERSIBLE" (an unreadable declaration is the
+                # same epistemic state as none — can't promise to undo). A step must EARN autonomy by a
+                # positive reversible declaration, not default into it (§7.4 don't-act-under-uncertainty).
+                return None, (f"step {s.get('step_index')} ({actuator}): reversibility is {rev!r}, not "
+                              "'reversible' — not autonomously plannable (goal_plan_allow_unsafe_actuators is off)")
         args = s.get("args") or {}
         if not isinstance(args, dict):
             return None, f"step {s.get('step_index')}: args must be an object"
@@ -395,6 +412,19 @@ def validate_plan(steps: list[dict], by_name: dict[str, dict],
     return sorted(norm, key=lambda s: s["step_index"]), ""
 
 
+def _planner_safety_clause(allow_unsafe: bool) -> str:
+    """T110: the LLM-prompt half of the safety gate. When autonomous unsafe actuators are NOT allowed
+    (default), instruct the planner to avoid approval-required / non-'reversible' actuators so it doesn't
+    waste a round-trip on a plan validate_plan will reject. When the operator has opted in, drop the
+    restriction so the LLM path can actually bind them (else those goals would stay deferred despite the
+    override). The deterministic validate_plan gate is the real guarantee either way."""
+    if allow_unsafe:
+        return ""
+    return (" Do NOT bind an actuator whose approval_required is true or whose reversibility is not "
+            "'reversible' — these run autonomously and such steps are rejected; if the goal can only be "
+            "achieved with one of those, return an EMPTY steps list.")
+
+
 async def plan_goal_llm(backends: list[str], model: str, objective: str,
                         descriptors: list[dict], *, max_steps: int,
                         timeout_s: float = 12.0, lesson: dict | None = None) -> list[dict] | None:
@@ -415,13 +445,19 @@ async def plan_goal_llm(backends: list[str], model: str, objective: str,
         "name": d["name"],
         "action_schema": d.get("action_schema") or {},
         "authority": d.get("authority") or "",
+        # T110: surface the safety axes so the planner can avoid binding them (the deterministic
+        # validate_plan gate is the real guarantee, but exposing them saves a rejected round-trip).
+        "approval_required": bool(d.get("approval_required", False)),
+        "reversibility": _norm_reversibility(d.get("reversibility")),
     } for d in descriptors]
     system = (
         "You are a planner. Given a GOAL and a CATALOGUE of the actuators the agent actually has, "
         "produce the MINIMAL ordered plan of steps that achieves the goal using ONLY those actuators. "
         "Bind every step to one actuator by its exact name and provide its args (satisfying that "
-        "actuator's action_schema). If the goal cannot be achieved with the available actuators, "
-        "return an EMPTY steps list — never invent an actuator. No preamble.")
+        "actuator's action_schema)."
+        + _planner_safety_clause(config.settings.goal_plan_allow_unsafe_actuators)
+        + " If the goal cannot be achieved with the available actuators, return an EMPTY steps list — "
+        "never invent an actuator. No preamble.")
     lesson_block = ""
     prevent = (lesson or {}).get("preventative_rule") or ""
     recover = (lesson or {}).get("recovery_action") or ""
