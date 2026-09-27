@@ -37,18 +37,18 @@ class _Pool:
                 "reasoning": reasoning if reasoning is not None else prev.get("reasoning"),
                 "reasoning_embedding": (reasoning_emb if reasoning is not None
                                         else prev.get("reasoning_embedding"))}
-        elif "WITH belief AS" in sql:                                         # resolve_influence (ATOMIC)
-            # belief-write + ledger-mark in ONE statement — the fake applies BOTH or (on a raised
-            # exception before this point) NEITHER, mirroring the real single-statement atomicity. Checked
-            # BEFORE the legacy branch: the combined SQL also CONTAINS "UPDATE symbol_self_observations SET
-            # strength" as a substring, so this must win the match.
-            (new, count, status, now, owner, kind, subject, cause, delta, resolved_at, iid) = args
-            r = self.rows.get((owner, kind, subject))
-            if r is not None:
-                r.update(strength=new, evidence_count=count, status=status, last_reinforced=now)
+        elif "WITH claim AS" in sql:                                          # resolve_influence (ATOMIC, claim-first)
+            # CLAIM the influence conditionally (cause IS NULL), then write the belief ONLY if the claim
+            # won — mirrors the real single-statement atomicity + concurrency safety. Applies BOTH or
+            # NEITHER; a raised exception before this point writes NEITHER. Checked BEFORE the legacy branch
+            # (the CTE also CONTAINS "UPDATE symbol_self_observations SET strength" as a substring).
+            (cause, delta, now, iid, new, count, status, now2, owner, kind, subject) = args
             inf = self.influences.get(iid)
-            if inf is not None:
-                inf.update(cause=cause, delta=delta, applied=True, resolved_at=resolved_at)
+            if inf is not None and inf["cause"] is None:                       # claim wins only if still pending
+                inf.update(cause=cause, delta=delta, applied=True, resolved_at=now)
+                r = self.rows.get((owner, kind, subject))
+                if r is not None:                                             # belief writes iff claim won
+                    r.update(strength=new, evidence_count=count, status=status, last_reinforced=now2)
         elif "UPDATE symbol_self_observations SET strength" in sql:           # (legacy solo write path)
             owner, kind, subject, new, count, status, now = args
             r = self.rows.get((owner, kind, subject))
@@ -1102,7 +1102,7 @@ async def test_resolve_influence_atomic_belief_and_ledger(monkeypatch):
     boom = {"n": 1}                                       # fail the FIRST atomic write, then recover
 
     async def flaky(sql, *args):
-        if "WITH belief AS" in sql and boom["n"]:
+        if "WITH claim AS" in sql and boom["n"]:
             boom["n"] -= 1
             raise RuntimeError("atomic write failed")     # models the whole statement rolling back
         return await orig(sql, *args)

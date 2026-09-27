@@ -842,25 +842,30 @@ async def resolve_influence(pool, influence_id: int, cause: str, *, weight: floa
                     and bool(config.settings.reflection_learning_enabled))
     try:
         if apply_belief:
-            # ATOMIC belief-write + ledger-mark in ONE data-modifying statement: either BOTH land or
-            # NEITHER (a failure returns None → the influence stays pending, cleanly retryable). This closes
-            # the window where the belief moved but the ledger stayed pending — a retry would then re-score
-            # and double-count (the review HIGH). It also shields the Surface rung, which re-fetches pending
-            # influences with no external idempotency token (unlike Probe, whose executed-proposal is one).
+            # ATOMIC + CLAIM-FIRST belief-write + ledger-mark in ONE data-modifying statement. The influence
+            # is CLAIMED conditionally (`cause IS NULL`) in the leading CTE, and the belief write only fires
+            # when that claim succeeded (`EXISTS (SELECT 1 FROM claim)`). So: (1) both land or NEITHER — a
+            # failure returns None, the influence stays pending, cleanly retryable (closes the belief-moved-
+            # but-ledger-pending window; the review HIGH); and (2) two concurrent resolvers can't both score —
+            # only the one that wins the `cause IS NULL` claim moves the belief (the review's concurrent
+            # double-score P1). Shields the Surface rung too (it re-fetches pending influences with no
+            # external idempotency token, unlike Probe's executed-proposal).
             await pool.execute(
-                "WITH belief AS ("
-                " UPDATE symbol_self_observations SET strength=$1, evidence_count=$2, status=$3,"
-                " last_reinforced=$4 WHERE owner_agent=$5 AND kind=$6 AND subject=$7 RETURNING 1) "
-                "UPDATE symbol_self_observation_influences SET cause=$8, delta=$9, applied=true,"
-                " resolved_at=$10 WHERE id=$11",
+                "WITH claim AS ("
+                " UPDATE symbol_self_observation_influences SET cause=$1, delta=$2, applied=true,"
+                " resolved_at=$3 WHERE id=$4 AND cause IS NULL RETURNING 1) "
+                "UPDATE symbol_self_observations SET strength=$5, evidence_count=$6, status=$7,"
+                " last_reinforced=$8 WHERE owner_agent=$9 AND kind=$10 AND subject=$11"
+                " AND EXISTS (SELECT 1 FROM claim)",
+                cause, delta, now, int(influence_id),
                 scored["strength"], scored["evidence_count"], scored["status"], now,
-                owner, kind, subject, cause, delta, now, int(influence_id))
+                owner, kind, subject)
         else:
             # Shadow (learning off) / abstain / provenance-only sibling / pruned hunch: mark the ledger
-            # ONLY — no belief moves. One statement, atomic on its own.
+            # ONLY — no belief moves. `cause IS NULL` claim guard so a concurrent resolver can't re-mark.
             await pool.execute(
                 "UPDATE symbol_self_observation_influences SET cause=$2, delta=$3, applied=$4, "
-                "resolved_at=$5 WHERE id=$1", int(influence_id), cause, delta, False, now)
+                "resolved_at=$5 WHERE id=$1 AND cause IS NULL", int(influence_id), cause, delta, False, now)
     except Exception as e:  # noqa: BLE001
         log.debug("resolve_influence write failed: %s", e)
         return None
@@ -1399,8 +1404,10 @@ async def run_probe_execution(pool, owner_agent: str, backends: list, model: str
             outcome = (outcome + " — " + res["finding"])[:800]
         try:
             await pool.execute(
-                "UPDATE symbol_probe_proposals SET executed = true, outcome = $2, cause = $3 WHERE id = $1",
-                int(prop["id"]), outcome, verdict)
+                "UPDATE symbol_probe_proposals SET executed = true, outcome = $2, cause = $3 "
+                # NOT executed claim guard so a concurrent execution can't double-mark the same proposal;
+                # the resolve_influence claim-first CTE is the belief-move guarantee, this is defence-in-depth.
+                "WHERE id = $1 AND NOT executed", int(prop["id"]), outcome, verdict)
         except Exception as e:  # noqa: BLE001
             log.debug("probe execution mark failed (left open, retried next tick): %s", e)
             continue
