@@ -292,6 +292,59 @@ class TestMemoryHypothesisExplain:
         result = json.loads(await mcp_tools._memory_hypothesis_explain(state, 99999))
         assert result["error"] == "not_found"
 
+    @pytest.mark.asyncio
+    async def test_jsonb_fields_decoded_not_double_encoded(self):
+        # T093: the graph pool has no jsonb codec, so asyncpg returns JSONB
+        # columns as raw JSON *strings*. Without decoding, _dumps re-escapes
+        # them and the agent receives unparseable strings. Simulate that
+        # codec-less return and assert the lineage fields come back structured.
+        state = _wired_state()
+        state.graph.pool.fetchrow = AsyncMock(return_value={
+            "id": 7, "hypothesis_type": "path_bridge",
+            "description": "hyp", "status": "speculative",
+            # JSONB columns as strings (what the codec-less pool yields):
+            "path_nodes": "[1, 2, 3]",
+            "path_edges": "[10, 11]",
+            "evidence_ids": "[700, 701]",
+            "grounded_by": "[42]",
+            "competes_with": "[8, 9]",
+            "seed_node_ids": "[5]",
+            "test_predicate": '{"op": "co_occurs", "window": 3}',
+            "surprise_source": '{"kind": "prediction_error"}',
+            # non-JSONB scalar left as-is:
+            "seed_query": "why do X and Y co-occur",
+            "posterior": 0.42,
+        })
+        result = json.loads(await mcp_tools._memory_hypothesis_explain(state, 7))
+        h = result["hypothesis"]
+        assert h["path_nodes"] == [1, 2, 3]
+        assert h["path_edges"] == [10, 11]
+        assert h["evidence_ids"] == [700, 701]
+        assert h["grounded_by"] == [42]
+        assert h["competes_with"] == [8, 9]
+        assert h["seed_node_ids"] == [5]
+        assert h["test_predicate"] == {"op": "co_occurs", "window": 3}
+        assert h["surprise_source"] == {"kind": "prediction_error"}
+        # scalars untouched
+        assert h["seed_query"] == "why do X and Y co-occur"
+        assert h["posterior"] == 0.42
+
+    @pytest.mark.asyncio
+    async def test_jsonb_decode_tolerates_already_decoded_and_nulls(self):
+        # Idempotent: if a future codec (or a different pool) returns
+        # already-decoded values or NULLs, decoding must not raise or corrupt.
+        state = _wired_state()
+        state.graph.pool.fetchrow = AsyncMock(return_value={
+            "id": 8, "path_nodes": [1, 2],        # already a list
+            "evidence_ids": None,                  # NULL JSONB
+            "test_predicate": {"op": "x"},         # already a dict
+        })
+        result = json.loads(await mcp_tools._memory_hypothesis_explain(state, 8))
+        h = result["hypothesis"]
+        assert h["path_nodes"] == [1, 2]
+        assert h["evidence_ids"] is None
+        assert h["test_predicate"] == {"op": "x"}
+
 
 # ──────────────────────────────────────────────────────────────
 # Stage D.7 — memory_hypothesis_evaluate (Q9 verdict semantics)

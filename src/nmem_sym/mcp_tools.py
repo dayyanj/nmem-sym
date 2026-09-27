@@ -43,6 +43,27 @@ def _dumps(obj: Any) -> str:
     return json.dumps(obj, default=_default, ensure_ascii=False)
 
 
+def _decode_jsonb(d: dict, keys: tuple) -> dict:
+    """Decode JSONB columns that asyncpg returned as raw JSON *strings*.
+
+    The graph pool registers no jsonb codec (see api.py — a pool-wide codec
+    would break the many readers that defensively `json.loads` a str), so
+    JSONB columns arrive as text. Passing that text straight to `_dumps`
+    double-encodes it — lineage fields reach the agent as escaped strings
+    instead of structured values. Decode the named fields in place; leave a
+    field untouched if it isn't a str or isn't valid JSON (already-decoded /
+    unexpected shapes are tolerated, never raised).
+    """
+    for k in keys:
+        v = d.get(k)
+        if isinstance(v, str):
+            try:
+                d[k] = json.loads(v)
+            except (ValueError, TypeError):
+                pass
+    return d
+
+
 def _serialise_candidate(c: Any) -> dict:
     """Serialise a HypothesisCandidate for MCP output. Selects the
     fields agents actually consume; omits internal implementation
@@ -213,7 +234,10 @@ async def _memory_hypothesis_explain(state: Any, hypothesis_id: int) -> str:
         return _dumps({"error": str(e)})
     if row is None:
         return _dumps({"error": "not_found", "hypothesis_id": hypothesis_id})
-    return _dumps({"hypothesis": dict(row)})
+    return _dumps({"hypothesis": _decode_jsonb(dict(row), (
+        "test_predicate", "evidence_ids", "grounded_by", "competes_with",
+        "surprise_source", "seed_node_ids", "path_nodes", "path_edges",
+    ))})
 
 
 async def _memory_hypothesis_evaluate(
