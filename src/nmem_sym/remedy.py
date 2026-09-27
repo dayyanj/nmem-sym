@@ -277,8 +277,15 @@ _WORKAROUND_SCHEMA = {
 async def apply_remedy(
     pool, embedder, *, backends, model, agent_id: str, goal_id, action_type: str,
     failure_class: str, remedy: str, lesson: dict, timeout_s: float = 8.0,
+    boundary_key: str | None = None,
 ) -> str:
-    """Act on ``remedy`` for ``goal_id``. Returns a short outcome tag. Never raises."""
+    """Act on ``remedy`` for ``goal_id``. Returns a short outcome tag. Never raises.
+
+    ``boundary_key`` (optional): when the caller already holds the unified boundary tag (the execution
+    kernel's ``blocker.reason_class``, made byte-identical to ``_boundary_key`` via the injected
+    boundary classifier), pass it so the give-up counter + producer suppression key on EXACTLY that tag
+    instead of re-deriving it from the lesson text. Omitted → the existing ``_boundary_key(lesson,
+    action_type)`` derivation (byte-identical to today for every current caller)."""
     if not config.settings.postmortem_remedy_goals:
         return "disabled"
     # Defense-in-depth (codex P1): a governance/policy block is NEVER a capability gap to
@@ -305,9 +312,15 @@ async def apply_remedy(
             # RESPECT_POLICY is a governance denial — surface only, NEVER give up / acquire around it,
             # even if its text carries auth markers ("forbidden"/"not authorized"). policy_blocked is
             # already short-circuited above; this keeps a mislabeled governance remedy out too.
+            # A caller-SUPPLIED structural boundary_key (auth/fs/net — the execution kernel's unified
+            # blocker tag) counts as structural even when the lesson TEXT lacks the marker phrase (e.g. a
+            # net:unreachable blocker whose raw_lesson is just "exited with code 1", DNS only in evidence)
+            # — else the boundary would never accrue and never shelve (codex). Respects the same gate.
+            _bk_fam = (boundary_key or "").split(":", 1)[0]
             is_boundary = remedy != RESPECT_POLICY and (
                 remedy == CAPABILITY_GAP
-                or (config.settings.giveup_structural_override and _structural_boundary(lesson)))
+                or (config.settings.giveup_structural_override
+                    and (_structural_boundary(lesson) or _bk_fam in ("auth", "fs", "net"))))
             # T123 v2 slice 3: THRASHING — a retry_differently that isn't structural but is the SAME
             # failure repeated ('new param ≠ new strategy'). Only checked when not already a boundary
             # (avoids the query on the common path) and only for a goal with history.
@@ -321,7 +334,8 @@ async def apply_remedy(
                 # A thrash give-up has no stable CAPABILITY target (the agent hops action_types), so a
                 # _boundary_key would fragment to a different cap:<action> each hop and never accrue —
                 # key it on the GOAL instead. A capability/structural boundary keeps its derived key.
-                bkey = f"thrash:{goal_id}" if via_thrash else _boundary_key(lesson, action_type)
+                bkey = (f"thrash:{goal_id}" if via_thrash
+                        else (boundary_key or _boundary_key(lesson, action_type)))
                 try:
                     count = await giveup.record_boundary_failure(
                         pool, owner=agent_id, boundary_key=bkey)
@@ -358,6 +372,107 @@ async def apply_remedy(
         # episode (stamp) so it can't re-distill+re-remedy every cycle unboundedly (review Finding 1).
         log.warning("apply_remedy(%s) failed for goal %s: %s", remedy, goal_id, e)
         return "error"
+
+
+# ── in-moment blocker remedy (execution-kernel terminal Blocker → the SAME remedy, at resolution) ────
+# blocker.reason_class family → the postmortem failure_class (remedy is then REMEDY_FOR_CLASS[fc], so the
+# in-moment path and the offline distiller dispatch IDENTICALLY). `missing:`/`capability-gap` →
+# missing_capability; auth/fs → external_precondition; net → transient_infra; thrash/unverified →
+# wrong_strategy. A governance block short-circuits to policy_blocked upstream (block_kind).
+_BLOCKER_CLASS = {
+    "auth": "external_precondition",
+    "fs": "external_precondition",
+    "net": "transient_infra",
+    "missing": "missing_capability",
+    "cap": "missing_capability",           # _boundary_key emits cap:<target|action> for an unowned capability
+    "capability-gap": "missing_capability",
+    "thrash": "wrong_strategy",
+    "unverified": "wrong_strategy",
+}
+
+
+def _blocker_lesson(blocker: dict) -> dict:
+    what = str((blocker or {}).get("what_would_unblock") or "")
+    raw = str((blocker or {}).get("raw_lesson") or "")
+    rc = str((blocker or {}).get("reason_class") or "")
+    return {"reason_failed": (raw or what or rc)[:300],
+            "preventative_rule": what[:300], "recovery_action": what[:300]}
+
+
+def blocker_to_remedy(blocker: dict, block_kind: str | None = None) -> tuple[str, str, dict]:
+    """Map an execution-kernel terminal ``Blocker`` (dict) → ``(failure_class, remedy, lesson)`` for
+    ``apply_remedy``. Pure + deterministic (unit-testable, no I/O). Reuses ``REMEDY_FOR_CLASS`` (the
+    offline distiller's table) so the in-moment and offline paths choose the SAME remedy for a class.
+    A governance block is forced to ``policy_blocked``/``respect_policy`` regardless of reason_class."""
+    from .postmortem import REMEDY_FOR_CLASS
+    blocker = blocker or {}
+    lesson = _blocker_lesson(blocker)
+    # Governance provenance: EITHER input identifying governance forces respect_policy, so a DENIED
+    # action is surfaced (never acquired around) — a non-governance arg must not mask the blocker's own
+    # governance block_kind, nor vice-versa (codex).
+    if block_kind == "governance" or blocker.get("block_kind") == "governance":
+        return "policy_blocked", RESPECT_POLICY, lesson
+    rc = str(blocker.get("reason_class") or "")
+    fam = rc.split(":", 1)[0] if ":" in rc else rc
+    fc = _BLOCKER_CLASS.get(fam, "wrong_strategy")
+    return fc, REMEDY_FOR_CLASS.get(fc, RETRY), lesson
+
+
+async def apply_blocker_remedy(pool, embedder, *, backends, model, agent_id: str, goal_id,
+                               blocker: dict, action_type: str, block_kind: str | None = None,
+                               episode_id: int | None = None,
+                               write_lesson: bool = True) -> tuple[str, bool]:
+    """In-moment counterpart to the offline distiller for a terminal execution-kernel Blocker: map the
+    blocker → remedy, (optionally) persist the DETERMINISTIC failure lesson so learning parity holds
+    without the offline LLM pass (the blocker's ``what_would_unblock`` IS a distilled preventative
+    rule), then ``apply_remedy`` keyed on the blocker's already-unified ``reason_class``.
+
+    Returns ``(tag, lesson_persisted)``: ``tag`` is apply_remedy's outcome (a ``boundary_shelved:``
+    prefix means a give-up fired — the caller may then partially discharge the drive); ``lesson_persisted``
+    is True when the distilled lesson was written OR there was nothing to write (write_lesson off /
+    failure memory off), and False when a write was ATTEMPTED but failed — so the caller can leave the
+    episode un-retired for the offline path (matching the distiller's persist-before-stamp rule).
+    ``episode_id`` is threaded into ``record_failure`` so a new distilled lesson can supersede an older
+    one (``_UPSERT_SQL`` establishes recency by episode id). Never raises."""
+    lesson_persisted = True
+    try:
+        # Honor the postmortem MODE exactly as the offline distiller does: only 'active' writes lessons
+        # + applies remedies ('off' = no-op; 'canary' = observe-only, no write). Do nothing and signal
+        # no-persist so the caller does NOT retire the episode — leaving it for a later active cycle (codex).
+        if config.settings.postmortem_mode != "active":
+            return "disabled_mode", False
+        fc, rem, lesson = blocker_to_remedy(blocker, block_kind)
+        # Only forward a TARGET-QUALIFIED boundary tag (e.g. auth:github, net:unreachable, cap:render).
+        # A GENERIC class like "capability-gap" (no target) would merge UNRELATED failures onto one
+        # owner-wide counter and shelve a new capability's first failure prematurely — pass None so
+        # apply_remedy derives an action/target-qualified key via _boundary_key instead (codex).
+        _rc = str((blocker or {}).get("reason_class") or "")
+        bkey = _rc if (":" in _rc and _rc.split(":", 1)[1].strip()) else None
+        if write_lesson and config.settings.failure_memory_enabled:
+            lesson_persisted = False
+            try:
+                from . import failures
+                lesson_persisted = bool(await failures.record_failure(
+                    pool, embedder, action_type=action_type, goal_id=goal_id,
+                    # The signature is EMBEDDED for analogical retrieval (find_analogous_failures) and the
+                    # upsert replaces the raw outcome signature — so carry the substantive explanation
+                    # (reason_failed = raw_lesson/what_would_unblock), not just the coarse boundary key,
+                    # or retrieval loses the evidence that distinguishes failures (codex).
+                    failure_signature=(f"{action_type} for goal {goal_id}: "
+                                       f"{lesson['reason_failed'][:160] or bkey or fc}"),
+                    reason_failed=lesson["reason_failed"], recovery_action=lesson["recovery_action"],
+                    preventative_rule=lesson["preventative_rule"], failure_class=fc, remedy=rem,
+                    episode_id=episode_id, agent_id=agent_id or "", distilled=True, bump_seen=False))
+            except Exception as e:  # noqa: BLE001 — lesson write is best-effort
+                log.debug("apply_blocker_remedy: lesson write failed for goal %s: %s", goal_id, e)
+                lesson_persisted = False
+        tag = await apply_remedy(
+            pool, embedder, backends=backends, model=model, agent_id=agent_id, goal_id=goal_id,
+            action_type=action_type, failure_class=fc, remedy=rem, lesson=lesson, boundary_key=bkey)
+        return tag, lesson_persisted
+    except Exception as e:  # noqa: BLE001 — a remedy must never break the outcome path
+        log.warning("apply_blocker_remedy failed for goal %s: %s", goal_id, e)
+        return "error", lesson_persisted
 
 
 async def _goal_status(pool, goal_id, agent_id: str) -> str | None:

@@ -1576,6 +1576,68 @@ class SymbolBridge:
         except Exception as e:  # noqa: BLE001
             log.warning("record_unsupported failed: %s", e)
 
+    async def remedy_blocker(self, *, goal_id: int, blocker: dict, action_type: str = "",
+                             block_kind: str | None = None, episode_id: int | None = None,
+                             drive_source: str | None = None, agent_id: str | None = None) -> None:
+        """Host seam: run the SAME remedy the offline distiller would, but IN-MOMENT at pursuit
+        resolution, when a pursuit's composite carries a terminal ``observations['blocker']``. This
+        closes the cross-cycle re-emit loop: firing NOW drives the boundary-futility counter to
+        threshold within the cycle → the existing shelve + topic-suppression (giveup) stops the drive
+        re-minting the walled goal next tick (revivable by the scout on a capability change).
+
+        Idempotent with the offline distiller by STAMPING ``postmortem_at`` only AFTER a successful
+        remedy — atomically (``WHERE postmortem_at IS NULL``) so it never double-stamps if the distiller
+        retired the episode meanwhile — and NOT on a transient LLM outage / failed lesson write (leave it
+        NULL so a later cycle retries, postmortem T073). Cancellation-safe BY CONSTRUCTION: nothing is
+        stamped until after the remedy, so a cancel/crash mid-remedy leaves ``postmortem_at`` NULL and the
+        offline path still handles the episode (no strand). Fail-open (crash-safe contract).
+
+        RESIDUAL (bounded; tracked follow-up): if the offline distiller SELECTED this same episode just
+        before the live path ran, both remedy it once — at most ±1 boundary-failure count / a duplicate
+        acquisition sub-goal (the goal mint dedups by target_key); never state corruption. Full mutual
+        exclusion needs a shared claim inside ``distill_failures`` (deferred — not this default-off path).
+
+        NOTE (Michelle's steer (E), DEFERRED): moving the drive pressure Active→Latent on a shelve is NOT
+        done here — ``discharge_drive`` credits GENUINE work (bumps maturity/`genuine_discharges`), which a
+        give-up must not. The correct primitive is a non-credit relief (``Drive.relieve``), which has no
+        bridge-level seam yet; ``drive_source`` is carried for that follow-up. The shelve already parks the
+        goal (plan_state='shelved' = a goal-level 'waiting state'); only the pressure-relaxation is deferred."""
+        if self._graph is None or not isinstance(blocker, dict) or goal_id is None:
+            return
+        try:
+            from . import remedy
+            # Cheap pre-check: skip an episode already remedied (the offline distiller finished first, or
+            # the host delivered the same episode twice) — the final atomic stamp only prevents a double
+            # STAMP, not a double REMEDY (boundary re-count / duplicate workaround). Read-only, so
+            # cancellation-safe. (The narrow true-concurrent window — both paths select NULL then process
+            # — remains the documented bounded residual; full exclusion needs a shared distiller claim.)
+            if episode_id is not None:
+                try:
+                    if await self._graph.pool.fetchval(
+                            "SELECT postmortem_at FROM symbol_episodes WHERE id = $1", int(episode_id)) is not None:
+                        return
+                except Exception as e:  # noqa: BLE001 — a guard-read hiccup falls through (best-effort)
+                    log.debug("remedy_blocker: pre-check failed (episode %s): %s", episode_id, e)
+            embedder = getattr(self._graph, "_embedder", None)
+            backends = getattr(self._graph, "vllm_backends", None) or config.settings.vllm_backends
+            model = getattr(self._graph, "vllm_model", None) or config.settings.vllm_model
+            owner = agent_id or self.effective_owner() or ""
+            tag, lesson_persisted = await remedy.apply_blocker_remedy(
+                self._graph.pool, embedder, backends=backends, model=model, agent_id=owner,
+                goal_id=int(goal_id), blocker=blocker, action_type=action_type or "",
+                block_kind=block_kind, episode_id=episode_id)
+            # Retire the episode ONLY after a persisted, non-transient remedy — atomic (WHERE ... IS NULL)
+            # so a concurrent distiller stamp is never clobbered; cancellation-safe (stamp is last).
+            if episode_id is not None and tag != "transient_error" and lesson_persisted:
+                try:
+                    await self._graph.pool.execute(
+                        "UPDATE symbol_episodes SET postmortem_at = NOW() "
+                        "WHERE id = $1 AND postmortem_at IS NULL", int(episode_id))
+                except Exception as e:  # noqa: BLE001
+                    log.debug("remedy_blocker: postmortem_at stamp failed (episode %s): %s", episode_id, e)
+        except Exception as e:  # noqa: BLE001
+            log.warning("remedy_blocker failed for goal %s: %s", goal_id, e)
+
     def seed_recall(self, query: str, *, ref: dict | None = None,
                     pressure: float | None = None) -> bool:
         """Host-facing recall pressure source: seed a target-bearing recall concern
