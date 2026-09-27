@@ -181,6 +181,23 @@ class Interoceptor:
                 for d in drives.drives.values())
             / max(len(drives.drives), 1)
         )
+        # RC3: a MAX (most-acute) drive-pressure scalar for arousal. The flat mean above STRUCTURALLY
+        # dilutes a few maxed drives with many idle ones (e.g. one drive at 0.8 + six zeros → ~0.1),
+        # pinning mood at low-arousal 'boredom' even when a drive is screaming. This tracks the single
+        # most acute drive instead. It reuses _felt_pressure (genuine diffuse + arbitration-BOUNDED
+        # concern, saturated at max_pressure): a genuinely-high diffuse drive (e.g. social chronically
+        # near max) registers, while the always-on curiosity-mirror concern channel stays bounded
+        # (novelty can't pin arousal at max). Normalized by max_pressure like the mean. Consumed by
+        # _compute_arousal ONLY when emotion_arousal_peak is on; otherwise inert (diagnostic).
+        # Fail-open: falls back to diffuse pressure if a caller passes a DriveAccumulator without
+        # _felt_pressure (e.g. a lightweight test double).
+        _felt_pressure = getattr(drives, '_felt_pressure', None)
+        signals['drive_pressure_peak'] = max(
+            (min(1.0, (_felt_pressure(name, d) if _felt_pressure is not None else d.pressure)
+                       / (d.params.max_pressure or 3.0))
+             for name, d in drives.drives.items()),
+            default=0.0,
+        )
 
         # §6.0: the diffuse scalar above STRUCTURALLY understates concern-backed drives (a drive's
         # pressure may live entirely in its concern aggregate — e.g. novelty via curiosity mirror —
@@ -361,10 +378,15 @@ class Interoceptor:
         like the other rates; the raw value stays in source_signals for diagnosis (it's a real graph-
         fragmentation signal, just not a [0,1] arousal input)."""
         dead_ends = min(1.0, max(0.0, signals.get('dead_end_rate', 0.0)))
-        # T077: drive_pressure_mean is normalized to [0,1] at source (build_signals), but clamp here too
+        # T077: drive_pressure_* is normalized to [0,1] at source (build_signals), but clamp here too
         # — defense-in-depth so a raw 0..max_pressure value passed directly can't pin arousal (same
         # class as dead_end_rate). In the live flow this is already [0,1], so the clamp is a no-op.
-        drive_pressure = min(1.0, max(0.0, signals.get('drive_pressure_mean', 0.3)))
+        # RC3: with emotion_arousal_peak on, arousal tracks the MOST ACUTE drive (concern-inclusive,
+        # cap-aware max) instead of the flat all-drives mean that washed out a maxed drive with idle
+        # ones. Default off → reads drive_pressure_mean → byte-identical to prior behaviour.
+        drive_key = ('drive_pressure_peak' if config.settings.emotion_arousal_peak
+                     else 'drive_pressure_mean')
+        drive_pressure = min(1.0, max(0.0, signals.get(drive_key, 0.3)))
         return (
             config.settings.emotion_arousal_weight_drives * drive_pressure
             + config.settings.emotion_arousal_weight_errors * signals.get('error_rate', 0.0)

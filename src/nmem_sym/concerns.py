@@ -254,7 +254,8 @@ class ConcernStore:
     def __init__(self, *, floor: float, max_per_drive: int, decay_rate: float,
                  drive_decay_overrides: dict[str, float] | None = None,
                  durable_ferment_rate: float = 0.0, durable_ferment_ceiling: float = 0.0,
-                 slow_decay_overrides: dict[str, float] | None = None):
+                 slow_decay_overrides: dict[str, float] | None = None,
+                 retain_decay_overrides: dict[str, float] | None = None):
         self._floor = floor
         self._max_per_drive = max_per_drive
         self._decay_rate = decay_rate
@@ -272,15 +273,27 @@ class ConcernStore:
         # window closes. Kept separate from _drive_decay_overrides so none of the durable
         # special-casing (never-evict / fester / cap+scale+away-load exemptions) applies to it.
         self._slow_decay_overrides: dict[str, float] = dict(slow_decay_overrides or {})
+        # RC2: RETAIN decay overrides — a decay-RATE-only slowdown like slow_decay_overrides, but WITHOUT
+        # the suppression/eviction exemptions. Starved-drive simmer (coherence/uncertainty/competence)
+        # lives here: their concerns should decay SLOWER (linger to accumulate) yet stay fully subject to
+        # emotional suppression (scale_all), capping and normal eviction — i.e. only retention changes,
+        # regulation is untouched. Kept separate from _slow_decay_overrides precisely because that dict
+        # ALSO exempts its drives from scale_all (right for the '_damped' evidence stamp, wrong here —
+        # codex P2). Honored ONLY by decay_rate_for.
+        self._retain_decay_overrides: dict[str, float] = dict(retain_decay_overrides or {})
         self._concerns: dict[str, Concern] = {}
 
     def decay_rate_for(self, drive: str) -> float:
         """Decay rate for a drive's concerns — a durable (guilt) override, else a slow ('_damped')
-        override, else the global rate. Durable and slow drives are disjoint by construction."""
+        override, else a RETAIN (RC2 starved-simmer) override, else the global rate. The three
+        override tiers are disjoint by construction; retain differs from slow in that it does NOT
+        exempt its drives from suppression (scale_all) or eviction — only the decay rate changes."""
         if drive in self._drive_decay_overrides:
             return self._drive_decay_overrides[drive]
         if drive in self._slow_decay_overrides:
             return self._slow_decay_overrides[drive]
+        if drive in self._retain_decay_overrides:      # RC2 simmer: slower decay, suppression intact
+            return self._retain_decay_overrides[drive]
         return self._decay_rate
 
     def is_durable_drive(self, drive: str) -> bool:

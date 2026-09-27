@@ -31,7 +31,7 @@ import logging
 import math
 import random
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Awaitable, Optional, Any
 
 from nmem_sym import config
@@ -271,6 +271,50 @@ def _coerce_outcome_strength(result: Any) -> float | None:
 
 # ── The accumulator ──────────────────────────────────────────
 
+def _is_starved_simmer_drive(spec: "drive_registry.DriveSpec", decay_rate: float) -> bool:
+    """RC2 qualification: a genuinely STARVED closed-loop intrinsic drive — one whose weak/infrequent
+    event pressure drains before it can build. Qualifies when it is (a) NOT host-actuated/open-loop
+    (integration/communication/social — Law 3, they can't relieve themselves in-repo, so building
+    unrelievable pressure is wrong); (b) has at least one POSITIVE-delta event feed (excludes
+    recall/guilt, which are event-free by design); (c) net-NEGATIVE passive drift
+    (``passive_rate < decay_rate`` — the reason it drains); and (d) has no autonomous pump — novelty
+    is pumped by regulation's boredom ``approach`` strategy, so it is not starved. Shared by BOTH the
+    diffuse-decay softener (``_apply_starved_simmer``) and the concern-decay softener (the
+    ``slow_decay_overrides`` wiring in ``__init__``) so the two agree on the target set."""
+    return (
+        not spec.host_actuated
+        and spec.name != "novelty"
+        and spec.passive_rate < decay_rate
+        and any((f.delta or 0.0) > 0.0 for f in spec.feeds)
+    )
+
+
+def _apply_starved_simmer(spec: "drive_registry.DriveSpec", params: DriveParams) -> DriveParams:
+    """RC2: soften the DIFFUSE decay for a starved drive (``_is_starved_simmer_drive``) so weak/
+    infrequent event pressure LINGERS long enough to accumulate toward threshold instead of draining
+    between events (Michelle's 'simmer' — boredom → purposeful investigation without a sudden event).
+
+    Softening scales the net-drain MARGIN above passive input, NOT the raw decay:
+    ``new_decay = passive_rate + (decay_rate - passive_rate) * factor``. This keeps net drift STRICTLY
+    negative for any ``factor`` in (0, 1] (the margin stays positive), so there is NO artificial upward
+    drift — pressure still comes only from real events and still returns to 0 with no input (codex P2:
+    a plain ``decay_rate * factor`` could fall BELOW passive_rate at e.g. factor 0.25 and make the drive
+    accumulate from nothing). ``max_pressure`` still caps runaway and firing+discharge still relaxes.
+    Byte-identical when ``drives_starved_simmer`` is off, and a no-op at factor 1.0.
+
+    NB the diffuse channel is only half the story: for concern-backed drives (coherence contradictions,
+    uncertainty predictions) the event pressure lives in the CONCERN aggregate, whose decay is softened
+    separately via ``slow_decay_overrides`` in ``__init__`` (codex P2 #2) — using the same target set
+    and factor."""
+    if not config.settings.drives_starved_simmer:
+        return params
+    if not _is_starved_simmer_drive(spec, params.decay_rate):
+        return params
+    factor = config.settings.drives_starved_simmer_factor
+    softened = spec.passive_rate + (params.decay_rate - spec.passive_rate) * factor
+    return replace(params, decay_rate=softened)
+
+
 class DriveAccumulator:
     """Central drive system. Listens to events, accumulates pressure, emits intents.
 
@@ -311,8 +355,12 @@ class DriveAccumulator:
         for _name, _spec in drive_registry.DRIVE_REGISTRY.items():
             if _spec.optional_flag and not getattr(_sym_cfg.settings, _spec.optional_flag, False):
                 continue
-            self.drives[_name] = Drive(
-                _name, params=defaults.get(_name, DriveParams(**_spec.params_kwargs)))
+            # Explicit per-drive overrides (tests/hosts) win verbatim; a registry-built params passes
+            # through the RC2 starved-simmer softener (no-op unless drives_starved_simmer is on).
+            _params = defaults.get(_name)
+            if _params is None:
+                _params = _apply_starved_simmer(_spec, DriveParams(**_spec.params_kwargs))
+            self.drives[_name] = Drive(_name, params=_params)
 
         # Per-problem pressure (0.8.0). Only constructed when enabled — when
         # None, every code path below collapses to the 0.7.0 diffuse behaviour.
@@ -342,6 +390,22 @@ class DriveAccumulator:
             slow_overrides = {}
             if _sym_cfg.settings.drives_omission_guilt:
                 slow_overrides[DAMPED_DRIVE] = _sym_cfg.settings.damped_stamp_decay
+            # RC2 (codex P2 #2): a starved drive's real event stream is often CONCERN-backed
+            # (coherence contradictions, uncertainty predictions), so softening only its diffuse decay
+            # barely helps — the concern aggregate drains at concern_decay. Soften that too, for the
+            # SAME starved target set (`_is_starved_simmer_drive`), at `concern_decay * factor`. A
+            # concern is event-minted, so slowing its decay only makes REAL pressure linger (no
+            # accumulation from nothing); eviction floor, max_per_drive, resolution/discharge AND
+            # emotional suppression still relieve/dampen it. This uses the RETAIN override tier, NOT
+            # slow_decay_overrides — the latter also exempts its drives from scale_all (right for the
+            # '_damped' evidence stamp, wrong here: simmer must not disable regulation — codex P2 #3).
+            retain_overrides = {}
+            if _sym_cfg.settings.drives_starved_simmer:
+                _sf = _sym_cfg.settings.drives_starved_simmer_factor
+                for _n, _s in drive_registry.DRIVE_REGISTRY.items():
+                    if _n in self.drives and _is_starved_simmer_drive(
+                            _s, DriveParams(**_s.params_kwargs).decay_rate):
+                        retain_overrides[_n] = _sym_cfg.settings.concern_decay * _sf
             self.concerns = ConcernStore(
                 floor=_sym_cfg.settings.concern_floor,
                 max_per_drive=_sym_cfg.settings.concern_max_per_drive,
@@ -350,6 +414,7 @@ class DriveAccumulator:
                 durable_ferment_rate=ferment_rate,
                 durable_ferment_ceiling=ferment_ceiling,
                 slow_decay_overrides=slow_overrides,
+                retain_decay_overrides=retain_overrides,
             )
 
         self._intent_handlers: list[Callable[[Intent], Awaitable[float | None]]] = []
@@ -759,6 +824,28 @@ class DriveAccumulator:
         if self.concerns is None:
             return min(cap, drive.pressure)      # cap the diffuse-only path too (consistency)
         return min(cap, drive.pressure + self.concerns.aggregate(name, cap))
+
+    def _felt_pressure(self, name: str, drive: "Drive") -> float:
+        """RC3: the pressure the agent FEELS, for interoception/arousal — distinct from
+        ``_total_pressure`` (the arbitration figure for the WHEEL).
+
+        ``_total_pressure`` caps the whole sum at the ARBITRATION cap, which for a host-actuated
+        drive is a Law-3 setpoint 'just above threshold' (so it signals but never dominates
+        arbitration). But that cap governs wheel-dominance, NOT felt intensity: a drive whose diffuse
+        pressure is genuinely high (e.g. social chronically ~max because the host never discharges it)
+        would be crushed to ~0.3 and read as 'calm' when the agent is anything but. So felt pressure
+        lets the genuine DIFFUSE pressure through, saturating only at ``max_pressure``.
+
+        The concern aggregate IS still bounded at the arbitration cap — this is what tames the
+        always-on curiosity-mirror channel (novelty's concern aggregate otherwise pins at
+        ``max_pressure`` regardless of genuine need, per ``novelty_concern_cap``); a concern-backed
+        drive (a contradiction/speculation flood) therefore still registers in mood (Michelle's
+        'stoic/numb' case) without a mirror runaway. Diffuse-only when there is no concern store."""
+        if self.concerns is None:
+            return min(drive.params.max_pressure, drive.pressure)
+        cap = self._arbitration_cap(name, drive)
+        return min(drive.params.max_pressure,
+                   drive.pressure + self.concerns.aggregate(name, cap))
 
     def _arbitration_cap(self, name: str, drive: "Drive") -> float:
         """The ceiling on a drive's TOTAL (diffuse + concern-aggregate) pressure for ARBITRATION.
