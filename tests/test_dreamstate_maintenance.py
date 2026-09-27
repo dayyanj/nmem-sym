@@ -48,6 +48,30 @@ async def test_no_targets_still_runs_maintenance_tail(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_budget_multiplier_applied_once(monkeypatch):
+    """T104: the diminishing-return multiplier is applied ONCE. _run_cycle pre-multiplies budget into
+    effective_budget and passes THAT to select_exploration_targets with the DEFAULT 1.0 multiplier —
+    not the multiplier again (which double-applied: 16 × 0.5 → 8 → ×0.5 → 4 targets instead of 8)."""
+    _quiet_head(monkeypatch)
+    sched = _scheduler()
+    sched._budget_multiplier = 0.5
+    monkeypatch.setattr(dreamstate, "compute_budget", AsyncMock(return_value=16))
+    captured = {}
+
+    async def _capture(pool, budget, *rest):
+        captured["budget"] = budget
+        captured["rest"] = rest
+        return []
+
+    monkeypatch.setattr(dreamstate, "select_exploration_targets", _capture)
+    monkeypatch.setattr(sched, "_finish_cycle",
+                        AsyncMock(return_value=dreamstate.DreamstateStats(cycle_number=1)))
+    await sched._run_cycle(1)
+    assert captured["budget"] == 8       # 16 × 0.5, applied ONCE
+    assert captured["rest"] == ()        # no second multiplier passed (defaults to 1.0)
+
+
+@pytest.mark.asyncio
 async def test_empty_graph_still_runs_maintenance_tail(monkeypatch):
     _quiet_head(monkeypatch)
     sched = _scheduler()

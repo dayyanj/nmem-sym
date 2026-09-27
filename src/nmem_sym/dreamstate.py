@@ -837,9 +837,11 @@ class DreamstateScheduler:
 
         # Step 2: Select targets
         try:
-            targets = await select_exploration_targets(
-                self._pool, effective_budget, self._budget_multiplier,
-            )
+            # T104: pass the ALREADY-multiplied effective_budget with the DEFAULT multiplier (1.0).
+            # effective_budget = int(budget * multiplier) above; passing the multiplier again made
+            # select_exploration_targets re-apply it (budget 16 × 0.5 → 8 → ×0.5 → 4 targets instead
+            # of the intended 8) — the diminishing-return throttle compounded quadratically.
+            targets = await select_exploration_targets(self._pool, effective_budget)
             stats.targets_selected = len(targets)
         except Exception as e:
             log.warning("  Target selection failed: %s", e)
