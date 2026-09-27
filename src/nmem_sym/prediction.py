@@ -59,6 +59,30 @@ def _naive(dt):
     return dt.replace(tzinfo=None) if getattr(dt, "tzinfo", None) is not None else dt
 
 
+def _as_list(raw) -> list:
+    """Coerce a JSONB column (already-decoded list, JSON string, or None) to a list.
+    Mirrors the inline `raw if isinstance(raw, list) else json.loads(raw) …` idiom used
+    throughout the grounding path."""
+    if isinstance(raw, list):
+        return raw
+    if raw:
+        try:
+            return json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            return []
+    return []
+
+
+def _cosine(a: list[float], b: list[float]) -> float:
+    """Plain cosine similarity between two embedding vectors (a handful of calls per
+    online resolve — no numpy dependency needed on this path)."""
+    import math
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    return dot / (na * nb) if na and nb else 0.0
+
+
 # ── Constants ──────────────────────────────────────────────
 
 CAUSAL_EDGE_TYPES = frozenset({
@@ -1567,7 +1591,8 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                 predictions = await self.pool.fetch(
                     f"""
                     SELECT id, action_description, outcome_label, outcome_node_id,
-                           causal_chain, causal_path_edges, created_at
+                           causal_chain, causal_path_edges, causal_path_nodes,
+                           confidence, created_at
                     FROM symbol_predictions
                     WHERE status = 'pending'
                       AND (id = ANY($1::bigint[])
@@ -1591,7 +1616,8 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                 predictions = await self.pool.fetch(
                     f"""
                     SELECT id, action_description, outcome_label, outcome_node_id,
-                           causal_chain, causal_path_edges, created_at
+                           causal_chain, causal_path_edges, causal_path_nodes,
+                           confidence, created_at
                     FROM symbol_predictions
                     WHERE status = 'pending'
                       AND created_at < NOW() - INTERVAL '24 hours'
@@ -1687,17 +1713,25 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                 if confirming:
                     # Confirmed — LTP + R3 coupling signals
                     entry_ids = [r["id"] for r in confirming]
-                    await self.pool.execute(
+                    # Transition-guarded (AND status='pending' … RETURNING): the online
+                    # resolver (resolve_against_outcome) and a concurrent drive-verify can
+                    # both target the same row, so an unguarded UPDATE would re-apply LTP on
+                    # an already-confirmed prediction (plasticity corruption). Only the pass
+                    # that wins the pending→confirmed transition applies plasticity.
+                    transitioned = await self.pool.fetchval(
                         """
                         UPDATE symbol_predictions
                         SET status = 'confirmed',
                             confirmed_by = $2::jsonb,
                             resolved_at = NOW()
-                        WHERE id = $1
+                        WHERE id = $1 AND status = 'pending'
+                        RETURNING id
                         """,
                         pred["id"],
                         json.dumps(entry_ids),
                     )
+                    if transitioned is None:
+                        continue  # already resolved by a concurrent pass — no double plasticity
                     stats.confirmed += 1
 
                     if path_edges:
@@ -1712,6 +1746,11 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                     if pred["outcome_node_id"]:
                         stats.confirmed_outcome_node_ids.append(pred["outcome_node_id"])
                     stats.confirmed_causal_paths.append(path_edges)
+
+                    # Thread the temporal chain as a byproduct of confirmation (flag-gated,
+                    # fail-open) — action-concept → outcome, stamped with the verdict. Covers
+                    # BOTH retrospective (reflective) and online (action) predictions.
+                    await self._thread_temporal_link(pred, verdict="confirmed")
 
                     log.info(
                         "Prediction #%d confirmed: %s (by LTM entries %s)",
@@ -1783,14 +1822,20 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                             should_refute = bool(action_mentioned and action_mentioned > 0)
 
                         if should_refute:
-                            await self.pool.execute(
+                            # Transition-guarded (see the confirm branch): only the pass that
+                            # wins pending→refuted applies LTD, so an online/dreamstate race
+                            # can't double-weaken the path.
+                            transitioned = await self.pool.fetchval(
                                 """
                                 UPDATE symbol_predictions
                                 SET status = 'refuted', resolved_at = NOW()
-                                WHERE id = $1
+                                WHERE id = $1 AND status = 'pending'
+                                RETURNING id
                                 """,
                                 pred["id"],
                             )
+                            if transitioned is None:
+                                continue  # already resolved by a concurrent pass — no double LTD
                             stats.refuted += 1
 
                             # Apply LTD to weaken the causal path — the prediction was REFUTED, so this
@@ -1829,21 +1874,214 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                                 "action_description": pred["action_description"],
                             })
                         else:
-                            # Unknown judgment, or no fallback evidence → expire
-                            await self.pool.execute(
+                            # Unknown judgment, or no fallback evidence → expire.
+                            # Transition-guarded so a concurrent online confirm/refute isn't
+                            # clobbered back to 'expired' (no plasticity here, but it would
+                            # lose a real resolution).
+                            expired = await self.pool.fetchval(
                                 """
                                 UPDATE symbol_predictions
                                 SET status = 'expired', resolved_at = NOW()
-                                WHERE id = $1
+                                WHERE id = $1 AND status = 'pending'
+                                RETURNING id
                                 """,
                                 pred["id"],
                             )
-                            stats.expired += 1
+                            if expired is not None:
+                                stats.expired += 1
 
             except Exception as e:
                 log.warning("Grounding failed for prediction #%d: %s", pred["id"], e)
 
         return stats
+
+    # ── Online action prediction (forward model at dispatch time) ──
+
+    async def predict_online_action(self, action: str) -> int:
+        """Emit a forward prediction at the MOMENT an action is dispatched.
+
+        The online counterpart to the retrospective dreamstate producers
+        (explore_recent_actions / imagine / retrospective): those hindcast in sleep;
+        this fires *before* the outcome, tagged source='action'. Graph-only — LLM
+        reasoning is disabled so this stays on the ~50-200ms activation path and never
+        adds an LLM round-trip to a dispatch. Storage reuses store_predictions
+        (min-confidence + novelty gates, chain-length deadline). Returns the number of
+        outcomes projected. Caller (bridge seam) is flag-gated and fail-open.
+        """
+        result = await self.predict_causal(
+            action, mode="observe", llm_reasoning=False,
+            store=True, source="action",
+        )
+        return len(result.all_outcomes)
+
+    async def resolve_against_outcome(
+        self,
+        action: str,
+        outcome_text: str,
+        *,
+        success: bool,
+        max_outcomes: int = 5,
+    ) -> GroundingStats:
+        """Immediately resolve the OPEN predictions for `action` against its now-known,
+        authoritative outcome — the online counterpart to dreamstate ground_predictions.
+
+        Keyed by (action_description, source='action') — no id plumbing across the async
+        dispatch/response gap, and scoped to THIS producer's own rows so it never consumes
+        a dreamstate 'reflective' prediction that happens to share the action text (those
+        stay for dreamstate grounding). Reuses the SAME LLM grounding judge, feeding the
+        real outcome text (not an LTM search) as the single evidence item; falls back to
+        embedding similarity when the judge is off/unavailable. Confirms/refutes exactly
+        as the dreamstate branch does (LTP/LTD + somatic markers + the flag-gated temporal
+        link). An 'unknown' verdict is a genuine non-resolution → left pending for
+        dreamstate. Fail-open: never raises into a dispatch/response path.
+
+        Non-atomicity note: the status flip and the plasticity write are separate
+        statements (as in the dreamstate path — apply_ltp owns its own connection). The
+        order is deliberate — flip status FIRST, then apply plasticity — so a failure
+        between them yields under-reinforcement (benign, a lost increment), never
+        double-reinforcement (corruption). The transition guard makes a retry a no-op.
+        """
+        stats = GroundingStats()
+        try:
+            rows = await self.pool.fetch(
+                """
+                SELECT id, action_description, outcome_label, outcome_type,
+                       outcome_node_id, causal_path_nodes, causal_path_edges, confidence
+                FROM symbol_predictions
+                WHERE action_description = $1 AND status = 'pending'
+                  AND source = 'action'
+                ORDER BY confidence DESC
+                LIMIT $2
+                """,
+                action, max_outcomes,
+            )
+        except Exception as e:
+            log.warning("resolve_against_outcome fetch failed (fail-open): %s", e)
+            return stats
+        if not rows:
+            return stats
+
+        # Give the judge the authoritative ok-flag alongside the free-text outcome — a
+        # terse outcome (e.g. a stack trace) plus "action FAILED" is a cleaner signal than
+        # either alone. This is the only use of `success`: no hard-coded confirm/refute
+        # heuristic derives from it (that would manufacture the vacuous signal we want to
+        # avoid) — the judge decides.
+        evidence_text = (
+            f"[action {'succeeded' if success else 'FAILED'}] {outcome_text}".strip()
+        )
+        embedder = self._graph.embedder
+
+        for pred in rows:
+            stats.checked += 1
+            try:
+                verdict = None
+                if self._config.grounding_llm_enabled and outcome_text:
+                    verdict = await self._llm_judge_grounding(
+                        pred["action_description"], pred["outcome_label"],
+                        [{"content": evidence_text}],
+                    )
+                if verdict is not None:
+                    await viz_emit("prediction.grounded",
+                                   {"id": pred["id"], "verdict": verdict})
+                if verdict is None and outcome_text:
+                    # Embedding fallback: does the authoritative outcome match the
+                    # predicted outcome? A low similarity is 'unknown' (leave pending),
+                    # NOT a refutation — only the judge refutes, mirroring dreamstate.
+                    sim = _cosine(embedder.embed(outcome_text),
+                                  embedder.embed(pred["outcome_label"]))
+                    if sim >= config.settings.prediction_grounding_similarity:
+                        verdict = "confirmed"
+
+                path_edges = _as_list(pred["causal_path_edges"])
+                if verdict == "confirmed":
+                    updated = await self.pool.fetchval(
+                        "UPDATE symbol_predictions SET status='confirmed', "
+                        "resolved_at=NOW() WHERE id=$1 AND status='pending' RETURNING id",
+                        pred["id"],
+                    )
+                    if updated is None:
+                        continue  # a concurrent worker already resolved it — no double LTP
+                    stats.confirmed += 1
+                    if path_edges:
+                        await apply_ltp(self.pool, path_edges)
+                        stats.ltp_applied += len(path_edges)
+                        if config.settings.self_model_somatic_markers:
+                            await _update_somatic_markers(self.pool, path_edges, outcome=1.0)
+                    if pred["outcome_node_id"]:
+                        stats.confirmed_outcome_node_ids.append(pred["outcome_node_id"])
+                    stats.confirmed_causal_paths.append(path_edges)
+                    await self._thread_temporal_link(pred, verdict="confirmed")
+                    log.info("Online prediction #%d confirmed: %s",
+                             pred["id"], pred["outcome_label"])
+                elif verdict == "refuted":
+                    updated = await self.pool.fetchval(
+                        "UPDATE symbol_predictions SET status='refuted', "
+                        "resolved_at=NOW() WHERE id=$1 AND status='pending' RETURNING id",
+                        pred["id"],
+                    )
+                    if updated is None:
+                        continue
+                    stats.refuted += 1
+                    if path_edges:
+                        # Refuted → the causal path was falsified: LTD as contradiction
+                        # (recovery-eligible), matching the dreamstate branch (T120).
+                        await apply_ltd(self.pool, path_edges, cause="contradiction")
+                        stats.ltd_applied += len(path_edges)
+                        if config.settings.self_model_somatic_markers:
+                            await _update_somatic_markers(self.pool, path_edges, outcome=-1.0)
+                    stats.refuted_action_descriptions.append(pred["action_description"])
+                    log.info("Online prediction #%d refuted: %s",
+                             pred["id"], pred["outcome_label"])
+                # unknown / None → leave pending; dreamstate grounding will resolve it
+            except Exception as e:
+                log.warning("resolve_against_outcome failed for pred #%s: %s",
+                            pred["id"], e)
+        return stats
+
+    async def _thread_temporal_link(self, pred, *, verdict: str) -> None:
+        """Thread a temporal_after edge action-concept → outcome as a byproduct of a
+        confirmed prediction, so the temporal chain grows and every link carries the
+        verdict. A DERIVED edge — empty source_ids + a `provenance` metadata tag —
+        mirroring create_hebbian_shortcut (plasticity.py). Flag-gated, idempotent
+        (ON CONFLICT DO NOTHING preserves any plasticity-owned weight), and fail-open:
+        a chain-write failure must never unwind a real confirmation.
+
+        `pred` must carry `causal_path_nodes` and `outcome_node_id` (both grounding
+        SELECTs include them). The action end is the seed node — the first node on the
+        causal path.
+        """
+        if not config.settings.temporal_edge_writing:
+            return
+        try:
+            outcome_node_id = pred["outcome_node_id"]
+            path_nodes = _as_list(pred["causal_path_nodes"])
+            if outcome_node_id is None or not path_nodes:
+                return
+            action_node_id = path_nodes[0]
+            if action_node_id == outcome_node_id:
+                return
+            conf = float(pred["confidence"] or 0.5)
+            await self.pool.execute(
+                """
+                INSERT INTO symbol_edges (source_id, target_id, edge_type, weight,
+                                          confidence, groundedness, source_ids, metadata)
+                VALUES ($1, $2, 'temporal_after', $3, $3, 1, '[]'::jsonb, $4::jsonb)
+                ON CONFLICT (source_id, target_id, edge_type) DO NOTHING
+                """,
+                action_node_id, outcome_node_id, conf,
+                json.dumps({
+                    "provenance": "prediction_resolution",
+                    "prediction_id": pred["id"],
+                    "verdict": verdict,
+                }),
+            )
+            await viz_emit("edge.added", {
+                "source_id": action_node_id, "target_id": outcome_node_id,
+                "edge_type": "temporal_after",
+            })
+        except Exception as e:
+            log.warning("temporal link write failed (fail-open) for pred #%s: %s",
+                        pred["id"], e)
 
     # ── R2: Cross-turn deliberation ────────────────────────
 

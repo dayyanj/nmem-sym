@@ -5319,6 +5319,50 @@ class SymbolBridge:
             log.warning("inject_goal failed: %s", e)
             return None
 
+    async def predict_action(self, action: str) -> int:
+        """Seam: emit an ONLINE forward prediction the moment an action is dispatched
+        (source='action'), before its outcome. The online counterpart to the existing
+        retrospective dreamstate producers. Delegates to the PredictionPlugin
+        (graph-only, ~50-200ms, no LLM on the hot path). Flag-gated on
+        online_action_prediction; fail-open — returns 0 when off / no plugin / on error,
+        so a prediction failure can never propagate into a dispatch path. Returns the
+        number of outcomes projected (diagnostic).
+        """
+        if not config.settings.online_action_prediction:
+            return 0
+        plugin = self._prediction_plugin
+        if plugin is None or not action:
+            return 0
+        try:
+            return await plugin.predict_online_action(action)
+        except Exception as e:
+            log.warning("predict_action seam failed (fail-open): %s", e)
+            return 0
+
+    async def resolve_action_prediction(
+        self, action: str, outcome_text: str, *, success: bool,
+    ) -> None:
+        """Seam: immediately resolve the open predictions for `action` against its
+        now-known outcome — confirm/refute + LTP/LTD + (flag-gated) temporal chaining.
+        The counterpart to predict_action, called at the matching resolve site (tool
+        result / message reply). Keyed by action_description, so no prediction-id needs
+        threading across the async dispatch→response gap. Flag-gated on
+        online_action_prediction (nothing was predicted when off → nothing to resolve);
+        fail-open — a resolution failure never propagates into a response path. Anything
+        left 'pending' is still resolved later by dreamstate grounding.
+        """
+        if not config.settings.online_action_prediction:
+            return
+        plugin = self._prediction_plugin
+        if plugin is None or not action:
+            return
+        try:
+            await plugin.resolve_against_outcome(
+                action, outcome_text or "", success=success,
+            )
+        except Exception as e:
+            log.warning("resolve_action_prediction seam failed (fail-open): %s", e)
+
     async def record_action_outcome(self, **kwargs) -> int | None:
         """Persist a first-class action Episode and feed its achieved utility into
         procedure plasticity (A2) — the loop's return path (Slice C). A host executor
