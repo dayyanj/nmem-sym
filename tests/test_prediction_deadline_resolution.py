@@ -38,6 +38,7 @@ CREATE TABLE symbol_predictions (
     outcome_node_id    BIGINT,
     causal_chain       JSONB,
     causal_path_edges  JSONB,
+    causal_path_nodes  JSONB,
     confidence         FLOAT DEFAULT 0.5,
     status             TEXT NOT NULL DEFAULT 'pending',
     created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),

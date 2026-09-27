@@ -33,7 +33,7 @@ CREATE EXTENSION IF NOT EXISTS vector;
 DROP TABLE IF EXISTS symbol_predictions;
 CREATE TABLE symbol_predictions (
     id BIGSERIAL PRIMARY KEY, action_description TEXT NOT NULL, outcome_label TEXT NOT NULL,
-    outcome_node_id BIGINT, causal_chain JSONB, causal_path_edges JSONB,
+    outcome_node_id BIGINT, causal_chain JSONB, causal_path_edges JSONB, causal_path_nodes JSONB,
     confidence FLOAT DEFAULT 0.5, status TEXT NOT NULL DEFAULT 'pending',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), expected_by TIMESTAMPTZ,
     resolved_at TIMESTAMPTZ, confirmed_by JSONB
