@@ -46,6 +46,11 @@ SELF_OBSERVATIONS_TABLE_SQL = (
     # only when BOTH accurate AND efficacious; an accurate-but-expensive strategy must not become a default).
     " corrective_efficacy_trials integer NOT NULL DEFAULT 0,"   # helped+neutral+hurt trials (untested excluded)
     " corrective_efficacy_score double precision NOT NULL DEFAULT 0,"  # Σ (+1 helped / 0 neutral / -1 hurt)
+    # Consolidation 2.5a: once a validated hunch+strategy graduates into a durable symbol_procedure, this
+    # links it (PROVENANCE). The C2 single-voice retirement (rungs skipping a consolidated hunch) rides 2.5b,
+    # once the procedure is wired to surface in the same deliberation channel the proposition uses.
+    " consolidated_procedure_id bigint,"
+    " consolidated_at double precision,"
     " PRIMARY KEY (owner_agent, kind, subject))")
 
 # Phase 2.0 learning spine — the influence ledger. One row per (hunch, action) influence event: which
@@ -140,6 +145,11 @@ async def _ensure_table(pool) -> None:
                        "ADD COLUMN IF NOT EXISTS corrective_efficacy_trials integer NOT NULL DEFAULT 0")
     await pool.execute("ALTER TABLE symbol_self_observations "
                        "ADD COLUMN IF NOT EXISTS corrective_efficacy_score double precision NOT NULL DEFAULT 0")
+    # Consolidation 2.5a (migration 061): link a graduated hunch to its procedure (self-heal ALTER).
+    await pool.execute("ALTER TABLE symbol_self_observations "
+                       "ADD COLUMN IF NOT EXISTS consolidated_procedure_id bigint")
+    await pool.execute("ALTER TABLE symbol_self_observations "
+                       "ADD COLUMN IF NOT EXISTS consolidated_at double precision")
     # Phase 2.0 learning-spine ledger (migration 052 tracks the same).
     await pool.execute(INFLUENCES_TABLE_SQL)
     # Modulate 2.3c (migration 058): per-trial efficacy on the ledger row (self-heal ALTER).
@@ -1304,6 +1314,147 @@ async def corrective_efficacy(pool, owner_agent: str, kind: str, subject: str) -
     score = float(row["score"] or 0.0)
     return {"trials": trials, "score": round(score, 4),
             "rate": round(score / trials, 4) if trials > 0 else None}
+
+
+# ── Phase 2.5a: Consolidation → capability — graduate a validated hunch+strategy into a durable procedure ──
+async def consolidation_candidates(pool, owner_agent: str, *, cap: int | None = None) -> list[dict]:
+    """The validated hunch+strategy pairs eligible to GRADUATE into a durable procedure (2.5a): integrated
+    FAILURE-kind hunches that carry a corrective_strategy, are WELL-ESTABLISHED (accuracy — live confidence
+    >= 0.7, the top band), AND clear the EFFICACY gate (corrective_efficacy rate >= threshold over >= min
+    distinct trials — Michelle's C1 'mass requirement' that stops a lucky streak becoming a habit), and are
+    NOT already consolidated. Ranked strongest-first. Read-only, fail-open → []."""
+    rate_min = float(config.settings.reflection_consolidate_efficacy_rate)
+    trials_min = int(config.settings.reflection_consolidate_min_trials)
+    cap = int(cap if cap is not None else config.settings.reflection_consolidate_cap)
+    try:
+        await _ensure_table(pool)
+        rows = await pool.fetch(
+            "SELECT kind, subject, observation, reasoning, corrective_strategy, strength, evidence_count, "
+            "last_reinforced, corrective_efficacy_trials AS eff_trials, "
+            "corrective_efficacy_score AS eff_score "
+            "FROM symbol_self_observations WHERE owner_agent=$1 AND status='integrated' "
+            "AND kind = ANY($2::text[]) AND corrective_strategy IS NOT NULL "
+            "AND consolidated_procedure_id IS NULL AND corrective_efficacy_trials >= $3",
+            owner_agent, list(_FAILURE_KINDS), trials_min)
+    except Exception as e:  # noqa: BLE001
+        log.debug("consolidation candidates fetch failed: %s", e)
+        return []
+    out = []
+    for r in rows:
+        conf, label = _live_confidence(r)                # ACCURACY gate: well-established (decayed-to-now)
+        if label != "well-established":
+            continue
+        trials = int(r["eff_trials"] or 0)
+        rate = (float(r["eff_score"] or 0.0) / trials) if trials > 0 else 0.0
+        if trials < trials_min or rate < rate_min:       # EFFICACY gate (C1)
+            continue
+        out.append({"kind": r["kind"], "subject": r["subject"], "observation": r["observation"],
+                    "reasoning": r["reasoning"], "strategy": r["corrective_strategy"],
+                    "confidence": conf, "efficacy_trials": trials, "efficacy_rate": round(rate, 4)})
+    out.sort(key=lambda c: (c["efficacy_rate"], c["confidence"]), reverse=True)
+    return out[:max(1, cap)]
+
+
+async def _mint_consolidated_procedure(pool, owner_agent: str, candidate: dict, embedder) -> int | None:
+    """Mint a durable symbol_procedure from a validated hunch+strategy (2.5a): trigger = the hunch's context,
+    action = the corrective step. ATOMIC — the lock (`SELECT … FOR UPDATE`), INSERT, and link commit in ONE
+    transaction on an acquired connection, so a cancel/failure can NEVER leave a hunch marked 'consolidating'
+    with no procedure (the review's P2) and two concurrent ticks can't double-mint (the loser sees a
+    non-NULL id under the row lock). Requires a USABLE trigger embedding first — find_matching_procedures
+    excludes NULL-embedding rows, so a procedure that could never surface must NOT retire its hunch; leave it
+    for a retry. Application counters start at 0 (the procedure earns its own success/trial via plasticity —
+    seeding them from efficacy trials would misreport a `hurt`-containing record as flawless); the efficacy
+    evidence is kept in metadata. Returns the procedure id or None."""
+    import json as _json
+    kind, subject = _norm_key(candidate["kind"], candidate["subject"])
+    trigger_desc = str(candidate.get("observation") or candidate.get("reasoning") or subject)[:500]
+    emb = _embed(embedder, trigger_desc)
+    if not emb:                                          # no usable embedding → the procedure could never
+        return None                                     # surface; don't retire the hunch — retry next tick
+    rate_min = float(config.settings.reflection_consolidate_efficacy_rate)
+    trials_min = int(config.settings.reflection_consolidate_min_trials)
+    thresh_label = "well-established"
+    now = time.time()
+    try:
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                # RE-READ + RE-VALIDATE every gate UNDER the row lock — a concurrent resolver/record_efficacy
+                # may have moved accuracy or efficacy (or cleared the strategy / de-integrated) SINCE the
+                # candidate was selected, so a stale candidate must NOT graduate on outdated evidence (the
+                # review's P2). The lock also serializes concurrent ticks (the loser sees a non-NULL id).
+                row = await conn.fetchrow(
+                    "SELECT status, strength, evidence_count, last_reinforced, corrective_strategy, "
+                    "corrective_efficacy_trials AS eff_trials, corrective_efficacy_score AS eff_score, "
+                    "consolidated_procedure_id FROM symbol_self_observations "
+                    "WHERE owner_agent=$1 AND kind=$2 AND subject=$3 FOR UPDATE",
+                    owner_agent, kind, subject)
+                if row is None or row["consolidated_procedure_id"] is not None:
+                    return None                          # hunch gone, or another tick already consolidated it
+                strat = str(row["corrective_strategy"] or "")
+                _conf, _label = _live_confidence(row)
+                trials = int(row["eff_trials"] or 0)
+                rate = (float(row["eff_score"] or 0.0) / trials) if trials > 0 else 0.0
+                if (row["status"] != "integrated" or not strat or _label != thresh_label
+                        or trials < trials_min or rate < rate_min):
+                    return None                          # eligibility lapsed since selection — abort the mint
+                pid = await conn.fetchval(
+                    "INSERT INTO symbol_procedures (name, description, trigger_embedding, trigger_description, "
+                    "expected_outcome, success_count, trial_count, avg_confidence, ltp_score, ltd_score, "
+                    "metadata) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb) RETURNING id",
+                    (f"learned: {subject}")[:80], f"When {trigger_desc} — {strat}", emb, trigger_desc, strat,
+                    0, 0, float(_conf), 0.1, 0.0,        # counters earn their own way (no misreported 8/8)
+                    _json.dumps({"source": "consolidation", "hunch_kind": kind, "hunch_subject": subject,
+                                 "efficacy_rate": round(rate, 4), "efficacy_trials": trials}))
+                await conn.execute(
+                    "UPDATE symbol_self_observations SET consolidated_procedure_id=$4, consolidated_at=$5 "
+                    "WHERE owner_agent=$1 AND kind=$2 AND subject=$3", owner_agent, kind, subject, int(pid), now)
+                return int(pid)
+    except Exception as e:  # noqa: BLE001
+        log.debug("consolidation mint failed: %s", e)
+        return None
+
+
+async def consolidate_validated_hunches(pool, owner_agent: str, *, embedder=None,
+                                        learning_enabled: bool = False) -> int:
+    """Phase 2.5a — the capstone. Graduate validated hunch+strategy pairs (accurate AND efficacious) into
+    durable procedures. SHADOW (learning off): LOG the proposed consolidations (Trigger / Action / Efficacy —
+    Michelle's ledger) and mint NOTHING. Learning on: mint a symbol_procedure per candidate + link it on the
+    hunch (consolidated_procedure_id — a PROVENANCE mark that this hunch has graduated). Bounded by
+    reflection_consolidate_cap. NOTE (2.5a scope): the C2 single-voice RETIREMENT of the proposition (having
+    Surface/Modulate/Guard skip a consolidated hunch) is deferred to 2.5b — because a symbol_procedure surfaces
+    via `augment_search`, NOT via the chat deliberation path where the propositions inject, retiring the
+    proposition now would leave a guidance gap. 2.5b wires the procedure into the same channel THEN retires the
+    proposition (a clean hand-off, no orphaned retirement). Inert unless reflection_consolidate_enabled;
+    minting additionally requires reflection_learning_enabled AND procedures_enabled. Returns the number
+    minted (0 in shadow). Fail-open → 0."""
+    if not config.settings.reflection_consolidate_enabled:
+        return 0
+    cands = await consolidation_candidates(pool, owner_agent)
+    if not cands:
+        return 0
+    if not learning_enabled:                             # SHADOW: log the ledger, mint nothing
+        for c in cands:
+            log.info("[consolidation] PROPOSED (shadow): when '%s' → '%s' | efficacy rate=%.2f over %d "
+                     "trials, conf=%.2f", str(c.get("observation") or c["subject"])[:80],
+                     str(c.get("strategy") or "")[:80], c.get("efficacy_rate") or 0.0,
+                     c.get("efficacy_trials") or 0, c.get("confidence") or 0.0)
+        return 0
+    # A consolidated procedure must be able to SURFACE to carry the default — if procedures are off, minting
+    # would silence the hunch (C2 retire) with no replacement (surfacing is gated on procedures_enabled). So
+    # require it before graduating, as register_skill does (the review's P2).
+    if not config.settings.procedures_enabled:
+        log.info("[consolidation] %d candidate(s) ready but NMEM_SYM_PROCEDURES_ENABLED is off — not minting",
+                 len(cands))
+        return 0
+    n = 0
+    for c in cands:
+        pid = await _mint_consolidated_procedure(pool, owner_agent, c, embedder)
+        if pid is not None:
+            n += 1
+            log.info("[consolidation] GRADUATED hunch '%s/%s' → procedure %d (rate=%.2f, %d trials): %s",
+                     c["kind"], c["subject"], pid, c.get("efficacy_rate") or 0.0,
+                     c.get("efficacy_trials") or 0, str(c.get("strategy") or "")[:80])
+    return n
 
 
 async def prune_influences(pool, owner_agent: str, *, max_age_s: float = 2592000.0) -> int:

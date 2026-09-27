@@ -22,9 +22,32 @@ class _Pool:
         self.influences: dict = {}    # id -> ledger row
         self.proposals: dict = {}     # (owner, kind, subject) -> probe proposal (open)
         self.episodes: list = []      # 2.4b: symbol_episodes (chronological; {owner_agent, verification_reason})
+        self.procedures: list = []    # 2.5a: symbol_procedures minted by consolidation
         self._next_id = 1
+        self._next_proc_id = 1
+
+    # 2.5a: the mint runs inside `async with pool.acquire() as conn: async with conn.transaction():` — the
+    # fake pool acts as its own connection (no real tx; statements apply immediately, which is fine here).
+    def acquire(self):
+        return self
+
+    def transaction(self):
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
 
     async def execute(self, sql, *args):
+        if "SET consolidated_procedure_id=$4, consolidated_at=$5" in sql:           # 2.5a link real proc id
+            owner, kind, subject, pid, now = args
+            r = self.rows.get((owner, kind, subject))
+            if r is not None:
+                r["consolidated_procedure_id"] = pid
+                r["consolidated_at"] = now
+            return None
         if "INSERT INTO symbol_self_observations" in sql:
             (owner, kind, subject, observation, reasoning, reasoning_emb,
              strength, count, refs_json, status, now) = args
@@ -98,6 +121,12 @@ class _Pool:
                 r.update(corrective_strategy=strat, corrective_strategy_at=now)
 
     async def fetchval(self, sql, *args):
+        if "INSERT INTO symbol_procedures" in sql:                          # 2.5a mint
+            pid = self._next_proc_id
+            self._next_proc_id += 1
+            self.procedures.append({"id": pid, "name": args[0], "description": args[1],
+                                    "trigger_description": args[3], "metadata": args[10]})
+            return pid
         if "corrective_strategy IS NOT NULL" in sql and "kind = ANY" in sql:  # modulate pre-check
             owner, kinds = args[0], args[1]
             for (o, k, _s), v in self.rows.items():
@@ -143,6 +172,16 @@ class _Pool:
         return None
 
     async def fetchrow(self, sql, *args):
+        if "FOR UPDATE" in sql and "consolidated_procedure_id FROM symbol_self_observations" in sql:  # 2.5a mint lock
+            r = self.rows.get((args[0], args[1], args[2]))
+            if r is None:
+                return None
+            return {"status": r.get("status"), "strength": r.get("strength"),
+                    "evidence_count": r.get("evidence_count"), "last_reinforced": r.get("last_reinforced"),
+                    "corrective_strategy": r.get("corrective_strategy"),
+                    "eff_trials": r.get("corrective_efficacy_trials") or 0,
+                    "eff_score": r.get("corrective_efficacy_score") or 0.0,
+                    "consolidated_procedure_id": r.get("consolidated_procedure_id")}
         if "FROM symbol_self_observation_influences" in sql:                  # resolve_influence load
             inf = self.influences.get(args[0])
             if inf is not None and inf["cause"] is None:
@@ -174,6 +213,22 @@ class _Pool:
                 "status": r["status"]}
 
     async def fetch(self, sql, *args):
+        if "corrective_efficacy_trials >= $3" in sql:                        # 2.5a consolidation_candidates
+            owner, kinds, trials_min = args[0], args[1], args[2]
+            out = []
+            for (o, k, s), v in self.rows.items():
+                if (o == owner and v.get("status") == "integrated" and k in kinds
+                        and v.get("corrective_strategy")
+                        and v.get("consolidated_procedure_id") is None
+                        and (v.get("corrective_efficacy_trials") or 0) >= trials_min):
+                    out.append({"kind": k, "subject": s, "observation": v.get("observation"),
+                                "reasoning": v.get("reasoning"),
+                                "corrective_strategy": v.get("corrective_strategy"),
+                                "strength": v.get("strength"), "evidence_count": v.get("evidence_count"),
+                                "last_reinforced": v.get("last_reinforced"),
+                                "eff_trials": v.get("corrective_efficacy_trials") or 0,
+                                "eff_score": v.get("corrective_efficacy_score") or 0.0})
+            return out
         if "FROM symbol_episodes" in sql and "verification_reason" in sql:    # _recent_thrash / digest
             if len(args) == 2:                           # (owner, limit)
                 owner, limit = args[0], args[1]
@@ -2034,3 +2089,120 @@ async def test_thrash_gate_unrelated_tasks_dont_hide_relevant_topic(monkeypatch)
     out = await refl.thrash_gate_for_decision(pool, "m", "back to the repo map", embedder=_EmbTopic(),
                                               action_ref="tG")
     assert len(out) == 1 and out[0]["trigger"] == "scoped"          # repo topic preserved despite newer math
+
+
+# ── Phase 2.5a Consolidation — graduate a validated hunch+strategy into a durable procedure (Michelle) ──
+def _seed_consolidation_ready(pool, *, kind="bias", subject="repeats a dead-end", strength=0.9, count=5,
+                              eff_trials=6, eff_score=5.0, strategy="[try-alternative] pivot",
+                              consolidated=None):
+    pool.rows[("m", kind, subject)] = {
+        "strength": strength, "evidence_count": count, "evidence_refs": "[]", "status": "integrated",
+        "last_reinforced": time.time(), "observation": f"I tend to {subject}", "reasoning": "acct",
+        "reasoning_embedding": [0.1] * 384, "corrective_strategy": strategy, "corrective_strategy_at": None,
+        "corrective_efficacy_trials": eff_trials, "corrective_efficacy_score": eff_score,
+        "consolidated_procedure_id": consolidated}
+
+
+@pytest.mark.asyncio
+async def test_consolidate_off_by_default(monkeypatch):
+    monkeypatch.setattr(config.settings, "reflection_consolidate_enabled", False)
+    pool = _Pool()
+    _seed_consolidation_ready(pool)
+    assert await refl.consolidate_validated_hunches(pool, "m", embedder=_Emb(), learning_enabled=True) == 0
+
+
+@pytest.mark.asyncio
+async def test_consolidation_candidates_gates(monkeypatch):
+    # Both gates: well-established (accuracy) AND rate >= 0.5 over >= 5 trials (efficacy, Michelle's C1).
+    monkeypatch.setattr(config.settings, "reflection_consolidate_enabled", True)
+    pool = _Pool()
+    _seed_consolidation_ready(pool, subject="ready", strength=0.9, eff_trials=6, eff_score=5.0)   # passes
+    _seed_consolidation_ready(pool, subject="too-few-trials", eff_trials=3, eff_score=3.0)        # trials<5
+    _seed_consolidation_ready(pool, subject="low-rate", eff_trials=6, eff_score=1.0)              # rate 0.17
+    _seed_consolidation_ready(pool, subject="moderate", strength=0.5, count=2, eff_trials=6, eff_score=5.0)
+    pool.rows[("m", "bias", "moderate")]["evidence_count"] = 2                                    # not well-est
+    cands = await refl.consolidation_candidates(pool, "m")
+    subs = {c["subject"] for c in cands}
+    assert subs == {"ready"}                                       # only the one clearing BOTH gates
+    assert cands[0]["efficacy_rate"] >= 0.5 and cands[0]["efficacy_trials"] >= 5
+
+
+@pytest.mark.asyncio
+async def test_consolidate_shadow_logs_but_mints_nothing(monkeypatch):
+    # Shadow (learning off): proposed consolidations are logged, but NO procedure is minted and the hunch is
+    # NOT marked consolidated — Michelle sees the ledger before anything changes her behaviour.
+    monkeypatch.setattr(config.settings, "reflection_consolidate_enabled", True)
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", False)
+    pool = _Pool()
+    _seed_consolidation_ready(pool)
+    n = await refl.consolidate_validated_hunches(pool, "m", embedder=_Emb(), learning_enabled=False)
+    assert n == 0 and pool.procedures == []
+    assert pool.rows[("m", "bias", "repeats a dead-end")]["consolidated_procedure_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_consolidate_learning_mints_and_retires(monkeypatch):
+    # Learning on: mint a symbol_procedure + mark the hunch consolidated (C2 — proposition retired).
+    monkeypatch.setattr(config.settings, "reflection_consolidate_enabled", True)
+    pool = _Pool()
+    _seed_consolidation_ready(pool, strategy="[try-alternative] pivot on repeat")
+    n = await refl.consolidate_validated_hunches(pool, "m", embedder=_Emb(), learning_enabled=True)
+    assert n == 1 and len(pool.procedures) == 1
+    proc = pool.procedures[0]
+    assert proc["metadata"] and "consolidation" in proc["metadata"]        # tagged source
+    assert "pivot on repeat" in proc["description"]                        # action carried into the procedure
+    pid = pool.rows[("m", "bias", "repeats a dead-end")]["consolidated_procedure_id"]
+    assert pid == proc["id"] and pid != -1                                 # real id linked (not the sentinel)
+
+
+@pytest.mark.asyncio
+async def test_consolidate_idempotent_skips_already_graduated(monkeypatch):
+    monkeypatch.setattr(config.settings, "reflection_consolidate_enabled", True)
+    pool = _Pool()
+    _seed_consolidation_ready(pool, consolidated=99)                       # already graduated
+    assert await refl.consolidation_candidates(pool, "m") == []           # excluded from candidates
+    assert await refl.consolidate_validated_hunches(pool, "m", embedder=_Emb(), learning_enabled=True) == 0
+
+
+@pytest.mark.asyncio
+async def test_consolidate_revalidates_under_lock(monkeypatch):
+    # Review P2: eligibility is re-checked UNDER the row lock, so a candidate whose evidence lapsed since
+    # selection (here: its strategy was cleared) does NOT mint or mark. _mint reads the live row, not the
+    # stale candidate dict.
+    monkeypatch.setattr(config.settings, "reflection_consolidate_enabled", True)
+    monkeypatch.setattr(config.settings, "procedures_enabled", True)
+    pool = _Pool()
+    _seed_consolidation_ready(pool, subject="lapsed")
+    stale = {"kind": "bias", "subject": "lapsed", "observation": "I tend to lapse",
+             "strategy": "[try-alternative] pivot", "confidence": 0.9, "efficacy_trials": 6,
+             "efficacy_rate": 0.83}                                    # looked eligible at selection time
+    pool.rows[("m", "bias", "lapsed")]["corrective_strategy"] = None   # ...but the strategy is now gone
+    pid = await refl._mint_consolidated_procedure(pool, "m", stale, _Emb())
+    assert pid is None and pool.procedures == []
+    assert pool.rows[("m", "bias", "lapsed")]["consolidated_procedure_id"] is None   # not marked
+
+
+@pytest.mark.asyncio
+async def test_consolidate_requires_procedures_enabled(monkeypatch):
+    # Review P2: minting would silence the hunch (C2 retire) but the procedure can't SURFACE when procedures
+    # are off — so don't graduate.
+    monkeypatch.setattr(config.settings, "reflection_consolidate_enabled", True)
+    monkeypatch.setattr(config.settings, "procedures_enabled", False)
+    pool = _Pool()
+    _seed_consolidation_ready(pool)
+    n = await refl.consolidate_validated_hunches(pool, "m", embedder=_Emb(), learning_enabled=True)
+    assert n == 0 and pool.procedures == []
+    assert pool.rows[("m", "bias", "repeats a dead-end")]["consolidated_procedure_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_consolidate_requires_usable_embedding(monkeypatch):
+    # Review P2: no embedder → _embed None → find_matching_procedures would exclude the NULL-embedding row, so
+    # the replacement could never surface. Leave the hunch unconsolidated for a retry.
+    monkeypatch.setattr(config.settings, "reflection_consolidate_enabled", True)
+    monkeypatch.setattr(config.settings, "procedures_enabled", True)
+    pool = _Pool()
+    _seed_consolidation_ready(pool)
+    n = await refl.consolidate_validated_hunches(pool, "m", embedder=None, learning_enabled=True)
+    assert n == 0 and pool.procedures == []
+    assert pool.rows[("m", "bias", "repeats a dead-end")]["consolidated_procedure_id"] is None   # not stuck

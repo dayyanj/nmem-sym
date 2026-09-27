@@ -7859,6 +7859,21 @@ class SymbolBridge:
                              self.effective_owner())
             except Exception as e:  # noqa: BLE001
                 log.debug("modulate strategy derivation failed: %s", e)
+        # Phase 2.5a Consolidation (the capstone): graduate a validated hunch+strategy (accurate AND
+        # efficacious) into a durable procedure. SHADOW (learning off) logs the proposed consolidations and
+        # mints nothing; learning on mints + retires the proposition. Own gate; fail-open.
+        if config.settings.reflection_consolidate_enabled:
+            try:
+                from nmem_sym import reflection
+                embedder = getattr(self._graph, "_embedder", None) or getattr(self._graph, "embedder", None)
+                c = await reflection.consolidate_validated_hunches(
+                    self._graph.pool, self.effective_owner(), embedder=embedder,
+                    learning_enabled=bool(config.settings.reflection_learning_enabled))
+                if c:
+                    log.info("[reflection] consolidated %d hunch(es) into procedures for %s", c,
+                             self.effective_owner())
+            except Exception as e:  # noqa: BLE001
+                log.debug("consolidation failed: %s", e)
 
     async def _do_dreamstate(self, target: dict | None = None) -> int | None:
         # B-ii: a contributor never runs dreamstate on the shared graph — this also catches the
