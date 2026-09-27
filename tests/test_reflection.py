@@ -82,6 +82,18 @@ class _Pool:
                 r.update(corrective_strategy=strat, corrective_strategy_at=now)
 
     async def fetchval(self, sql, *args):
+        if "corrective_strategy IS NOT NULL" in sql and "kind = ANY" in sql:  # modulate pre-check
+            owner, kinds = args[0], args[1]
+            for (o, k, _s), v in self.rows.items():
+                if (o == owner and v.get("status") == "integrated"
+                        and v.get("reasoning_embedding") is not None
+                        and v.get("corrective_strategy") and k in kinds):
+                    return 1
+            return None
+        if sql.strip().startswith("SELECT corrective_strategy"):             # modulate per-candidate fetch
+            owner, kind, subject = args[0], args[1], args[2]
+            r = self.rows.get((owner, kind, subject))
+            return r.get("corrective_strategy") if r else None
         if "SELECT 1 FROM symbol_self_observations" in sql:                   # surface pre-check
             owner = args[0]
             for (o, _k, _s), v in self.rows.items():
@@ -125,7 +137,8 @@ class _Pool:
             owner, limit = args[0], args[1]
             out = []
             for inf in self.influences.values():
-                if (inf["owner_agent"] == owner and inf["rung"] == "surface" and inf["cause"] is None):
+                if (inf["owner_agent"] == owner and inf["rung"] in ("surface", "modulate")
+                        and inf["cause"] is None):
                     obs = self.rows.get((owner, inf["obs_kind"], inf["obs_subject"]))
                     if obs is None:                                          # JOIN drops a missing hunch
                         continue
@@ -1222,3 +1235,89 @@ async def test_modulate_derive_failure_writes_nothing(monkeypatch):
     monkeypatch.setattr(refl, "_llm_derive_strategies", failed)
     assert await refl.derive_corrective_strategies(pool, "m", ["http://x"], "model") == 0
     assert pool.rows[("m", "drift", "assumption")]["corrective_strategy"] is None
+
+
+# ── Phase 2.3b Modulate — decision-time injection + resolver widening ────────────────────────────────
+def _mod_hit(kind, subject, strength, count, sim=0.6):
+    return {"kind": kind, "subject": subject, "observation": f"I tend to {subject}", "reasoning": "r",
+            "status": "integrated", "strength": strength, "evidence_count": count,
+            "last_reinforced": None, "similarity": sim}
+
+
+@pytest.mark.asyncio
+async def test_modulate_for_decision_off_by_default(monkeypatch):
+    monkeypatch.setattr(config.settings, "reflection_modulate_enabled", False)
+    pool = _Pool()
+    assert await refl.modulate_for_decision(pool, "m", "some context", embedder=_Emb()) == []
+
+
+@pytest.mark.asyncio
+async def test_modulate_injects_strategy_and_records_influence(monkeypatch):
+    monkeypatch.setattr(config.settings, "reflection_modulate_enabled", True)
+    pool = _Pool()
+    # an integrated, vectorized, approach-bearing hunch WITH a stored strategy (moderate+ confidence)
+    _seed_modulate_obs(pool, kind="bias", subject="path-fixation", strength=0.6,
+                       corrective_strategy="[try-alternative] on a 404, pivot to a broad search")
+    pool.rows[("m", "bias", "path-fixation")]["evidence_count"] = 3   # push above tentative
+
+    async def fake_similar(pool_, owner, query, **k):
+        assert k.get("status") == "integrated"
+        return [_mod_hit("bias", "path-fixation", 0.6, 3)]
+
+    monkeypatch.setattr(refl, "find_similar_self_observations", fake_similar)
+    out = await refl.modulate_for_decision(pool, "m", "trying the repo again", embedder=_Emb(),
+                                           action_ref="turnM")
+    assert len(out) == 1
+    assert out[0]["strategy"].startswith("[try-alternative]")          # the bespoke step is returned
+    assert out[0]["kind"] == "bias" and "confidence_label" in out[0]
+    pend = await refl.pending_influences(pool, "m", "turnM")
+    assert len(pend) == 1 and pend[0]["rung"] == "modulate"            # provenance recorded as MODULATE
+
+
+@pytest.mark.asyncio
+async def test_modulate_skips_tentative_nonapproach_and_strategyless(monkeypatch):
+    monkeypatch.setattr(config.settings, "reflection_modulate_enabled", True)
+    pool = _Pool()
+    # eligible only: bias hunch w/ strategy + moderate conf. Others must be skipped.
+    _seed_modulate_obs(pool, kind="strength", subject="synthesis", strength=0.9,
+                       corrective_strategy="[verify] x")             # not approach-bearing
+    _seed_modulate_obs(pool, kind="calibration", subject="tentative-one", strength=0.34,
+                       corrective_strategy="[verify] y")             # tentative (n=1 low)
+    pool.rows[("m", "calibration", "tentative-one")]["evidence_count"] = 1
+    _seed_modulate_obs(pool, kind="drift", subject="no-strategy", strength=0.6)   # strategy None
+    pool.rows[("m", "drift", "no-strategy")]["evidence_count"] = 3
+
+    async def fake_similar(pool_, owner, query, **k):
+        return [_mod_hit("strength", "synthesis", 0.9, 5),
+                _mod_hit("calibration", "tentative-one", 0.34, 1),
+                _mod_hit("drift", "no-strategy", 0.6, 3)]
+
+    monkeypatch.setattr(refl, "find_similar_self_observations", fake_similar)
+    out = await refl.modulate_for_decision(pool, "m", "ctx", embedder=_Emb(), action_ref="t2")
+    assert out == []                                                   # nothing eligible
+    assert await refl.pending_influences(pool, "m", "t2") == []
+
+
+@pytest.mark.asyncio
+async def test_resolver_scores_modulate_influences_too(monkeypatch):
+    # 2.3b: the deliberation resolver now judges rung='modulate' influences (accuracy), same as surface.
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", False)   # shadow
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="path-fixation", strength=0.6,
+                       corrective_strategy="[try-alternative] pivot")
+    iid = await refl.record_influence(pool, "m", "bias", "path-fixation",
+                                      action_ref="turnM", rung="modulate", confidence=0.5)
+    assert iid is not None
+
+    async def fake_judge(backends, model, hunches, digest, timeout_s):
+        return {0: {"verdict": "confirmed", "reason": None}}
+
+    async def fat_digest(pool_, owner, **k):
+        return {"episodes": [{"id": i} for i in range(5)], "calibration": {"confirmed": {"n": 3}}}
+
+    monkeypatch.setattr(refl, "_llm_judge_hunches", fake_judge)
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", fat_digest)
+    n = await refl.resolve_surface_influences(pool, "m", ["http://x"], "model")
+    assert n == 1                                                      # the modulate influence was resolved
+    assert pool.influences[iid]["cause"] == "confirmed"
+    assert pool.influences[iid]["applied"] is False                    # shadow: recorded, belief frozen

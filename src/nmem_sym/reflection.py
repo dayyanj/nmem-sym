@@ -711,6 +711,72 @@ async def surface_for_decision(pool, owner_agent: str, context, *, embedder=None
     return out
 
 
+async def modulate_for_decision(pool, owner_agent: str, context, *, embedder=None,
+                                action_ref=None) -> list[dict]:
+    """Phase 2.3 Modulate (front half): at decision time, find the MOST relevant INTEGRATED approach-bearing
+    hunch (moderate+ confidence) that carries a pre-derived corrective_strategy, and return it as ONE
+    concrete strategy PROPOSITION for the host to inject ('you've noted X; a concrete step that tends to
+    help: Y'), recording a `modulate` influence for the spine to score. Unlike Surface's bare 'you've noted
+    X', Modulate offers the bespoke corrective step derived off-path (2.3a) — still propositional, never
+    imperative. ONE per turn (never a wall stacked on Surface). moderate+ only (tentative → Surface only).
+    Inert unless reflection_modulate_enabled; fail-open → [] (never blocks the turn)."""
+    if not config.settings.reflection_modulate_enabled:
+        return []
+    if not context or not str(context).strip():
+        return []
+    floor = float(config.settings.reflection_surface_sim_floor)   # reuse Surface's relevance floor
+    import asyncio
+    try:
+        await _ensure_table(pool)
+        # Cheap pre-check: skip the per-turn embed + vector search when there is NO integrated approach-
+        # bearing hunch WITH a derived strategy to offer (the common case until 2.3a has filled some in).
+        has_any = await pool.fetchval(
+            "SELECT 1 FROM symbol_self_observations WHERE owner_agent=$1 AND status='integrated' "
+            "AND reasoning_embedding IS NOT NULL AND corrective_strategy IS NOT NULL "
+            "AND kind = ANY($2::text[]) LIMIT 1", owner_agent, list(_FAILURE_KINDS))
+        if not has_any:
+            return []
+        qvec = await asyncio.to_thread(_embed, embedder, str(context)[:2000])   # embed OFF the event loop
+        if not qvec:
+            return []
+        hits = await find_similar_self_observations(
+            pool, owner_agent, qvec, limit=8, min_sim=floor, status="integrated")
+    except Exception as e:  # noqa: BLE001
+        log.debug("modulate retrieve failed: %s", e)
+        return []
+    chosen = None
+    for h in hits:                                       # top relevant approach-bearing, moderate+, with a strategy
+        if h["kind"] not in _FAILURE_KINDS:
+            continue
+        conf, label = _confidence(float(h.get("strength") or 0.0), int(h.get("evidence_count") or 0))
+        if label == "tentative":                         # Modulate needs moderate+ (design: moderately held+)
+            continue
+        try:
+            strat = await pool.fetchval(
+                "SELECT corrective_strategy FROM symbol_self_observations "
+                "WHERE owner_agent=$1 AND kind=$2 AND subject=$3", owner_agent, h["kind"], h["subject"])
+        except Exception as e:  # noqa: BLE001
+            log.debug("modulate strategy fetch failed: %s", e)
+            return []
+        if not strat:
+            continue
+        chosen = {"kind": h["kind"], "subject": h["subject"], "observation": h["observation"],
+                  "confidence": conf, "confidence_label": label, "strategy": strat,
+                  "similarity": h.get("similarity")}
+        break
+    if chosen is None:
+        return []
+    if action_ref is None:
+        import uuid
+        action_ref = "modulate:" + uuid.uuid4().hex
+    try:
+        await record_influence(pool, owner_agent, chosen["kind"], chosen["subject"],
+                               action_ref=action_ref, rung="modulate", confidence=chosen["confidence"])
+    except Exception as e:  # noqa: BLE001
+        log.debug("modulate influence record failed: %s", e)
+    return [chosen]
+
+
 # ── Phase 2.0: the learning spine — acting on a hunch scores the hunch ─────────────────────────────
 async def _compute_action_outcome(pool, owner_agent: str, kind: str, subject: str, *, confirmed: bool,
                                   weight: float = 1.0, refute_reason: str | None = None) -> dict | None:
@@ -989,11 +1055,13 @@ async def _llm_judge_hunches(backends: list, model: str, hunches: list[dict], di
 
 async def resolve_surface_influences(pool, owner_agent: str, backends: list, model: str, *,
                                      max_items: int = 12, timeout_s: float = 30.0) -> int:
-    """Phase 2.1b (Surface back half — closes the loop): judge recent PENDING surface influences against
-    the agent's reasoning record and resolve them (confirmed / refuted / abstain, conservative). One
-    judgment per HUNCH scores it at most once even if it was surfaced across several turns (the sibling
-    influences resolve as provenance-only). Runs on the reflection cadence; the strength change applies only
-    when reflection_learning_enabled (else shadow). Bounded, fail-open → 0."""
+    """Phase 2.1b / 2.3b (deliberation back half — closes the loop): judge recent PENDING DECISION-TIME
+    influences (rung 'surface' AND 'modulate') against the agent's reasoning record and resolve them
+    (confirmed / refuted / abstain, conservative). Both rungs score HUNCH ACCURACY the same way — Surface
+    asks 'did I heed/ignore X and did it bear out', Modulate 'did the pattern the corrective step targets
+    hold' — so one judgment per HUNCH scores it at most once even if it was surfaced AND modulated across
+    turns (the sibling influences resolve as provenance-only). Runs on the reflection cadence; the strength
+    change applies only when reflection_learning_enabled (else shadow). Bounded, fail-open → 0."""
     if not backends or not model:
         return 0
     try:
@@ -1003,7 +1071,7 @@ async def resolve_surface_influences(pool, owner_agent: str, backends: list, mod
             "FROM symbol_self_observation_influences i "
             "JOIN symbol_self_observations o ON o.owner_agent = i.owner_agent "
             "  AND o.kind = i.obs_kind AND o.subject = i.obs_subject "
-            "WHERE i.owner_agent = $1 AND i.rung = 'surface' AND i.cause IS NULL "
+            "WHERE i.owner_agent = $1 AND i.rung IN ('surface','modulate') AND i.cause IS NULL "
             "ORDER BY i.created_at ASC LIMIT $2", owner_agent, int(max_items))
     except Exception as e:  # noqa: BLE001
         log.debug("resolve_surface_influences fetch failed: %s", e)
