@@ -833,14 +833,24 @@ async def resolve_goal(
         WHERE id = $1
           AND ($4::text IS NULL OR owner_agent = $4)
           AND ($6::text[] IS NULL OR status = ANY($6))
+          AND ($6::text[] IS NOT NULL OR status NOT IN ('achieved', 'failed', 'abandoned'))
         RETURNING id, source_ref
     """, goal_id, status,
         json.dumps(procedure_ids) if procedure_ids else None,
         owner_agent, plan_terminal,
         list(require_status) if require_status is not None else None,
     )
-    if resolved is None and (owner_agent is not None or require_status is not None):
-        return   # not ours, or the atomic status guard didn't match — resolve/emit/reward nothing
+    # T070: on the UNCONDITIONAL path (require_status None) never re-resolve an already-terminal goal.
+    # That path used to fire on WHERE id=$1 regardless of status, so a repeated terminal transition
+    # re-ran the procedure reward + re-propagated, inflating A2 trial/reward EWMA off ONE achievement.
+    # The `status NOT IN (terminal)` conjunct is GATED on require_status being NULL, so a caller that
+    # EXPLICITLY governs the allowed source statuses keeps full control — update_goal_progress passes
+    # NON_ACHIEVED_STATUSES to RECOVER a 'failed'/'abandoned' parent to 'achieved' when a reopened child
+    # later succeeds, and remedy's notify-after-terminalize passes the status it just set. On ANY
+    # no-match (not ours / require miss / already-terminal-unconditional / absent) resolve, emit, reward,
+    # and propagate NOTHING. ('shelved' is a plan_state, not a status → a shelved goal still resolves.)
+    if resolved is None:
+        return
 
     # T123 v2: a goal that ACHIEVED against a shelved boundary proves the wall is GONE → fully clear
     # the boundary (drop its cost row + lift topic suppression). This is the ONLY full clear; a scout

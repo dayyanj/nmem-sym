@@ -235,6 +235,97 @@ async def test_resolve_goal_require_status_short_circuits(monkeypatch):
     assert calls["parent_lookup"] == 0
 
 
+@pytest.mark.asyncio
+async def test_resolve_goal_terminal_is_idempotent(monkeypatch):
+    """T070: re-resolving an ALREADY-TERMINAL goal must reward/propagate NOTHING — even UNSCOPED (no
+    owner_agent, no require_status), the path that previously fired on WHERE id=$1 regardless of
+    status and double-rewarded the goal's procedures (parent propagation could also revisit a terminal
+    ancestor). The UPDATE's `status NOT IN (terminal)` guard returns no row → short-circuit."""
+    calls = {"update": 0, "reward": 0, "parent_lookup": 0}
+
+    class _P:
+        async def fetchrow(self, sql, *a):
+            if sql.strip().startswith("UPDATE symbol_goals"):
+                calls["update"] += 1
+                assert "status NOT IN ('achieved', 'failed', 'abandoned')" in sql
+                return None                      # already terminal → guard matched nothing
+            if "parent_id" in sql:
+                calls["parent_lookup"] += 1
+                return {"parent_id": 9, "parent_owner": None}
+            return None
+
+        async def execute(self, sql, *a):
+            pass
+
+    async def _count_reward(*a, **k):
+        calls["reward"] += 1
+    monkeypatch.setattr(goals_mod, "_reward_goal_procedures", _count_reward)
+
+    # UNSCOPED terminal re-resolve — the exact double-reward path T070 fixes.
+    await goals_mod.resolve_goal(_P(), 1, "achieved")
+    assert calls["update"] == 1
+    assert calls["reward"] == 0          # no double-reward
+    assert calls["parent_lookup"] == 0   # no re-propagation
+
+
+@pytest.mark.asyncio
+async def test_resolve_goal_recovery_with_require_status_bypasses_terminal_guard(monkeypatch):
+    """T070 (codex): the terminal guard is GATED on require_status being NULL, so a caller that
+    EXPLICITLY governs source status keeps control — update_goal_progress recovers a 'failed' parent
+    to 'achieved' with require_status=NON_ACHIEVED_STATUSES (which includes 'failed'/'abandoned'). That
+    genuine recovery transition must still fire (+ reward)."""
+    calls = {"update": 0, "reward": 0}
+
+    class _P:
+        async def fetchrow(self, sql, *a):
+            if sql.strip().startswith("UPDATE symbol_goals"):
+                calls["update"] += 1
+                assert "$6::text[] IS NOT NULL OR status NOT IN" in sql  # guard is require_status-gated
+                return {"id": 1, "source_ref": None}       # recovery matched (failed ∈ NON_ACHIEVED)
+            if "parent_id" in sql:
+                return {"parent_id": None, "parent_owner": None}
+            return None
+
+        async def execute(self, sql, *a):
+            pass
+
+    async def _count(*a, **k):
+        calls["reward"] += 1
+    monkeypatch.setattr(goals_mod, "_reward_goal_procedures", _count)
+    monkeypatch.setattr(sym_config.settings, "utility_plasticity_enabled", True)
+    await goals_mod.resolve_goal(_P(), 1, "achieved", require_status=goals_mod.NON_ACHIEVED_STATUSES)
+    assert calls["update"] == 1
+    assert calls["reward"] == 1          # recovery is a genuine transition → DID reward
+
+
+@pytest.mark.asyncio
+async def test_resolve_goal_notify_only_on_already_terminal_with_require_status(monkeypatch):
+    """T070 (codex): remedy._abandon/_give_up_boundary terminalize with their OWN atomic UPDATE, then
+    call resolve_goal purely for viz + parent propagation. Passing require_status=(the set status,)
+    bypasses the unconditional terminal guard so those side-effects still fire (credit_procedures=False
+    → no reward)."""
+    calls = {"update": 0, "parent_lookup": 0}
+
+    class _P:
+        async def fetchrow(self, sql, *a):
+            if sql.strip().startswith("UPDATE symbol_goals"):
+                calls["update"] += 1
+                return {"id": 1, "source_ref": None}       # already 'abandoned' + require matched
+            if "parent_id" in sql:
+                calls["parent_lookup"] += 1
+                return {"parent_id": None, "parent_owner": None}   # no parent → stop after lookup
+            return None
+
+        async def execute(self, sql, *a):
+            pass
+
+    await goals_mod.resolve_goal(_P(), 1, "abandoned", credit_procedures=False,
+                                 require_status=("abandoned",))
+    assert calls["update"] == 1
+    # Reached the parent-propagation step (didn't short-circuit) → the notify side-effects are preserved.
+    assert calls["parent_lookup"] == 1
+
+
 # ── T036: the stashed lesson reaches the planner ─────────────────────────────────────
 
 @pytest.mark.asyncio

@@ -238,8 +238,10 @@ async def _give_up_boundary(pool, agent_id: str, goal_id, boundary_key: str, les
             goal_id, agent_id or "")
         if abrow is not None:
             from .goals import resolve_goal
-            await resolve_goal(pool, goal_id, "abandoned",
-                               owner_agent=(agent_id or None), credit_procedures=False)
+            # Already 'abandoned' (atomic UPDATE above); resolve_goal is only for viz + parent
+            # propagation. require_status=('abandoned',) bypasses the T070 terminal guard (T070 fix).
+            await resolve_goal(pool, goal_id, "abandoned", owner_agent=(agent_id or None),
+                               credit_procedures=False, require_status=("abandoned",))
     except Exception as e:  # noqa: BLE001
         log.debug("give-up: goal %s abandon/stamp failed: %s", goal_id, e)
     log.info("give-up: capability boundary %r exhausted — topic suppressed, goal %s terminated (T123)",
@@ -380,8 +382,11 @@ async def _abandon(pool, goal_id, agent_id: str) -> str:
     if row is None:
         return "abandon_deferred"     # gone, not-failed, shelved (T123 v2), or concurrently changed
     from .goals import resolve_goal
-    await resolve_goal(pool, goal_id, "abandoned",
-                       owner_agent=(agent_id or None), credit_procedures=False)
+    # This goal is ALREADY 'abandoned' (our atomic UPDATE above); resolve_goal is called ONLY for its
+    # viz emit + parent-progress propagation. Pass require_status=('abandoned',) so it bypasses the
+    # T070 unconditional terminal guard (which would otherwise no-op the notify on the terminal row).
+    await resolve_goal(pool, goal_id, "abandoned", owner_agent=(agent_id or None),
+                       credit_procedures=False, require_status=("abandoned",))
     log.info("remedy: abandoned goal %s (goal_ill_posed, retries exhausted)", goal_id)
     return "abandoned"
 
