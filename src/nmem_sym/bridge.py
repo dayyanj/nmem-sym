@@ -1430,6 +1430,8 @@ class SymbolBridge:
             # runs on the SAME connection inside that lock, so the dedup guarantee holds
             # without needing a schema migration.
             async with pool.acquire() as conn:
+                # READ COMMITTED (the PG default) is load-bearing here: the post-lock SELECT
+                # must take a fresh snapshot so the waiter sees the first txn's committed row.
                 async with conn.transaction():
                     await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", norm)
                     existing = await conn.fetchval(
