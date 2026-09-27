@@ -308,6 +308,14 @@ async def _ensure_table(pool_or_conn) -> bool:
         # parity as last_decayed: an EXISTING table won't gain it from CREATE IF NOT EXISTS.
         await pool_or_conn.execute(
             "ALTER TABLE symbol_relational_edges ADD COLUMN IF NOT EXISTS outbound_events INTEGER NOT NULL DEFAULT 0")
+        # Make the reciprocity gate RETROACTIVE (migration 059 parity for standalone deploys / codex):
+        # demote any already-grounded moltbook bond with NO self-initiated evidence — the gate only
+        # fires on the next consolidation, so a bond grounded before the gate existed would stay
+        # trusted. Scoped to the reciprocation-gated sources; idempotent (a re-run matches nothing).
+        await pool_or_conn.execute(
+            "UPDATE symbol_relational_edges SET status = 'speculative' "
+            "WHERE status = 'grounded' AND outbound_events = 0 AND source_kinds ?| $1::text[]",
+            list(RECIPROCATION_GATED_SOURCE_KINDS))
         await pool_or_conn.execute(RELATIONAL_EPISODES_TABLE_SQL)   # distinct-instance episode set
         # Lazy-init parity with migration 025: seed synthetic episodes for pre-existing
         # beliefs so the absolute episode_count doesn't demote them after upgrade (codex P1).

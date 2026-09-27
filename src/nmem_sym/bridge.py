@@ -973,7 +973,7 @@ class SymbolBridge:
 
     async def record_comms_response(self, *, utterance_id: int, source: str,
                                     action_type: str, outcome_strength: float,
-                                    answered: bool = True, answer_text: str | None = None) -> None:
+                                    answered: bool = True, answer_text: str | None = None) -> bool:
         """Phase 1 return-loop: close a delivered utterance with how the human's reply landed.
         The host correlates a founder turn to a delivered utterance, scores it in [0,1], and
         calls this. Effects, all best-effort:
@@ -986,9 +986,11 @@ class SymbolBridge:
           4. (slice 3b, ask_answer_integration) if the closed row is an ASK that was answered,
              route the reply's CONTENT into memory as an attributed claim and discharge the
              originating uncertainty — `answer_text` is the raw reply the host captured.
-        No-op without a graph."""
+        Returns True iff this call actually transitioned a delivered row (so a wrapper can report a
+        real success/no-op — codex); False on no-graph / already-closed / a failed update. No-op
+        without a graph."""
         if self._graph is None:
-            return
+            return False
         pool = self._graph.pool
         # Idempotency: only learn + relieve when THIS call actually transitioned a delivered
         # row. A duplicate/raced correlation (row already answered|ignored) returns False → we
@@ -999,9 +1001,9 @@ class SymbolBridge:
                                                  answered=answered)
         except Exception as e:
             log.warning("record_comms_response: pending update failed: %s", e)
-            return
+            return False
         if not transitioned:
-            return
+            return False
         # Guard (codex): a REQUEST-ACTION closes via record_request_result (which resolves its
         # acquisition goal WITHOUT force-discharging competence — the verified-recovery contract).
         # If a host ever misroutes a request's reply through THIS human/comms path, the drive
@@ -1013,7 +1015,7 @@ class SymbolBridge:
         except Exception:
             row_sa = None
         if row_sa == "request_action":
-            return
+            return True     # it DID transition the row; just skips the comms discharge/integration
         try:
             from .surprise import appraise_outcome
             await appraise_outcome(pool, source=f"comms:{source}", action_type=action_type,
@@ -1047,6 +1049,7 @@ class SymbolBridge:
                 await self._integrate_relate_reciprocation(pool, utterance_id, outcome_strength)
             except Exception as e:
                 log.warning("record_comms_response: RELATE reciprocation failed: %s", e)
+        return True     # this call transitioned a delivered row and ran its effects
 
     async def _integrate_ask_answer(self, pool, utterance_id: int, answer_text: str | None) -> None:
         """Close an answered ASK (slice 3b): if the delivered row is an ASK, route the reply's
@@ -3882,17 +3885,29 @@ class SymbolBridge:
         if self._graph is None:
             return False
         try:
-            from nmem_sym.pending import find_delivered_moltbook_reply
+            from nmem_sym.pending import (find_delivered_moltbook_reply,
+                                          mark_moltbook_reply_response)
             from nmem_sym.relational_producers import _MOLTBOOK_VALENCE
-            found = await find_delivered_moltbook_reply(self._graph.pool, post_id=post_id)
+            # Correlate to OUR delivered reply on this thread — matched by PEER (a response from Alice
+            # must not close our reply to Bob) and de-duped by the INBOUND interaction (a replayed
+            # notification can't credit a second reply); both codex. Returns None → a cold contact
+            # (we never replied here) OR this interaction already credited a reply → nothing to do.
+            found = await find_delivered_moltbook_reply(
+                self._graph.pool, post_id=post_id, peer_name=peer_name,
+                interaction_ref=interaction_ref)
             if found is None:
-                return False       # we never replied on this thread → a cold contact, not a response
+                return False
             v = _MOLTBOOK_VALENCE.get(kind, 0.3)
             strength = max(0.0, min(1.0, (v + 1.0) / 2.0)) if v >= 0 else 0.0
-            await self.record_comms_response(
+            transitioned = await self.record_comms_response(
                 utterance_id=int(found["id"]), source="drive:social",
                 action_type="moltbook_reply", outcome_strength=strength, answered=True)
-            return True
+            # Success = we actually closed a delivered reply (codex: don't report success on a raced
+            # no-op). Only then stamp the crediting interaction so a replay can't credit again.
+            if transitioned:
+                await mark_moltbook_reply_response(self._graph.pool, int(found["id"]),
+                                                   interaction_ref)
+            return bool(transitioned)
         except Exception:  # noqa: BLE001 — a host-facing seam must never raise into the host
             log.debug("record_moltbook_response failed (non-fatal)", exc_info=True)
             return False

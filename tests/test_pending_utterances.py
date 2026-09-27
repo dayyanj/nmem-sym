@@ -199,30 +199,77 @@ async def test_mint_moltbook_reply_broadcast_and_guards():
 # ── find_delivered_moltbook_reply (T124 reciprocation return-loop) ─────────
 
 @pytest.mark.asyncio
-async def test_find_delivered_moltbook_reply():
+async def test_find_delivered_moltbook_reply_matches_post_and_peer():
+    # PEER match (codex): a response from Scout42 finds OUR reply to Scout42, never our reply to Bob
+    # on the same post. A fake that models the WHERE post + peer filter the query encodes.
+    import json
+
     from nmem_sym import pending
     from nmem_sym.pending import find_delivered_moltbook_reply
-    pending._table_ready = True                      # skip DDL; exercise the lookup only
+    pending._table_ready = True
+
+    class _Pool:
+        # a padded stored handle (" Scout42 ") must still match — mirrors lower(trim(stored)) (codex P3)
+        delivered = [(7, "p9", " Scout42 "), (8, "p9", "bob")]   # two of our replies on ONE post
+        async def execute(self, sql, *a):
+            return None
+        async def fetchrow(self, sql, *a):
+            assert "action_type = 'moltbook_reply'" in sql and "status = 'delivered'" in sql
+            assert "trim(" in sql                              # both sides normalized
+            post, peer_lc, _iref = a[0], a[1], a[2]
+            for rid, p, pl in self.delivered:
+                if p == post and (peer_lc == "" or pl.strip().lower() == peer_lc):
+                    return {"id": rid,
+                            "substance": json.dumps({"moltbook_peer": pl, "moltbook_post_id": p})}
+            return None
+
+    pool = _Pool()
+    assert (await find_delivered_moltbook_reply(pool, post_id="p9", peer_name="Scout42"))["id"] == 7
+    assert (await find_delivered_moltbook_reply(pool, post_id="p9", peer_name="bob"))["id"] == 8
+    # a peer we never replied to on this post → None (a cold contact)
+    assert await find_delivered_moltbook_reply(pool, post_id="p9", peer_name="stranger") is None
+    # empty post_id → None (no query attempted)
+    assert await find_delivered_moltbook_reply(pool, post_id="") is None
+
+
+@pytest.mark.asyncio
+async def test_find_delivered_moltbook_reply_passes_interaction_ref_for_idempotency():
+    # The interaction_ref threads into the query (the NOT EXISTS de-dupe against substance.response_ref);
+    # verify it reaches the SQL so a replayed interaction can be excluded server-side.
+    from nmem_sym import pending
+    from nmem_sym.pending import find_delivered_moltbook_reply
+    pending._table_ready = True
+    seen = {}
 
     class _Pool:
         async def execute(self, sql, *a):
             return None
         async def fetchrow(self, sql, *a):
-            # the query targets OUR delivered moltbook replies, keyed by the post we replied on
-            assert "recipient_kind = 'moltbook'" in sql and "status = 'delivered'" in sql
-            assert "action_type = 'moltbook_reply'" in sql
-            if a[0] == "p9":
-                return {"id": 7,
-                        "substance": '{"moltbook_peer": "Scout42", "moltbook_post_id": "p9"}'}
+            seen["args"] = a
+            assert "response_ref" in sql                 # idempotency guard is in the query
             return None
 
-    pool = _Pool()
-    found = await find_delivered_moltbook_reply(pool, post_id="p9")
-    assert found == {"id": 7, "peer_name": "Scout42"}
-    # a thread we never replied to → None (a cold contact, not a response to us)
-    assert await find_delivered_moltbook_reply(pool, post_id="nope") is None
-    # empty post_id → None (no query attempted)
-    assert await find_delivered_moltbook_reply(pool, post_id="") is None
+    await find_delivered_moltbook_reply(pool := _Pool(), post_id="p1", peer_name="X",
+                                        interaction_ref="c42")
+    assert seen["args"] == ("p1", "x", "c42")            # post, case-folded peer, interaction_ref
+
+
+@pytest.mark.asyncio
+async def test_mark_moltbook_reply_response_stamps_ref():
+    from nmem_sym import pending
+    from nmem_sym.pending import mark_moltbook_reply_response
+    calls = []
+
+    class _Pool:
+        async def execute(self, sql, *a):
+            calls.append((sql, a))
+
+    await mark_moltbook_reply_response(_Pool(), 7, "c42")
+    assert calls and "response_ref" in calls[0][0] and calls[0][1] == (7, "c42")
+    # empty ref → no write (nothing to de-dupe on)
+    calls.clear()
+    await mark_moltbook_reply_response(_Pool(), 7, "")
+    assert calls == []
 
 
 # ── consider_utterance (store) ───────────────────────────────────

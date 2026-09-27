@@ -759,27 +759,46 @@ async def mint_moltbook_reply(pool, *, peer_name: str, text: str, post_id: str =
         return None
 
 
-async def find_delivered_moltbook_reply(pool, *, post_id: str) -> dict | None:
-    """Return the most-recent DELIVERED moltbook reply the agent posted on ``post_id`` (our own
-    outreach still awaiting a response), or ``None``. The T124 reciprocation return-loop uses this:
-    when a peer responds on a thread we replied to, this locates OUR utterance to close
-    (bridge.record_moltbook_response). Matches the substance target the sink delivered against;
-    a still-'delivered' row only (a row already closed by an earlier response is skipped, so a
-    second peer reply on the same thread doesn't re-credit)."""
+async def find_delivered_moltbook_reply(pool, *, post_id: str, peer_name: str = "",
+                                        interaction_ref: str = "") -> dict | None:
+    """Return the most-recent DELIVERED moltbook reply the agent posted on ``post_id`` — to the given
+    ``peer_name`` when supplied — that is still awaiting a response, or ``None``. The T124
+    reciprocation return-loop uses this: when a peer responds on a thread we replied to, this locates
+    OUR utterance to close (bridge.record_moltbook_response).
+
+    Two correlation guards (codex):
+      • PEER match — a response from Alice must not close our reply to Bob on the same post. When
+        ``peer_name`` is given, only replies addressed to that peer are eligible; BOTH sides are
+        trimmed + case-folded so a handle stored with stray padding still matches (codex). Empty
+        peer = post-only match (broadcast/unknown).
+      • INTERACTION idempotency — a replayed inbound interaction must not credit a SECOND delivered
+        reply. When ``interaction_ref`` is given, this returns nothing if that exact interaction has
+        already closed a reply on this (post, peer) — the credited row carries it as
+        ``substance.response_ref`` (stamped by mark_moltbook_reply_response).
+    Only a still-'delivered' row is returned (an already-closed reply is never re-credited)."""
     pid = str(post_id or "").strip()
     if not pid or not await _ensure_table(pool):
         return None
+    peer_lc = (peer_name or "").strip().lower()
+    iref = str(interaction_ref or "").strip()
     try:
         row = await pool.fetchrow(
             """
-            SELECT id, substance FROM symbol_pending_utterances
-            WHERE recipient_kind = 'moltbook' AND action_type = 'moltbook_reply'
-              AND status = 'delivered'
-              AND substance->>'moltbook_post_id' = $1
-            ORDER BY delivered_at DESC NULLS LAST, id DESC
+            SELECT id, substance FROM symbol_pending_utterances u
+            WHERE u.recipient_kind = 'moltbook' AND u.action_type = 'moltbook_reply'
+              AND u.status = 'delivered'
+              AND u.substance->>'moltbook_post_id' = $1
+              AND ($2 = '' OR lower(trim(u.substance->>'moltbook_peer')) = $2)
+              AND NOT ($3 <> '' AND EXISTS (
+                  SELECT 1 FROM symbol_pending_utterances c
+                  WHERE c.recipient_kind = 'moltbook' AND c.action_type = 'moltbook_reply'
+                    AND c.substance->>'moltbook_post_id' = $1
+                    AND ($2 = '' OR lower(trim(c.substance->>'moltbook_peer')) = $2)
+                    AND c.substance->>'response_ref' = $3))
+            ORDER BY u.delivered_at DESC NULLS LAST, u.id DESC
             LIMIT 1
             """,
-            pid,
+            pid, peer_lc, iref,
         )
     except Exception as e:  # noqa: BLE001
         log.warning("find_delivered_moltbook_reply failed for post %s: %s", pid, e)
@@ -793,6 +812,24 @@ async def find_delivered_moltbook_reply(pool, *, post_id: str) -> dict | None:
         except (ValueError, TypeError):
             sub = {}
     return {"id": row["id"], "peer_name": (sub or {}).get("moltbook_peer", "")}
+
+
+async def mark_moltbook_reply_response(pool, utterance_id: int, interaction_ref: str) -> None:
+    """Stamp the inbound interaction that closed a moltbook reply onto its row
+    (``substance.response_ref``) so a replay of that same interaction can't credit another reply
+    (T124 reciprocation idempotency — see find_delivered_moltbook_reply). Best-effort no-op on
+    empty ref / failure."""
+    iref = str(interaction_ref or "").strip()
+    if not iref:
+        return
+    try:
+        await pool.execute(
+            "UPDATE symbol_pending_utterances "
+            "SET substance = COALESCE(substance, '{}'::jsonb) || jsonb_build_object('response_ref', $2::text) "
+            "WHERE id = $1",
+            utterance_id, iref)
+    except Exception as e:  # noqa: BLE001
+        log.warning("mark_moltbook_reply_response failed for #%s: %s", utterance_id, e)
 
 
 async def record_response(pool, utterance_id: int, outcome_strength: float,
