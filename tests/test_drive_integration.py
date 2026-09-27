@@ -17,6 +17,7 @@ from nmem_sym import config as sym_config
 from nmem_sym import drive_registry as reg
 from nmem_sym.drive_registry import GROUNDING_TARGET_PREDICATE
 from nmem_sym.drives import DriveAccumulator, Intent
+from nmem_sym import integration
 from nmem_sym.integration import (
     SensoryGroundingReconciler, _effective_confidence,
     PROMOTE_CONFIDENCE, CONFIRM_CONFIDENCE, REVOKE_CONFIDENCE,
@@ -32,7 +33,13 @@ class _FakeConn:
     def __init__(self, rows):
         self._rows = rows
 
-    async def fetch(self, _query, _limit):
+    async def fetch(self, query, arg):
+        # T090: the reconciler now issues a SECOND query (WHERE id = ANY($1)) to re-scan tracked
+        # clusters that fell outside the top-N confidence window. Distinguish it by shape and
+        # filter by id; the ordered-limit scan still returns everything (production slices it).
+        if "ANY(" in query:
+            ids = set(arg)
+            return [r for r in self._rows if r["id"] in ids]
         return self._rows
 
 
@@ -126,6 +133,98 @@ async def test_revoked_grounding_mints_link_concern(concerns_on):
     concern = acc.concerns.top("integration")
     assert concern is not None and concern.target_kind == "link"
     assert concern.target_ref["cluster_id"] == 9
+
+
+# ── T090: a tracked grounding's loss is seen even when it falls outside the top-N window ──
+
+@pytest.mark.asyncio
+async def test_revoke_seen_when_lost_cluster_truncated_by_confidence_window(monkeypatch):
+    """T090: a cluster LOSING its grounding drops to LOW confidence — exactly what the
+    ORDER BY confidence DESC LIMIT MAX_SCAN window truncates on a large store. A previously-
+    confirmed cluster pushed out of the window by higher-confidence peers must still be
+    re-scanned (by id, via the phase projection) so its confirmed→revoked loss fires."""
+    monkeypatch.setattr(sym_config.settings, "sensory_context_enabled", True)
+    monkeypatch.setattr(integration, "MAX_SCAN", 2)          # shrink the window for the test
+
+    # Scan 1: cluster 99 is solidly grounded and (as the only row) in-window → confirmed.
+    recon, pool = _reconciler([_cluster(99, 0.95)])
+    events = []
+    await recon.reconcile(events.append)
+    assert [e["type"] for e in events] == ["sensory.grounded"]
+
+    # Scan 2: two NEW high-confidence clusters fill the top-2 window; cluster 99's grounding is
+    # lost (low confidence) so it sorts LAST and is truncated out of the confidence scan.
+    pool.rows = [_cluster(1, 0.97), _cluster(2, 0.96), _cluster(99, REVOKE_CONFIDENCE - 0.1)]
+    events.clear()
+    n = await recon.reconcile(events.append)
+    types = [e["type"] for e in events]
+    # 1 & 2 confirm; and CRUCIALLY 99's loss is still observed despite being outside the window.
+    assert "bridge.grounding_revoked" in types
+    revoked = [e for e in events if e["type"] == "bridge.grounding_revoked"]
+    assert revoked and revoked[0]["data"]["cluster_id"] == 99
+    assert n == len(events)
+
+
+@pytest.mark.asyncio
+async def test_tracked_rescan_is_bounded_and_rotates(monkeypatch):
+    """T090 (review Finding 1): `_phase` is a per-process accumulator, so the tracked set can
+    itself exceed MAX_SCAN. The by-id re-scan must be bounded per tick (≤ MAX_SCAN) yet still
+    cover every tracked cluster over successive ticks via fair rotation."""
+    monkeypatch.setattr(sym_config.settings, "sensory_context_enabled", True)
+    monkeypatch.setattr(integration, "MAX_SCAN", 1)          # one id re-scanned per tick
+    recon, pool = _reconciler([])
+    recon._phase = {10: "confirmed", 11: "confirmed"}        # two prior groundings
+
+    # A high-confidence newcomer fills the top-1 window; both tracked clusters lost their
+    # grounding and sort below it (outside the window).
+    pool.rows = [_cluster(1, 0.99), _cluster(10, 0.05), _cluster(11, 0.05)]
+
+    e1 = []
+    await recon.reconcile(e1.append)
+    revoked1 = {e["data"]["cluster_id"] for e in e1 if e["type"] == "bridge.grounding_revoked"}
+    assert len(revoked1) == 1                                # bounded: only ONE re-checked this tick
+
+    e2 = []
+    await recon.reconcile(e2.append)
+    revoked2 = {e["data"]["cluster_id"] for e in e2 if e["type"] == "bridge.grounding_revoked"}
+    assert len(revoked2) == 1
+    assert revoked1 | revoked2 == {10, 11}                   # both eventually seen (fair rotation)
+
+
+@pytest.mark.asyncio
+async def test_deleted_tracked_cluster_is_pruned_from_phase(monkeypatch):
+    """T090 (review Finding 2): a tracked cluster deleted from the store returns no row on the
+    id re-scan, so it must be evicted from `_phase` rather than re-queried forever."""
+    monkeypatch.setattr(sym_config.settings, "sensory_context_enabled", True)
+    monkeypatch.setattr(integration, "MAX_SCAN", 1)
+    recon, pool = _reconciler([])
+    recon._phase = {42: "confirmed"}                         # a grounding we're tracking
+    pool.rows = [_cluster(1, 0.99), _cluster(2, 0.98)]       # 42 no longer exists
+    await recon.reconcile(lambda _e: None)
+    assert 42 not in recon._phase                            # pruned (re-fetch returned nothing)
+
+
+@pytest.mark.asyncio
+async def test_no_extra_query_when_nothing_tracked_falls_outside(monkeypatch):
+    """Guard: the id re-scan only runs when a tracked cluster is actually outside the window —
+    a fresh scan with no prior phase state issues no second query (no wasted round-trip)."""
+    monkeypatch.setattr(sym_config.settings, "sensory_context_enabled", True)
+    monkeypatch.setattr(integration, "MAX_SCAN", 2)
+    queries = []
+
+    class _CountingConn(_FakeConn):
+        async def fetch(self, query, arg):
+            queries.append(query)
+            return await super().fetch(query, arg)
+
+    pool = _FakePool([_cluster(1, 0.97), _cluster(2, 0.96), _cluster(3, 0.5)])
+    pool.acquire = lambda: _FakeAcquire(_CountingConn(pool.rows))
+
+    async def _getter():
+        return pool
+    recon = SensoryGroundingReconciler(pool_getter=_getter)
+    await recon.reconcile(lambda _e: None)                    # cold start: _phase empty
+    assert sum("ANY(" in q for q in queries) == 0            # no by-id re-scan issued
 
 
 # ── Transitions emit once; steady state and dead-band are silent ──────────────

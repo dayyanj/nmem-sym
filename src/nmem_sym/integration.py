@@ -87,6 +87,7 @@ class SensoryGroundingReconciler:
         # Injectable for tests; defaults to the shared read-only sensory pool.
         self._pool_getter = pool_getter or sensory_context._get_pool
         self._phase: dict[int, str] = {}      # cluster_id → 'confirmed' | 'promoted' | 'revoked'
+        self._rescan_cursor: int = 0          # T090: fair-rotation offset for the tracked re-scan
 
     async def _fetch_rows(self) -> list[dict]:
         pool = await self._pool_getter()
@@ -103,10 +104,61 @@ class SensoryGroundingReconciler:
                 """,
                 MAX_SCAN + 1,
             )
-        if len(rows) > MAX_SCAN:
-            log.warning("Sensory reconcile: %d+ clusters, scanning the top %d by confidence "
-                        "(lower-confidence clusters skipped this pass)", len(rows), MAX_SCAN)
-        return [dict(r) for r in rows[:MAX_SCAN]]
+            scanned = [dict(r) for r in rows[:MAX_SCAN]]
+            if len(rows) <= MAX_SCAN:
+                return scanned
+            # T090: the top-N-by-confidence window covers new promotions/confirmations, but a
+            # cluster LOSING its grounding drops to LOW confidence — which is exactly what this
+            # window truncates. So on a >MAX_SCAN store a confirmed→revoked loss (integration
+            # emits `bridge.grounding_revoked` only when a previously-CONFIRMED cluster falls
+            # below REVOKE) would never be observed. Additionally re-scan (by id) the clusters we
+            # are TRACKING in the phase projection so a tracked grounding's drop is seen wherever
+            # it now sorts.
+            seen_ids = {r["id"] for r in scanned}
+            tracked_missing = [cid for cid in self._phase if cid not in seen_ids]
+            if not tracked_missing:
+                self._rescan_cursor = 0
+                log.warning("Sensory reconcile: %d+ clusters, scanning the top %d by confidence "
+                            "(no tracked cluster fell outside the window)", len(rows), MAX_SCAN)
+                return scanned
+            # Bound the re-scan to MAX_SCAN ids per tick with fair rotation. `_phase` is a
+            # per-process accumulator that is NEVER shrunk by steady state (revoked entries linger
+            # to catch re-establishment), so on a large, long-lived, churning store the tracked set
+            # can itself exceed MAX_SCAN — an unbounded `ANY($1)` re-fetch would reintroduce the
+            # very tick-stall MAX_SCAN exists to prevent. A rotating cursor re-checks every tracked
+            # cluster within ~ceil(len/MAX_SCAN) ticks under stable membership (finite/bounded even
+            # under churn) — bounded revoke latency, same fair-rotation idea as migration 029's
+            # last_grounding_check_at.
+            if len(tracked_missing) <= MAX_SCAN:
+                window = tracked_missing
+                self._rescan_cursor = 0
+            else:
+                cur = self._rescan_cursor % len(tracked_missing)
+                window = tracked_missing[cur:cur + MAX_SCAN]
+                if len(window) < MAX_SCAN:                      # wrap the tail around to the head
+                    window = window + tracked_missing[:MAX_SCAN - len(window)]
+                self._rescan_cursor = cur + len(window)
+            extra = await conn.fetch(
+                """
+                SELECT c.id, c.grounded_symbol_id, c.cluster_type,
+                       c.grounding_confidence, c.grounded_label
+                FROM sensory_clusters c
+                WHERE c.id = ANY($1::bigint[])
+                """,
+                window,
+            )
+            # Prune tracked clusters that no longer exist (id in the re-scan window returned no
+            # row = deleted): otherwise a deleted cluster lingers in `_phase` forever and is
+            # marshaled into every subsequent re-fetch for no benefit.
+            returned_ids = {r["id"] for r in extra}
+            for cid in window:
+                if cid not in returned_ids:
+                    self._phase.pop(cid, None)
+            scanned.extend(dict(r) for r in extra)
+            log.info("Sensory reconcile: %d+ clusters, scanned top %d + %d/%d tracked outside the "
+                     "window (revocation coverage)", len(rows), MAX_SCAN, len(window),
+                     len(tracked_missing))
+        return scanned
 
     def _transition(self, row: dict) -> Optional[dict]:
         """Compute the ONE integration event a cluster's current confidence warrants vs. its last
