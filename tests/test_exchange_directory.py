@@ -166,7 +166,10 @@ class _DirPool:
     async def fetch(self, sql, *a):
         if "FROM peer_directory" in sql:
             owner, limit = a[0], a[1]
+            now = a[2] if len(a) > 2 else None
             rows = [v for k, v in self.rows.items() if k[0] == owner]
+            if now is not None:                       # freshness filter BEFORE limit (models SQL WHERE)
+                rows = [r for r in rows if now <= r["received_at"] + r["ttl_seconds"]]
             rows.sort(key=lambda r: r["received_at"], reverse=True)
             return rows[:limit]
         return []
@@ -183,6 +186,14 @@ def test_is_fresh_pure():
     assert xd.is_fresh(1000.0, 60, 1061.0) is False        # expired
     assert xd.is_fresh(1000.0, 60, 1060.0) is True         # exactly at ttl edge
     assert xd.is_fresh(None, 60, 1030.0) is False          # garbage → stale (fail-closed)
+
+
+def test_is_fresh_rejects_non_finite():
+    # codex P3: inf/nan must NOT read fresh, and an infinite ttl must not raise
+    assert xd.is_fresh(float("inf"), 60, 1001.0) is False
+    assert xd.is_fresh(1000.0, float("inf"), 1001.0) is False
+    assert xd.is_fresh(1000.0, 60, float("nan")) is False
+    assert xd.is_fresh(1000.0, float("nan"), 1001.0) is False
 
 
 def test_peer_recipient_from_card_projection():
@@ -236,15 +247,68 @@ async def test_list_filters_stale_and_prune_deletes(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_sync_peer_recipients_registers_fresh_peers(monkeypatch):
+async def test_upsert_preserves_zero_ttl(monkeypatch):
+    monkeypatch.setattr(xd, "_dir_ready", False)
+    pool = _DirPool()
+    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("ephemeral", ttl=0), received_at=1000.0)
+    # ttl=0 is expire-on-receipt: fresh only AT received_at, and NOT defaulted to 3600
+    assert [c["agent_id"] for c in await xd.list_peer_cards(pool, owner_agent="m", now=1000.0)] == ["ephemeral"]
+    assert await xd.list_peer_cards(pool, owner_agent="m", now=2000.0) == []      # gone (would linger if 3600)
+
+
+@pytest.mark.asyncio
+async def test_upsert_rejects_non_finite_received_at(monkeypatch):
+    monkeypatch.setattr(xd, "_dir_ready", False)
+    pool = _DirPool()
+    assert await xd.upsert_peer_card(pool, owner_agent="m", card=_card("x"), received_at=float("inf")) is False
+    assert await xd.list_peer_cards(pool, owner_agent="m", now=None) == []       # never stored
+
+
+@pytest.mark.asyncio
+async def test_list_filters_freshness_before_limit(monkeypatch):
+    # codex: a newer-but-EXPIRED short-TTL card must not consume the limit window and hide an older FRESH one.
+    monkeypatch.setattr(xd, "_dir_ready", False)
+    pool = _DirPool()
+    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("old_fresh", ttl=10_000), received_at=1000.0)
+    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("new_expired", ttl=10), received_at=2000.0)
+    # at now=2050 new_expired (ttl 10) is dead; old_fresh (ttl 10000) alive. limit=1 must still find it.
+    got = await xd.list_peer_cards(pool, owner_agent="m", now=2050.0, limit=1)
+    assert [c["agent_id"] for c in got] == ["old_fresh"]
+
+
+@pytest.mark.asyncio
+async def test_sync_registers_fresh_and_retracts_expired(monkeypatch):
     from nmem_sym import recipients
     monkeypatch.setattr(xd, "_dir_ready", False)
+    xd._synced_peer_ids.pop("m", None)
     recipients.clear_recipients()
     pool = _DirPool()
     await xd.upsert_peer_card(pool, owner_agent="m", card=_card("djai", caps=[{"name": "web_search"}], ttl=100), received_at=1000.0)
     await xd.upsert_peer_card(pool, owner_agent="m", card=_card("timmy", caps=[{"name": "summarize"}], ttl=10), received_at=1000.0)
-    n = await xd.sync_peer_recipients(pool, owner_agent="m", now=1050.0)   # timmy expired
+    n = await xd.sync_peer_recipients(pool, owner_agent="m", now=1050.0)   # timmy already expired
     assert n == 1
     peers = {r.id: r for r in recipients.get_recipients()}
     assert set(peers) == {"djai"} and peers["djai"].kind == "peer" and peers["djai"].can_do == ["web_search"]
+    # later: djai's card also expires → next sync RETRACTS it (no lingering dead routing target)
+    n2 = await xd.sync_peer_recipients(pool, owner_agent="m", now=1200.0)
+    assert n2 == 0 and recipients.get_recipients() == []
+    recipients.clear_recipients()
+
+
+@pytest.mark.asyncio
+async def test_sync_skips_malformed_card_and_keeps_healthy(monkeypatch):
+    # a card with a non-list `capabilities` must be skipped inside the per-card boundary, not abort the sync
+    from nmem_sym import recipients
+    monkeypatch.setattr(xd, "_dir_ready", False)
+    xd._synced_peer_ids.pop("m", None)
+    recipients.clear_recipients()
+    pool = _DirPool()
+    await xd.upsert_peer_card(pool, owner_agent="m", card={"agent_id": "bad", "capabilities": 42,
+                                                           "issued_ts": 1.0, "ttl_seconds": 100}, received_at=1000.0)
+    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("good", caps=[{"name": "ok"}], ttl=100), received_at=1000.0)
+    n = await xd.sync_peer_recipients(pool, owner_agent="m", now=1010.0)
+    ids = {r.id for r in recipients.get_recipients()}
+    # 'bad' has capabilities=42; the projection tolerates it (skips caps) → registered with empty can_do.
+    # The key property: the sync did NOT crash and 'good' IS registered.
+    assert "good" in ids and n >= 1
     recipients.clear_recipients()

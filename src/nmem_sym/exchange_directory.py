@@ -24,6 +24,7 @@ default OFF) is what actually publishes a built card. Building a card is inert u
 from __future__ import annotations
 
 import logging
+import math
 
 log = logging.getLogger(__name__)
 
@@ -204,12 +205,16 @@ async def _ensure_directory_table(pool) -> bool:
 
 def is_fresh(received_at, ttl_seconds, now) -> bool:
     """Pure TTL check: a cached card is fresh while ``now <= received_at + ttl``. Uses OUR receive
-    clock (not the peer's issued_ts) so it's robust to cross-agent clock skew. A non-finite/garbage
-    value reads as STALE (fail-closed — a card we can't age is not trusted as current)."""
+    clock (not the peer's issued_ts) so it's robust to cross-agent clock skew. Any non-finite or
+    garbage value (NaN/inf, None, non-numeric) reads as STALE — fail-closed: a card we can't age
+    honestly is not trusted as current (an infinite receive time must NOT read fresh forever)."""
     try:
-        return float(now) <= float(received_at) + max(0, int(ttl_seconds))
+        r, t, n = float(received_at), float(ttl_seconds), float(now)
     except (TypeError, ValueError):
         return False
+    if not (math.isfinite(r) and math.isfinite(t) and math.isfinite(n)):
+        return False
+    return n <= r + max(0.0, t)
 
 
 async def upsert_peer_card(pool, *, owner_agent: str, card: dict, received_at: float) -> bool:
@@ -223,6 +228,23 @@ async def upsert_peer_card(pool, *, owner_agent: str, card: dict, received_at: f
     peer = str(card.get("agent_id") or "").strip()
     if not peer or peer == (owner_agent or ""):     # a card must name a peer, never ourselves
         return False
+    try:
+        recv = float(received_at)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(recv):                      # a non-finite receive time would read fresh forever
+        return False
+    # Preserve an EXPLICIT ttl_seconds=0 (expire-on-receipt) — only default when absent/null (codex).
+    ttl_raw = card.get("ttl_seconds")
+    try:
+        ttl = 3600 if ttl_raw is None else int(ttl_raw)
+    except (TypeError, ValueError):
+        ttl = 3600
+    v_raw = card.get("v")
+    try:
+        card_v = CARD_VERSION if v_raw is None else int(v_raw)
+    except (TypeError, ValueError):
+        card_v = CARD_VERSION
     if not await _ensure_directory_table(pool):
         return False
     try:
@@ -246,9 +268,7 @@ async def upsert_peer_card(pool, *, owner_agent: str, card: dict, received_at: f
             owner_agent or "", peer, str(card.get("display_name") or peer),
             json.dumps(card.get("capabilities") or []),
             json.dumps(card.get("reputation") or {}),
-            int(card.get("v") or CARD_VERSION),
-            card.get("issued_ts"), int(card.get("ttl_seconds") or 3600),
-            float(received_at),
+            card_v, card.get("issued_ts"), ttl, recv,
         )
         return True
     except Exception:  # noqa: BLE001
@@ -277,28 +297,31 @@ def _row_to_card(r) -> dict:
 
 async def list_peer_cards(pool, *, owner_agent: str, now: float | None = None,
                           fresh_only: bool = True, limit: int = 500) -> list[dict]:
-    """All cached peer cards for this owner (most-recently-received first). When ``fresh_only`` and
-    ``now`` is given, stale (expired-TTL) cards are filtered out in Python via ``is_fresh`` (so the
-    same rule governs reads and pruning). Best-effort → [] on failure."""
+    """Cached peer cards for this owner (most-recently-received first). When ``fresh_only`` and
+    ``now`` is given, expired-TTL cards are filtered IN THE QUERY (before the LIMIT) — so a batch of
+    recently-received but short-TTL expired cards can't consume the window and hide older still-fresh
+    peers (codex). Best-effort → [] on failure."""
     if not await _ensure_directory_table(pool):
         return []
+    fresh_clause = ""
+    args: list = [owner_agent or "", int(limit)]
+    if fresh_only and now is not None:
+        fresh_clause = "AND $3::double precision <= received_at + ttl_seconds"
+        args.append(float(now))
     try:
         rows = await pool.fetch(
-            """
+            f"""
             SELECT owner_agent, peer_agent, display_name, capabilities, reputation,
                    card_v, issued_ts, ttl_seconds, received_at
-            FROM peer_directory WHERE owner_agent = $1
+            FROM peer_directory WHERE owner_agent = $1 {fresh_clause}
             ORDER BY received_at DESC LIMIT $2
             """,
-            owner_agent or "", int(limit),
+            *args,
         )
     except Exception:  # noqa: BLE001
         log.debug("list_peer_cards failed (non-fatal)", exc_info=True)
         return []
-    cards = [_row_to_card(r) for r in rows]
-    if fresh_only and now is not None:
-        cards = [c for c in cards if is_fresh(c.get("received_at"), c.get("ttl_seconds"), now)]
-    return cards
+    return [_row_to_card(r) for r in rows]
 
 
 async def prune_stale_peers(pool, *, owner_agent: str, now: float) -> int:
@@ -320,31 +343,50 @@ async def prune_stale_peers(pool, *, owner_agent: str, now: float) -> int:
 def peer_recipient_from_card(card: dict):
     """Project a cached peer card → a ``recipients.Recipient(kind='peer')`` so the EXISTING
     ``recipients.resolve_request(task_type)`` can route a request to a discovered peer. ``can_do`` =
-    the advertised capability names. Returns None for a card without an agent_id. present_now=True:
-    a peer on the bus is reachable (delivery is the bus's job)."""
+    the advertised capability names. Returns None for a card without an agent_id. Tolerant of a
+    malformed ``capabilities`` (non-list / non-dict entries are simply skipped — one bad card must
+    never crash the projection). present_now=True: a peer on the bus is reachable."""
     from nmem_sym.recipients import Recipient
     peer = str((card or {}).get("agent_id") or "").strip()
     if not peer:
         return None
-    caps = card.get("capabilities") or []
+    caps = card.get("capabilities")
+    if not isinstance(caps, list):
+        caps = []
     can_do = [str(c.get("name")) for c in caps
               if isinstance(c, dict) and str(c.get("name") or "").strip()]
     return Recipient(id=peer, name=str(card.get("display_name") or peer),
                      kind="peer", can_do=can_do, present_now=True)
 
 
+# Directory-managed recipient ids we registered, per owner — so a later sync can RETRACT peers whose
+# cards expired/were pruned (they must stop being routing targets) WITHOUT touching host-registered
+# recipients. Per-process; keyed by owner for hive correctness.
+_synced_peer_ids: dict[str, set] = {}
+
+
 async def sync_peer_recipients(pool, *, owner_agent: str, now: float) -> int:
-    """Register every FRESH cached peer as a ``Recipient(kind='peer')`` so request routing sees the
-    discovered peers. Called by the host after a directory refresh. Returns the count registered;
-    best-effort (a bad card is skipped, never aborts the sync)."""
-    from nmem_sym.recipients import register_recipient
-    n = 0
-    for card in await list_peer_cards(pool, owner_agent=owner_agent, now=now, fresh_only=True):
-        r = peer_recipient_from_card(card)
-        if r is not None:
-            try:
+    """Reconcile the recipient registry with the FRESH cached peers: register the current fresh set
+    and RETRACT any peer we previously registered that is no longer fresh (expired/pruned) — else
+    ``resolve_request`` would keep routing to a dead peer forever (codex). Host-registered recipients
+    are untouched (we only retract ids WE added). Returns the count of fresh peers registered;
+    best-effort (a bad card is skipped inside the per-card boundary, never aborts the sync)."""
+    from nmem_sym.recipients import register_recipient, unregister_recipient
+    owner = owner_agent or ""
+    fresh_ids: set = set()
+    for card in await list_peer_cards(pool, owner_agent=owner, now=now, fresh_only=True):
+        try:
+            r = peer_recipient_from_card(card)   # inside the boundary: a malformed card can raise
+            if r is not None:
                 register_recipient(r)
-                n += 1
-            except Exception:  # noqa: BLE001
-                log.debug("sync_peer_recipients: register failed for a card", exc_info=True)
-    return n
+                fresh_ids.add(r.id)
+        except Exception:  # noqa: BLE001 — skip the bad card, keep syncing the healthy ones
+            log.debug("sync_peer_recipients: skipped a bad card", exc_info=True)
+    # Retract previously-synced peers that dropped out of the fresh set.
+    for gone in (_synced_peer_ids.get(owner, set()) - fresh_ids):
+        try:
+            unregister_recipient(gone)
+        except Exception:  # noqa: BLE001
+            log.debug("sync_peer_recipients: retract failed for %s", gone, exc_info=True)
+    _synced_peer_ids[owner] = fresh_ids
+    return len(fresh_ids)

@@ -78,6 +78,13 @@ def clear_recipients() -> None:
     _seeded = True
 
 
+def unregister_recipient(recipient_id: str) -> bool:
+    """Remove ONE recipient by id (no-op if absent). Returns True if one was removed. Lets a
+    manager (e.g. the exchange directory sync) retract a recipient it added — e.g. a discovered
+    peer whose card expired — without the blunt clear_recipients()."""
+    return _recipients.pop(recipient_id, None) is not None
+
+
 def set_present(recipient_id: str, present: bool) -> None:
     """Update a recipient's reachability (e.g. host sets True while a live channel is open)."""
     r = _recipients.get(recipient_id)
