@@ -37,20 +37,34 @@ def test_capability_entry_hides_internals():
 
 # ── summarize_reputation ─────────────────────────────────────────────────────
 
-def test_summarize_reputation_counts_social_only():
+def test_summarize_reputation_counts_social_counterparts_only():
     edges = [
-        {"relation": "self_collaborates_with", "status": "grounded", "valence": 0.5},
-        {"relation": "self_collaborates_with", "status": "grounded", "valence": 0.3},
-        {"relation": "self_defers_to", "status": "grounded", "valence": 0.4},
-        {"relation": "self_conflicts_with", "status": "grounded", "valence": -0.4},
-        {"relation": "self_engages", "status": "grounded", "valence": 0.9},   # ECOLOGICAL → excluded
-        {"relation": "self_collaborates_with", "status": "speculative", "valence": 0.8},  # not grounded
+        {"relation": "self_collaborates_with", "status": "grounded", "valence": 0.5, "counterpart_type": "agent"},
+        {"relation": "self_collaborates_with", "status": "grounded", "valence": 0.3, "counterpart_type": "agent"},
+        {"relation": "self_defers_to", "status": "grounded", "valence": 0.4, "counterpart_type": "person"},
+        # a self_conflicts_with toward an AGENT is a genuine social dispute → counted
+        {"relation": "self_conflicts_with", "status": "grounded", "valence": -0.4, "counterpart_type": "agent"},
+        # ECOLOGICAL engagement (concept counterpart) → excluded by counterpart_type
+        {"relation": "self_engages", "status": "grounded", "valence": 0.9, "counterpart_type": "concept"},
+        # a node-keyed KNOWLEDGE contradiction shares the relation but is NOT social → excluded (codex)
+        {"relation": "self_conflicts_with", "status": "grounded", "valence": -0.9, "counterpart_type": "concept"},
+        {"relation": "self_collaborates_with", "status": "speculative", "valence": 0.8, "counterpart_type": "agent"},  # not grounded
     ]
     r = summarize_reputation(edges)
-    assert r["grounded_relationships"] == 4          # the 4 grounded SOCIAL edges only
+    assert r["grounded_relationships"] == 4          # 4 grounded SOCIAL (agent/person) edges only
     assert r["collaborations"] == 2 and r["deferences"] == 1 and r["disputes"] == 1
-    # mean valence over the 4 social grounded edges: (0.5+0.3+0.4-0.4)/4 = 0.2
+    # mean valence over the 4 social grounded edges: (0.5+0.3+0.4-0.4)/4 = 0.2 — the concept
+    # contradiction's -0.9 does NOT drag it down
     assert r["mean_valence"] == pytest.approx(0.2)
+
+
+def test_summarize_reputation_excludes_nonsocial_conflict():
+    # A pile of knowledge contradictions about concepts must not manufacture "disputes" or sink valence.
+    edges = [{"relation": "self_conflicts_with", "status": "grounded", "valence": -0.8,
+              "counterpart_type": "concept"} for _ in range(5)]
+    r = summarize_reputation(edges)
+    assert r == {"grounded_relationships": 0, "collaborations": 0, "deferences": 0,
+                 "accountabilities": 0, "disputes": 0, "mean_valence": 0.0}
 
 
 def test_summarize_reputation_empty_is_zeros():
@@ -71,9 +85,11 @@ async def test_build_card_composes_filtered_caps_and_reputation(monkeypatch):
              "authority": "spend", "reversibility": "irreversible"},        # filtered (approval)
             {"name": "old_tool", "availability": "disabled", "approval_required": False},  # filtered
         ]
-    async def fake_edges(pool, *, owner_agent, grounded_only=False):
+    async def fake_edges(pool, *, owner_agent, grounded_only=False, counterpart_types=None):
         assert grounded_only is True
-        return [{"relation": "self_collaborates_with", "status": "grounded", "valence": 0.5}]
+        assert set(counterpart_types or ()) == {"agent", "person"}   # social filter applied pre-limit
+        return [{"relation": "self_collaborates_with", "status": "grounded", "valence": 0.5,
+                 "counterpart_type": "agent"}]
     monkeypatch.setattr("nmem_sym.planning.live_descriptors", fake_live)
     monkeypatch.setattr("nmem_sym.relational_consolidator.relational_edges_for_owner", fake_edges)
 
@@ -92,7 +108,7 @@ async def test_build_card_composes_filtered_caps_and_reputation(monkeypatch):
 async def test_build_card_survives_read_failures(monkeypatch):
     async def boom_live(pool, agent_id):
         raise RuntimeError("db down")
-    async def boom_edges(pool, *, owner_agent, grounded_only=False):
+    async def boom_edges(pool, *, owner_agent, grounded_only=False, counterpart_types=None):
         raise RuntimeError("db down")
     monkeypatch.setattr("nmem_sym.planning.live_descriptors", boom_live)
     monkeypatch.setattr("nmem_sym.relational_consolidator.relational_edges_for_owner", boom_edges)
@@ -107,7 +123,7 @@ async def test_build_card_opt_in_advertises_approval_required(monkeypatch):
     async def fake_live(pool, agent_id):
         return [{"name": "send_payment", "availability": "available", "approval_required": True,
                  "authority": "spend", "reversibility": "irreversible"}]
-    async def fake_edges(pool, *, owner_agent, grounded_only=False):
+    async def fake_edges(pool, *, owner_agent, grounded_only=False, counterpart_types=None):
         return []
     monkeypatch.setattr("nmem_sym.planning.live_descriptors", fake_live)
     monkeypatch.setattr("nmem_sym.relational_consolidator.relational_edges_for_owner", fake_edges)

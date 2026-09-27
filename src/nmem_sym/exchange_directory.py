@@ -39,6 +39,14 @@ _REPUTATION_RELATIONS = frozenset({
     "self_conflicts_with", "self_accountable_to",
 })
 
+# The REAL eligibility gate: reputation counts only edges toward a SOCIAL counterpart — another
+# agent or a person. This is what distinguishes a genuine relationship from (a) ecological
+# `self_engages` edges (concept/entity counterparts) and (b) `self_conflicts_with` edges, which
+# the conflict producer ALWAYS keys to a world NODE (a knowledge contradiction about a concept),
+# never to a person/agent — counting those as social "disputes" would be wrong (codex). A conflict
+# toward an actual agent/person WOULD count, honestly, if such a producer ever exists.
+_SOCIAL_COUNTERPART_TYPES = frozenset({"agent", "person"})
+
 
 def is_advertisable(descriptor: dict, *, include_approval_required: bool = False) -> bool:
     """True if a live actuator descriptor is safe to advertise in a capability card.
@@ -79,9 +87,16 @@ def summarize_reputation(edges: list[dict]) -> dict:
     and a derived ``valence``). Ecological engagement is excluded (see _REPUTATION_RELATIONS).
 
     The summary is intentionally shallow — small counts + one mean valence in [-1, 1] — because a
-    self-report is weak evidence; the searcher weights its OWN edge toward the peer far higher."""
+    self-report is weak evidence; the searcher weights its OWN edge toward the peer far higher.
+
+    Eligibility = grounded AND a SOCIAL counterpart (agent/person) AND a reputation relation. The
+    counterpart-type gate is load-bearing: it excludes ecological `self_engages` (concept/entity)
+    and node-keyed knowledge contradictions that share the `self_conflicts_with` relation but are
+    NOT social disputes (codex)."""
     social = [e for e in edges
-              if e.get("status") == "grounded" and e.get("relation") in _REPUTATION_RELATIONS]
+              if e.get("status") == "grounded"
+              and e.get("counterpart_type") in _SOCIAL_COUNTERPART_TYPES
+              and e.get("relation") in _REPUTATION_RELATIONS]
     n = len(social)
 
     def _count(rel: str) -> int:
@@ -127,7 +142,11 @@ async def build_card(pool, *, agent_id: str, display_name: str = "",
 
     reputation = summarize_reputation([])
     try:
-        edges = await relational_edges_for_owner(pool, owner_agent=agent_id, grounded_only=True)
+        # Filter to SOCIAL counterparts IN THE QUERY so ecological edges can't fill the top-N
+        # window and starve the social ones before we ever see them (codex).
+        edges = await relational_edges_for_owner(
+            pool, owner_agent=agent_id, grounded_only=True,
+            counterpart_types=_SOCIAL_COUNTERPART_TYPES)
         reputation = summarize_reputation(edges)
     except Exception:  # noqa: BLE001
         log.debug("build_card: reputation read failed (non-fatal)", exc_info=True)

@@ -542,26 +542,34 @@ async def _emit_belief_updates(pool, keys: list[tuple]) -> None:
 
 
 async def relational_edges_for_owner(pool, *, owner_agent: str, grounded_only: bool = False,
-                                     limit: int = 100) -> list[dict]:
+                                     counterpart_types=None, limit: int = 100) -> list[dict]:
     """Read an owner's current relational self, strongest first — with derived
-    strength/valence. For future consumers (narrative/control) and validation."""
+    strength/valence. For future consumers (narrative/control) and validation.
+
+    ``counterpart_types`` (e.g. ('agent','person')) filters by counterpart_type IN THE QUERY,
+    before the LIMIT — so a caller wanting only SOCIAL counterparts isn't starved when the
+    owner's strongest edges are ecological (concept/entity) ones that would fill the top-N
+    window (codex: the filter must precede the limit, not follow it)."""
     if not getattr(config.settings, "relational_self_enabled", False):
         return []
     if not await _ensure_table(pool):
         return []
     try:
         clause = "AND status = 'grounded'" if grounded_only else ""
+        ctypes = [str(t) for t in counterpart_types] if counterpart_types else None
+        ctype_clause = "AND counterpart_type = ANY($3::text[])" if ctypes else ""
+        args = [owner_agent, int(limit)] + ([ctypes] if ctypes else [])
         rows = await pool.fetch(
             f"""
             SELECT owner_agent, counterpart_ref, counterpart_node_id, counterpart_type,
                    relation, domain, event_count, episode_count, evidence_mass,
                    sum_weighted_valence, status, first_seen, last_reinforced
             FROM symbol_relational_edges
-            WHERE owner_agent = $1 AND valid_until IS NULL {clause}
+            WHERE owner_agent = $1 AND valid_until IS NULL {clause} {ctype_clause}
             ORDER BY evidence_mass DESC
             LIMIT $2
             """,
-            owner_agent, int(limit),
+            *args,
         )
     except Exception:  # noqa: BLE001
         log.warning("relational_edges_for_owner failed", exc_info=True)
