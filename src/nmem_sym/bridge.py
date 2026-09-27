@@ -39,6 +39,11 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+# T042: max distinct owners the keeper post-mortems in one dreamstate cycle. Bounds the per-cycle
+# LLM cost on a large shared/hive graph; a rotating cursor covers the rest across later cycles.
+# Solo/anonymous deployments have a single owner → far under this, so it never engages there.
+_POSTMORTEM_MAX_OWNERS_PER_CYCLE = 16
+
 # Attunement (§13): allow a small clock-skew when judging prosody-reading freshness — a ts up to this
 # many seconds ahead of now is still "fresh"; further into the future is treated as STALE (a wrong-unit
 # or badly-skewed stamp must not read as permanently fresh and brake forever).
@@ -7885,18 +7890,59 @@ class SymbolBridge:
             timeout_s = 8.0
         from nmem_sym import postmortem
         from nmem_sym.gain_budget import record_op_outcome, should_run_op
-        # Owner-scope the gain-budget key (codex P2): distillation is owner-scoped, so a
-        # low-yield agent must not suppress another agent's pending failures on a shared graph.
-        op = f"postmortem_distillation:{self.effective_owner()}"
-        if await should_run_op(self._graph.pool, op):
-            result = await postmortem.distill_failures(
-                self._graph.pool, embedder, backends=backends, model=model,
-                agent_id=self.effective_owner(), mode=config.settings.postmortem_mode,
-                timeout_s=timeout_s)
-            await record_op_outcome(self._graph.pool, op,
-                                    ran=True, yield_count=float(result.get("distilled", 0)))
+        # T042: on a SHARED graph only the KEEPER runs dreamstate (contributors early-return at the
+        # keeper gate), so distilling only the keeper's OWN owner means a contributor's failures are
+        # never post-mortemed by anyone. Distil for EVERY owner that currently has undistilled
+        # failing episodes — per-owner gain-budget key + per-owner lesson attribution preserved.
+        #   • real owner (effective_owner truthy): enumerate the distinct owners with pending
+        #     failures (ORDER BY owner_agent → a stable list so the rotation below is fair). On a
+        #     SOLO appliance this is just [effective_owner] → byte-identical to the old single-owner
+        #     pass; on a hive it also covers the contributors.
+        #   • anonymous/legacy agent (effective_owner == ''): keep the old all-undistilled pass
+        #     (agent_id='' → _SELECT_UNDISTILLED_SQL), byte-identical, with the same empty-owner key.
+        owner = self.effective_owner()
+        if owner:
+            try:
+                owner_rows = await self._graph.pool.fetch(
+                    "SELECT DISTINCT owner_agent FROM symbol_episodes "
+                    "WHERE status IN ('failure', 'error') AND postmortem_at IS NULL "
+                    "AND owner_agent IS NOT NULL AND owner_agent <> '' "
+                    "ORDER BY owner_agent")
+                owners = [r["owner_agent"] for r in owner_rows]
+            except Exception as e:  # noqa: BLE001 — additive read; fail-open to self
+                log.debug("postmortem: owner enumeration failed (fail-open to self): %s", e)
+                owners = [owner]
         else:
-            await record_op_outcome(self._graph.pool, op, ran=False)
+            owners = [""]  # legacy/anonymous single-agent: all-undistilled pass (byte-identical)
+
+        # Bound the per-cycle LLM cost: distil at most _POSTMORTEM_MAX_OWNERS_PER_CYCLE owners per
+        # cycle, with fair rotation over the (stable, ORDER BY'd) owner list. Per-owner gain-budgeting
+        # throttles LOW-yield owners, but it does NOT cap warm-up (the first ~3 measured runs run
+        # unconditionally) or a HIGH-yield owner (which runs every cycle), so on a large hive an
+        # uncapped loop would serialize N full distill passes per keeper cycle. Rotation re-checks
+        # every owner within ceil(N/cap) cycles; solo/anonymous (len ≤ cap) is untouched
+        # (byte-identical). Same fair-rotation idea as T090's tracked re-scan.
+        if len(owners) > _POSTMORTEM_MAX_OWNERS_PER_CYCLE:
+            cur = getattr(self, "_postmortem_owner_cursor", 0) % len(owners)
+            window = owners[cur:cur + _POSTMORTEM_MAX_OWNERS_PER_CYCLE]
+            if len(window) < _POSTMORTEM_MAX_OWNERS_PER_CYCLE:   # wrap the tail around to the head
+                window = window + owners[:_POSTMORTEM_MAX_OWNERS_PER_CYCLE - len(window)]
+            self._postmortem_owner_cursor = cur + len(window)
+            owners = window
+        else:
+            self._postmortem_owner_cursor = 0
+
+        for owner_id in owners:
+            op = f"postmortem_distillation:{owner_id}"
+            if await should_run_op(self._graph.pool, op):
+                result = await postmortem.distill_failures(
+                    self._graph.pool, embedder, backends=backends, model=model,
+                    agent_id=owner_id, mode=config.settings.postmortem_mode,
+                    timeout_s=timeout_s)
+                await record_op_outcome(self._graph.pool, op,
+                                        ran=True, yield_count=float(result.get("distilled", 0)))
+            else:
+                await record_op_outcome(self._graph.pool, op, ran=False)
 
     async def _goal_relevance(self, text: str) -> float:
         """business_impact for a curiosity signal = how relevant it is to the agent's STANDING

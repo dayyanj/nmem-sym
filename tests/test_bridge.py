@@ -1720,3 +1720,90 @@ class TestExecutePlanSeam:
         async def je(s, o): return "done"
         r = await b.execute_plan(7, run_step=rs, judge_effect=je)
         assert r["planned"] is True and r["verdict"] is None   # → PlanStepExecutor defers (infra)
+
+
+class TestPostmortemMultiOwner:
+    """T042: on a SHARED graph only the keeper runs dreamstate, so the keeper's post-mortem pass
+    must distil EVERY owner that has undistilled failures — not just its own — else a contributor's
+    failures are never post-mortemed. Solo/anonymous behavior stays byte-identical."""
+
+    def _patch_common(self, monkeypatch):
+        import nmem_sym.postmortem as pm
+        import nmem_sym.gain_budget as gb
+        monkeypatch.setattr(sym_config.settings, "postmortem_mode", "active")
+        distilled_for = []
+
+        async def fake_distill(pool, embedder, *, backends, model, agent_id="",
+                               mode=None, timeout_s=8.0):
+            distilled_for.append(agent_id)
+            return {"considered": 1, "distilled": 1, "written": 1}
+
+        monkeypatch.setattr(pm, "distill_failures", fake_distill)
+        monkeypatch.setattr(gb, "should_run_op", AsyncMock(return_value=True))
+        monkeypatch.setattr(gb, "record_op_outcome", AsyncMock(return_value=None))
+        return distilled_for
+
+    def _wire_graph(self, b):
+        b._graph.vllm_backends = ["http://x"]
+        b._graph.vllm_model = "m"
+        b._graph.embedder = object()
+
+    @pytest.mark.asyncio
+    async def test_keeper_distills_every_owner_with_pending_failures(self, monkeypatch):
+        distilled_for = self._patch_common(monkeypatch)
+        b = SymbolBridge(make_mock_graph())
+        b._agent_id = "keeper"
+        self._wire_graph(b)
+        # three distinct owners currently have undistilled failing episodes
+        b._graph.pool.fetch = AsyncMock(return_value=[
+            {"owner_agent": "keeper"}, {"owner_agent": "contribA"}, {"owner_agent": "contribB"}])
+        await b._run_postmortem_distillation()
+        assert set(distilled_for) == {"keeper", "contribA", "contribB"}
+
+    @pytest.mark.asyncio
+    async def test_solo_real_owner_is_identical_single_pass(self, monkeypatch):
+        distilled_for = self._patch_common(monkeypatch)
+        b = SymbolBridge(make_mock_graph())
+        b._agent_id = "michelle"
+        self._wire_graph(b)
+        b._graph.pool.fetch = AsyncMock(return_value=[{"owner_agent": "michelle"}])
+        await b._run_postmortem_distillation()
+        assert distilled_for == ["michelle"]                 # one owner → one pass, as before
+
+    @pytest.mark.asyncio
+    async def test_owner_loop_is_bounded_and_rotates(self, monkeypatch):
+        """The per-cycle owner loop is capped at _POSTMORTEM_MAX_OWNERS_PER_CYCLE with fair
+        rotation, so a large hive can't serialize an unbounded number of LLM distill passes per
+        keeper cycle; every owner is still covered across successive cycles."""
+        import nmem_sym.bridge as bridge_mod
+        distilled_for = self._patch_common(monkeypatch)
+        monkeypatch.setattr(bridge_mod, "_POSTMORTEM_MAX_OWNERS_PER_CYCLE", 2)  # shrink for the test
+        b = SymbolBridge(make_mock_graph())
+        b._agent_id = "keeper"
+        self._wire_graph(b)
+        # five owners with pending failures, stable order (as ORDER BY owner_agent would give)
+        five = [{"owner_agent": o} for o in ["o1", "o2", "o3", "o4", "o5"]]
+        b._graph.pool.fetch = AsyncMock(return_value=five)
+
+        seen = set()
+        for _ in range(3):                                    # ceil(5/2)=3 cycles cover all five
+            distilled_for.clear()
+            await b._run_postmortem_distillation()
+            assert len(distilled_for) <= 2                    # bounded every cycle
+            seen |= set(distilled_for)
+        assert seen == {"o1", "o2", "o3", "o4", "o5"}         # fair rotation covers everyone
+
+    @pytest.mark.asyncio
+    async def test_anonymous_agent_uses_all_undistilled_pass(self, monkeypatch):
+        """effective_owner == '' → keep the old single all-undistilled pass (agent_id='') and do
+        NOT enumerate owners (byte-identical to pre-T042)."""
+        distilled_for = self._patch_common(monkeypatch)
+        monkeypatch.setattr(sym_config.settings, "recall_agent_id", "")
+        b = SymbolBridge(make_mock_graph())
+        b._agent_id = ""                                     # anonymous / legacy
+        self._wire_graph(b)
+        # would return an owner if queried — assert it is NOT queried for enumeration
+        b._graph.pool.fetch = AsyncMock(return_value=[{"owner_agent": "someone"}])
+        await b._run_postmortem_distillation()
+        assert distilled_for == [""]                          # single all-undistilled pass
+        b._graph.pool.fetch.assert_not_awaited()             # no owner enumeration
