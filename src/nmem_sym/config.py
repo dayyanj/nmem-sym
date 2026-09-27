@@ -259,6 +259,15 @@ class SymSettings(BaseSettings):
     trajectory_seeded_activation: bool = Field(default=False, description="Seed per-turn augment_search activation from the trajectory (active goals + open predictions + recent action/event nodes), not just the incoming query text — Michelle's 'active memory'. When off, activation seeds from the query alone (byte-identical).")
     path_context_enabled: bool = Field(default=False, description="Render the top causal/temporal PATHS through the activated subgraph in augment_search (X --causes--> Y --prevents--> Z), not just a node list — paths carry the reasoning. When off, only the node-level context renders (byte-identical).")
     wake_subgraph_diff: bool = Field(default=False, description="At wake, report what CHANGED in the relevant neighborhood since the last checkpoint (new edges, resolved predictions, weight shifts) instead of re-dumping the subgraph — attacks the re-load startup cost. When off, no diff section renders (byte-identical).")
+    # T13x Phase-2 — specialized per-action-type predictors (Beta model per (action_type, action_key,
+    # dim)), independent of causal-graph reliability. The real online producer: the graph-reuse tier is
+    # DORMANT on a low-ltp_score graph (predicted-outcome confidence = activation × reliability collapses
+    # below the store floor — proven live on michelle 2026-09-28). These predict from an observed
+    # frequency prior, so confidence is the posterior mean (clears the floor) and cold-start is handled by
+    # observe-always / predict-when-confident. Requires online_action_prediction as the master gate.
+    action_specialized_models: bool = Field(default=False, description="Route recognized action types (tool/message/pursuit) through the specialized Beta-prior predictors instead of the graph-reuse tier. Observe-always (every outcome updates the prior) + predict-when-confident (only emit once n≥action_prior_min_obs and |mean-0.5|≥action_prior_margin). When off, typed actions fall back to the (dormant) causal tier — byte-identical.")
+    action_prior_min_obs: int = Field(default=3, description="Specialized predictors: minimum observations for an (action_type, action_key, dim) prior before it will emit a prediction (cold-start abstention).")
+    action_prior_margin: float = Field(default=0.15, description="Specialized predictors: minimum |posterior_mean - 0.5| before emitting — abstain when the prior is on the fence (avoids vacuous ~0.5 predictions Michelle flagged).")
 
     # ── Sensory context injection ────────────────────────────
     sensory_db_dsn: str | None = Field(default=None, description="DSN of the nmem-sym-sensor database for sensory context.")

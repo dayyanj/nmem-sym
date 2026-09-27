@@ -5357,14 +5357,17 @@ class SymbolBridge:
             log.warning("inject_goal failed: %s", e)
             return None
 
-    async def predict_action(self, action: str) -> int:
+    async def predict_action(
+        self, action: str, *, action_type: str | None = None, action_key: str | None = None,
+    ) -> int:
         """Seam: emit an ONLINE forward prediction the moment an action is dispatched
-        (source='action'), before its outcome. The online counterpart to the existing
-        retrospective dreamstate producers. Delegates to the PredictionPlugin
-        (graph-only, ~50-200ms, no LLM on the hot path). Flag-gated on
-        online_action_prediction; fail-open — returns 0 when off / no plugin / on error,
-        so a prediction failure can never propagate into a dispatch path. Returns the
-        number of outcomes projected (diagnostic).
+        (source='action'), before its outcome. Delegates to the PredictionPlugin, which
+        routes to the SPECIALIZED per-action-type predictor (when action_specialized_models
+        is on and action_type is recognized: tool/message/pursuit) or the graph-reuse tier.
+        ``action_type`` + ``action_key`` (the recurring key — tool name / addressee / coarse
+        pursuit type) drive the specialized Beta prior. Flag-gated on
+        online_action_prediction; fail-open — returns 0 on off/no-plugin/error so a
+        prediction failure never propagates into a dispatch path. Returns predictions stored.
         """
         if not config.settings.online_action_prediction:
             return 0
@@ -5372,22 +5375,24 @@ class SymbolBridge:
         if plugin is None or not action:
             return 0
         try:
-            return await plugin.predict_online_action(action)
+            return await plugin.predict_online_action(
+                action, action_type=action_type, action_key=action_key)
         except Exception as e:
             log.warning("predict_action seam failed (fail-open): %s", e)
             return 0
 
     async def resolve_action_prediction(
         self, action: str, outcome_text: str, *, success: bool,
+        action_type: str | None = None, action_key: str | None = None,
     ) -> None:
         """Seam: immediately resolve the open predictions for `action` against its
-        now-known outcome — confirm/refute + LTP/LTD + (flag-gated) temporal chaining.
-        The counterpart to predict_action, called at the matching resolve site (tool
-        result / message reply). Keyed by action_description, so no prediction-id needs
-        threading across the async dispatch→response gap. Flag-gated on
-        online_action_prediction (nothing was predicted when off → nothing to resolve);
-        fail-open — a resolution failure never propagates into a response path. Anything
-        left 'pending' is still resolved later by dreamstate grounding.
+        now-known outcome. The counterpart to predict_action, called at the matching
+        resolve site (tool result / message reply / pursuit outcome). For a specialized
+        action it learns the Beta prior (observe-always) and scores the forecast; for the
+        graph-reuse tier it confirms/refutes + LTP/LTD + (flag-gated) temporal chaining.
+        Keyed by action_description, so no prediction-id threading across the async gap.
+        Flag-gated on online_action_prediction; fail-open. ``success`` carries the
+        dim-appropriate boolean (tool/pursuit succeeded; message replied).
         """
         if not config.settings.online_action_prediction:
             return
@@ -5397,7 +5402,7 @@ class SymbolBridge:
         try:
             await plugin.resolve_against_outcome(
                 action, outcome_text or "", success=success,
-            )
+                action_type=action_type, action_key=action_key)
         except Exception as e:
             log.warning("resolve_action_prediction seam failed (fail-open): %s", e)
 

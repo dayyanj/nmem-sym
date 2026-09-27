@@ -42,6 +42,7 @@ from nmem_sym.activation import (
     spread_activation,
 )
 from nmem_sym.plasticity import apply_ltp, apply_ltd
+from nmem_sym.action_models import dim_for as _action_dim
 
 if TYPE_CHECKING:
     from nmem_sym.api import SymbolGraph
@@ -449,6 +450,9 @@ class PredictionPlugin:
     async def setup(self) -> None:
         """Create symbol_predictions table if it doesn't exist."""
         await self.pool.execute(PREDICTIONS_SCHEMA)
+        # T13x Phase-2: the specialized per-action-type Beta priors (idempotent).
+        from nmem_sym.action_models import ACTION_PRIORS_SCHEMA
+        await self.pool.execute(ACTION_PRIORS_SCHEMA)
         log.info("Prediction plugin: schema ready")
 
     # ── Core prediction ────────────────────────────────────
@@ -1897,22 +1901,136 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
 
     # ── Online action prediction (forward model at dispatch time) ──
 
-    async def predict_online_action(self, action: str) -> int:
+    async def predict_online_action(
+        self, action: str, *, action_type: str | None = None, action_key: str | None = None,
+    ) -> int:
         """Emit a forward prediction at the MOMENT an action is dispatched.
 
         The online counterpart to the retrospective dreamstate producers
         (explore_recent_actions / imagine / retrospective): those hindcast in sleep;
-        this fires *before* the outcome, tagged source='action'. Graph-only — LLM
-        reasoning is disabled so this stays on the ~50-200ms activation path and never
-        adds an LLM round-trip to a dispatch. Storage reuses store_predictions
-        (min-confidence + novelty gates, chain-length deadline). Returns the number of
-        outcomes projected. Caller (bridge seam) is flag-gated and fail-open.
+        this fires *before* the outcome, tagged source='action'. Returns the number of
+        predictions stored (0 = abstained/nothing cleared the floor). Fail-open.
+
+        Two producers:
+          * SPECIALIZED (action_specialized_models + a recognized action_type/key): a
+            learned Beta prior per (action_type, action_key, dim). Confidence is the
+            posterior mean — independent of causal-graph reliability — so it clears the
+            store floor where the graph-reuse tier collapses. Abstains on a cold / on-the-
+            fence prior (predict-when-confident); the prior still learns via observe().
+          * GRAPH-REUSE (fallback): predict_causal over the causal graph. Graph-only (LLM
+            off → stays on the ~50-200ms path). DORMANT on a low-reliability graph.
         """
+        # RECOGNIZED type (not mere truthiness) → specialized; else fall through to the
+        # causal tier, so an unknown action_type is never silently dropped (codex P2 #1).
+        if config.settings.action_specialized_models and _action_dim(action_type):
+            return await self._predict_specialized(action, action_type, action_key or "")
         result = await self.predict_causal(
             action, mode="observe", llm_reasoning=False,
             store=True, source="action",
         )
         return len(result.all_outcomes)
+
+    async def _predict_specialized(self, action: str, action_type: str, action_key: str) -> int:
+        """Store a specialized prediction from the (action_type, action_key) Beta prior, or
+        0 if the forecaster abstains (cold / on the fence / unrecognized type). The row is
+        a source='action' symbol_prediction with confidence = the posterior mean and the
+        forecast stashed in activation_params (dim + predicted mode) so resolve can score
+        the prediction-error. No causal path (activation/reliability = the confidence, empty
+        path) — these are frequency anchors, not graph inferences."""
+        from nmem_sym import action_models as am
+        fc = await am.forecast(self.pool, action_type, action_key)
+        if fc is None:
+            return 0
+        try:
+            # Novelty gate: never accumulate a SECOND open prediction for the same
+            # (action, type, key) — else a recurring action piles up pending rows that one
+            # outcome would all score at once (codex P2 #3). One open forecast per key.
+            exists = await self.pool.fetchval(
+                "SELECT 1 FROM symbol_predictions WHERE action_description = $1 "
+                "AND source = 'action' AND status = 'pending' "
+                "AND activation_params->>'specialized' = 'true' "
+                "AND activation_params->>'action_type' = $2 "
+                "AND activation_params->>'action_key' = $3 LIMIT 1",
+                action, action_type, action_key,
+            )
+            if exists:
+                return 0
+            await self.pool.execute(
+                """
+                INSERT INTO symbol_predictions
+                    (action_description, outcome_label, outcome_type, activation_strength,
+                     path_reliability, confidence, source, expected_by, activation_params)
+                VALUES ($1, $2, $3, $4, $4, $4, 'action', NOW() + INTERVAL '24 hours', $5::jsonb)
+                """,
+                action, fc.label, fc.dim, fc.confidence,
+                json.dumps({"specialized": True, "action_type": action_type,
+                            "action_key": action_key, "dim": fc.dim,
+                            "predicted": fc.predicted, "n": fc.n}),
+            )
+            await viz_emit("prediction.made", {"count": 1, "horizon": "action_prior"})
+            return 1
+        except Exception as e:  # noqa: BLE001 — a store hiccup never blocks a dispatch
+            log.warning("specialized prediction store failed (fail-open): %s", e)
+            return 0
+
+    async def _resolve_specialized(
+        self, action: str, action_type: str, action_key: str, success: bool,
+        stats: GroundingStats,
+    ) -> None:
+        """observe-always + score. (1) Fold the outcome into the Beta prior so it keeps
+        learning even when the forecaster abstained. (2) Score any stored specialized
+        prediction for this action: the predicted mode matching the actual outcome →
+        confirmed, else refuted (the prediction-error / calibration signal). No plasticity.
+        Fail-open.
+
+        observe() is per-resolve-call by design (observe-always — the prior must learn even
+        when the forecaster abstained cold). It is NOT deduped against a double-resolve of
+        the SAME outcome; the dispatch hooks fire resolve once per real outcome, and a Beta
+        frequency prior is robust to a rare +1 (bounded, self-averaging) — accepted (codex
+        P2 #2) rather than adding per-outcome dedup infrastructure we have no key for."""
+        from nmem_sym import action_models as am
+        await am.observe(self.pool, action_type, action_key, success)
+        try:
+            # Scope by (type, key), not just action_description, so a tool and a message
+            # forecast that happen to share an action string aren't cross-resolved, and a
+            # recurring action's single open forecast is the only one scored (codex P2 #3).
+            rows = await self.pool.fetch(
+                """
+                SELECT id, activation_params FROM symbol_predictions
+                WHERE action_description = $1 AND source = 'action' AND status = 'pending'
+                  AND activation_params->>'specialized' = 'true'
+                  AND activation_params->>'action_type' = $2
+                  AND activation_params->>'action_key' = $3
+                ORDER BY created_at DESC LIMIT 5
+                """,
+                action, action_type, action_key,
+            )
+        except Exception as e:  # noqa: BLE001
+            log.debug("specialized resolve fetch failed (fail-open): %s", e)
+            return
+        for r in rows:
+            stats.checked += 1
+            try:
+                ap = r["activation_params"]
+                ap = ap if isinstance(ap, dict) else json.loads(ap or "{}")
+                predicted = bool(ap.get("predicted"))
+                verdict = "confirmed" if predicted == bool(success) else "refuted"
+                updated = await self.pool.fetchval(
+                    "UPDATE symbol_predictions SET status=$2, resolved_at=NOW() "
+                    "WHERE id=$1 AND status='pending' RETURNING id",
+                    r["id"], verdict,
+                )
+                if updated is None:
+                    continue
+                if verdict == "confirmed":
+                    stats.confirmed += 1
+                else:
+                    stats.refuted += 1
+                await viz_emit("prediction.grounded", {"id": r["id"], "verdict": verdict})
+                log.info("Specialized prediction #%d %s (%s/%s predicted=%s actual=%s)",
+                         r["id"], verdict, action_type, action_key, predicted, bool(success))
+            except Exception as e:  # noqa: BLE001
+                log.warning("specialized resolve failed for pred #%s: %s", r["id"], e)
 
     async def resolve_against_outcome(
         self,
@@ -1921,9 +2039,19 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
         *,
         success: bool,
         max_outcomes: int = 5,
+        action_type: str | None = None,
+        action_key: str | None = None,
     ) -> GroundingStats:
         """Immediately resolve the OPEN predictions for `action` against its now-known,
         authoritative outcome — the online counterpart to dreamstate ground_predictions.
+
+        Specialized route (action_specialized_models + recognized action_type): observe the
+        outcome into the Beta prior (ALWAYS — learning happens even when we abstained from
+        predicting) and score any stored specialized prediction (predicted mode == actual →
+        confirmed, else refuted). `success` carries the dim-appropriate boolean (tool/pursuit
+        = succeeded; message = replied). No plasticity — these are frequency anchors, not
+        causal paths. Returns after the specialized path (the causal grounding below is for
+        the graph-reuse tier only).
 
         Keyed by (action_description, source='action') — no id plumbing across the async
         dispatch/response gap, and scoped to THIS producer's own rows so it never consumes
@@ -1942,6 +2070,14 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
         double-reinforcement (corruption). The transition guard makes a retry a no-op.
         """
         stats = GroundingStats()
+
+        # Specialized route (RECOGNIZED type, not mere truthiness): learn the prior (always)
+        # + score the stored forecast. Unrecognized types fall through to the causal tier.
+        if config.settings.action_specialized_models and _action_dim(action_type):
+            await self._resolve_specialized(action, action_type, action_key or "",
+                                            success, stats)
+            return stats
+
         try:
             rows = await self.pool.fetch(
                 """

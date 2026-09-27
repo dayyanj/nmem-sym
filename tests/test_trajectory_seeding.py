@@ -24,7 +24,7 @@ pytestmark = [
 ]
 
 _SCHEMA = """
-DROP TABLE IF EXISTS symbol_nodes;
+DROP TABLE IF EXISTS symbol_nodes CASCADE;
 CREATE TABLE symbol_nodes (
     id        BIGSERIAL PRIMARY KEY,
     label     TEXT NOT NULL,
