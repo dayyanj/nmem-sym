@@ -5452,6 +5452,7 @@ class SymbolBridge:
     async def resolve_action_prediction(
         self, action: str, outcome_text: str, *, success: bool,
         action_type: str | None = None, action_key: str | None = None,
+        latency_s: float | None = None,
     ) -> None:
         """Seam: immediately resolve the open predictions for `action` against its
         now-known outcome. The counterpart to predict_action, called at the matching
@@ -5470,7 +5471,7 @@ class SymbolBridge:
         try:
             await plugin.resolve_against_outcome(
                 action, outcome_text or "", success=success,
-                action_type=action_type, action_key=action_key)
+                action_type=action_type, action_key=action_key, latency_s=latency_s)
         except Exception as e:
             log.warning("resolve_action_prediction seam failed (fail-open): %s", e)
 

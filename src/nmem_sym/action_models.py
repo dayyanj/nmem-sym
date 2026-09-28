@@ -24,18 +24,38 @@ addressee.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 
 from nmem_sym import config
 
 log = logging.getLogger(__name__)
 
-# dim per action type — the outcome dimension the prior tracks.
-_DIM_BY_TYPE: dict[str, str] = {
-    "tool": "success",
-    "pursuit": "success",
-    "message": "reply",
+# dims per action type — the outcome dimensions each prior tracks. A type can predict more than
+# one thing: a message predicts BOTH whether a reply comes ('reply', binary Beta) and how long it
+# takes ('latency', continuous running mean±std). Binary dims use alpha/beta; 'latency' uses
+# sum_x/sum_x2.
+_DIMS_BY_TYPE: dict[str, tuple[str, ...]] = {
+    "tool": ("success",),
+    "pursuit": ("success",),
+    "message": ("reply", "latency"),
 }
+_BINARY_DIMS = frozenset({"success", "reply"})
+
+# Latency buckets — human-readable, coarse enough that a prediction is falsifiable but useful.
+_LATENCY_BUCKETS: tuple[tuple[float, str], ...] = (
+    (300.0, "within minutes"),
+    (3600.0, "within the hour"),
+    (86400.0, "within a day"),
+    (float("inf"), "more than a day"),
+)
+
+
+def _latency_bucket(seconds: float) -> str:
+    for hi, label in _LATENCY_BUCKETS:
+        if seconds <= hi:
+            return label
+    return _LATENCY_BUCKETS[-1][1]
 
 ACTION_PRIORS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS symbol_action_priors (
@@ -43,8 +63,10 @@ CREATE TABLE IF NOT EXISTS symbol_action_priors (
     action_type TEXT NOT NULL,
     action_key  TEXT NOT NULL,
     dim         TEXT NOT NULL,
-    alpha       DOUBLE PRECISION NOT NULL DEFAULT 1.0,   -- Beta hits + uniform prior
-    beta        DOUBLE PRECISION NOT NULL DEFAULT 1.0,   -- Beta misses + uniform prior
+    alpha       DOUBLE PRECISION NOT NULL DEFAULT 1.0,   -- Beta hits + uniform prior (binary dims)
+    beta        DOUBLE PRECISION NOT NULL DEFAULT 1.0,   -- Beta misses + uniform prior (binary dims)
+    sum_x       DOUBLE PRECISION NOT NULL DEFAULT 0.0,   -- running Σx  (continuous dims, e.g. latency)
+    sum_x2      DOUBLE PRECISION NOT NULL DEFAULT 0.0,   -- running Σx² (continuous dims)
     n           INTEGER NOT NULL DEFAULT 0,
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (action_type, action_key, dim)
@@ -52,9 +74,9 @@ CREATE TABLE IF NOT EXISTS symbol_action_priors (
 """
 
 
-def dim_for(action_type: str | None) -> str | None:
-    """The outcome dimension a given action type predicts, or None if unrecognized."""
-    return _DIM_BY_TYPE.get((action_type or "").strip().lower())
+def dims_for(action_type: str | None) -> tuple[str, ...]:
+    """The outcome dimensions a given action type predicts, or () if unrecognized."""
+    return _DIMS_BY_TYPE.get((action_type or "").strip().lower(), ())
 
 
 def _label(dim: str, predicted: bool) -> str:
@@ -68,7 +90,7 @@ def _label(dim: str, predicted: bool) -> str:
 
 @dataclass
 class ActionForecast:
-    """A confident per-action-type prediction (None = abstained)."""
+    """A confident binary per-action-type prediction (None = abstained)."""
     dim: str
     predicted: bool       # the predicted mode (True = the positive outcome)
     label: str            # outcome_label for the prediction row
@@ -76,11 +98,21 @@ class ActionForecast:
     n: int                # observations behind the prior
 
 
-async def forecast(pool, action_type: str, action_key: str) -> ActionForecast | None:
-    """Predict the outcome of an action from its learned Beta prior, or None to ABSTAIN
-    (unrecognized type, cold prior, or on-the-fence posterior). Never raises."""
-    dim = dim_for(action_type)
-    if not dim or not action_key:
+@dataclass
+class LatencyForecast:
+    """A confident latency prediction — the predicted bucket + the running mean/std."""
+    dim: str              # always 'latency'
+    bucket: str           # predicted latency bucket (the resolution target)
+    label: str            # outcome_label for the prediction row
+    confidence: float     # 1/(1+CV), clamped — how consistent past latencies are
+    mean: float           # running mean latency (seconds)
+    n: int
+
+
+async def forecast(pool, action_type: str, action_key: str, dim: str) -> ActionForecast | None:
+    """Predict a BINARY dim (success/reply) from its learned Beta prior, or None to ABSTAIN
+    (cold prior or on-the-fence posterior). Never raises."""
+    if not action_key or dim not in _BINARY_DIMS:
         return None
     try:
         row = await pool.fetchrow(
@@ -103,13 +135,11 @@ async def forecast(pool, action_type: str, action_key: str) -> ActionForecast | 
                           confidence=round(conf, 4), n=int(row["n"]))
 
 
-async def observe(pool, action_type: str, action_key: str, hit: bool) -> None:
-    """Fold one observed outcome into the (action_type, action_key, dim) Beta prior.
-    Runs on EVERY resolve (observe-always), so the prior keeps learning even while the
-    forecaster abstains. Idempotency is the caller's concern (resolve fires once per
-    outcome). Never raises."""
-    dim = dim_for(action_type)
-    if not dim or not action_key:
+async def observe(pool, action_type: str, action_key: str, dim: str, hit: bool) -> None:
+    """Fold one observed BINARY outcome into the (action_type, action_key, dim) Beta prior.
+    observe-always: runs on EVERY resolve so the prior learns even while the forecaster
+    abstains. Never raises."""
+    if not action_key or dim not in _BINARY_DIMS:
         return
     h = 1.0 if hit else 0.0
     try:
@@ -127,3 +157,66 @@ async def observe(pool, action_type: str, action_key: str, hit: bool) -> None:
         )
     except Exception as e:  # noqa: BLE001 — a prior-update hiccup never breaks resolve
         log.debug("action prior observe failed (fail-open): %s", e)
+
+
+async def forecast_latency(pool, action_type: str, action_key: str) -> LatencyForecast | None:
+    """Predict the latency (dim='latency') of an action's response from the running mean/std,
+    or None to ABSTAIN (cold, or too variable to call — coefficient of variation ≥ 1, i.e. the
+    std is as large as the mean). Confidence = 1/(1+CV): consistent latencies → confident.
+    Never raises."""
+    if not action_key:
+        return None
+    try:
+        row = await pool.fetchrow(
+            "SELECT sum_x, sum_x2, n FROM symbol_action_priors "
+            "WHERE action_type = $1 AND action_key = $2 AND dim = 'latency'",
+            action_type, action_key,
+        )
+    except Exception as e:  # noqa: BLE001
+        log.debug("latency forecast read failed (fail-open): %s", e)
+        return None
+    n = int(row["n"])
+    if n <= 0 or n < config.settings.action_prior_min_obs:
+        return None                                  # n<=0 guard is independent of a 0 min_obs
+    mean = float(row["sum_x"]) / n
+    var = max(0.0, float(row["sum_x2"]) / n - mean * mean)
+    std = math.sqrt(var)
+    # Abstain on a non-positive or non-finite mean/std — a poisoned prior (a NaN/inf slipped
+    # in) must never produce a confident bogus forecast.
+    if mean <= 0 or not math.isfinite(mean) or not math.isfinite(std):
+        return None
+    cv = std / mean
+    if not math.isfinite(cv) or cv >= 1.0:
+        return None                                  # too variable → abstain (no vacuous guess)
+    conf = round(1.0 / (1.0 + cv), 4)
+    bucket = _latency_bucket(mean)
+    return LatencyForecast(dim="latency", bucket=bucket, label=f"reply {bucket}",
+                           confidence=conf, mean=mean, n=n)
+
+
+async def observe_latency(pool, action_type: str, action_key: str, seconds: float) -> None:
+    """Fold one observed response latency into the (action_type, action_key, 'latency') running
+    stats (sum_x, sum_x2, n → online mean/std). Only meaningful when a response actually
+    arrived; the caller gates on that. Never raises."""
+    if not action_key or seconds is None:
+        return
+    s = float(seconds)
+    # Reject non-finite (NaN/inf) — one poisoned observation permanently contaminates the
+    # accumulated sums and every future forecast from this prior.
+    if not math.isfinite(s) or s < 0:
+        return
+    try:
+        await pool.execute(
+            """
+            INSERT INTO symbol_action_priors (action_type, action_key, dim, sum_x, sum_x2, n)
+            VALUES ($1, $2, 'latency', $3::float8, $3::float8 * $3::float8, 1)
+            ON CONFLICT (action_type, action_key, dim) DO UPDATE SET
+                sum_x  = symbol_action_priors.sum_x + $3::float8,
+                sum_x2 = symbol_action_priors.sum_x2 + $3::float8 * $3::float8,
+                n      = symbol_action_priors.n + 1,
+                updated_at = NOW()
+            """,
+            action_type, action_key, s,
+        )
+    except Exception as e:  # noqa: BLE001
+        log.debug("latency prior observe failed (fail-open): %s", e)

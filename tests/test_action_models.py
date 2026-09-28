@@ -41,45 +41,80 @@ async def conn():
 
 
 async def test_cold_prior_abstains(conn):
-    assert await am.forecast(conn, "tool", "web_fetch") is None      # no rows yet
-    await am.observe(conn, "tool", "web_fetch", True)
-    await am.observe(conn, "tool", "web_fetch", True)
-    assert await am.forecast(conn, "tool", "web_fetch") is None      # n=2 < min_obs=3
+    assert await am.forecast(conn, "tool", "web_fetch", "success") is None      # no rows yet
+    await am.observe(conn, "tool", "web_fetch", "success", True)
+    await am.observe(conn, "tool", "web_fetch", "success", True)
+    assert await am.forecast(conn, "tool", "web_fetch", "success") is None      # n=2 < min_obs=3
 
 
 async def test_predicts_success_when_confident(conn):
     for _ in range(6):
-        await am.observe(conn, "tool", "web_fetch", True)           # all successes
-    fc = await am.forecast(conn, "tool", "web_fetch")
+        await am.observe(conn, "tool", "web_fetch", "success", True)           # all successes
+    fc = await am.forecast(conn, "tool", "web_fetch", "success")
     assert fc is not None and fc.predicted is True and fc.dim == "success"
     assert fc.confidence >= 0.6 and fc.label == "will succeed"       # clears the 0.3 store floor
 
 
 async def test_predicts_failure_when_mostly_failing(conn):
     for hit in (False, False, False, False, True):
-        await am.observe(conn, "tool", "flaky", hit)                # 1/5 success → mean ~0.29
-    fc = await am.forecast(conn, "tool", "flaky")
+        await am.observe(conn, "tool", "flaky", "success", hit)                # 1/5 success → mean ~0.29
+    fc = await am.forecast(conn, "tool", "flaky", "success")
     assert fc is not None and fc.predicted is False and fc.label == "will fail"
 
 
 async def test_on_the_fence_abstains(conn):
     for hit in (True, False, True, False, True, False):            # 50/50 → |mean-0.5| < margin
-        await am.observe(conn, "tool", "coin", hit)
-    assert await am.forecast(conn, "tool", "coin") is None          # honest abstention, no vacuous guess
+        await am.observe(conn, "tool", "coin", "success", hit)
+    assert await am.forecast(conn, "tool", "coin", "success") is None          # honest abstention, no vacuous guess
 
 
 async def test_message_reply_dim_and_keying(conn):
     for _ in range(5):
-        await am.observe(conn, "message", "person:DJ", True)
-    fc = await am.forecast(conn, "message", "person:DJ")
+        await am.observe(conn, "message", "person:DJ", "reply", True)
+    fc = await am.forecast(conn, "message", "person:DJ", "reply")
     assert fc is not None and fc.dim == "reply" and fc.label == "will get a reply"
     # a different addressee is a different prior (keying works)
-    assert await am.forecast(conn, "message", "person:Someone") is None
+    assert await am.forecast(conn, "message", "person:Someone", "reply") is None
 
 
 async def test_unrecognized_type_is_none(conn):
-    assert am.dim_for("bogus") is None
-    assert await am.forecast(conn, "bogus", "k") is None
+    assert am.dims_for("bogus") == ()
+    assert await am.forecast(conn, "bogus", "k", "success") is None
+
+
+# ── latency dim (continuous) ──────────────────────────────────────────────────
+
+async def test_message_has_reply_and_latency_dims():
+    assert am.dims_for("message") == ("reply", "latency")
+
+
+async def test_latency_forecast_predicts_bucket(conn):
+    # consistent ~2-minute replies → "within minutes", confident
+    for s in (110, 120, 130, 125, 115):
+        await am.observe_latency(conn, "message", "person:DJ", s)
+    lf = await am.forecast_latency(conn, "message", "person:DJ")
+    assert lf is not None and lf.dim == "latency"
+    assert lf.bucket == "within minutes" and lf.label == "reply within minutes"
+    assert lf.confidence >= 0.5 and 100 <= lf.mean <= 140
+
+
+async def test_latency_bucket_boundaries():
+    assert am._latency_bucket(60) == "within minutes"
+    assert am._latency_bucket(1800) == "within the hour"
+    assert am._latency_bucket(3600 * 5) == "within a day"
+    assert am._latency_bucket(86400 * 3) == "more than a day"
+
+
+async def test_latency_abstains_when_too_variable(conn):
+    # wildly spread latencies → CV ≥ 1 → abstain (no vacuous timing guess)
+    for s in (5, 5, 5, 6000, 6000):
+        await am.observe_latency(conn, "message", "person:Chaos", s)
+    assert await am.forecast_latency(conn, "message", "person:Chaos") is None
+
+
+async def test_latency_cold_abstains(conn):
+    await am.observe_latency(conn, "message", "person:New", 100)
+    assert await am.forecast_latency(conn, "message", "person:New") is None   # n=1 < 3
 
 
 # ── plugin-level: predict_online_action / resolve_against_outcome routing ──
@@ -156,3 +191,58 @@ async def test_wrong_prediction_is_refuted(plugin):
         "SELECT resolved_outcome FROM symbol_predictions WHERE status='refuted' "
         "ORDER BY resolved_at DESC LIMIT 1")
     assert why == "boom: permission denied"
+
+
+async def test_message_predicts_both_reply_and_latency(plugin):
+    p, conn = plugin
+    act = "reach out to person:DJ: hi"
+    # warm BOTH dims: 5 replies, each ~2 min → reply prior + latency prior mature
+    for _ in range(5):
+        await p.resolve_against_outcome(act, "hey", success=True,
+                                        action_type="message", action_key="person:DJ",
+                                        latency_s=120)
+    # predict stores TWO rows — one per dim
+    n = await p.predict_online_action(act, action_type="message", action_key="person:DJ")
+    assert n == 2
+    got = {r["outcome_label"] for r in await conn.fetch(
+        "SELECT outcome_label FROM symbol_predictions WHERE status='pending'")}
+    assert got == {"will get a reply", "reply within minutes"}
+    # a reply in ~2 min → BOTH confirmed (replied; bucket 'within minutes' matches)
+    st = await p.resolve_against_outcome(act, "hey", success=True,
+                                         action_type="message", action_key="person:DJ",
+                                         latency_s=125)
+    assert st.confirmed == 2 and st.refuted == 0
+
+
+async def test_message_reply_without_timing_leaves_latency_pending(plugin):
+    p, conn = plugin
+    act = "reach out to person:DJ2: hi"
+    for _ in range(5):
+        await p.resolve_against_outcome(act, "hey", success=True,
+                                        action_type="message", action_key="person:DJ2",
+                                        latency_s=120)
+    await p.predict_online_action(act, action_type="message", action_key="person:DJ2")
+    # reply arrived but latency unknown → reply confirmed, latency prediction LEFT PENDING
+    st = await p.resolve_against_outcome(act, "hey", success=True,
+                                         action_type="message", action_key="person:DJ2",
+                                         latency_s=None)
+    assert st.confirmed == 1                        # the reply dim only
+    pend = await conn.fetchval(
+        "SELECT count(*) FROM symbol_predictions WHERE status='pending' "
+        "AND activation_params->>'dim'='latency'")
+    assert pend == 1                                # latency stays pending (not falsely refuted)
+
+
+async def test_message_no_reply_refutes_both(plugin):
+    p, conn = plugin
+    act = "reach out to person:Ghost: hi"
+    for _ in range(5):                                  # a confident "will reply, within minutes" prior
+        await p.resolve_against_outcome(act, "hey", success=True,
+                                        action_type="message", action_key="person:Ghost",
+                                        latency_s=120)
+    await p.predict_online_action(act, action_type="message", action_key="person:Ghost")
+    # this time NO reply → reply refuted (predicted reply) + latency refuted (no response to time)
+    st = await p.resolve_against_outcome(act, "", success=False,
+                                         action_type="message", action_key="person:Ghost",
+                                         latency_s=None)
+    assert st.refuted == 2 and st.confirmed == 0
