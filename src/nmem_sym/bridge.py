@@ -1628,7 +1628,7 @@ class SymbolBridge:
         return await self._drives.relax(
             drive_name, outcome_strength=outcome_strength, concern_key=concern_key, diffuse=diffuse)
 
-    async def goal_map(self, *, limit: int = 20) -> dict:
+    async def goal_map(self, *, limit: int = 20, match: str | None = None) -> dict:
         """T128: a real-time map of the agent's OWN active intentions — the read substrate for the
         `my_goals` tool AND the goal-admission gate (so neither has to guess at goal state; Michelle:
         'else I'm navigating my own mind through a fog'). Owner-scoped, READ-ONLY, fail-open ({} on
@@ -1641,6 +1641,10 @@ class SymbolBridge:
             (T128 slice 1 ``is_quest_root``) are flagged.
           - ``graveyard``: topics already GIVEN UP (T123 ``symbol_giveup_topics``) — what NOT to re-mint.
           - ``totals``: active-goal + quest counts for a quick sense of load.
+          - ``matches``: when ``match`` is given, the INDIVIDUAL active goals (top-level AND children,
+            which the quest view aggregates away) whose objective contains the keyword — with ids, so
+            the caller can find and retire a specific batch (e.g. all the 'lesswrong' fetch pursuits)
+            that the quest overview alone can't reach.
         """
         if self._graph is None:
             return {}
@@ -1700,6 +1704,30 @@ class SymbolBridge:
                                  "given_up_topics": len(out["graveyard"])}
         except Exception as e:  # noqa: BLE001
             log.debug("goal_map: totals query failed: %s", e)
+        # Keyword drill-down: the INDIVIDUAL active goals (top-level AND children) whose objective
+        # contains `match` — the level the quest view aggregates away, so a caller can find + retire
+        # a specific batch it otherwise can't see. Bounded generously (the point is to see them all).
+        if match:
+            try:
+                mrows = await pool.fetch(
+                    """
+                    SELECT g.id, g.objective, g.status, g.parent_id,
+                           COALESCE((g.source_ref->>'is_quest_root')::bool, false) AS is_quest_root
+                    FROM symbol_goals g
+                    WHERE g.status NOT IN ('achieved', 'failed', 'abandoned')
+                      AND ($1 = '' OR g.owner_agent = $1)
+                      AND g.objective ILIKE '%' || $2 || '%'
+                    ORDER BY (g.parent_id IS NULL) DESC, g.priority DESC, g.id DESC
+                    LIMIT $3
+                    """,
+                    owner, match, int(min(200, max(100, limit))),
+                )
+                out["matches"] = [
+                    {"id": r["id"], "objective": (r["objective"] or "")[:160], "status": r["status"],
+                     "parent_id": r["parent_id"], "is_quest_root": bool(r["is_quest_root"])}
+                    for r in mrows]
+            except Exception as e:  # noqa: BLE001
+                log.debug("goal_map: match query failed: %s", e)
         return out
 
     async def manage_goal(self, *, action: str, goal_id: int, reason: str = "",
