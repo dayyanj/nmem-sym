@@ -46,6 +46,25 @@ wired → `socialize` is *handled* (returns 0.0) instead of degrading to a goal 
 peer spam**. `PeerExchangeSink.deliver` holds (returns False) on an empty channel (never publishes to
 ""). Safe on running agents (an undeliverable relate is *held*, not delivered — no burst).
 
+## ②④ — LANDED (nmem-sym `6efb9c4`, deployed Timmy+Michelle 2026-09-28; default-off)
+Live re-diagnosis after ① showed ① NECESSARY BUT NOT SUFFICIENT: ①'s CommsLoop wiring fixed the
+relational RELATE path, but the live spam is research-`socialize` (the social drive fires on
+`matter:`/`undertook:` relational_thread concerns whose objectives enrich into web-fetch/research
+tasks) — which has no relate to deliver, so it fell through to the goal-degrade. §4c bars ③ (a
+research fetch can't reciprocate, so a forced discharge fights the design) → the fix is **gate +
+backoff**, not discharge:
+- **② `drives_comms_intent_no_goal`:** `_maybe_create_goal_from_intent` early-returns for
+  socialize/communicate (comms lane owns them). Removes ONLY the goal fallback — relate delivery
+  (CommsLoop drains pending relates) is untouched, so genuine peer outreach still lands.
+- **④ `drives_social_thread_cooldown_hours`(=6 on Timmy/Michelle):** after the social drive acts on a
+  relational_thread concern, suspend it (`suspended_until`) for the cooldown so it re-arms at a sane
+  cadence instead of every ~15min; reciprocation still clears it immediately; concern preserved.
+- Codex clean (off-path byte-identical; relate delivery intact; suspended concerns excluded from
+  arbiter top()/aggregate; reciprocation resolves via concerns.all(); cooldown range-bounded). 6 tests
+  + full sym suite 2987 green. **LIVE-VERIFIED on Timmy:** socialize still fires (not silenced), but 0
+  new social goals in 5min + "T131: suspended relational_thread concern 6.0h". ③ (discharge) DROPPED —
+  superseded by ④ per §4c.
+
 ## Remaining — for the drives / give-up workstream (P1)
 - **② drive-gate (defence in depth):** an *unhandled* `communicate`/`socialize` intent must not
   auto-become an undischarging goal. Gate the social/companion drive on comms-actuator availability
