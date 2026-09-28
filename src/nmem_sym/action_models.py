@@ -23,6 +23,7 @@ addressee.
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
 from dataclasses import dataclass
@@ -38,9 +39,41 @@ log = logging.getLogger(__name__)
 _DIMS_BY_TYPE: dict[str, tuple[str, ...]] = {
     "tool": ("success",),
     "pursuit": ("success",),
-    "message": ("reply", "latency"),
+    # A message predicts whether a reply comes, how long it takes, how well it lands
+    # (valence), how deeply the recipient engages, and the reply's tone.
+    "message": ("reply", "latency", "valence", "engagement", "tone"),
 }
 _BINARY_DIMS = frozenset({"success", "reply"})
+_CONTINUOUS_DIMS = frozenset({"latency"})
+
+# Categorical dims: a fixed labelled vocabulary; the model tracks a distribution over these
+# buckets and predicts the modal one. Vocabulary size sets the abstention floor (a prediction is
+# confident only when the modal bucket beats uniform chance = 1/len by the confidence margin).
+_CATEGORICAL_VOCAB: dict[str, tuple[str, ...]] = {
+    "valence": ("negative", "neutral", "positive"),
+    "engagement": ("ignored", "acknowledged", "answered", "acted_on"),
+    "tone": ("warm", "neutral", "curt", "formal", "playful", "frustrated"),
+}
+_CATEGORICAL_DIMS = frozenset(_CATEGORICAL_VOCAB)
+
+
+def valence_bucket(v: float) -> str:
+    """Map an assessed valence (-1..1, how well a message landed) to a categorical bucket."""
+    if v < -0.2:
+        return "negative"
+    if v > 0.2:
+        return "positive"
+    return "neutral"
+
+
+def normalize_bucket(dim: str, raw: str) -> str | None:
+    """Map a raw assessment label to a known bucket for `dim`, or None if it isn't in the
+    vocabulary (so a stray LLM label is skipped, not stored as a phantom bucket)."""
+    vocab = _CATEGORICAL_VOCAB.get(dim)
+    if not vocab:
+        return None
+    r = (raw or "").strip().lower()
+    return r if r in vocab else None
 
 # Latency buckets — human-readable, coarse enough that a prediction is falsifiable but useful.
 _LATENCY_BUCKETS: tuple[tuple[float, str], ...] = (
@@ -67,6 +100,7 @@ CREATE TABLE IF NOT EXISTS symbol_action_priors (
     beta        DOUBLE PRECISION NOT NULL DEFAULT 1.0,   -- Beta misses + uniform prior (binary dims)
     sum_x       DOUBLE PRECISION NOT NULL DEFAULT 0.0,   -- running Σx  (continuous dims, e.g. latency)
     sum_x2      DOUBLE PRECISION NOT NULL DEFAULT 0.0,   -- running Σx² (continuous dims)
+    buckets     JSONB NOT NULL DEFAULT '{}'::jsonb,      -- {bucket: count} (categorical dims)
     n           INTEGER NOT NULL DEFAULT 0,
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (action_type, action_key, dim)
@@ -220,3 +254,86 @@ async def observe_latency(pool, action_type: str, action_key: str, seconds: floa
         )
     except Exception as e:  # noqa: BLE001
         log.debug("latency prior observe failed (fail-open): %s", e)
+
+
+@dataclass
+class CategoricalForecast:
+    """A confident categorical prediction — the predicted (modal) bucket + its share."""
+    dim: str
+    bucket: str           # predicted modal bucket (the resolution target)
+    label: str            # outcome_label for the prediction row
+    confidence: float     # modal share (count / total)
+    n: int
+
+
+def _categorical_label(dim: str, bucket: str) -> str:
+    """Human-readable outcome label for a categorical forecast."""
+    if dim == "valence":
+        return {"positive": "will land well", "negative": "will land badly",
+                "neutral": "will land neutrally"}.get(bucket, f"valence: {bucket}")
+    if dim == "engagement":
+        return f"will be {bucket.replace('_', ' ')}"
+    if dim == "tone":
+        return f"reply tone: {bucket}"
+    return f"{dim}: {bucket}"
+
+
+async def forecast_categorical(pool, action_type: str, action_key: str, dim: str,
+                               ) -> CategoricalForecast | None:
+    """Predict the modal bucket of a categorical dim, or None to ABSTAIN (cold, or no bucket
+    beats uniform chance = 1/len(vocab) by the confidence margin — i.e. no clear pattern).
+    Confidence = the modal bucket's share. Never raises."""
+    vocab = _CATEGORICAL_VOCAB.get(dim)
+    if not vocab or not action_key:
+        return None
+    try:
+        row = await pool.fetchrow(
+            "SELECT buckets, n FROM symbol_action_priors "
+            "WHERE action_type = $1 AND action_key = $2 AND dim = $3",
+            action_type, action_key, dim,
+        )
+    except Exception as e:  # noqa: BLE001
+        log.debug("categorical forecast read failed (fail-open): %s", e)
+        return None
+    if row is None or int(row["n"]) < config.settings.action_prior_min_obs:
+        return None
+    raw = row["buckets"]
+    counts = raw if isinstance(raw, dict) else json.loads(raw or "{}")
+    # Only count known buckets (a stray label never wins or inflates the total).
+    counts = {b: int(c) for b, c in counts.items() if b in vocab and int(c) > 0}
+    total = sum(counts.values())
+    if total <= 0:
+        return None
+    bucket, cnt = max(counts.items(), key=lambda kv: kv[1])
+    frac = cnt / total
+    # Confident only when the modal bucket beats uniform chance by the margin — adapts to the
+    # number of buckets (a 6-way tone needs less dominance than a 3-way valence to be notable).
+    if frac < (1.0 / len(vocab)) + config.settings.action_prior_margin:
+        return None
+    return CategoricalForecast(dim=dim, bucket=bucket, label=_categorical_label(dim, bucket),
+                               confidence=round(frac, 4), n=int(row["n"]))
+
+
+async def observe_categorical(pool, action_type: str, action_key: str, dim: str,
+                              bucket: str) -> None:
+    """Increment the (action_type, action_key, dim) bucket counter. Skips an out-of-vocabulary
+    bucket (never manufactures a phantom category). Never raises."""
+    b = normalize_bucket(dim, bucket)
+    if not action_key or b is None:
+        return
+    try:
+        await pool.execute(
+            """
+            INSERT INTO symbol_action_priors (action_type, action_key, dim, buckets, n)
+            VALUES ($1, $2, $3, jsonb_build_object($4::text, 1), 1)
+            ON CONFLICT (action_type, action_key, dim) DO UPDATE SET
+                buckets = jsonb_set(
+                    COALESCE(symbol_action_priors.buckets, '{}'::jsonb), ARRAY[$4::text],
+                    to_jsonb(COALESCE((symbol_action_priors.buckets->>$4)::int, 0) + 1)),
+                n = symbol_action_priors.n + 1,
+                updated_at = NOW()
+            """,
+            action_type, action_key, dim, b,
+        )
+    except Exception as e:  # noqa: BLE001
+        log.debug("categorical prior observe failed (fail-open): %s", e)

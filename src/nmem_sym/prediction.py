@@ -1950,6 +1950,14 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                     params = {"specialized": True, "action_type": action_type,
                               "action_key": action_key, "dim": "latency",
                               "predicted_bucket": lf.bucket, "mean": lf.mean, "n": lf.n}
+                elif dim in am._CATEGORICAL_VOCAB:
+                    cf = await am.forecast_categorical(self.pool, action_type, action_key, dim)
+                    if cf is None:
+                        continue
+                    label, conf = cf.label, cf.confidence
+                    params = {"specialized": True, "action_type": action_type,
+                              "action_key": action_key, "dim": dim,
+                              "predicted_bucket": cf.bucket, "n": cf.n}
                 else:
                     fc = await am.forecast(self.pool, action_type, action_key, dim)
                     if fc is None:
@@ -1993,8 +2001,17 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
     async def _resolve_specialized(
         self, action: str, action_type: str, action_key: str, success: bool,
         outcome_text: str, stats: GroundingStats, latency_s: float | None = None,
+        assessment: dict | None = None, responded: bool | None = None,
     ) -> None:
-        """observe-always + score, across every dim the action type tracks. (1) Fold the
+        """``success`` = the binary reply/success hit (a message's = the recipient ENGAGED);
+        ``responded`` = a real response actually arrived. They differ for a message: a reply
+        assessed 'ignored' engaged=False but DID respond — its latency/valence/tone are real and
+        must train (codex P2 #2), and a genuine no-response must never confirm a categorical
+        forecast off a fallback assessment (codex P2 #1). So latency + categorical dims gate on
+        `responded`; only the binary reply dim gates on `success`. `responded` defaults to
+        `success` (tool/pursuit have no such dims).
+
+        observe-always + score, across every dim the action type tracks. (1) Fold the
         outcome into each dim's prior (binary success/reply → Beta; latency → running mean/std,
         only when a response arrived) so the priors learn even while the forecaster abstains.
         (2) Score each stored specialized prediction by its dim: a binary dim by predicted mode
@@ -2005,10 +2022,27 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
         double-resolve of the SAME outcome — the hooks fire resolve once per real outcome and a
         frequency prior is robust to a rare +1 (accepted, codex P2 #2)."""
         from nmem_sym import action_models as am
+        _responded = success if responded is None else bool(responded)
+
+        def _actual_bucket(d: str) -> str | None:
+            """The observed bucket for a categorical dim from the reply assessment, or None
+            (no assessment / out-of-vocab / a value the judge didn't provide)."""
+            if not assessment:
+                return None
+            if d == "valence":
+                v = assessment.get("valence")
+                return am.valence_bucket(float(v)) if isinstance(v, (int, float)) else None
+            return am.normalize_bucket(d, str(assessment.get(d) or ""))
+
         for dim in am.dims_for(action_type):
             if dim == "latency":
-                if success and latency_s is not None:
+                if _responded and latency_s is not None:
                     await am.observe_latency(self.pool, action_type, action_key, latency_s)
+            elif dim in am._CATEGORICAL_VOCAB:
+                if _responded:                       # a real response (even 'ignored') is assessable
+                    b = _actual_bucket(dim)
+                    if b is not None:
+                        await am.observe_categorical(self.pool, action_type, action_key, dim, b)
             else:
                 await am.observe(self.pool, action_type, action_key, dim, success)
         try:
@@ -2035,16 +2069,26 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
                 ap = ap if isinstance(ap, dict) else json.loads(ap or "{}")
                 dim = ap.get("dim")
                 if dim == "latency":
-                    if success and latency_s is None:
-                        continue                 # reply came but its timing is unknown → can't
-                                                 # score the bucket; leave pending (don't refute)
-                    if latency_s is None:
+                    if not _responded:
                         verdict = "refuted"      # no response → the timing forecast didn't hold
                         why = outcome_text or "no response"
+                    elif latency_s is None:
+                        continue                 # replied but timing unknown → leave pending
                     else:
                         actual = am._latency_bucket(float(latency_s))
                         verdict = "confirmed" if ap.get("predicted_bucket") == actual else "refuted"
                         why = f"responded {actual} ({float(latency_s):.0f}s)"
+                    detail = ap.get("predicted_bucket")
+                elif dim in am._CATEGORICAL_VOCAB:
+                    if not _responded:
+                        verdict = "refuted"      # no response → the forecast didn't hold
+                        why = outcome_text or "no response"
+                    else:
+                        actual = _actual_bucket(dim)
+                        if actual is None:
+                            continue             # replied but not assessable → leave pending
+                        verdict = "confirmed" if ap.get("predicted_bucket") == actual else "refuted"
+                        why = f"{dim}: {actual}"
                     detail = ap.get("predicted_bucket")
                 else:
                     detail = bool(ap.get("predicted"))
@@ -2078,10 +2122,14 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
         action_type: str | None = None,
         action_key: str | None = None,
         latency_s: float | None = None,
+        assessment: dict | None = None,
+        responded: bool | None = None,
     ) -> GroundingStats:
         """Immediately resolve the OPEN predictions for `action` against its now-known,
         authoritative outcome — the online counterpart to dreamstate ground_predictions.
         ``latency_s`` (message path): the response latency, folded into the 'latency' dim.
+        ``assessment`` (message path): {valence: -1..1, engagement: str, tone: str} from the
+        reply judge, folded into the categorical valence/engagement/tone dims.
 
         Specialized route (action_specialized_models + recognized action_type): observe the
         outcome into the Beta prior (ALWAYS — learning happens even when we abstained from
@@ -2113,7 +2161,8 @@ Be strict — only "confirmed"/"refuted" when the memory clearly supports it."""
         # + score the stored forecast. Unrecognized types fall through to the causal tier.
         if config.settings.action_specialized_models and _action_dims(action_type):
             await self._resolve_specialized(action, action_type, action_key or "",
-                                            success, outcome_text, stats, latency_s)
+                                            success, outcome_text, stats, latency_s, assessment,
+                                            responded)
             return stats
 
         try:

@@ -84,8 +84,9 @@ async def test_unrecognized_type_is_none(conn):
 
 # ── latency dim (continuous) ──────────────────────────────────────────────────
 
-async def test_message_has_reply_and_latency_dims():
-    assert am.dims_for("message") == ("reply", "latency")
+async def test_tool_and_pursuit_dims():
+    assert am.dims_for("tool") == ("success",)
+    assert am.dims_for("pursuit") == ("success",)
 
 
 async def test_latency_forecast_predicts_bucket(conn):
@@ -115,6 +116,47 @@ async def test_latency_abstains_when_too_variable(conn):
 async def test_latency_cold_abstains(conn):
     await am.observe_latency(conn, "message", "person:New", 100)
     assert await am.forecast_latency(conn, "message", "person:New") is None   # n=1 < 3
+
+
+# ── categorical dims (valence / engagement / tone) ────────────────────────────
+
+async def test_message_dims_include_valence_engagement_tone():
+    assert am.dims_for("message") == ("reply", "latency", "valence", "engagement", "tone")
+
+
+def test_valence_bucket_mapping():
+    assert am.valence_bucket(-0.7) == "negative"
+    assert am.valence_bucket(0.0) == "neutral"
+    assert am.valence_bucket(0.6) == "positive"
+
+
+async def test_categorical_forecast_predicts_modal_bucket(conn):
+    # mostly "positive" valence → predict positive; JSONB counter accumulates
+    for b in ("positive", "positive", "positive", "negative", "positive"):
+        await am.observe_categorical(conn, "message", "person:DJ", "valence", b)
+    cf = await am.forecast_categorical(conn, "message", "person:DJ", "valence")
+    assert cf is not None and cf.bucket == "positive" and cf.dim == "valence"
+    assert cf.label == "will land well" and 0.7 <= cf.confidence <= 0.85
+
+
+async def test_categorical_abstains_without_dominant_bucket(conn):
+    # 4-way engagement split evenly → no bucket beats 1/4 + margin → abstain
+    for b in ("ignored", "acknowledged", "answered", "acted_on"):
+        await am.observe_categorical(conn, "message", "person:Even", "engagement", b)
+    assert await am.forecast_categorical(conn, "message", "person:Even", "engagement") is None
+
+
+async def test_categorical_ignores_out_of_vocab(conn):
+    for _ in range(4):
+        await am.observe_categorical(conn, "message", "person:X", "tone", "warm")
+    await am.observe_categorical(conn, "message", "person:X", "tone", "SARCASTIC")  # not in vocab
+    cf = await am.forecast_categorical(conn, "message", "person:X", "tone", )
+    # the stray label was never stored, so 'warm' is unanimous
+    assert cf is not None and cf.bucket == "warm"
+    row = await conn.fetchrow("SELECT buckets, n FROM symbol_action_priors WHERE dim='tone'")
+    assert "SARCASTIC" not in (row["buckets"] if isinstance(row["buckets"], dict)
+                               else __import__("json").loads(row["buckets"]))
+    assert row["n"] == 4                              # the out-of-vocab observe was a no-op
 
 
 # ── plugin-level: predict_online_action / resolve_against_outcome routing ──
@@ -231,6 +273,89 @@ async def test_message_reply_without_timing_leaves_latency_pending(plugin):
         "SELECT count(*) FROM symbol_predictions WHERE status='pending' "
         "AND activation_params->>'dim'='latency'")
     assert pend == 1                                # latency stays pending (not falsely refuted)
+
+
+async def test_message_all_five_dims_predict_and_confirm(plugin):
+    p, conn = plugin
+    act = "reach out to person:Rich: hi"
+    key = "person:Rich"
+    assess = {"valence": 0.6, "engagement": "answered", "tone": "warm"}
+    # warm all five message dims: reply + latency + valence + engagement + tone
+    for _ in range(5):
+        await p.resolve_against_outcome(act, "hey", success=True, action_type="message",
+                                        action_key=key, latency_s=120, assessment=assess)
+    n = await p.predict_online_action(act, action_type="message", action_key=key)
+    assert n == 5
+    labels = {r["outcome_label"] for r in await conn.fetch(
+        "SELECT outcome_label FROM symbol_predictions WHERE status='pending'")}
+    assert labels == {"will get a reply", "reply within minutes", "will land well",
+                      "will be answered", "reply tone: warm"}
+    # a matching reply → all five confirmed
+    st = await p.resolve_against_outcome(act, "hey", success=True, action_type="message",
+                                         action_key=key, latency_s=118, assessment=assess)
+    assert st.confirmed == 5 and st.refuted == 0
+
+
+async def test_message_categorical_left_pending_when_unassessable(plugin):
+    p, conn = plugin
+    act = "reach out to person:Q: hi"
+    key = "person:Q"
+    assess = {"valence": 0.6, "engagement": "answered", "tone": "warm"}
+    for _ in range(5):
+        await p.resolve_against_outcome(act, "hey", success=True, action_type="message",
+                                        action_key=key, latency_s=120, assessment=assess)
+    await p.predict_online_action(act, action_type="message", action_key=key)
+    # reply arrived but NO assessment → categorical + latency dims stay pending (not refuted);
+    # only the binary 'reply' dim resolves.
+    st = await p.resolve_against_outcome(act, "hey", success=True, action_type="message",
+                                         action_key=key, latency_s=None, assessment=None)
+    assert st.confirmed == 1                          # reply only
+    pend = await conn.fetchval("SELECT count(*) FROM symbol_predictions WHERE status='pending'")
+    assert pend == 4                                  # latency + valence + engagement + tone
+
+
+async def test_ignored_reply_trains_categorical_and_no_false_confirm(plugin):
+    p, conn = plugin
+    act = "reach out to person:Cold: hi"
+    key = "person:Cold"
+    warm = {"valence": 0.6, "engagement": "answered", "tone": "warm"}
+    for _ in range(5):
+        await p.resolve_against_outcome(act, "hey", success=True, action_type="message",
+                                        action_key=key, latency_s=120, assessment=warm,
+                                        responded=True)
+    await p.predict_online_action(act, action_type="message", action_key=key)   # predicts positive/warm/answered
+    # a reply that ARRIVED but was ignored/negative: engaged=False, responded=True
+    ignored = {"valence": -0.6, "engagement": "ignored", "tone": "curt"}
+    st = await p.resolve_against_outcome(act, "whatever", success=False, action_type="message",
+                                         action_key=key, latency_s=90, assessment=ignored,
+                                         responded=True)
+    # latency still HELD (90s = "within minutes" as predicted) — engagement doesn't change timing;
+    # but the categorical forecasts (positive/answered/warm) are all wrong now → refuted.
+    assert st.confirmed == 1                      # latency only
+    assert st.refuted == 4                        # reply + valence + engagement + tone all wrong
+    # and the priors LEARNED from the ignored reply (codex P2 #2): the 'ignored' bucket now exists
+    import json as _json
+    row = await conn.fetchrow(
+        "SELECT buckets FROM symbol_action_priors WHERE dim='engagement' AND action_key=$1", key)
+    buckets = row["buckets"] if isinstance(row["buckets"], dict) else _json.loads(row["buckets"])
+    assert buckets.get("ignored") == 1 and buckets.get("answered") == 5
+
+
+async def test_no_response_never_confirms_categorical(plugin):
+    p, conn = plugin
+    act = "reach out to person:Void: hi"
+    key = "person:Void"
+    warm = {"valence": 0.0, "engagement": "answered", "tone": "neutral"}
+    for _ in range(5):
+        await p.resolve_against_outcome(act, "hey", success=True, action_type="message",
+                                        action_key=key, latency_s=120, assessment=warm,
+                                        responded=True)
+    await p.predict_online_action(act, action_type="message", action_key=key)  # predicts neutral valence
+    # NO response at all, but a fallback assessment leaks valence=0.0 → must NOT confirm 'neutral'
+    st = await p.resolve_against_outcome(act, "", success=False, action_type="message",
+                                         action_key=key, latency_s=None,
+                                         assessment={"valence": 0.0}, responded=False)
+    assert st.confirmed == 0                      # codex P2 #1: no-response can't confirm off a fallback
 
 
 async def test_message_no_reply_refutes_both(plugin):
