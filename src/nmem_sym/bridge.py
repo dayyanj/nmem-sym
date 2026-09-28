@@ -4895,6 +4895,48 @@ class SymbolBridge:
                 except Exception as e:  # noqa: BLE001
                     log.debug("continuity_inputs: learning-priors read failed: %s", e)
 
+        # Wake subgraph DIFF (T13x D3): what CHANGED in the graph over a recent window — the
+        # delta, not the territory — so re-entry reloads what's new instead of re-deriving the
+        # whole map (attacks the startup cost). Digest: new connections + new concepts + a few
+        # example new causal/temporal edges. Gated on wake_subgraph_diff; fail-open.
+        if config.settings.wake_subgraph_diff:
+            try:
+                hours = int(config.settings.wake_subgraph_diff_hours)
+                # Per-query timeouts (the pool sets no command timeout): this is an OPTIONAL
+                # wake read over created_at (indexed by migration 064) — it must never stall
+                # re-entry, so a slow scan on a huge graph times out and just omits the diff.
+                stats = await self._graph.pool.fetchrow(
+                    """
+                    SELECT (SELECT count(*) FROM symbol_edges
+                            WHERE created_at > NOW() - make_interval(hours => $1)) AS new_edges,
+                           (SELECT count(*) FROM symbol_nodes
+                            WHERE created_at > NOW() - make_interval(hours => $1)
+                              AND NOT archived) AS new_nodes
+                    """, hours, timeout=2.0)
+                if stats and (stats["new_edges"] or stats["new_nodes"]):
+                    examples = await self._graph.pool.fetch(
+                        """
+                        SELECT s.label AS src, e.edge_type, t.label AS tgt
+                        FROM symbol_edges e
+                        JOIN symbol_nodes s ON s.id = e.source_id
+                        JOIN symbol_nodes t ON t.id = e.target_id
+                        WHERE e.created_at > NOW() - make_interval(hours => $1)
+                          AND e.edge_type = ANY($2)
+                        ORDER BY e.created_at DESC
+                        LIMIT 5
+                        """, hours,
+                        list(config.CAUSAL_EDGE_TYPES | config.TEMPORAL_EDGE_TYPES),
+                        timeout=2.0)
+                    out["subgraph_diff"] = {
+                        "hours": hours,
+                        "new_edges": int(stats["new_edges"]),
+                        "new_nodes": int(stats["new_nodes"]),
+                        "examples": [{"src": r["src"], "type": r["edge_type"],
+                                      "tgt": r["tgt"]} for r in examples],
+                    }
+            except Exception as e:  # noqa: BLE001
+                log.debug("continuity_inputs: subgraph-diff read failed: %s", e)
+
         return out
 
     async def surface_for_decision(self, context, *, action_ref=None) -> list[dict]:
