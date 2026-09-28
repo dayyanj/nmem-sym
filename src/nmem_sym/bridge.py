@@ -9205,6 +9205,19 @@ class SymbolBridge:
                 max_symbols=self._config.search_max_symbols,
             )
 
+            # T13x path context: surface the top causal/temporal PATHS through the activated
+            # subgraph ("X --causes--> Y --prevents--> Z") — the reasoning chains the flat
+            # concept list drops. Gated on path_context_enabled; pure over the result; only
+            # paths carrying causal/temporal reasoning render.
+            if config.settings.path_context_enabled:
+                try:
+                    from nmem_sym.activation import render_reasoning_paths
+                    path_ctx = render_reasoning_paths(result)
+                    if path_ctx:
+                        context = f"{context}\n\n{path_ctx}" if context else path_ctx
+                except Exception as e:  # noqa: BLE001 — path context is additive, never a blocker
+                    log.debug("path-context render failed (fail-open): %s", e)
+
             # Relational active actuator (§14.4): in ACTIVE mode, focus the ENRICHMENT
             # surfacers (C1–C4) on the situated attended set (relationships promoted,
             # novelty quota protected). Factual recall (format_context above), the situated

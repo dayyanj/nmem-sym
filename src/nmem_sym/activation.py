@@ -605,6 +605,69 @@ def format_symbol_context(
     return "\n".join(parts)
 
 
+def render_reasoning_paths(
+    result: ActivationResult,
+    max_paths: int = 5,
+    max_len: int = 200,
+) -> str:
+    """Render the top causal/temporal PATHS through the activated subgraph as reasoning
+    chains — "X --causes--> Y --prevents--> Z" — not just the flat concept list that
+    format_symbol_context produces. A path carries the *reasoning* (the mechanism linking
+    concepts) that a node list drops. Only paths that traverse at least one causal or
+    temporal edge are surfaced (associative-only walks are noise); they're ranked by how
+    much reasoning they carry, then depth, then activation. Returns '' when nothing
+    qualifies. Pure over the activation result — no DB, no I/O."""
+    if max_paths <= 0:
+        return ""
+    from nmem_sym.config import CAUSAL_EDGE_TYPES, TEMPORAL_EDGE_TYPES
+    reasoning_types = set(CAUSAL_EDGE_TYPES) | set(TEMPORAL_EDGE_TYPES)
+    by_id = {n.id: n for n in result.activated_nodes}
+
+    # Sort key is an explicit tuple — most reasoning edges, then depth, then activation —
+    # so an unbounded accumulated activation can't outrank a longer causal chain.
+    scored: list[tuple[tuple[int, int, float], str]] = []
+    for node in result.activated_nodes:
+        if node.hop < 1 or len(node.path) < 2:
+            continue
+        segs: list[tuple[str, str]] = []
+        reasoning_edges = 0
+        ok = True
+        for i in range(len(node.path) - 1):
+            src, tgt = by_id.get(node.path[i]), by_id.get(node.path[i + 1])
+            if src is None or tgt is None:
+                ok = False
+                break
+            # .get so a malformed edges_in entry (missing edge_type) is a clean skip, not a
+            # KeyError that would discard EVERY path via the call-site guard.
+            et = next((e.get("edge_type") for e in tgt.edges_in
+                       if e.get("source_id") == node.path[i]), None)
+            if et is None:
+                ok = False
+                break
+            if et in reasoning_types:
+                reasoning_edges += 1
+            segs.append((src.label, et))
+        if not ok or not segs or reasoning_edges == 0:
+            continue
+        chain = " ".join(f"{lbl} --{et}-->" for lbl, et in segs) + f" {node.label}"
+        scored.append(((reasoning_edges, node.hop, node.activation), chain[:max_len]))
+
+    if not scored:
+        return ""
+    scored.sort(key=lambda x: x[0], reverse=True)
+    seen: set[str] = set()
+    lines: list[str] = []
+    for _, chain in scored:
+        if chain in seen:
+            continue
+        seen.add(chain)
+        lines.append(f"- {chain}")
+        if len(lines) >= max_paths:
+            break
+    return ("Reasoning paths (how these connect — weigh, don't assume):\n"
+            + "\n".join(lines)) if lines else ""
+
+
 # ── CLI ─────────────────────────────────────────────────────
 
 def main():
