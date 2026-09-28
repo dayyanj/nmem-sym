@@ -57,12 +57,22 @@ def _collapse_on(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "goal_collapse_enabled", True)
 
 
+@pytest.fixture
+def _reap_on(monkeypatch):
+    # reap needs the master gate + its own; small grace so day-aged parents are past it (T128)
+    monkeypatch.setattr(sym_config.settings, "goal_retention_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "goal_reap_orphaned_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "goal_reap_grace_hours", 1)
+
+
 async def _goal(conn, *, objective="hunt X", status="pending", plan_state="none",
                 source_type="drive_intent", priority=1.0, emb=None, principal=None,
-                parent_id=None, resolved_days_ago=None, updated_days_ago=None):
+                parent_id=None, resolved_days_ago=None, updated_days_ago=None, frame=None):
     sref = {}
     if principal is not None:
         sref["principal"] = principal
+    if frame is not None:
+        sref["frame"] = frame
     resolved = f"NOW() - make_interval(days => {resolved_days_ago})" if resolved_days_ago is not None else "NULL"
     updated = f"NOW() - make_interval(days => {updated_days_ago})" if updated_days_ago is not None else "NOW()"
     gid = await conn.fetchval(
@@ -99,6 +109,20 @@ async def test_prune_terminal_goals_ttl(conn, _drain_on, monkeypatch):
     assert not await _exists(conn, old)                                  # >7d terminal → gone
     assert await _exists(conn, recent)                                   # <7d terminal → kept
     assert await _exists(conn, open_goal)                                # open → kept
+
+
+async def test_prune_retains_parent_with_open_child(conn, _drain_on, monkeypatch):
+    # T128: a >TTL terminal parent is KEPT while it still has an open child, so the child isn't
+    # orphaned to a NULL parent (and stays reap-eligible). Once the child terminalises, the parent prunes.
+    monkeypatch.setattr(sym_config.settings, "retention_goals_ttl_days", 7)
+    parent = await _goal(conn, status="failed", resolved_days_ago=10)
+    child = await _goal(conn, status="active", source_type="decomposition", parent_id=parent)
+    assert await goals_mod.prune_terminal_goals(conn) == 0     # parent retained (open child)
+    assert await _exists(conn, parent)
+    # terminalise the child → parent becomes prune-eligible next pass
+    await conn.execute("UPDATE symbol_goals SET status='abandoned' WHERE id=$1", child)
+    assert await goals_mod.prune_terminal_goals(conn) == 1
+    assert not await _exists(conn, parent)
 
 
 async def test_prune_uses_updated_at_when_resolved_null(conn, _drain_on, monkeypatch):
@@ -248,3 +272,83 @@ async def test_collapse_inert_in_staged_state(conn, monkeypatch):
     dup = await _goal(conn, objective="dup", priority=1.0)
     assert await goals_mod.collapse_duplicate_goals(conn, owner_agent=_OWNER) == 0
     assert await _status(conn, dup) == "pending"
+
+
+# ── reap_orphaned_children (T128) ─────────────────────────────────────────
+
+async def test_reap_open_child_of_terminal_parent(conn, _reap_on):
+    parent = await _goal(conn, objective="dead quest", status="failed", resolved_days_ago=1)
+    # child itself stale too (created a day ago) — the common case: a planned step left behind
+    child = await _goal(conn, objective="planned step", status="active",
+                        source_type="decomposition", parent_id=parent, updated_days_ago=1)
+    n = await goals_mod.reap_orphaned_children(conn, owner_agent=_OWNER)
+    assert n == 1
+    assert await _status(conn, child) == "abandoned"
+    reason = await conn.fetchval(
+        "SELECT source_ref->'managed'->>'action' FROM symbol_goals WHERE id=$1", child)
+    assert reason == "reaped"
+
+
+async def test_reap_respects_parent_grace_window(conn, _reap_on):
+    # parent terminal but FRESH (within the 1h grace) → child NOT reaped (T071 recovery window)
+    parent = await _goal(conn, objective="just failed", status="failed")   # updated NOW, resolved NULL
+    child = await _goal(conn, objective="step", status="active",
+                        source_type="decomposition", parent_id=parent, updated_days_ago=1)
+    assert await goals_mod.reap_orphaned_children(conn, owner_agent=_OWNER) == 0
+    assert await _status(conn, child) == "active"
+
+
+async def test_reap_protects_freshly_reopened_child(conn, _reap_on):
+    # parent long-dead, but the CHILD was just reopened (fresh updated_at) → a T071 recovery may be in
+    # play → NOT reaped despite the old parent (Codex recovery-window fix).
+    parent = await _goal(conn, objective="dead quest", status="failed", resolved_days_ago=5)
+    child = await _goal(conn, objective="retry step", status="active",
+                        source_type="decomposition", parent_id=parent)   # updated NOW
+    assert await goals_mod.reap_orphaned_children(conn, owner_agent=_OWNER) == 0
+    assert await _status(conn, child) == "active"
+
+
+async def test_reap_skips_live_parent(conn, _reap_on):
+    parent = await _goal(conn, objective="live quest", status="decomposed")   # NOT terminal
+    child = await _goal(conn, objective="step", status="active",
+                        source_type="decomposition", parent_id=parent, updated_days_ago=1)
+    assert await goals_mod.reap_orphaned_children(conn, owner_agent=_OWNER) == 0
+    assert await _status(conn, child) == "active"
+
+
+async def test_reap_skips_pursuing_child(conn, _reap_on):
+    parent = await _goal(conn, objective="dead", status="failed", resolved_days_ago=1)
+    child = await _goal(conn, objective="in flight", status="pursuing",
+                        source_type="decomposition", parent_id=parent, updated_days_ago=1)
+    assert await goals_mod.reap_orphaned_children(conn, owner_agent=_OWNER) == 0
+    assert await _status(conn, child) == "pursuing"     # a running attempt is left to finish
+
+
+async def test_reap_skips_protected_children(conn, _reap_on):
+    parent = await _goal(conn, objective="dead", status="abandoned", resolved_days_ago=1)
+    hold = await _goal(conn, objective="keep the pin safe", status="active",
+                       source_type="decomposition", parent_id=parent, frame="PROTECT",
+                       updated_days_ago=1)
+    oblig = await _goal(conn, objective="imposed", status="active",
+                        source_type="obligation", parent_id=parent, updated_days_ago=1)
+    assert await goals_mod.reap_orphaned_children(conn, owner_agent=_OWNER) == 0
+    assert await _status(conn, hold) == "active"
+    assert await _status(conn, oblig) == "active"
+
+
+async def test_reap_achieved_parent_child(conn, _reap_on):
+    parent = await _goal(conn, objective="done quest", status="achieved", resolved_days_ago=1)
+    child = await _goal(conn, objective="moot step", status="pending",
+                        source_type="workaround", parent_id=parent, updated_days_ago=1)
+    assert await goals_mod.reap_orphaned_children(conn, owner_agent=_OWNER) == 1
+    assert await _status(conn, child) == "abandoned"
+
+
+async def test_reap_inert_when_flag_off(conn, monkeypatch):
+    monkeypatch.setattr(sym_config.settings, "goal_retention_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "goal_reap_orphaned_enabled", False)
+    parent = await _goal(conn, objective="dead", status="failed", resolved_days_ago=5)
+    child = await _goal(conn, objective="step", status="active",
+                        source_type="decomposition", parent_id=parent, updated_days_ago=1)
+    assert await goals_mod.reap_orphaned_children(conn, owner_agent=_OWNER) == 0
+    assert await _status(conn, child) == "active"

@@ -1220,7 +1220,10 @@ async def collapse_duplicate_goals(pool, owner_agent: str | None = None,
 async def prune_terminal_goals(pool, ttl_days: int | None = None, batch: int | None = None) -> int:
     """T072: hard-prune TERMINAL goals (achieved/failed/abandoned) older than ``retention_goals_ttl_days``,
     keyed on COALESCE(resolved_at, updated_at). FK-safe: goal_plans/goal_plan_steps are ON DELETE
-    CASCADE and parent_id is ON DELETE SET NULL, so children survive as roots. The failed-episode
+    CASCADE and parent_id is ON DELETE SET NULL. T128: a terminal parent with any OPEN child is NOT
+    pruned (the NOT EXISTS guard) — else the child (esp. a recovering one the reap protects) would be
+    orphaned to a NULL parent and never reaped (Codex); once all children terminalise (reaped or
+    otherwise) the parent becomes prune-eligible. The failed-episode
     LESSON lives in symbol_failures and procedure rewards were applied on the terminal transition, so
     the goal row is pure accounting once ended. Batched (bounds lock/WAL). The TTL is enforced (config
     ge=2) to stay above goal_dedup_terminal_cooldown_hours so pruning can't remove the rows dedup uses
@@ -1234,9 +1237,14 @@ async def prune_terminal_goals(pool, ttl_days: int | None = None, batch: int | N
         result = await pool.execute(
             f"""
             DELETE FROM symbol_goals WHERE ctid IN (
-                SELECT ctid FROM symbol_goals
+                SELECT ctid FROM symbol_goals g
                 WHERE status = ANY($1::text[])
                   AND COALESCE(resolved_at, updated_at) < NOW() - make_interval(days => $2)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM symbol_goals c
+                      WHERE c.parent_id = g.id
+                        AND c.status IN ('pending', 'active', 'decomposed', 'pursuing')
+                  )
                 LIMIT {b}
             )
             """,
@@ -1247,6 +1255,75 @@ async def prune_terminal_goals(pool, ttl_days: int | None = None, batch: int | N
             break
     if total:
         log.info("T072 drain: pruned %d terminal goal(s) older than %dd", total, ttl)
+    return total
+
+
+async def reap_orphaned_children(pool, owner_agent: str | None = None,
+                                 grace_hours: int | None = None, batch: int | None = None) -> int:
+    """T128: REAP open sub-goals whose PARENT has already terminated — the missing DOWN-cascade.
+
+    ``resolve_goal`` propagates UP (T071 child→parent) and ``manage_goal`` cascades DOWN on a manual
+    invoke, but nothing auto-reaps a parent's open children when the parent terminates on its own —
+    so plan-steps + remedy attempts OUTLIVE their dead quest and pile up (live: 403 such on Michelle,
+    313 stuck plan_state='planned'). Abandon-with-provenance (``source_ref.managed``) any OPEN child
+    (pending/active/decomposed — NOT in-flight 'pursuing', which is left to finish) whose parent is
+    terminal and has BEEN terminal for > ``grace_hours`` (COALESCE(resolved_at, updated_at)). The grace
+    window protects T071 RECOVERY: a 'failed' parent can be lifted back to 'achieved' if a reopened
+    child later succeeds, so a JUST-failed parent's children aren't reaped from under a possible
+    recovery; one terminal for a full day is not recovering. EXCLUDES the protected set (PROTECT-frame
+    / obligation). Batched (bounds lock/WAL). Owner-scoped. A reaped child's OWN children drain on a
+    later cycle (their parent must first age past the grace), bounded by goal_max_depth. Inert unless
+    goal_retention_enabled AND goal_reap_orphaned_enabled."""
+    if not (config.settings.goal_retention_enabled and config.settings.goal_reap_orphaned_enabled):
+        return 0
+    grace = int(grace_hours if grace_hours is not None else config.settings.goal_reap_grace_hours)
+    # Keep the grace strictly BELOW the terminal-prune TTL: reap runs before prune_terminal_goals in
+    # the same cycle, but if grace exceeded the TTL a parent could be pruned (parent_id SET NULL on its
+    # children) before its children ever aged past grace → they'd be stranded as parentless roots,
+    # never reaped (Codex). Clamp so a parent is always reap-eligible before it's prune-eligible.
+    _ttl_hours = int(config.settings.retention_goals_ttl_days) * 24
+    grace = max(1, min(grace, _ttl_hours - 1))
+    b = max(1, int(batch if batch is not None else config.settings.retention_batch))  # LIMIT 0 → infinite loop
+    total = 0
+    while True:
+        # Atomic claim: FOR UPDATE ... SKIP LOCKED locks the selected child rows for THIS statement so
+        # a concurrent reaper skips them (no double-abandon) and an in-flight writer can't race; the
+        # outer UPDATE re-asserts the open status (belt-and-suspenders vs the snapshot). The CHILD must
+        # ALSO be stale (updated_at past grace) — a remedy-REOPENED child is freshly touched, so this
+        # protects a legitimate T071 recovery in progress even under a long-dead parent (Codex).
+        result = await pool.execute(
+            f"""
+            WITH victims AS (
+                SELECT c.id
+                FROM symbol_goals c
+                JOIN symbol_goals p ON c.parent_id = p.id
+                WHERE c.status IN ('pending', 'active', 'decomposed')
+                  AND c.updated_at < NOW() - make_interval(hours => $1)
+                  AND c.source_ref->>'frame' IS DISTINCT FROM 'PROTECT'
+                  AND c.source_type <> 'obligation'
+                  AND p.status IN ('achieved', 'failed', 'abandoned')
+                  AND COALESCE(p.resolved_at, p.updated_at) < NOW() - make_interval(hours => $1)
+                  AND ($2::text IS NULL OR c.owner_agent = $2)
+                LIMIT {b}
+                FOR UPDATE OF c SKIP LOCKED
+            )
+            UPDATE symbol_goals SET
+                status = 'abandoned',
+                plan_state = CASE WHEN plan_state = 'executing' THEN 'failed' ELSE plan_state END,
+                resolved_at = NOW(), updated_at = NOW(),
+                source_ref = jsonb_set(COALESCE(source_ref, '{{}}'::jsonb), '{{managed}}',
+                    '{{"action":"reaped","reason":"parent terminated (T128)"}}'::jsonb)
+            WHERE id IN (SELECT id FROM victims)
+              AND status IN ('pending', 'active', 'decomposed')
+            """,
+            grace, owner_agent)
+        n = int(result.split()[-1]) if result else 0
+        total += n
+        if n < b:
+            break
+    if total:
+        log.info("T128 reap: abandoned %d orphaned child goal(s) whose parent had terminated "
+                 "(>%dh) ", total, grace)
     return total
 
 

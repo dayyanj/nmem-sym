@@ -464,6 +464,11 @@ async def run_retention(pool) -> dict:
     if config.settings.goal_retention_enabled:
         try:
             from . import goals as _goals
+            # T128: reap open children of already-terminal parents FIRST — before prune_terminal_goals
+            # deletes a >TTL terminal parent (which would SET NULL the child's parent_id and hide it
+            # from the reap's parent-join). Grace-windowed (protects T071 recovery). Inert unless
+            # goal_reap_orphaned_enabled.
+            counts["goals_reaped"] = await _goals.reap_orphaned_children(pool, batch=b)
             counts["goals_collapsed"] = await _goals.collapse_duplicate_goals(pool)
             counts["goals_stale_acq"] = await _goals.abandon_stale_acquisitions(pool)
             counts["goals_terminal"] = await _goals.prune_terminal_goals(pool, batch=b)
