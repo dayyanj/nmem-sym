@@ -6152,6 +6152,16 @@ class SymbolBridge:
         # drive_intent goal for it. (Only competence-contract concerns ever fire this action.)
         if getattr(intent, "action", None) == 'improve_capability':
             return
+        # T131 ②: an OUTWARD comms intent (socialize/communicate) belongs to the COMMS lane
+        # (CommsLoop delivers a relate; reciprocation discharges the drive) — NOT the goal system.
+        # The generic goal-degrade turns an undeliverable/unhandled socialize into a solo goal
+        # (enriched into e.g. a web-fetch) that never routes through record_comms_response, so its
+        # relational_thread concern never discharges → the drive re-fires forever (peer/research
+        # goal-spam). Gate it: don't spawn a goal for these; the comms lane owns them. Default OFF →
+        # byte-identical (socialize still degrades). Genuine peer outreach delivers via the relate path.
+        if (config.settings.drives_comms_intent_no_goal
+                and getattr(intent, "action", None) in ('socialize', 'communicate')):
+            return
         # NOTE: the original §10/R1 recall goal-creation gate is OVERTURNED. Verify-first showed
         # recall goals are PRODUCTIVE (~80% verified yield — the sandbox can do the research
         # objectives), so gating them discards findings; the real pathology is OVERPRODUCTION via
@@ -6608,6 +6618,25 @@ class SymbolBridge:
             ok = await self._safe("drive_socialize", self._do_social(intent))
             if config.settings.drives_honest_discharge:
                 strength = 0.0  # bridge only emits viz; relief is re-earned by reciprocation (C2)
+            # T131 ④: throttle a relational_thread's re-fire. A relational_thread is
+            # resolve_on_action=False (§4c — sending doesn't relieve, reciprocation does), so absent a
+            # reply it re-fires EVERY tick (~15min → outreach/goal spam). SUSPEND the concern for a
+            # cooldown so it re-arms at a sane cadence; reciprocation still clears it immediately
+            # (_integrate_relate_reciprocation), and the concern is preserved (not resolved), just paused.
+            # 0.0 = OFF (byte-identical).
+            _cd = float(getattr(config.settings, "drives_social_thread_cooldown_hours", 0.0) or 0.0)
+            if (_cd > 0 and self._drives is not None
+                    and getattr(self._drives, "concerns", None) is not None):
+                try:
+                    _tk = (target or {}).get("key") if target else None
+                    _c = self._drives.concerns.get(_tk) if _tk else None
+                    if _c is not None and _c.target_kind == "relational_thread":
+                        import time as _time
+                        _c.suspended_until = _time.time() + _cd * 3600.0
+                        log.info("T131: suspended relational_thread concern %.1fh (social cooldown): %s",
+                                 _cd, str(_tk)[:70])
+                except Exception as e:  # noqa: BLE001 — cooldown is best-effort; never break the fire
+                    log.debug("T131 social cooldown failed: %s", e)
 
         elif action == 'reconcile':
             # A6 coherence relief (replaces coherence→dreamstate): resolve a NAMED contradiction
