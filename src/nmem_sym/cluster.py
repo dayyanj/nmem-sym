@@ -111,6 +111,18 @@ async def merge_nodes(pool: asyncpg.Pool, keep_id: int, remove_id: int, dry_run:
     if dry_run:
         return
 
+    # Curated-plasticity guardrail (docs/integrated-agency-plasticity-design.md): never merge/archive a
+    # FOUNDATIONAL node (identity / self-model / pinned) — merging soft-archives one side, which is a
+    # form of weakening. Single choke-point (also guards direct callers + the deliberate `consolidate`
+    # verb). Inert until foundational.recompute_foundational marks nodes → byte-identical when off.
+    guard = await pool.fetchrow(
+        "SELECT bool_or(is_foundational) AS f FROM symbol_nodes WHERE id = ANY($1::bigint[])",
+        [keep_id, remove_id])
+    if guard and guard["f"]:
+        log.info("[cluster] refusing merge touching a foundational node (keep=%s remove=%s)",
+                 keep_id, remove_id)
+        return
+
     # Rewire outgoing edges
     await pool.execute(
         """

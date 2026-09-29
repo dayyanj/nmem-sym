@@ -140,6 +140,27 @@ async def apply_ltd(pool: asyncpg.Pool, edge_ids: list[int], strength: float | N
     if not edge_ids:
         return
     incr = strength or config.LTD_INCREMENT
+    # Curated-plasticity guardrail (docs/integrated-agency-plasticity-design.md): never WEAKEN an edge
+    # touching a FOUNDATIONAL node (identity / self-model / pinned). One choke-point exempts ALL weakening
+    # causes (disuse/contradiction/capability/deliberate); apply_ltp is untouched so strengthening still
+    # works. Filter foundational edges OUT here. FAIL-OPEN: if the foundational infra isn't present (a
+    # minimal test schema — never production, where symbol_nodes always exists), skip the filter and
+    # weaken normally. Inert until foundational.recompute_foundational marks nodes → byte-identical off.
+    try:
+        rows = await pool.fetch(
+            """
+            SELECT e.id FROM symbol_edges e
+             WHERE e.id = ANY($1)
+               AND NOT EXISTS (SELECT 1 FROM symbol_nodes n
+                                WHERE n.id IN (e.source_id, e.target_id) AND n.is_foundational)
+            """,
+            edge_ids,
+        )
+        edge_ids = [int(r["id"]) for r in rows]
+    except Exception:  # noqa: BLE001 — foundational columns/table absent (minimal schema) → guard inert
+        pass
+    if not edge_ids:
+        return
     try:
         await pool.execute(
             """

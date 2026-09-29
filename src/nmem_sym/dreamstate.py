@@ -71,6 +71,7 @@ class DreamstateStats:
     hypotheses_disputed: int = 0  # 0.6.0: auto-disputed count per cycle
     hebbian_shortcuts_created: int = 0
     salience_decayed: int = 0
+    disuse_decayed: int = 0       # curated plasticity Phase 2: edges LTD'd by disuse this cycle
     surfacing_credited: int = 0   # Phase 1: ledger rows credited this cycle
     surfacing_edges_ltp: int = 0  # Phase 1: edges reinforced by surfacing credit
     surfacing_edges_ltd: int = 0  # Phase 1: edges depressed by surfacing credit
@@ -257,6 +258,7 @@ async def decay_salience(pool: asyncpg.Pool) -> int:
         SET salience = GREATEST(salience * $1, $2),
             updated_at = NOW()
         WHERE NOT archived
+          AND NOT is_foundational   -- curated-plasticity guardrail: never decay identity/self-model/pinned (inert until marked)
           AND (last_activated IS NULL OR last_activated < NOW() - make_interval(days => $3))
           AND salience > $2
         """,
@@ -1090,6 +1092,16 @@ class DreamstateScheduler:
         passes emit their OWN targeted drive events (e.g. grounding → hypothesis.confirmed) when they
         actually do work, so real maintenance feedback is unaffected. Preserves pre-T041 behavior,
         where the no-targets early-return emitted no completion relief."""
+        # Step 7.9 (curated plasticity): recompute the FOUNDATIONAL flag (identity/self-model + pins)
+        # BEFORE the weakening passes below, so decay_salience + credit_surfacing LTD exempt freshly
+        # marked nodes THIS cycle. Flag-gated (foundational_guard_enabled) → byte-identical when off.
+        try:
+            from nmem_sym import foundational as _foundational
+            if _foundational.foundational_guard_enabled():
+                await _foundational.recompute_foundational(self._pool)
+        except Exception as e:
+            log.warning("  Foundational recompute failed: %s", e)
+
         # Step 8: Salience decay
         try:
             stats.salience_decayed = await decay_salience(self._pool)
@@ -1097,6 +1109,18 @@ class DreamstateScheduler:
                 await viz_emit('dreamstate.salience_decay', {'count': stats.salience_decayed})
         except Exception as e:
             log.warning("  Salience decay failed: %s", e)
+
+        # Step 8.1 (curated plasticity Phase 2): autonomous LTD-by-DISUSE — weaken rarely-used, long-idle
+        # edges (traversal_count is bumped on every activation but was never fed into decay). Rides the
+        # apply_ltd foundational exemption. Flag-gated (disuse_decay_enabled) → byte-identical when off.
+        if config.settings.disuse_decay_enabled:
+            try:
+                from nmem_sym.foundational import decay_by_disuse
+                stats.disuse_decayed = await decay_by_disuse(self._pool)
+                if stats.disuse_decayed:
+                    await viz_emit('dreamstate.disuse_decay', {'count': stats.disuse_decayed})
+            except Exception as e:
+                log.warning("  Disuse decay failed: %s", e)
 
         # Step 8.4 (Phase 1): Surfacing credit assignment — reinforce/depress the edges
         # that were SURFACED on a turn by that turn's resolved outcome (reusing LTP/LTD +
