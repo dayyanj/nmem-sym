@@ -1,8 +1,18 @@
 # Integrated Agency — Curated Plasticity (agent-facing cognitive-weight verbs)
 
-**Status:** design proposal / awaiting coordination · **Author:** 2026-09-29 · **Scope:** nmem-sym graph
-plasticity + nmem-act autonomy + agent_core MCP verbs. **Sibling of** `integrated-agency-modulate-design.md`
-(this proposal must be co-designed with Modulate — see §7).
+**Status:** Phase 0/1/2 **LANDED, flags-OFF** (nmem-sym `8b8b408`, nmem `607e9d5`) — not yet armed on any
+agent; Modulate integration (§7) + prose-origin derivation still pending · **Author:** 2026-09-29 ·
+**Scope:** nmem-sym graph plasticity + nmem-act autonomy + agent_core verbs. **Sibling of**
+`integrated-agency-modulate-design.md` (co-design with Modulate — see §7).
+
+> **Landed (2026-09-29):** guardrail (`foundational.py`, migration 067, guards in `apply_ltd` /
+> `decay_salience` / `merge_nodes`), the 4 verbs (`plasticity_verbs.py` + `agent_core/plasticity_tools.py`),
+> and the Phase-2 disuse loop. All DEFAULT-OFF: `foundational_guard_enabled` (arms the derivation),
+> `disuse_decay_enabled`, and the verbs' per-agent `autonomy.allow` allowlist. Full DB suite 3292 green +
+> real-DB behavioural proof that a foundational edge is unweakened. **To arm on an agent:** set
+> `NMEM_SYM_FOUNDATIONAL_GUARD_ENABLED=1` + `autonomy: {level: tiered, allow: [deprioritise_path, inhibit,
+> consolidate, mark_foundational]}`, restart. Heads-up owed to the Modulate/plasticity workstream: this
+> touched `plasticity.py` / `dreamstate.py` / `config.py` / `cluster.py` (tiny, flag-inert additions).
 
 > Origin: founder-relayed feedback from **Michelle** (the R&D agent), 2026-09-29. She asked for "more
 > autonomy over my memories and nodes, gated by a principle of structural integrity" — the ability to
