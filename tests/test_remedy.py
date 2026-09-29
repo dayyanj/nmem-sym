@@ -788,6 +788,52 @@ async def test_structural_override_shelves_under_v2(monkeypatch, _giveup_on):
     assert pool.shelved is True and pool.abandoned is False
 
 
+# ── T132: a no-auth internal tool can never hit an auth/net/fs wall (confabulation guard) ──────────
+
+@pytest.mark.parametrize("tool", ["my_goals", "memory_search", "project_read_file", "ask_peer"])
+def test_boundary_key_no_auth_tool_never_structural(tool):
+    # An auth-flavoured lesson over a no-auth internal tool is a confabulation — the key must NOT be
+    # auth:/net:/fs: (falls through to the benign missing:/cap: families).
+    lesson = {"reason_failed": "unauthorized (403): needs a valid access token / credential"}
+    key = remedy._boundary_key(lesson, tool)
+    assert not key.startswith(("auth:", "net:", "fs:")), key
+
+
+def test_boundary_key_external_tool_still_auth():
+    # regression: a real external tool with the same lesson still classifies auth:
+    lesson = {"reason_failed": "unauthorized (403): needs a valid access token / credential"}
+    assert remedy._boundary_key(lesson, "repo_list_repos").startswith("auth:")
+
+
+def _no_auth_call(pool, *, boundary_key=None, remedy_name="retry_differently", lesson=None):
+    return remedy.apply_remedy(
+        pool, _Emb(), backends=["http://x"], model="m", agent_id="michelle",
+        goal_id=1, action_type="my_goals", failure_class="external_precondition",
+        remedy=remedy_name, boundary_key=boundary_key,
+        lesson=lesson or {"reason_failed": "goal #1 not found — insufficient credentials/permission"})
+
+
+async def test_no_auth_tool_ignores_confabulated_kernel_boundary_key(monkeypatch, _giveup_on):
+    # The exact live bug: the kernel handed remedy a boundary_key='auth:my_goals'. With the structural
+    # override ON and the counter already at the limit, the OLD code would give up + suppress the topic.
+    # A no-auth tool must instead ignore that phantom wall entirely.
+    monkeypatch.setattr(scfg.settings, "giveup_structural_override", True)
+    st = _fake_giveup(monkeypatch, start=2)                 # one more would tip the limit(3)
+    out = await _no_auth_call(_GiveupPool(), boundary_key="auth:my_goals")
+    assert st["count"] == 2                                 # no boundary failure accrued
+    assert not st["topics"]                                 # no topic suppressed under a phantom wall
+    assert not out.startswith("boundary_")                  # fell through to the normal retry remedy
+
+
+async def test_no_auth_tool_ignores_structural_lesson_markers(monkeypatch, _giveup_on):
+    # Same guard when the auth signal comes from the (confabulated) lesson TEXT, not a caller key.
+    monkeypatch.setattr(scfg.settings, "giveup_structural_override", True)
+    st = _fake_giveup(monkeypatch, start=2)
+    out = await _no_auth_call(_GiveupPool())
+    assert st["count"] == 2 and not st["topics"]
+    assert not out.startswith("boundary_")
+
+
 # ── T123 v2 slice 3: thrashing promotes a repeated retry to a boundary give-up ──────
 
 def _retry_plain_call(pool):

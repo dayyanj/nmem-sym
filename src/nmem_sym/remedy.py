@@ -59,9 +59,45 @@ _NET_MARKERS = ("connection refused", "timed out", "timeout", "unreachable", "ne
 _MISSING_MARKERS = ("not found", "does not exist", "no such", "404", "could not find",
                     "missing repository", "missing file")
 
+# T132: internal tools that reach NO external credentialed service, NO public network, and NO
+# filesystem outside the sandbox — so an auth:/net:/fs: STRUCTURAL boundary on one of them is ALWAYS
+# a misclassification (a not-found goal_id / empty search / bad arg the LLM distilled with confabulated
+# "needs a credential/token/permission" language). Bucketing those as auth:<tool> durably suppressed
+# the tool's topic AND seeded a "I lack an access token" confabulation into the symbol graph (live
+# Michelle+Timmy, 2026-09-29). A genuinely-ABSENT tool (e.g. pursue_knowledge not wired) is still a
+# real capability gap — it stays missing:/cap:, which does NOT carry the credential framing — so this
+# only strips the auth/net/fs FAMILIES, never the missing-capability path. Not exhaustive by design:
+# an unknown tool is treated as auth-capable (conservative — only KNOWN-internal tools are exempted).
+_NO_AUTH_TOOLS = frozenset({
+    # memory + own-graph introspection
+    "memory_search", "memory_get", "graph_neighbors", "graph_path", "graph_missing_links",
+    # symbolic-memory verbs (nmem-sym MCP surface)
+    "memory_augment", "memory_hypothesize", "memory_hypothesis_list", "memory_hypothesis_stats",
+    "memory_hypothesis_explain", "memory_hypothesis_evaluate", "memory_symbol_stats",
+    "memory_drive_state",
+    # local project source (sandbox-confined; a forbidden path is a bad-arg, not a durable wall)
+    "project_list_roots", "project_find_files", "project_grep", "project_read_file",
+    "project_map", "project_dependencies",
+    # general toolkit
+    "current_time", "calculator", "convert_units", "find_tools",
+    # peer / fleet exchange (the durable queue, not an external credentialed API)
+    "list_peers", "ask_peer", "agent_search", "agent_profile", "delegate_to_peer",
+    "check_delegations",
+    # own goals
+    "my_goals", "manage_goal",
+    # computer-use sandbox: genuine ABSENCE is a missing: gap (untouched); it never hits an auth wall
+    "pursue_knowledge",
+})
+
 
 def _norm_action(action_type: str) -> str:
     return (action_type or "unknown").strip().lower().replace(" ", "_") or "unknown"
+
+
+def _is_no_auth_tool(action_type: str) -> bool:
+    """True when the acting tool has no external-credential / network / outside-roots dimension, so an
+    auth:/net:/fs: structural boundary on it is a misclassification (T132). Pure; unit-tested."""
+    return _norm_action(action_type) in _NO_AUTH_TOOLS
 
 
 # An owner/repo (or path-like) TARGET in the failure text — the STABLE specifier for a
@@ -101,11 +137,16 @@ def _boundary_key(lesson: dict, action_type: str) -> str:
     ``missing:<target>`` | ``cap:<target|action>``. Pure — no I/O, unit-tested."""
     text = f"{lesson.get('reason_failed', '')} {lesson.get('preventative_rule', '')}".lower()
     service = next((s for s in _BOUNDARY_SERVICES if s in text), None)
-    if any(m in text for m in _AUTH_MARKERS):
+    # T132: a no-auth internal tool cannot hit an auth/net/fs wall — the LLM-distilled lesson just
+    # confabulated "needs a credential/permission" over a not-found/bad-arg. Skip the structural
+    # families for it; fall through to missing:/cap: (a genuinely-absent tool still gives up honestly,
+    # without the credential framing that seeds the confabulation).
+    no_auth = _is_no_auth_tool(action_type)
+    if not no_auth and any(m in text for m in _AUTH_MARKERS):
         return f"auth:{_target_specifier(text, service)}"
-    if any(m in text for m in _FS_MARKERS):
+    if not no_auth and any(m in text for m in _FS_MARKERS):
         return "fs:outside-roots"
-    if any(m in text for m in _NET_MARKERS):
+    if not no_auth and any(m in text for m in _NET_MARKERS):
         return "net:unreachable"
     if any(m in text for m in _MISSING_MARKERS):
         return f"missing:{_target_specifier(text, service)}"
@@ -317,10 +358,20 @@ async def apply_remedy(
             # net:unreachable blocker whose raw_lesson is just "exited with code 1", DNS only in evidence)
             # — else the boundary would never accrue and never shelve (codex). Respects the same gate.
             _bk_fam = (boundary_key or "").split(":", 1)[0]
+            _struct_fam = _bk_fam in ("auth", "fs", "net")
+            # T132: a no-auth internal tool (my_goals, memory_search, …) cannot hit an auth/net/fs
+            # wall. If the kernel's fallback classifier (or a confabulated lesson) tagged one as such,
+            # DROP that structural signal so it never accrues a boundary counter or suppresses the
+            # tool's topic under a phantom "credential" wall. A genuine missing-capability gap is
+            # untouched (its key is missing:/cap:, and remedy==CAPABILITY_GAP still gives up honestly).
+            _struct_signal = _structural_boundary(lesson)
+            if _is_no_auth_tool(action_type) and (_struct_fam or _struct_signal):
+                boundary_key = None       # re-derive a benign key downstream (never auth:/fs:/net:)
+                _struct_fam = _struct_signal = False
             is_boundary = remedy != RESPECT_POLICY and (
                 remedy == CAPABILITY_GAP
                 or (config.settings.giveup_structural_override
-                    and (_structural_boundary(lesson) or _bk_fam in ("auth", "fs", "net"))))
+                    and (_struct_signal or _struct_fam)))
             # T123 v2 slice 3: THRASHING — a retry_differently that isn't structural but is the SAME
             # failure repeated ('new param ≠ new strategy'). Only checked when not already a boundary
             # (avoids the query on the common path) and only for a goal with history.
