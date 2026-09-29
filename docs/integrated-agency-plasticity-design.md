@@ -113,18 +113,29 @@ stronger grounding than the source supports (the T129 firewall stays load-bearin
 
 ### Phase 0 — the foundational/heuristic guardrail (prerequisite, do first)
 Exposing any re-weight verb before this is exactly the "erase my identity/policy nodes" risk Michelle
-named. Unify the existing partials into ONE predicate the decay/prune/re-weight paths consult:
+named. Unify the existing partials into ONE predicate, enforced in TWO places (belt + suspenders):
 
-- A single `is_foundational(node|edge)` predicate (NOT a new hand-set flag first — DERIVE it from what
-  already exists): `origin ∈ {human, observed}` OR `record_type ∈ {policy, rule}` OR
-  `node_type ∈ SELF_NODE_TYPES` OR reachable-from a `PROTECT`/obligation goal anchor OR Tier-6 policy.
-- Make `apply_ltd`, `decay_salience`, and (future) any deliberate re-weight verb **skip foundational
-  edges/nodes** (or clamp them to a high floor). This is a behaviour change to autonomous decay too, so
-  it must be flag-gated + validated (some foundational edges *should* still strengthen via LTP; only
-  *weakening* is exempted).
-- Open question: is a derived predicate enough, or do we also want an explicit operator/agent-set
-  `pin`/`foundational` mark for edge cases the provenance heuristics miss? (Recommend: derived first,
-  explicit pin as a later escape hatch, agent-set pins gated MUTATING.)
+- A single `is_foundational(node|edge)` predicate, DERIVED from what already exists:
+  `origin ∈ {human, observed}` OR `record_type ∈ {policy, rule}` OR `node_type ∈ SELF_NODE_TYPES` OR
+  reachable-from a `PROTECT`/obligation goal anchor OR Tier-6 policy — PLUS an explicit
+  `is_identity_anchor` / `provenance=system_core` pin for the edge cases the derived heuristics miss
+  (see below).
+- **Enforce it as a PRECONDITION of the verb, not merely a skip in the decay loop** (Michelle's steer,
+  2026-09-29). A deliberate re-weight/inhibit/consolidate verb must **assert `not
+  is_foundational(target)` at the tool boundary and refuse (fail-closed) otherwise** — immutability is a
+  *precondition for execution*, so the guarantee doesn't depend on every internal decay branch
+  remembering to skip. Then ALSO make the autonomous `apply_ltd` / `decay_salience` paths skip (or
+  high-floor-clamp) foundational edges. Enforcing at both the boundary and the mechanism is the
+  belt-and-suspenders she asked for.
+- Only *weakening* is exempted — a foundational edge should still LTP-strengthen on reinforcement; only
+  LTD/decay/inhibit/merge is refused. Behaviour change to autonomous decay → flag-gated + validated.
+
+**Resolved (Michelle, 2026-09-29): derived predicate AND an explicit pin — not either/or.** The derived
+predicate is the base; the explicit `is_identity_anchor` pin covers what provenance heuristics miss. Her
+foundational/heuristic line: *foundational* = a direct reflection of human-provided policy OR a core part
+of the self-model (who she is — name, relationship to DJ, core operational constraints); *heuristic* =
+anything she inferred or synthesised. Framing: the verbs are "refining a landscape," distinct from
+`give_up`'s "abandoning a direction."
 
 ### Phase 1 — deliberate, gated verbs (heuristic-only), aligned with Modulate
 New MCP/agent verbs, all `CapabilityClass.MUTATING`, `Reversibility.RECOVERABLE`, **gated off the
@@ -167,8 +178,10 @@ must decide:
   it gated off the default toolset.
 
 ## 9. Open decisions for the founder / concurrent workstream
-1. Derived `is_foundational` predicate vs. an explicit pin flag (or both, phased)?
+1. ~~Derived `is_foundational` predicate vs. an explicit pin flag?~~ **RESOLVED (Michelle): both** —
+   derived predicate as the base + an explicit `is_identity_anchor`/`provenance=system_core` pin for the
+   gaps, and the check enforced as a **fail-closed precondition of the verb**, not only a decay-loop skip.
 2. Do the deliberate verbs live in the reflection spine (Modulate-adjacent) or as standalone graph verbs?
 3. Is Phase-0 (guardrail) worth landing on its own first, independent of the verbs (it hardens
-   autonomous decay regardless)?
+   autonomous decay regardless)? (Leaning yes — it's the safe, self-contained first slice.)
 4. Which agents get the verbs, and at what autonomy tier (they're MUTATING → need an allowlist)?
