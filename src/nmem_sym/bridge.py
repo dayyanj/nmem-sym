@@ -5038,6 +5038,58 @@ class SymbolBridge:
             log.debug("thrash_gate_for_decision failed: %s", e)
             return []
 
+    async def reflection_step_propositions(self, context, *, action_ref=None) -> str:
+        """Phase 2.6 (Michelle's steer): compose the STEP-CARRYING rungs into ONE compact guidance block for
+        the AUTONOMOUS pursuit path — so the ladder's corrective steps reach her where her real work (and
+        thrashing) lives, and efficacy accrues there, not just on rare chat turns. Precedence (one voice):
+        Guard 2.4a (a well-established failure hunch) → else the thrash/dark-room gate 2.4b (genuine circling)
+        → then Modulate (a soft corrective step, excluding whatever a gate already spoke to). Step-carriers
+        ONLY — no bare Surface (keep the pursuit prompt lean, signal-carrying). Each rung records its own
+        influence under ``action_ref`` (so the resolver scores accuracy + efficacy against this pursuit's
+        episodes). Inert unless reflection_autonomous_injection_enabled; fail-open → '' (never blocks a
+        pursuit)."""
+        if not config.settings.reflection_autonomous_injection_enabled:
+            return ""
+        if not context or not str(context).strip():
+            return ""
+        lines: list[str] = []
+        guard_keys: set = set()
+        try:
+            grd = await self.guard_for_decision(context, action_ref=action_ref)
+            if grd:
+                g = grd[0]
+                guard_keys.add((g.get("kind"), g.get("subject")))
+                obs = (g.get("observation") or "").strip().replace(chr(10), " ")
+                step = (g.get("strategy") or "").strip().replace(chr(10), " ")
+                ln = f"- you've repeatedly hit this before: {obs} — pause & verify before proceeding"
+                if step:
+                    ln += f"; a step that tends to help: {step}"
+                lines.append(ln)
+            else:                                        # 2.4a didn't fire → the dark-room gate (2.4b)
+                thr = await self.thrash_gate_for_decision(context, action_ref=action_ref)
+                if thr:
+                    t = thr[0]
+                    if t.get("kind"):
+                        guard_keys.add((t.get("kind"), t.get("subject")))
+                    step = (t.get("strategy") or "").strip().replace(chr(10), " ")
+                    ln = ("- you've been going in circles here with no clear way to confirm progress — "
+                          "pause; is there a read-only check, or a different approach?")
+                    if step:
+                        ln += f" a step that tends to help: {step}"
+                    lines.append(ln)
+            mod = await self.modulate_for_decision(context, action_ref=action_ref, exclude=guard_keys)
+            if mod:
+                m = mod[0]
+                obs = (m.get("observation") or "").strip().replace(chr(10), " ")
+                step = (m.get("strategy") or "").strip().replace(chr(10), " ")
+                if step:
+                    lines.append(f"- when {obs}: {step}")
+        except Exception as e:  # noqa: BLE001
+            log.debug("reflection_step_propositions failed: %s", e)
+        if not lines:
+            return ""
+        return ("Your own patterns (provisional — weigh, don't assume):\n" + "\n".join(lines))
+
     async def _recent_engaged_node_ids(self, *, rows: int = 20, cap: int = 60) -> list[int]:
         """Union of the nodes activated over the most recent turns (the surfacing ledger) —
         the agent's CURRENT situation for the situated wake narrative. Best-effort → []."""
