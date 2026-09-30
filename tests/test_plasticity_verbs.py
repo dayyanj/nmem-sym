@@ -16,8 +16,9 @@ pytestmark = pytest.mark.asyncio
 class Pool:
     """Routes fetchrow/fetch/execute by SQL substring. ``nodes`` maps normalized-label → (id, foundational);
     ``foundational`` is the id-set that foundational_node_ids returns; ``edges`` is the edge SELECT result."""
-    def __init__(self, *, nodes=None, foundational=None, edges=None, merge_guard=False):
+    def __init__(self, *, nodes=None, multi=None, foundational=None, edges=None, merge_guard=False):
         self.nodes = nodes or {}
+        self.multi = multi or {}     # normalized-label → [ids] (duplicate same-label nodes)
         self.foundational = set(foundational or [])
         self.edges = edges if edges is not None else []
         self.merge_guard = merge_guard
@@ -36,7 +37,13 @@ class Pool:
     async def fetch(self, sql, *args):
         if "AND is_foundational" in sql:                # foundational_node_ids
             return [{"id": i} for i in args[0] if i in self.foundational]
-        if "FROM symbol_edges" in sql and "source_id" in sql:   # edges between two nodes
+        if "SELECT id FROM symbol_nodes" in sql and "normalized_label" in sql:  # _resolve_all_nodes
+            lbl = args[0]
+            if lbl in self.multi:
+                return [{"id": i} for i in self.multi[lbl]]
+            v = self.nodes.get(lbl)
+            return [{"id": v[0]}] if v else []
+        if "FROM symbol_edges" in sql and "source_id" in sql:   # edges between the node sets
             return self.edges
         return []
 
@@ -52,7 +59,9 @@ def _n(label):
 # ── deprioritise_path ──────────────────────────────────────────────────────────────
 
 async def test_deprioritise_happy_path_applies_ltd():
-    pool = Pool(nodes={_n("a"): (1, False), _n("b"): (2, False)}, edges=[{"id": 10}, {"id": 11}])
+    pool = Pool(nodes={_n("a"): (1, False), _n("b"): (2, False)},
+                edges=[{"id": 10, "source_id": 1, "target_id": 2},
+                       {"id": 11, "source_id": 1, "target_id": 2}])
     r = await pv.deprioritise_path(pool, "a", "b")
     assert r["ok"] and r["weakened"] == 2 and r["edge_ids"] == [10, 11]
     # apply_ltd ran with cause='deliberate' (its UPDATE symbol_edges, cause is the last arg)
@@ -60,8 +69,20 @@ async def test_deprioritise_happy_path_applies_ltd():
     assert ltd and ltd[0][1][-1] == "deliberate"
 
 
+async def test_deprioritise_matches_edge_on_non_top_duplicate_node():
+    # Regression (Timmy's auth:web_fetch→Blocked): 'blocked' has 3 duplicate nodes; the real edge
+    # connects the LOWER-groundedness 482, not the top 875. The verb must consider ALL same-label nodes,
+    # not just the highest-groundedness one (the old _resolve_node LIMIT 1 reported a phantom no_edge).
+    pool = Pool(multi={_n("auth:web_fetch"): [481], _n("blocked"): [875, 723, 482]},
+                edges=[{"id": 640, "source_id": 481, "target_id": 482}])
+    r = await pv.deprioritise_path(pool, "auth:web_fetch", "Blocked")
+    assert r["ok"] and r["edge_ids"] == [640]
+
+
 async def test_deprioritise_fail_closed_on_foundational():
-    pool = Pool(nodes={_n("me"): (1, True), _n("b"): (2, False)}, foundational={1}, edges=[{"id": 10}])
+    # foundational check now runs on the ACTUAL matched-edge endpoints (id 1 is on the edge and pinned)
+    pool = Pool(nodes={_n("me"): (1, True), _n("b"): (2, False)}, foundational={1},
+                edges=[{"id": 10, "source_id": 1, "target_id": 2}])
     with pytest.raises(FoundationalRefusal):
         await pv.deprioritise_path(pool, "me", "b")
     assert pool.execute_calls == []          # refused BEFORE any weakening
