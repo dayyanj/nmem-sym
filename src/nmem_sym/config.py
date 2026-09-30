@@ -196,6 +196,13 @@ class SymSettings(BaseSettings):
     disuse_min_idle_days: int = Field(default=30, ge=1, description="Curated plasticity: an edge must be un-traversed at least this long (last_traversed NULL treated as eligible) before disuse decay weakens it. Gated by disuse_decay_enabled.")
     disuse_traversal_floor: int = Field(default=1, ge=0, description="Curated plasticity: only edges with traversal_count ≤ this are disuse-decayed (rarely-used paths). Gated by disuse_decay_enabled.")
     disuse_decay_max_per_cycle: int = Field(default=500, ge=1, description="Curated plasticity: max edges disuse-decayed per dreamstate cycle (bounds LTD write volume; the rest weaken next cycle). Gated by disuse_decay_enabled.")
+    # Efficacy-driven Phase 2 (docs/integrated-agency-plasticity-design.md §7): the FUTILITY variant —
+    # Modulate stops injecting a corrective strategy whose operational efficacy has proven persistently
+    # HURT. Reads the corrective_efficacy_* rollup at decision time in modulate_for_decision; does NOT
+    # mutate it (the 2.5 consolidation gate still sees the true history).
+    reflection_modulate_efficacy_gate_enabled: bool = Field(default=False, description="Curated plasticity: at decision time, SKIP a Modulate corrective strategy whose efficacy rollup is persistently hurt (trials >= reflection_modulate_efficacy_min_trials AND score <= reflection_modulate_efficacy_floor) — 'this step keeps failing, stop offering it.' No rollup mutation. DEFAULT OFF → byte-identical Modulate until armed.")
+    reflection_modulate_efficacy_min_trials: int = Field(default=3, ge=1, description="Curated plasticity: minimum counted efficacy trials (helped+neutral+hurt) before the efficacy gate may skip a strategy — don't retire on thin evidence. Gated by reflection_modulate_efficacy_gate_enabled.")
+    reflection_modulate_efficacy_floor: float = Field(default=-2.0, description="Curated plasticity: efficacy-score threshold (Σ +1 helped / 0 neutral / -1 hurt) at/below which a strategy is treated as persistently hurt and skipped. -2.0 = net two-plus more hurts than helps. Gated by reflection_modulate_efficacy_gate_enabled.")
 
     # ── Hypothesis generation ────────────────────────────────
     hypothesis_min_hops: int = Field(default=3, description="Minimum path length consulted by hypothesis.find_novel_paths.")

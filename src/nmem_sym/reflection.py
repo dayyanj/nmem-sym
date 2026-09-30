@@ -830,6 +830,25 @@ async def modulate_for_decision(pool, owner_agent: str, context, *, embedder=Non
             return []
         if not strat:
             continue
+        # Curated plasticity — efficacy gate (docs/integrated-agency-plasticity-design.md §7): skip a
+        # corrective step whose OPERATIONAL efficacy has proven persistently HURT ("failed N times"), so
+        # Modulate stops offering a step that keeps making things worse. Reads the DURABLE rollup and does
+        # NOT mutate it — the 2.5 Consolidation gate still sees the true efficacy history (an accurate-but-
+        # inefficacious hunch stays un-consolidated, as intended). Flag-gated → NO extra query + no
+        # behaviour change when off (byte-identical).
+        if config.settings.reflection_modulate_efficacy_gate_enabled:
+            try:
+                eff = await pool.fetchrow(
+                    "SELECT corrective_efficacy_trials AS trials, corrective_efficacy_score AS score "
+                    "FROM symbol_self_observations WHERE owner_agent=$1 AND kind=$2 AND subject=$3",
+                    owner_agent, h["kind"], h["subject"])
+            except Exception:  # noqa: BLE001 — efficacy read must never break decision-time injection
+                eff = None
+            if (eff and (eff["trials"] or 0) >= config.settings.reflection_modulate_efficacy_min_trials
+                    and (eff["score"] or 0.0) <= config.settings.reflection_modulate_efficacy_floor):
+                log.debug("modulate: skip persistently-hurt strategy (%s,%s) score=%s trials=%s",
+                          h["kind"], h["subject"], eff["score"], eff["trials"])
+                continue
         chosen = {"kind": h["kind"], "subject": h["subject"], "observation": h["observation"],
                   "confidence": conf, "confidence_label": label, "strategy": strat,
                   "similarity": h.get("similarity")}
