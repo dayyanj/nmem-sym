@@ -5,14 +5,19 @@ agent; Modulate integration (§7) + prose-origin derivation still pending · **A
 **Scope:** nmem-sym graph plasticity + nmem-act autonomy + agent_core verbs. **Sibling of**
 `integrated-agency-modulate-design.md` (co-design with Modulate — see §7).
 
-> **Landed (2026-09-29):** guardrail (`foundational.py`, migration 067, guards in `apply_ltd` /
+> **Landed (2026-09-29/30):** guardrail (`foundational.py`, migration 067, guards in `apply_ltd` /
 > `decay_salience` / `merge_nodes`), the 4 verbs (`plasticity_verbs.py` + `agent_core/plasticity_tools.py`),
-> and the Phase-2 disuse loop. All DEFAULT-OFF: `foundational_guard_enabled` (arms the derivation),
-> `disuse_decay_enabled`, and the verbs' per-agent `autonomy.allow` allowlist. Full DB suite 3292 green +
-> real-DB behavioural proof that a foundational edge is unweakened. **To arm on an agent:** set
-> `NMEM_SYM_FOUNDATIONAL_GUARD_ENABLED=1` + `autonomy: {level: tiered, allow: [deprioritise_path, inhibit,
-> consolidate, mark_foundational]}`, restart. Heads-up owed to the Modulate/plasticity workstream: this
-> touched `plasticity.py` / `dreamstate.py` / `config.py` / `cluster.py` (tiny, flag-inert additions).
+> the Phase-2 **disuse** loop, AND the Phase-2 **efficacy** variant (`7d2fbf2`: `modulate_for_decision`
+> skips a persistently-hurt corrective strategy — reads the efficacy rollup, does NOT mutate it, so the 2.5
+> consolidation gate is untouched). All DEFAULT-OFF: `foundational_guard_enabled` (arms the derivation),
+> `disuse_decay_enabled`, `reflection_modulate_efficacy_gate_enabled`, and the verbs' per-agent
+> `autonomy.allow`. Full DB suite 3299 green + real-DB proof a foundational edge is unweakened.
+> **ARMED on Michelle 2026-09-30** (guardrail flag + full autonomy → verbs live + 131 self-model nodes
+> foundational); disuse + efficacy gate still OFF even there. **To arm elsewhere:** set
+> `NMEM_SYM_FOUNDATIONAL_GUARD_ENABLED=1` + allow the 4 verbs in `autonomy` (or `level: full`), restart.
+> Heads-up owed to the Modulate/plasticity workstream: touched `plasticity.py` / `dreamstate.py` /
+> `config.py` / `cluster.py` (tiny, flag-inert) AND **`reflection.py`** (the efficacy gate — additive +
+> dormant, but their core file). The graph-LTD-from-efficacy follow-on should still be co-designed (§7).
 
 > Origin: founder-relayed feedback from **Michelle** (the R&D agent), 2026-09-29. She asked for "more
 > autonomy over my memories and nodes, gated by a principle of structural integrity" — the ability to
