@@ -1591,12 +1591,82 @@ async def _llm_judge_hunches(backends: list, model: str, hunches: list[dict], di
     return out
 
 
+# ── Phase 2.3c+: link an injected step back to the pursuit it rode into, so efficacy is graded on the REAL
+#    outcome instead of defaulting to 'untested' off a generic digest (the untested-heavy verdict fix) ──────
+def _goal_id_from_action_ref(action_ref) -> int | None:
+    """Parse the goal id out of a 2.6 pursuit action_ref. The host encodes 'pursuit:<goalid>:<hex>' so the
+    resolver can trace an injected step to THIS pursuit's outcome; older/other forms ('pursuit:<hex>',
+    'surface:..', 'guard:..', 'modulate:..', an episode id) carry no goal → None. Never raises."""
+    if not action_ref or not isinstance(action_ref, str) or not action_ref.startswith("pursuit:"):
+        return None
+    parts = action_ref.split(":")
+    if len(parts) >= 3 and parts[1].isdigit():
+        return int(parts[1])
+    return None
+
+
+async def _strategy_application_evidence(pool, owner_agent: str, applications) -> dict:
+    """For each (goal_id, injected_at_epoch) a corrective step rode into, a one-line 'what came of it' — the
+    objective + the outcome of the SPECIFIC attempt the step was injected into: the goal's FIRST episode
+    at/after the injection time (NOT the latest — so a later retry can't be mis-credited, and an episode that
+    PREDATES the step is never judged as its result — the review's P2). Prefers the VERIFIED outcome (goal
+    resolution, else the episode's verified status) over the executor's raw self-report, and surfaces the
+    rejection reason, so a step that led to verification-FAILED work is never scored as a win (the review's
+    other P2). Keyed by (goal_id, injected_at). Owner-scoped, fail-open per item → {} (judge then falls back
+    to digest-only, i.e. the prior untested-default behaviour)."""
+    pairs = []
+    seen: set = set()
+    for g, t in applications:
+        if g is None or t is None:
+            continue
+        key = (int(g), float(t))
+        if key in seen:
+            continue
+        seen.add(key)
+        pairs.append(key)
+    if not pairs:
+        return {}
+    out: dict = {}
+    for gid, after in pairs:
+        try:
+            r = await pool.fetchrow(
+                "SELECT g.status AS gstatus, left(g.objective, 160) AS objective, "
+                "  e.outcome_status, e.status AS estatus, left(e.lessons, 240) AS lessons, "
+                "  left(e.error_text, 160) AS error_text, e.verification_reason "
+                "FROM symbol_goals g "
+                "LEFT JOIN LATERAL (SELECT outcome_status, status, lessons, error_text, verification_reason "
+                "                   FROM symbol_episodes ep WHERE ep.goal_id = g.id "
+                "                     AND ep.created_at >= to_timestamp($2) "
+                "                   ORDER BY ep.created_at ASC LIMIT 1) e ON TRUE "
+                "WHERE g.id = $1 AND (g.owner_agent = $3 OR g.owner_agent IS NULL)",
+                gid, after, owner_agent)
+        except Exception as e:  # noqa: BLE001 — evidence is additive; absence just means digest-only judging
+            log.debug("strategy application evidence read failed: %s", e)
+            continue
+        if r is None:
+            continue
+        verified = r["gstatus"] or r["estatus"]             # the TRUTH: goal resolution, else verified episode
+        raw = r["outcome_status"]                            # the executor's own self-report (may over-claim)
+        outcome = verified or raw or "in progress"
+        if verified and raw and raw != verified:            # self-report disagrees with verification → flag it
+            outcome = f"{verified} (self-reported {raw})"
+        line = f"pursuit of '{(r['objective'] or '').strip()}' → {outcome}"
+        # rejection reason FIRST so a rosy lesson can't hide why verification failed; lessons only otherwise.
+        extra = (r["verification_reason"] or r["error_text"] or r["lessons"] or "").strip().replace(chr(10), " ")
+        if extra:
+            line += f"; {extra}"
+        out[(gid, after)] = line
+    return out
+
+
 # ── Phase 2.3c: the efficacy judge — did the CORRECTIVE STEP help (separate from the hunch's accuracy) ──
 _EFFICACY_SYSTEM = (
     "You are judging whether a CORRECTIVE STEP you had given yourself actually HELPED — a question SEPARATE "
     "from whether the underlying pattern was real. For each item you have: the pattern you'd noticed about "
-    "yourself (`observation`), the concrete corrective step you offered yourself for it (`strategy`), and "
-    "your recent reasoning record. Judge the STEP's USEFULNESS, NOT the pattern's accuracy — a perfectly real "
+    "yourself (`observation`), the concrete corrective step you offered yourself for it (`strategy`), where it "
+    "was actually applied and what came of it (`applied` — the pursuit(s) this step rode into and their "
+    "outcome; may be empty), and your recent reasoning record. When `applied` is present, weigh it FIRST — it "
+    "is the direct outcome of using this step. Judge the STEP's USEFULNESS, NOT the pattern's accuracy — a perfectly real "
     "pattern can carry a useless or even counterproductive fix. Return one verdict per `i`:\n"
     "- 'helped' — the record shows you took an action CONSISTENT with the strategy AND it improved the "
     "outcome (a failure avoided, a loop broken, progress unblocked, uncertainty cut).\n"
@@ -1646,6 +1716,9 @@ async def _llm_judge_efficacy(backends: list, model: str, items: list[dict], dig
     for i, it in enumerate(items):
         entry = {"i": i, "observation": str(it.get("observation") or "")[:_FIELD_CAP],
                  "strategy": str(it.get("strategy") or "")[:_FIELD_CAP]}
+        applied = str(it.get("applied") or "")[:_FIELD_CAP * 2]   # outcome evidence earns a larger cap
+        if applied:
+            entry["applied"] = applied
         enc = len(_json.dumps(entry))
         if listing and used + enc > _BUDGET:            # stop at the first overflow; keep the whole prefix
             break
@@ -1709,7 +1782,8 @@ async def resolve_surface_influences(pool, owner_agent: str, backends: list, mod
     try:
         await _ensure_table(pool)
         rows = await pool.fetch(
-            "SELECT i.id, i.obs_kind, i.obs_subject, i.rung, i.injected_strategy, o.observation, o.reasoning "
+            "SELECT i.id, i.obs_kind, i.obs_subject, i.rung, i.injected_strategy, i.action_ref, i.created_at, "
+            "o.observation, o.reasoning "
             "FROM symbol_self_observation_influences i "
             "JOIN symbol_self_observations o ON o.owner_agent = i.owner_agent "
             "  AND o.kind = i.obs_kind AND o.subject = i.obs_subject "
@@ -1724,6 +1798,7 @@ async def resolve_surface_influences(pool, owner_agent: str, backends: list, mod
     details: dict = {}
     strategy_ids: dict = {}                             # 2.3c/2.4a: strategy-bearing influence ids per hunch
     strategies: dict = {}                               # 2.3c: the injected corrective strategy per hunch
+    applied_goals: dict = {}                            # 2.3c+: goal ids a step rode into, per hunch (ASC → recent last)
     for r in rows:
         key = _norm_key(r["obs_kind"], r["obs_subject"])
         by_hunch.setdefault(key, []).append(int(r["id"]))
@@ -1737,6 +1812,9 @@ async def resolve_surface_influences(pool, owner_agent: str, backends: list, mod
             strategy_ids.setdefault(key, []).append(int(r["id"]))
             if key not in strategies:
                 strategies[key] = r["injected_strategy"]
+            _gid = _goal_id_from_action_ref(r["action_ref"])    # autonomous-pursuit step → its own outcome (2.3c+)
+            if _gid is not None:
+                applied_goals.setdefault(key, []).append((_gid, r["created_at"]))
     digest = await _gather_reasoning_digest(pool, owner_agent, isolated=isolated)
     if _digest_is_thin(digest):                         # nothing to judge against yet — leave pending (LOW-4)
         return 0
@@ -1751,7 +1829,15 @@ async def resolve_surface_influences(pool, owner_agent: str, backends: list, mod
     eff_keys = [k for k in keys if strategies.get(k)]
     eff_verdicts: dict = {}
     if eff_keys:
-        eff_items = [{"observation": details[k]["observation"], "strategy": strategies[k]} for k in eff_keys]
+        # 2.3c+: surface what actually came of each step in the pursuit(s) it rode into, so the judge grades on
+        # the real outcome (helped/hurt) rather than defaulting to 'untested' off the generic digest.
+        all_pairs = [p for k in eff_keys for p in applied_goals.get(k, [])]
+        evidence = await _strategy_application_evidence(pool, owner_agent, all_pairs)
+        eff_items = []
+        for k in eff_keys:
+            apps = [evidence[p] for p in reversed(applied_goals.get(k, [])) if p in evidence][:3]  # recent first
+            eff_items.append({"observation": details[k]["observation"], "strategy": strategies[k],
+                              "applied": " | ".join(apps)})
         eff_raw = await _llm_judge_efficacy(backends, model, eff_items, digest, timeout_s)
         if eff_raw:
             eff_verdicts = {eff_keys[i]: ev for i, ev in eff_raw.items() if 0 <= i < len(eff_keys)}

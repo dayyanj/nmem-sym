@@ -23,6 +23,7 @@ class _Pool:
         self.proposals: dict = {}     # (owner, kind, subject) -> probe proposal (open)
         self.episodes: list = []      # 2.4b: symbol_episodes (chronological; {owner_agent, verification_reason})
         self.procedures: list = []    # 2.5a: symbol_procedures minted by consolidation
+        self.goals: dict = {}         # 2.3c+: symbol_goals by id -> {owner_agent, status, objective}
         self._next_id = 1
         self._next_proc_id = 1
 
@@ -172,6 +173,19 @@ class _Pool:
         return None
 
     async def fetchrow(self, sql, *args):
+        if "FROM symbol_goals g" in sql and "LATERAL" in sql:                 # _strategy_application_evidence
+            gid, after, owner = args[0], args[1], args[2]                     # time-matched to the attempt (>= after)
+            g = self.goals.get(gid)
+            if g is None or (g.get("owner_agent") not in (owner, None)):
+                return None
+            eps = sorted([e for e in self.episodes if e.get("goal_id") == gid
+                          and (e.get("created_at") is None or e.get("created_at") >= after)],
+                         key=lambda e: e.get("created_at") or 0)
+            ep = eps[0] if eps else {}                                        # LEFT JOIN LATERAL → NULLs if none
+            return {"gstatus": g.get("status"), "objective": g.get("objective"),
+                    "outcome_status": ep.get("outcome_status"), "estatus": ep.get("status"),
+                    "lessons": ep.get("lessons"), "error_text": ep.get("error_text"),
+                    "verification_reason": ep.get("verification_reason")}
         if "FOR UPDATE" in sql and "consolidated_procedure_id FROM symbol_self_observations" in sql:  # 2.5a mint lock
             r = self.rows.get((args[0], args[1], args[2]))
             if r is None:
@@ -256,6 +270,7 @@ class _Pool:
                         continue
                     out.append({"id": inf["id"], "obs_kind": inf["obs_kind"],
                                 "obs_subject": inf["obs_subject"], "rung": inf["rung"],
+                                "action_ref": inf.get("action_ref"), "created_at": inf.get("created_at"),
                                 "observation": obs.get("observation"), "reasoning": obs.get("reasoning"),
                                 "injected_strategy": inf.get("injected_strategy")})
             return sorted(out, key=lambda r: r["id"])[:limit]
@@ -1587,6 +1602,93 @@ async def test_resolver_captures_efficacy_alongside_accuracy(monkeypatch):
     assert pool.influences[iid]["efficacy"] == "neutral"             # efficacy captured, independent
     track = await refl.corrective_efficacy(pool, "m", "bias", "path-fixation")
     assert track["trials"] == 1 and track["score"] == 0.0            # neutral → a trial worth 0
+
+
+def test_goal_id_from_action_ref():
+    # 2.3c+: the host encodes the goal id so the resolver can trace a step to its pursuit's outcome.
+    assert refl._goal_id_from_action_ref("pursuit:4013:deadbeef") == 4013
+    assert refl._goal_id_from_action_ref("pursuit:deadbeef") is None     # legacy goal-less pursuit ref
+    assert refl._goal_id_from_action_ref("guard:abc") is None            # chat/other rungs
+    assert refl._goal_id_from_action_ref("surface:xyz") is None
+    assert refl._goal_id_from_action_ref(None) is None
+    assert refl._goal_id_from_action_ref("pursuit::deadbeef") is None    # malformed (empty id) → no crash
+
+
+@pytest.mark.asyncio
+async def test_strategy_application_evidence_builds_outcome_line():
+    # 2.3c+: the evidence helper joins a goal + the episode of the attempt the step rode into (first at/after
+    # the injection time) into a one-line 'what came of it'.
+    pool = _Pool()
+    pool.goals[4013] = {"owner_agent": "m", "status": "achieved",
+                        "objective": "Investigate the under-confidence pattern"}
+    pool.episodes.append({"goal_id": 4013, "created_at": 100.0, "status": "success",
+                          "outcome_status": "success",
+                          "lessons": "decompose clarified the confidence score"})
+    ev = await refl._strategy_application_evidence(pool, "m", [(4013, 50.0), (None, 1.0), (4013, 50.0)])  # dedup+None
+    assert (4013, 50.0) in ev
+    assert "Investigate the under-confidence pattern" in ev[(4013, 50.0)]
+    assert "achieved" in ev[(4013, 50.0)] and "decompose clarified" in ev[(4013, 50.0)]
+    assert await refl._strategy_application_evidence(pool, "m", []) == {}           # empty → no query
+
+
+@pytest.mark.asyncio
+async def test_strategy_evidence_ignores_pre_injection_episode_and_flags_unverified():
+    # 2.3c+ (review P2s): an episode PREDATING the injection is not credited as the step's result; and an
+    # executor 'success' that FAILED verification must not read as a win.
+    pool = _Pool()
+    pool.goals[7] = {"owner_agent": "m", "status": "failed", "objective": "Fetch from GitHub"}
+    pool.episodes.append({"goal_id": 7, "created_at": 10.0, "status": "success",       # BEFORE injection(50) → ignored
+                          "outcome_status": "success", "lessons": "old win"})
+    pool.episodes.append({"goal_id": 7, "created_at": 90.0, "status": "failure",       # the real attempt (after 50)
+                          "outcome_status": "success",                                 # executor over-claimed
+                          "verification_reason": "404 — target never fetched"})
+    ev = await refl._strategy_application_evidence(pool, "m", [(7, 50.0)])
+    line = ev[(7, 50.0)]
+    assert "old win" not in line                                   # pre-injection episode excluded
+    assert "self-reported success" in line                         # verified≠raw → mismatch surfaced
+    assert "404" in line                                           # rejection reason preserved, not hidden
+
+
+@pytest.mark.asyncio
+async def test_resolver_feeds_pursuit_outcome_to_efficacy_judge(monkeypatch):
+    # 2.3c+ end-to-end: a step injected into an AUTONOMOUS pursuit (goal-encoded action_ref) reaches the
+    # efficacy judge WITH its pursuit outcome as `applied` — so the judge can grade helped/hurt, not untested.
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", False)      # shadow
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="calibration", subject="under-confidence", strength=0.6,
+                       corrective_strategy="[decompose] force a numeric self-assessment")
+    pool.goals[4013] = {"owner_agent": "m", "status": "achieved",
+                        "objective": "Investigate the under-confidence pattern"}
+    iid = await refl.record_influence(pool, "m", "calibration", "under-confidence",
+                                      action_ref="pursuit:4013:abc123", rung="guard", confidence=0.72,
+                                      strategy="[decompose] force a numeric self-assessment")
+    inj_at = pool.influences[iid]["created_at"]
+    pool.episodes.append({"goal_id": 4013, "created_at": inj_at + 1, "status": "success",   # attempt AFTER the step
+                          "outcome_status": "success",
+                          "lessons": "decompose clarified the confidence score"})
+
+    seen = {}
+
+    async def fake_judge(backends, model, hunches, digest, timeout_s):
+        return {0: {"verdict": "confirmed", "reason": None}}
+
+    async def capture_eff(backends, model, items, digest, timeout_s):
+        seen["applied"] = items[0].get("applied")
+        return {0: {"efficacy": "helped", "reason": "pursuit achieved after decompose"}}
+
+    async def fat_digest(pool_, owner, **k):
+        return {"episodes": [{"id": i} for i in range(5)], "calibration": {"confirmed": {"n": 3}}}
+
+    monkeypatch.setattr(refl, "_llm_judge_hunches", fake_judge)
+    monkeypatch.setattr(refl, "_llm_judge_efficacy", capture_eff)
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", fat_digest)
+    n = await refl.resolve_surface_influences(pool, "m", ["http://x"], "model")
+    assert n == 1
+    assert seen.get("applied")                                            # evidence reached the judge
+    assert "Investigate the under-confidence pattern" in seen["applied"]
+    assert "achieved" in seen["applied"]
+    track = await refl.corrective_efficacy(pool, "m", "calibration", "under-confidence")
+    assert track["trials"] == 1 and track["score"] == 1.0                 # helped → +1 trial
 
 
 @pytest.mark.asyncio
