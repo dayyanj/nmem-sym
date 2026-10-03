@@ -203,6 +203,14 @@ _DEFAULT_ON = {
     # Living interlocutor thread (companion): READ a grounded per-person block into the reply + WRITE what
     # the person shares into their Relationship. Inert unless companion_mode is on; detached + fail-open.
     "companion_live_threads_enabled", "companion_relationship_in_prompt_enabled",
+    # ── Flag-graduation batch 2026-10-03 (.dev_docs/flag-graduation-map.md) ──
+    # 12 flags graduated default-on after the audit: armed + healthy on all 3 reference agents,
+    # deps on, tests cover the on-path, off is not the correct permanent default. Each flag's
+    # config.py description carries its own "GRADUATED default-on 2026-10-03" note.
+    "online_action_prediction", "action_specialized_models", "temporal_edge_writing",
+    "outcome_surprise_enabled", "drives_comms_intent_no_goal", "foundational_guard_enabled",
+    "goal_retention_enabled", "goal_collapse_enabled", "goal_reap_orphaned_enabled",
+    "goal_admission_gate", "goal_lineage_enabled", "goal_frame_regrounding_enabled",
 }
 
 
