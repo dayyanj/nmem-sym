@@ -161,8 +161,13 @@ async def test_continuity_inputs_is_fail_open(monkeypatch):
     out = await b.continuity_inputs()
     assert out["active_goals"] == []
     assert out["self_observations"] == []               # KI-3 boot lane also degrades to [] (64ad6d9)
+    # T13x surfacing graduated default-on 2026-10-03: the wake block now also carries the
+    # prediction loop (open/resolved/learning_predictions) + the subgraph diff by default
+    # (empty/degraded here — the reads are fail-open).
     assert set(out) == {"self_model_summary", "drive_state_prose", "active_goals",
-                        "relational_self_prose", "relational_self_role", "self_observations"}
+                        "relational_self_prose", "relational_self_role", "self_observations",
+                        "open_predictions", "resolved_predictions", "learning_predictions",
+                        "subgraph_diff"}
 
 
 @pytest.mark.asyncio

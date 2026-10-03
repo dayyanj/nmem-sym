@@ -211,6 +211,9 @@ _DEFAULT_ON = {
     "outcome_surprise_enabled", "drives_comms_intent_no_goal", "foundational_guard_enabled",
     "goal_retention_enabled", "goal_collapse_enabled", "goal_reap_orphaned_enabled",
     "goal_admission_gate", "goal_lineage_enabled", "goal_frame_regrounding_enabled",
+    # The 4 T13x surfacing flags graduated once on-path smoke tests landed
+    # (tests/test_prediction_surfacing_flags.py): armed on all 3 reference agents, fail-open.
+    "prediction_injection", "trajectory_seeded_activation", "path_context_enabled", "wake_subgraph_diff",
 }
 
 
