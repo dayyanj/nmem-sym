@@ -214,6 +214,11 @@ _DEFAULT_ON = {
     # The 4 T13x surfacing flags graduated once on-path smoke tests landed
     # (tests/test_prediction_surfacing_flags.py): armed on all 3 reference agents, fail-open.
     "prediction_injection", "trajectory_seeded_activation", "path_context_enabled", "wake_subgraph_diff",
+    # Chronos (endogenous temporal sense) graduated default-on 2026-10-03: sensing + bounded,
+    # fail-open/additive; verified no downstream assumes it off. absence_notice stays OFF (dead +
+    # proactive-message). consolidation/behaviour require drives (default-on).
+    "chronos_enabled", "chronos_consolidation_enabled", "chronos_expectations_enabled",
+    "chronos_behaviour_enabled",
 }
 
 
