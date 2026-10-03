@@ -219,6 +219,12 @@ _DEFAULT_ON = {
     # proactive-message). consolidation/behaviour require drives (default-on).
     "chronos_enabled", "chronos_consolidation_enabled", "chronos_expectations_enabled",
     "chronos_behaviour_enabled",
+    # Reflection PROPOSITIONAL tier graduated default-on 2026-10-03: the tick reflects + surfaces +
+    # advises, but self-beliefs do NOT move — the belief-mover reflection_learning_enabled (and
+    # consolidate / probe_execute / autonomous_injection / efficacy_gate) stay OFF by design.
+    "reflection_enabled", "reflection_corroboration_enabled", "reflection_surface_enabled",
+    "reflection_modulate_enabled", "reflection_guard_enabled", "reflection_guard_thrash_enabled",
+    "reflection_probe_enabled",
 }
 
 
