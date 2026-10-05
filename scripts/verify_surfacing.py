@@ -15,7 +15,7 @@ READ-ONLY: only SELECTs + in-memory embeds. No writes to the graph.
 
 Usage:
   DSN=postgresql://user:pw@host:port/db python scripts/verify_surfacing.py \
-      --dsn "$DSN" --domain michelle-cognition --agent michelle \
+      --dsn "$DSN" --domain example-cognition --agent example-agent \
       --query "a plan that worked recently"
 """
 import argparse

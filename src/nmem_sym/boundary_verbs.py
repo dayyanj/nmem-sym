@@ -5,7 +5,7 @@ The **L2 layer**: an agent's deliberate lever over the DURABLE self-limits that 
 NOT graph edges — the boundary give-up topics (``symbol_giveup_topics``: ``auth:web_fetch`` /
 ``net:unreachable`` / ``fs:outside-roots`` …) and the immutable feasibility ledger's
 ``unsupported: capability-gap`` verdicts (``goal_feasibility_assessments``). These are exactly the stores
-that fixated Timmy — a mis-labelled fetch-404 became a phantom ``auth:web_fetch`` wall, which suppressed the
+a fixation bug — a mis-labelled fetch-404 became a phantom ``auth:web_fetch`` wall, which suppressed the
 topic AND stamped an ``unsupported`` verdict that drove a tree of ungroundable "Acquire capability" goals.
 ``deprioritise_path`` cannot reach any of this (there is no edge); these verbs can.
 
@@ -14,7 +14,7 @@ topic AND stamped an ``unsupported`` verdict that drove a tree of ungroundable "
     again. Reuses :func:`giveup.clear_boundary` (the "boundary recovered" primitive) — reversible in spirit:
     the wall re-arms only if the failure genuinely recurs.
   * :func:`list_boundaries` — read-only: which walls does the agent currently believe in? (the introspection
-    Timmy had to do by hand in raw SQL). Reuses :func:`giveup.active_giveups`.
+    that previously had to be done by hand in raw SQL). Reuses :func:`giveup.active_giveups`.
   * :func:`reopen_goal` — supersede an ``unsupported`` feasibility verdict with an ``unknown`` (defer, never
     self-limit — §23.6) and re-activate the goal for re-assessment. Owner-scoped; FAIL-CLOSED on a
     PROTECT/obligation goal; reversible (re-assessment re-walls a genuine block via ``next_assessment_at``).
@@ -138,7 +138,7 @@ async def reopen_goal(pool, *, owner: str | None, goal_id: int, reason: str = ""
 
 async def inhibit_pursuit(pool, *, owner: str | None, goal_id: int, hours: float = 24.0,
                           cascade: bool = True) -> dict:
-    """Break an in-flight PURSUIT stuck in a re-mint loop (Michelle's ask, Phase C1+C2): terminalize the
+    """Break an in-flight PURSUIT stuck in a re-mint loop (Phase C1+C2): terminalize the
     goal AND wall its topic so the producer stops re-minting it. The topic wall — not concern suspension —
     is the durable lever: concerns are minted fresh per signal, so suppressing the stable TOPIC is what
     actually quiets the loop (this is why the existing ``inhibit`` verb, which parks one ephemeral concern,

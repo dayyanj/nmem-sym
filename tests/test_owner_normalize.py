@@ -79,7 +79,7 @@ async def test_world_model_transitions_merge_with_count_sum():
     # strand legacy history), then delete the originals.
     assert not any(t == "symbol_transitions" for t, _ in _TABLES)   # not a plain UPDATE fold
     pool = _FakePool(transitions_moved=4)
-    stats = await normalize_owner_scope(pool, "michelle")
+    stats = await normalize_owner_scope(pool, "agent_m")
     assert pool.transitions_inserted is True
     assert stats["symbol_transitions"] == 4
 
@@ -88,7 +88,7 @@ async def test_world_model_transitions_merge_with_count_sum():
 async def test_transitions_missing_table_is_skipped_not_fatal():
     pool = _FakePool(counts={"symbol_goals": 2}, missing={"symbol_transitions"},
                      transitions_moved=3)
-    stats = await normalize_owner_scope(pool, "michelle")
+    stats = await normalize_owner_scope(pool, "agent_m")
     assert stats.get("symbol_goals") == 2
     assert "symbol_transitions" not in stats
 
@@ -100,7 +100,7 @@ async def test_failures_move_with_dedup_onto_owner():
     # + DELETE (keep the distilled owner row, retire the raw '' duplicate).
     assert not any(t == "symbol_failures" for t, _ in _TABLES)   # not a plain UPDATE fold
     pool = _FakePool(failures_moved=6)
-    stats = await normalize_owner_scope(pool, "michelle")
+    stats = await normalize_owner_scope(pool, "agent_m")
     assert pool.failures_inserted is True
     assert stats["symbol_failures"] == 6
 
@@ -109,7 +109,7 @@ async def test_failures_move_with_dedup_onto_owner():
 async def test_failures_missing_table_is_skipped_not_fatal():
     # A DB without symbol_failures (feature never enabled) must not abort the whole fold.
     pool = _FakePool(counts={"symbol_goals": 2}, missing={"symbol_failures"}, failures_moved=3)
-    stats = await normalize_owner_scope(pool, "michelle")
+    stats = await normalize_owner_scope(pool, "agent_m")
     assert stats.get("symbol_goals") == 2
     assert "symbol_failures" not in stats
 
@@ -118,10 +118,10 @@ async def test_failures_missing_table_is_skipped_not_fatal():
 async def test_normalize_moves_rows_onto_owner():
     pool = _FakePool(counts={"symbol_goals": 3, "self_capability_stats": 2,
                              "symbol_surfacing_ledger": 4, "symbol_relational_edges": 5})
-    stats = await normalize_owner_scope(pool, "michelle")
+    stats = await normalize_owner_scope(pool, "agent_m")
     assert stats == {"symbol_goals": 3, "self_capability_stats": 2,
                      "symbol_surfacing_ledger": 4, "symbol_relational_edges": 5}
-    assert pool.updated["symbol_goals"] == "michelle"       # folded onto effective owner
+    assert pool.updated["symbol_goals"] == "agent_m"       # folded onto effective owner
 
 
 @pytest.mark.asyncio
@@ -136,8 +136,8 @@ async def test_normalize_runs_every_call_idempotent():
     # No marker: it runs each call. Second call is a no-op only because the data is clean
     # (fake keeps returning the same counts, i.e. work would still be attempted).
     pool = _FakePool(counts={"symbol_goals": 3})
-    first = await normalize_owner_scope(pool, "michelle")
-    second = await normalize_owner_scope(pool, "michelle")
+    first = await normalize_owner_scope(pool, "agent_m")
+    second = await normalize_owner_scope(pool, "agent_m")
     assert first == {"symbol_goals": 3} and second == {"symbol_goals": 3}   # not marker-skipped
 
 
@@ -145,7 +145,7 @@ async def test_normalize_runs_every_call_idempotent():
 async def test_missing_or_colliding_table_is_skipped_not_fatal():
     pool = _FakePool(counts={"symbol_goals": 3, "symbol_concerns": 1},
                      missing={"self_capability_scoped"})
-    stats = await normalize_owner_scope(pool, "michelle")
+    stats = await normalize_owner_scope(pool, "agent_m")
     assert stats == {"symbol_goals": 3, "symbol_concerns": 1}   # others still processed, no raise
 
 
@@ -155,7 +155,7 @@ async def test_episode_ledger_is_moved_with_dedup():
     # + DELETE, not a plain UPDATE — else post-normalization consolidation overwrites the
     # moved belief's absolute episode_count without its history (codex P1).
     pool = _FakePool(counts={"symbol_relational_edges": 2}, episodes_moved=5)
-    stats = await normalize_owner_scope(pool, "michelle")
+    stats = await normalize_owner_scope(pool, "agent_m")
     assert pool.episodes_inserted is True
     assert stats["symbol_relational_episodes"] == 5
 
@@ -163,7 +163,7 @@ async def test_episode_ledger_is_moved_with_dedup():
 @pytest.mark.asyncio
 async def test_missing_episode_ledger_is_skipped_not_fatal():
     pool = _FakePool(counts={"symbol_goals": 3}, missing={"symbol_relational_episodes"})
-    stats = await normalize_owner_scope(pool, "michelle")
+    stats = await normalize_owner_scope(pool, "agent_m")
     assert stats == {"symbol_goals": 3}          # episode move skipped, no raise
 
 
@@ -173,6 +173,6 @@ async def test_episode_move_skipped_when_edge_move_fails():
     # ledger must NOT be moved either — else episodes detach from their beliefs (codex).
     pool = _FakePool(counts={"symbol_goals": 3}, missing={"symbol_relational_edges"},
                      episodes_moved=5)
-    stats = await normalize_owner_scope(pool, "michelle")
+    stats = await normalize_owner_scope(pool, "agent_m")
     assert pool.episodes_inserted is False           # coupled: no edge move → no episode move
     assert "symbol_relational_episodes" not in stats

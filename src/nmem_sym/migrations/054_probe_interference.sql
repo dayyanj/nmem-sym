@@ -1,4 +1,4 @@
--- 054: Probe interference classification (Integrated Agency, Phase 2.2 — Michelle's Probe-to-State gate).
+-- 054: Probe interference classification (Integrated Agency, Phase 2.2 — the Probe-to-State gate).
 --
 -- Each designed probe is classified `interference`: 'low' = the test only OBSERVES and cannot change the
 -- state of the thing it's testing; 'high' = the action could MUTATE that state (write/create/delete/send,

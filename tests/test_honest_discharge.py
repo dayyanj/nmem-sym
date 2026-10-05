@@ -338,7 +338,7 @@ async def test_bridge_outward_stub_none_when_flag_off(monkeypatch):
 
 # ── host-facing discharge: drive → REAL host work → honest discharge ─────────
 # The counterpart to the bridge outward stubs above: with the stub retaining pressure,
-# the ONLY real relief comes from a host reporting the work it actually did (e.g. agent-b
+# the ONLY real relief comes from a host reporting the work it actually did (e.g. agent_b
 # runs a real web_research for the integration/ground_sensory drive → discharge).
 
 @pytest.mark.asyncio

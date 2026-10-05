@@ -261,7 +261,7 @@ async def test_add_node_source_credits_new_provenance():
             "INSERT INTO _t021_nodes (groundedness, source_ids) "
             "VALUES (1, '[{\"tier\":\"ltm\",\"id\":100}]'::jsonb) RETURNING id")
 
-        await add_node_source(conn, nid, 200, agent_id="michelle")
+        await add_node_source(conn, nid, 200, agent_id="agent_m")
         await add_node_source(conn, nid, 300)
 
         row = await conn.fetchrow("SELECT groundedness, source_ids FROM _t021_nodes WHERE id=$1", nid)

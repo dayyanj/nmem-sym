@@ -14,7 +14,7 @@ from tests.test_bridge import make_mock_graph
 
 def _bridge(goal_row):
     b = SymbolBridge(make_mock_graph())
-    b.effective_owner = lambda: "michelle"
+    b.effective_owner = lambda: "agent_m"
     b._graph.pool.fetchrow = AsyncMock(return_value=goal_row)
     b._graph.pool.execute = AsyncMock(return_value="UPDATE 3")
     # the abandon/give_up path re-fetches status to CONFIRM the transition before walling/cascading
@@ -23,7 +23,7 @@ def _bridge(goal_row):
 
 
 def _row(**kw):
-    base = {"id": 736, "objective": "locate the DJ-AI config", "status": "decomposed",
+    base = {"id": 736, "objective": "locate the AGENT_A config", "status": "decomposed",
             "source_type": "drive_intent", "parent_id": None, "source_ref": {}}
     base.update(kw)
     return base

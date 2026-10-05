@@ -93,7 +93,7 @@ async def test_peak_does_not_mutate_the_mean(acc):
     sig = await Interoceptor()._collect_signals(acc, _FakePool(), None)
     assert sig["drive_pressures"]["coherence"] == pytest.approx(0.0)
     assert sig["drive_pressure_mean"] == pytest.approx(0.0)   # unchanged: still diffuse-only
-    # ...but the peak DOES see the concern-backed tension (Michelle's 'stoic/numb' case)
+    # ...but the peak DOES see the concern-backed tension (Agent_M's 'stoic/numb' case)
     assert sig["drive_pressure_peak"] > 0.0
 
 

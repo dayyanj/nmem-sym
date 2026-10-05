@@ -1,6 +1,6 @@
 -- 058: Modulate efficacy (Integrated Agency, Phase 2.3c) — the corrective strategy's operational-utility signal.
 --
--- Michelle's D2: capture BOTH accuracy AND efficacy. Accuracy ('did the pattern hold?') moves the hunch's
+-- The D2 requirement: capture BOTH accuracy AND efficacy. Accuracy ('did the pattern hold?') moves the hunch's
 -- strength through the existing atomic resolver. Efficacy ('did applying the corrective step actually help?')
 -- is a SEPARATE signal that NEVER touches strength — it tells us whether Modulate is modulating or just
 -- adding noise, and it is the graduation gate for 2.5 Consolidation (a hunch consolidates only when it is

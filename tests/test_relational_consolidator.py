@@ -16,7 +16,7 @@ from nmem_sym.relational_consolidator import (
 )
 
 
-def _ev(owner="michelle", ref="symbol_node:10", node_id=10, ntype="entity",
+def _ev(owner="agent_m", ref="symbol_node:10", node_id=10, ntype="entity",
         source_kind="surfacing", turn="t1", valence=0.6, weight=0.5, occ=1, eid=None):
     return {"id": eid if eid is not None else abs(hash((ref, turn))) % 100000,
             "owner_agent": owner, "counterpart_ref": ref, "counterpart_node_id": node_id,
@@ -52,9 +52,9 @@ def test_aggregate_groups_by_identity_key():
            _ev(ref="symbol_node:10", turn="t2", weight=0.5, valence=0.4),
            _ev(ref="symbol_node:11", turn="t1", weight=1.0, valence=-0.5)]
     g = aggregate_events(evs)
-    assert set(g) == {("michelle", "symbol_node:10", "self_engages", ""),
-                      ("michelle", "symbol_node:11", "self_engages", "")}
-    b10 = g[("michelle", "symbol_node:10", "self_engages", "")]
+    assert set(g) == {("agent_m", "symbol_node:10", "self_engages", ""),
+                      ("agent_m", "symbol_node:11", "self_engages", "")}
+    b10 = g[("agent_m", "symbol_node:10", "self_engages", "")]
     assert b10.event_count == 2 and b10.episode_count == 2      # two distinct turns
     assert b10.evidence_mass == pytest.approx(1.0)              # 0.5 + 0.5
     assert b10.sum_weighted_valence == pytest.approx(0.6)       # .5*.8 + .5*.4
@@ -64,7 +64,7 @@ def test_aggregate_groups_by_identity_key():
 def test_aggregate_distinct_turns_not_event_count():
     # same node, same turn twice (shouldn't happen post-dedup, but be robust):
     evs = [_ev(turn="t1"), _ev(turn="t1"), _ev(turn="t2")]
-    b = aggregate_events(evs)[("michelle", "symbol_node:10", "self_engages", "")]
+    b = aggregate_events(evs)[("agent_m", "symbol_node:10", "self_engages", "")]
     assert b.event_count == 3 and b.episode_count == 2         # 2 distinct turns
 
 
@@ -85,13 +85,13 @@ def test_aggregate_survives_malformed_source_ref():
            dict(_ev(ref="symbol_node:20", turn="t2"), source_ref="[1,2]"),
            dict(_ev(ref="symbol_node:21"), source_ref={"turn_id": []})]
     g = aggregate_events(evs)                                  # no exception
-    b20 = g[("michelle", "symbol_node:20", "self_engages", "")]
+    b20 = g[("agent_m", "symbol_node:20", "self_engages", "")]
     assert b20.event_count == 2 and b20.episode_count == 0     # unusable turn ids → 0 episodes
 
 
 def test_aggregate_tracks_event_times():
     evs = [_ev(turn="t1", occ=5), _ev(turn="t2", occ=2), _ev(turn="t3", occ=9)]
-    b = aggregate_events(evs)[("michelle", "symbol_node:10", "self_engages", "")]
+    b = aggregate_events(evs)[("agent_m", "symbol_node:10", "self_engages", "")]
     assert b.first_seen == 2 and b.last_reinforced == 9        # min/max event time
 
 
@@ -193,7 +193,7 @@ async def test_consolidate_folds_and_consumes(_con_on):
     pool = _FakePool(events)
     stats = await consolidate(pool)
     assert stats["claimed"] == 3 and stats["beliefs"] == 1 and stats["consumed"] == 3
-    b = pool.beliefs[("michelle", "symbol_node:10", "self_engages", "")]
+    b = pool.beliefs[("agent_m", "symbol_node:10", "self_engages", "")]
     assert b["episode_count"] == 3 and b["evidence_mass"] == pytest.approx(1.5)
     assert b["status"] == "grounded"                   # 3 turns AND mass 1.5 >= 0.5
     assert all(e["consumed"] for e in events)
@@ -207,7 +207,7 @@ async def test_consolidate_is_batch_insensitive(_con_on):
     pool = _FakePool(events)
     await consolidate(pool, batch=2)                   # first half
     await consolidate(pool, batch=2)                   # second half
-    b = pool.beliefs[("michelle", "symbol_node:9", "self_engages", "")]
+    b = pool.beliefs[("agent_m", "symbol_node:9", "self_engages", "")]
     assert b["event_count"] == 4 and b["episode_count"] == 4
     assert b["evidence_mass"] == pytest.approx(2.0)
     # weighted-mean valence identical regardless of batching:
@@ -226,7 +226,7 @@ async def test_consolidate_same_instance_across_batches_counts_one_episode(_con_
     await consolidate(pool, batch=1)                   # batch 1 of 3
     await consolidate(pool, batch=1)                   # batch 2 of 3
     await consolidate(pool, batch=1)                   # batch 3 of 3
-    b = pool.beliefs[("michelle", "symbol_node:8", "self_engages", "")]
+    b = pool.beliefs[("agent_m", "symbol_node:8", "self_engages", "")]
     assert b["event_count"] == 3                       # all evidence counted
     assert b["episode_count"] == 1                     # but ONE distinct occasion
     assert b["evidence_mass"] == pytest.approx(1.5)
@@ -241,7 +241,7 @@ async def test_consolidate_distinct_instances_across_batches_accumulate_episodes
     pool = _FakePool(events)
     for _ in range(3):
         await consolidate(pool, batch=1)
-    b = pool.beliefs[("michelle", "symbol_node:8", "self_engages", "")]
+    b = pool.beliefs[("agent_m", "symbol_node:8", "self_engages", "")]
     assert b["episode_count"] == 3 and b["status"] == "grounded"
 
 
@@ -254,7 +254,7 @@ async def test_consolidate_turnless_batch_preserves_episodes(_con_on):
               for i in range(3)]
     pool = _FakePool(events)
     await consolidate(pool)                             # grounds: 3 episodes, mass 1.5
-    b = pool.beliefs[("michelle", "symbol_node:6", "self_engages", "")]
+    b = pool.beliefs[("agent_m", "symbol_node:6", "self_engages", "")]
     assert b["episode_count"] == 3 and b["status"] == "grounded"
     # a later event for the same belief whose turn_id is unusable (non-scalar)
     pool.events.append(dict(_ev(ref="symbol_node:6", weight=0.5, valence=0.6, eid=99),
@@ -279,7 +279,7 @@ async def test_consolidate_below_threshold_is_speculative(_con_on):
     events = [_ev(ref="symbol_node:7", turn="t1", weight=0.2, valence=0.5, eid=1)]  # 1 turn, mass .2
     pool = _FakePool(events)
     await consolidate(pool)
-    b = pool.beliefs[("michelle", "symbol_node:7", "self_engages", "")]
+    b = pool.beliefs[("agent_m", "symbol_node:7", "self_engages", "")]
     assert b["status"] == "speculative"                # < 3 turns AND < 0.5 mass
 
 
@@ -292,7 +292,7 @@ def _mb(peer="scout42", ref="p1", kind="mentioned", direction="inbound",
     key = peer.lower()
     turn = f"moltbook:{key}:{ref}:{kind}"
     return {"id": eid if eid is not None else abs(hash((peer, ref, kind))) % 100000,
-            "owner_agent": "michelle", "counterpart_ref": f"moltbook:{key}",
+            "owner_agent": "agent_m", "counterpart_ref": f"moltbook:{key}",
             "counterpart_node_id": None, "counterpart_type": "agent", "source_kind": "moltbook",
             "domain": "", "valence": valence, "weight": weight, "occurred_at": occ,
             "metadata": {"name": peer, "platform": "moltbook"},
@@ -305,11 +305,11 @@ def test_aggregate_counts_only_outbound_direction():
     evs = [_mb(ref="p1", kind="mentioned", direction="inbound"),
            _mb(ref="p2", kind="followed", direction="inbound"),
            _mb(ref="p3", kind="commented", direction="outbound")]
-    b = aggregate_events(evs)[("michelle", "moltbook:scout42", "self_relates_to", "")]
+    b = aggregate_events(evs)[("agent_m", "moltbook:scout42", "self_relates_to", "")]
     assert b.event_count == 3 and b.outbound_events == 1
     # a missing direction (in-stack producers never set it) counts as inbound → 0 outbound
     plain = aggregate_events([_ev(ref="symbol_node:1", turn="t1")])
-    assert plain[("michelle", "symbol_node:1", "self_engages", "")].outbound_events == 0
+    assert plain[("agent_m", "symbol_node:1", "self_engages", "")].outbound_events == 0
 
 
 @pytest.mark.asyncio
@@ -321,7 +321,7 @@ async def test_moltbook_inbound_only_never_grounds(_con_on):
               for i in range(3)]                          # 3 turns, mass 1.5 >= 0.5, but all inbound
     pool = _FakePool(events)
     await consolidate(pool)
-    b = pool.beliefs[("michelle", "moltbook:scout42", "self_relates_to", "")]
+    b = pool.beliefs[("agent_m", "moltbook:scout42", "self_relates_to", "")]
     assert b["episode_count"] == 3 and b["evidence_mass"] == pytest.approx(1.5)
     assert b["outbound_events"] == 0
     assert b["status"] == "speculative"                   # inbound-only cannot ground
@@ -335,7 +335,7 @@ async def test_moltbook_reciprocated_bond_grounds(_con_on):
               _mb(ref="p2", kind="replied", direction="inbound", weight=0.5, eid=2)]
     pool = _FakePool(events)
     await consolidate(pool)
-    b = pool.beliefs[("michelle", "moltbook:scout42", "self_relates_to", "")]
+    b = pool.beliefs[("agent_m", "moltbook:scout42", "self_relates_to", "")]
     assert b["episode_count"] == 3 and b["outbound_events"] == 1
     assert b["status"] == "grounded"                      # reciprocated + over threshold
 
@@ -348,10 +348,10 @@ async def test_moltbook_reciprocation_survives_batches(_con_on):
                for i in range(3)]
     pool = _FakePool(inbound)
     await consolidate(pool)                               # first: inbound-only
-    assert pool.beliefs[("michelle", "moltbook:scout42", "self_relates_to", "")]["status"] == "speculative"
+    assert pool.beliefs[("agent_m", "moltbook:scout42", "self_relates_to", "")]["status"] == "speculative"
     pool.events.append(_mb(ref="p9", kind="commented", direction="outbound", weight=0.5, eid=9))
     await consolidate(pool)                               # later: our reply lands
-    b = pool.beliefs[("michelle", "moltbook:scout42", "self_relates_to", "")]
+    b = pool.beliefs[("agent_m", "moltbook:scout42", "self_relates_to", "")]
     assert b["outbound_events"] == 1 and b["status"] == "grounded"
 
 
@@ -359,13 +359,13 @@ async def test_moltbook_reciprocation_survives_batches(_con_on):
 async def test_non_moltbook_bond_ungated_by_reciprocity(_con_on):
     # Regression: an in-stack source (social) has no direction and is NOT reciprocation-gated —
     # it must still ground purely on episode+mass, unchanged by this hardening.
-    events = [{"id": i, "owner_agent": "michelle", "counterpart_ref": "recipient:u1",
+    events = [{"id": i, "owner_agent": "agent_m", "counterpart_ref": "recipient:u1",
                "counterpart_node_id": None, "counterpart_type": "person", "source_kind": "social",
                "domain": "", "valence": 0.3, "weight": 0.5, "occurred_at": 1,
                "source_ref": {"turn_id": f"social:u1:{i}"}} for i in range(3)]
     pool = _FakePool(events)
     await consolidate(pool)
-    b = pool.beliefs[("michelle", "recipient:u1", "self_relates_to", "")]
+    b = pool.beliefs[("agent_m", "recipient:u1", "self_relates_to", "")]
     assert b["outbound_events"] == 0 and b["status"] == "grounded"
 
 
@@ -380,11 +380,11 @@ async def test_consolidate_defers_obligations_when_normalization_fails(monkeypat
             if "UPDATE symbol_interaction_events e" in sql and "regexp_replace" in sql:
                 raise RuntimeError("boom")
             return await super().execute(sql, *a)
-    obl = {"id": 1, "owner_agent": "michelle", "counterpart_ref": "requestor:1",
+    obl = {"id": 1, "owner_agent": "agent_m", "counterpart_ref": "requestor:1",
            "counterpart_node_id": None, "counterpart_type": "agent", "source_kind": "obligation",
            "domain": "", "valence": 0.6, "weight": 1.0, "occurred_at": 1,
-           "source_ref": {"turn_id": "obligation:michelle:1:0:0"}}
-    soc = {"id": 2, "owner_agent": "michelle", "counterpart_ref": "recipient:u1",
+           "source_ref": {"turn_id": "obligation:agent_m:1:0:0"}}
+    soc = {"id": 2, "owner_agent": "agent_m", "counterpart_ref": "recipient:u1",
            "counterpart_node_id": None, "counterpart_type": "person", "source_kind": "social",
            "domain": "", "valence": 0.3, "weight": 1.0, "occurred_at": 1,
            "source_ref": {"turn_id": "social:u1:1"}}
@@ -477,7 +477,7 @@ async def test_sweep_expires_task_and_selfref_keeps_bonds(monkeypatch):
     monkeypatch.setattr(cfg.settings, "relational_self_enabled", True)
     monkeypatch.setattr(rc, "_table_ready", True)
     edges = [
-        {"id": 1, "label": "structured profile of dayyan james", "node_type": "entity", "valid_until": None},
+        {"id": 1, "label": "structured profile of operator james", "node_type": "entity", "valid_until": None},
         {"id": 2, "label": "spwig", "node_type": "entity", "valid_until": None},
         {"id": 3, "label": "map the spwig technical architecture", "node_type": "concept", "valid_until": None},
         {"id": 4, "label": "goal #22", "node_type": "entity", "valid_until": None},
@@ -485,7 +485,7 @@ async def test_sweep_expires_task_and_selfref_keeps_bonds(monkeypatch):
         {"id": 6, "label": "agent", "node_type": "entity", "valid_until": None},
     ]
     pool = _SweepPool(edges, goals=["map the specific architecture", "extract the schema"])
-    stats = await rc.sweep_non_ecological_edges(pool, owner_agent="michelle")
+    stats = await rc.sweep_non_ecological_edges(pool, owner_agent="agent_m")
     assert stats["scanned"] == 6
     assert stats["expired"] == 4 and stats["kept"] == 2
     assert pool.expired == {3, 4, 5, 6}          # task-verb / self-ref / gerund-of-agent-verb / degenerate
@@ -499,7 +499,7 @@ async def test_sweep_dry_run_reports_without_writing(monkeypatch):
     edges = [{"id": 1, "label": "spwig", "node_type": "entity", "valid_until": None},
              {"id": 2, "label": "goal #7", "node_type": "entity", "valid_until": None}]
     pool = _SweepPool(edges)
-    stats = await rc.sweep_non_ecological_edges(pool, owner_agent="michelle", dry_run=True)
+    stats = await rc.sweep_non_ecological_edges(pool, owner_agent="agent_m", dry_run=True)
     assert stats["expired"] == 1 and stats["labels"] == ["goal #7"]
     assert pool.expired == set()                 # nothing written
     assert edges[1]["valid_until"] is None
@@ -511,8 +511,8 @@ async def test_sweep_idempotent_and_owner_guard(monkeypatch):
     monkeypatch.setattr(rc, "_table_ready", True)
     edges = [{"id": 1, "label": "goal #1", "node_type": "entity", "valid_until": None}]
     pool = _SweepPool(edges)
-    first = await rc.sweep_non_ecological_edges(pool, owner_agent="michelle")
-    second = await rc.sweep_non_ecological_edges(pool, owner_agent="michelle")
+    first = await rc.sweep_non_ecological_edges(pool, owner_agent="agent_m")
+    second = await rc.sweep_non_ecological_edges(pool, owner_agent="agent_m")
     assert first["expired"] == 1 and second["expired"] == 0     # already expired → untouched
     assert await rc.sweep_non_ecological_edges(pool, owner_agent="") == {"scanned": 0, "expired": 0, "kept": 0}
 
@@ -547,10 +547,10 @@ async def test_decay_counts_demoted_and_expired(monkeypatch):
         {"old_status": "grounded", "new_status": "speculative", "valid_until": "t"},     # demoted+expired
     ]
     pool = _DecayPool(ret)
-    stats = await rc.decay_relational_edges(pool, owner_agent="michelle")
+    stats = await rc.decay_relational_edges(pool, owner_agent="agent_m")
     assert stats == {"decayed": 4, "demoted": 2, "expired": 2}
     assert "power(0.5" in pool.sql                  # half-life decay of the additive stats
-    assert "owner_agent = $5" in pool.sql and pool.args[-1] == "michelle"
+    assert "owner_agent = $5" in pool.sql and pool.args[-1] == "agent_m"
 
 
 @pytest.mark.asyncio
@@ -570,7 +570,7 @@ async def test_consolidate_approval_grounds_deference(_con_on):
     from nmem_sym.relational_consolidator import valence_of
 
     def _ap(turn, valence, eid):
-        return {"id": eid, "owner_agent": "michelle", "counterpart_ref": "founder",
+        return {"id": eid, "owner_agent": "agent_m", "counterpart_ref": "founder",
                 "counterpart_node_id": None, "counterpart_type": "person",
                 "source_kind": "approval", "domain": "", "valence": valence,
                 "weight": 1.0, "occurred_at": 1, "source_ref": {"turn_id": turn}}
@@ -581,7 +581,7 @@ async def test_consolidate_approval_grounds_deference(_con_on):
     pool = _FakePool(events)
     stats = await consolidate(pool)
     assert stats["beliefs"] == 1
-    b = pool.beliefs[("michelle", "founder", "self_defers_to", "")]   # NOT self_engages
+    b = pool.beliefs[("agent_m", "founder", "self_defers_to", "")]   # NOT self_engages
     assert b["status"] == "grounded"                 # 3 episodes, mass 3.0 ≥ 0.5
     assert b["episode_count"] == 3
     assert valence_of(b["sum_weighted_valence"], b["evidence_mass"]) > 0   # net warm deference
@@ -590,31 +590,31 @@ async def test_consolidate_approval_grounds_deference(_con_on):
 @pytest.mark.asyncio
 async def test_consolidate_engagement_and_approval_are_separate_beliefs(_con_on):
     # the same counterpart name via two source kinds must NOT merge — distinct relations.
-    ev_engage = {"id": 10, "owner_agent": "michelle", "counterpart_ref": "symbol_node:5",
+    ev_engage = {"id": 10, "owner_agent": "agent_m", "counterpart_ref": "symbol_node:5",
                  "counterpart_node_id": 5, "counterpart_type": "entity",
                  "source_kind": "surfacing", "domain": "", "valence": 0.6, "weight": 0.5,
                  "occurred_at": 1, "source_ref": {"turn_id": "t1"}}
-    ev_approve = {"id": 11, "owner_agent": "michelle", "counterpart_ref": "founder",
+    ev_approve = {"id": 11, "owner_agent": "agent_m", "counterpart_ref": "founder",
                   "counterpart_node_id": None, "counterpart_type": "person",
                   "source_kind": "approval", "domain": "", "valence": 0.5, "weight": 1.0,
                   "occurred_at": 1, "source_ref": {"turn_id": "act1:1:approved"}}
     pool = _FakePool([ev_engage, ev_approve])
     await consolidate(pool)
-    assert ("michelle", "symbol_node:5", "self_engages", "") in pool.beliefs
-    assert ("michelle", "founder", "self_defers_to", "") in pool.beliefs
+    assert ("agent_m", "symbol_node:5", "self_engages", "") in pool.beliefs
+    assert ("agent_m", "founder", "self_defers_to", "") in pool.beliefs
 
 
 @pytest.mark.asyncio
 async def test_consolidate_social_grounds_relates_to(_con_on):
     def _soc(rid, uid, eid):
-        return {"id": eid, "owner_agent": "michelle", "counterpart_ref": f"recipient:{rid}",
+        return {"id": eid, "owner_agent": "agent_m", "counterpart_ref": f"recipient:{rid}",
                 "counterpart_node_id": None, "counterpart_type": "person",
                 "source_kind": "social", "domain": "", "valence": 0.3, "weight": 1.0,
                 "occurred_at": 1, "source_ref": {"turn_id": f"social:{rid}:{uid}"}}
     events = [_soc("u7", 1, 1), _soc("u7", 2, 2), _soc("u7", 3, 3)]   # 3 deliveries to one recipient
     pool = _FakePool(events)
     await consolidate(pool)
-    b = pool.beliefs[("michelle", "recipient:u7", "self_relates_to", "")]
+    b = pool.beliefs[("agent_m", "recipient:u7", "self_relates_to", "")]
     assert b["status"] == "grounded" and b["episode_count"] == 3     # a social bond formed
 
 
@@ -625,7 +625,7 @@ async def test_consolidate_moltbook_grounds_relates_to(_con_on):
     # Sybil hardening this needs reciprocation: at least one interaction is our OWN outbound
     # reply/comment (inbound-only can no longer ground — see the reciprocity-gate tests above).
     def _mb(ref, kind, eid, valence=0.3, direction="inbound"):
-        return {"id": eid, "owner_agent": "michelle", "counterpart_ref": "moltbook:scout42",
+        return {"id": eid, "owner_agent": "agent_m", "counterpart_ref": "moltbook:scout42",
                 "counterpart_node_id": None, "counterpart_type": "agent",
                 "source_kind": "moltbook", "domain": "", "valence": valence, "weight": 1.0,
                 "occurred_at": 1, "metadata": {"name": "scout42", "platform": "moltbook"},
@@ -634,7 +634,7 @@ async def test_consolidate_moltbook_grounds_relates_to(_con_on):
               _mb("p3", "commented", 3, direction="outbound")]     # our own reply → reciprocated
     pool = _FakePool(events)
     await consolidate(pool)
-    b = pool.beliefs[("michelle", "moltbook:scout42", "self_relates_to", "")]
+    b = pool.beliefs[("agent_m", "moltbook:scout42", "self_relates_to", "")]
     assert b["status"] == "grounded" and b["episode_count"] == 3   # a platform social bond
     assert b["outbound_events"] == 1                               # reciprocated
     assert valence_of(b["sum_weighted_valence"], b["evidence_mass"]) > 0   # net warm
@@ -644,24 +644,24 @@ async def test_consolidate_moltbook_grounds_relates_to(_con_on):
 async def test_consolidate_moltbook_and_social_same_relation_distinct_counterparts(_con_on):
     # a moltbook peer and an in-house recipient both derive self_relates_to but stay SEPARATE
     # beliefs (distinct counterpart_ref namespaces) — the transport doesn't merge identities.
-    ev_mb = {"id": 20, "owner_agent": "michelle", "counterpart_ref": "moltbook:scout42",
+    ev_mb = {"id": 20, "owner_agent": "agent_m", "counterpart_ref": "moltbook:scout42",
              "counterpart_node_id": None, "counterpart_type": "agent", "source_kind": "moltbook",
              "domain": "", "valence": 0.3, "weight": 1.0, "occurred_at": 1,
              "source_ref": {"turn_id": "moltbook:scout42:p1:replied"}}
-    ev_soc = {"id": 21, "owner_agent": "michelle", "counterpart_ref": "recipient:u7",
+    ev_soc = {"id": 21, "owner_agent": "agent_m", "counterpart_ref": "recipient:u7",
               "counterpart_node_id": None, "counterpart_type": "person", "source_kind": "social",
               "domain": "", "valence": 0.3, "weight": 1.0, "occurred_at": 1,
               "source_ref": {"turn_id": "social:u7:1"}}
     pool = _FakePool([ev_mb, ev_soc])
     await consolidate(pool)
-    assert ("michelle", "moltbook:scout42", "self_relates_to", "") in pool.beliefs
-    assert ("michelle", "recipient:u7", "self_relates_to", "") in pool.beliefs
+    assert ("agent_m", "moltbook:scout42", "self_relates_to", "") in pool.beliefs
+    assert ("agent_m", "recipient:u7", "self_relates_to", "") in pool.beliefs
 
 
 @pytest.mark.asyncio
 async def test_consolidate_conflict_grounds_fraught(_con_on):
     def _cf(ref, eid):
-        return {"id": eid, "owner_agent": "michelle", "counterpart_ref": "symbol_node:88",
+        return {"id": eid, "owner_agent": "agent_m", "counterpart_ref": "symbol_node:88",
                 "counterpart_node_id": 88, "counterpart_type": "concept",
                 "source_kind": "conflict", "domain": "", "valence": -0.4, "weight": 1.0,
                 "occurred_at": 1, "source_ref": {"turn_id": f"conflict:88:{ref}"}}
@@ -670,7 +670,7 @@ async def test_consolidate_conflict_grounds_fraught(_con_on):
     pool = _FakePool(events)
     await consolidate(pool)
     from nmem_sym.relational_consolidator import valence_of
-    b = pool.beliefs[("michelle", "symbol_node:88", "self_conflicts_with", "")]
+    b = pool.beliefs[("agent_m", "symbol_node:88", "self_conflicts_with", "")]
     assert b["status"] == "grounded" and b["episode_count"] == 3
     assert valence_of(b["sum_weighted_valence"], b["evidence_mass"]) < 0   # fraught, not warm
 
@@ -678,16 +678,16 @@ async def test_consolidate_conflict_grounds_fraught(_con_on):
 @pytest.mark.asyncio
 async def test_consolidate_delegation_grounds_collaboration(_con_on):
     def _dg(task, kind, val, eid):
-        return {"id": eid, "owner_agent": "michelle", "counterpart_ref": "peer:dj-ai",
+        return {"id": eid, "owner_agent": "agent_m", "counterpart_ref": "peer:agent_a",
                 "counterpart_node_id": None, "counterpart_type": "agent",
                 "source_kind": "delegation", "domain": "", "valence": val, "weight": 1.0,
-                "occurred_at": 1, "source_ref": {"turn_id": f"delegation:dj-ai:{task}:{kind}"}}
+                "occurred_at": 1, "source_ref": {"turn_id": f"delegation:agent_a:{task}:{kind}"}}
     events = [_dg("j1", "completed", 0.5, 1), _dg("j2", "completed", 0.5, 2),
               _dg("j3", "failed", -0.3, 3)]      # mostly reliable → net-positive collaboration
     pool = _FakePool(events)
     await consolidate(pool)
     from nmem_sym.relational_consolidator import valence_of
-    b = pool.beliefs[("michelle", "peer:dj-ai", "self_collaborates_with", "")]
+    b = pool.beliefs[("agent_m", "peer:agent_a", "self_collaborates_with", "")]
     assert b["status"] == "grounded" and b["episode_count"] == 3
     assert valence_of(b["sum_weighted_valence"], b["evidence_mass"]) > 0
 
@@ -696,16 +696,16 @@ async def test_consolidate_delegation_grounds_collaboration(_con_on):
 async def test_consolidate_obligation_grounds_accountability(_con_on):
     # Three DISTINCT commitments to one requestor (kept) → grounded accountability bond.
     def _ob(oid, val, eid):
-        return {"id": eid, "owner_agent": "michelle", "counterpart_ref": "requestor:1",
+        return {"id": eid, "owner_agent": "agent_m", "counterpart_ref": "requestor:1",
                 "counterpart_node_id": None, "counterpart_type": "agent",
                 "source_kind": "obligation", "domain": "", "valence": val, "weight": 1.0,
                 "occurred_at": 1, "metadata": {"name": "founder"},
-                "source_ref": {"turn_id": f"obligation:michelle:{oid}:0:0"}}
+                "source_ref": {"turn_id": f"obligation:agent_m:{oid}:0:0"}}
     events = [_ob(1, 0.6, 1), _ob(2, 0.6, 2), _ob(3, 0.6, 3)]
     pool = _FakePool(events)
     await consolidate(pool)
     from nmem_sym.relational_consolidator import valence_of
-    b = pool.beliefs[("michelle", "requestor:1", "self_accountable_to", "")]
+    b = pool.beliefs[("agent_m", "requestor:1", "self_accountable_to", "")]
     assert b["status"] == "grounded" and b["episode_count"] == 3
     assert valence_of(b["sum_weighted_valence"], b["evidence_mass"]) > 0   # a reliably-kept bond
 
@@ -716,16 +716,16 @@ async def test_consolidate_obligation_lifecycle_is_one_episode(_con_on):
     # so it grounds on ONE episode's worth even across batches — it must NOT reach the
     # 3-episode gate on its own (§13.5: the whole point of the instance-dedup fix).
     def _ob(kind, val, eid):
-        return {"id": eid, "owner_agent": "michelle", "counterpart_ref": "requestor:2",
+        return {"id": eid, "owner_agent": "agent_m", "counterpart_ref": "requestor:2",
                 "counterpart_node_id": None, "counterpart_type": "agent",
                 "source_kind": "obligation", "domain": "", "valence": val, "weight": 1.0,
-                "occurred_at": 1, "metadata": {"name": "dj-ai"},
-                "source_ref": {"turn_id": "obligation:michelle:9:100:200"}}   # SAME instance
+                "occurred_at": 1, "metadata": {"name": "agent_a"},
+                "source_ref": {"turn_id": "obligation:agent_m:9:100:200"}}   # SAME instance
     events = [_ob("missed", -0.3, 1), _ob("fulfilled", 0.2, 2)]
     pool = _FakePool(events)
     await consolidate(pool, batch=1)                    # split across batches
     await consolidate(pool, batch=1)
-    b = pool.beliefs[("michelle", "requestor:2", "self_accountable_to", "")]
+    b = pool.beliefs[("agent_m", "requestor:2", "self_accountable_to", "")]
     assert b["episode_count"] == 1                      # ONE occasion, not two
     assert b["status"] == "speculative"                 # 1 < 3 episodes → not grounded
 
@@ -733,25 +733,25 @@ async def test_consolidate_obligation_lifecycle_is_one_episode(_con_on):
 # ── name-carry: display name flows from event metadata to the belief (§Tier3) ──
 
 def test_aggregate_carries_display_name_from_metadata():
-    base = {"id": 1, "owner_agent": "michelle", "counterpart_ref": "authority:7",
+    base = {"id": 1, "owner_agent": "agent_m", "counterpart_ref": "authority:7",
             "counterpart_node_id": None, "counterpart_type": "agent",
             "source_kind": "approval", "domain": "", "valence": 0.5, "weight": 1.0,
             "occurred_at": 1, "source_ref": {"turn_id": "d1"}}
     # dict metadata
     b = aggregate_events([dict(base, metadata={"name": "founder"})])[
-        ("michelle", "authority:7", "self_defers_to", "")]
+        ("agent_m", "authority:7", "self_defers_to", "")]
     assert b.display_name == "founder"
     # JSON-string metadata (asyncpg returns JSONB as text)
     b2 = aggregate_events([dict(base, id=2, metadata='{"name": "founder"}')])[
-        ("michelle", "authority:7", "self_defers_to", "")]
+        ("agent_m", "authority:7", "self_defers_to", "")]
     assert b2.display_name == "founder"
     # engagement's 'label' metadata key also works; no metadata → None
     b3 = aggregate_events([dict(base, id=3, counterpart_ref="symbol_node:5",
                                 counterpart_node_id=5, source_kind="surfacing",
                                 metadata={"label": "spwig"})])[
-        ("michelle", "symbol_node:5", "self_engages", "")]
+        ("agent_m", "symbol_node:5", "self_engages", "")]
     assert b3.display_name == "spwig"
-    b4 = aggregate_events([dict(base, id=4)])[("michelle", "authority:7", "self_defers_to", "")]
+    b4 = aggregate_events([dict(base, id=4)])[("agent_m", "authority:7", "self_defers_to", "")]
     assert b4.display_name is None
 
 

@@ -354,7 +354,7 @@ def test_uncertainty_predicates_registered_for_both_verify_kinds():
 # ── D4: GIVE UP — the terminal `unfalsified` verdict (design §17) ────────────
 # Backoff answers "how soon may I retry?"; nothing answered "should I stop?". An UNFALSIFIABLE
 # hypothesis can never produce a grounding verdict, so its concern can never discharge and its
-# pressure never releases — infinite by construction. Measured on michelle: six such speculations
+# pressure never releases — infinite by construction. Measured on agent_m: six such speculations
 # pinned uncertainty at max pressure and minted one dead goal 225 times.
 
 def _giveup_bridge(monkeypatch, attempts_recorded, limit=3):

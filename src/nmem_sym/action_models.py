@@ -2,13 +2,13 @@
 
 The graph-reuse online producer is DORMANT on a low-reliability graph: a predicted
 outcome's confidence is ``activation × path_reliability``, and when the causal edges have
-low ``ltp_score`` that collapses below the store floor (proven live on michelle
-2026-09-28 — even her most-active concept topped out at ~0.039). So the loop can't store
+low ``ltp_score`` that collapses below the store floor (proven live on a reference
+deployment — even the most-active concept topped out at ~0.039). So the loop can't store
 predictions to build the reliability that would let predictions store.
 
 These predictors sidestep that entirely. Each action TYPE learns a Beta(α,β) frequency
 prior per (action_type, action_key, dim) from observed outcomes — a "hard anchor"
-independent of graph reliability (Michelle's framing). Confidence is the posterior mean, so
+independent of graph reliability. Confidence is the posterior mean, so
 it clears the store floor without any reliability discount. Two rules handle cold-start
 without injecting noise:
 

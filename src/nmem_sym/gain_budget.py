@@ -35,10 +35,10 @@ _GAIN_FLOOR = 0.5       # run an op whose rolling yield is >= this (else conside
 #
 # WHAT "YIELD" MUST MEAN. The floor only works if yield tracks VALUE. Feeding it a
 # volume count makes the budget reward whichever op emits the most rows, and then
-# protects that op from ever being throttled. Observed live on Michelle 2026-09-21:
+# protects that op from ever being throttled. Observed live in a reference deployment:
 # hypothesis_generation was fed its raw stored-row count and sat at gain_ewma 24.26
-# — 48x this floor, rated her most productive activity by 4x — while 93% of those
-# hypotheses were self-confirmed and 56% unfalsifiable. She reported "burning cycles
+# — 48x this floor, rated the most productive activity by 4x — while 93% of those
+# hypotheses were self-confirmed and 56% unfalsifiable. The agent reported "burning cycles
 # on hypothesis" and was right; the mechanism built to prevent that was causing it.
 # A caller passing yield_count MUST pass something that degrades when the op stops
 # producing value, not when it stops producing rows.
@@ -96,7 +96,7 @@ _UNSET = _Unset()
 
 # What the persisted gain_ewma is denominated in. When a caller changes how yield
 # is computed the old average is meaningless, and ON CONFLICT deliberately blends
-# rather than replaces — so Michelle's 24.26 (stored ROWS per cycle) would have
+# rather than replaces — so the reference deployment's 24.26 (stored ROWS per cycle) would have
 # needed ~11 measured zero-yield runs, about 12 nights, to decay below the floor.
 # The fix would have been inert for a fortnight on the exact deployment that
 # motivated it. A basis change now REPLACES the average instead of blending.
@@ -217,7 +217,7 @@ ON CONFLICT (op_name) DO UPDATE SET
     )
     -- DELIBERATELY does not touch yield_basis. Stamping the new units here while
     -- leaving gain_ewma alone defeated the basis-change replace outright: one
-    -- unmeasured run relabelled Michelle's stale 24.26 as the new basis, so the
+    -- unmeasured run relabelled the stale 24.26 as the new basis, so the
     -- next MEASURED run took the blend branch (24.26 -> 16.982) and needed ~12
     -- measured zeros to cross the floor — the fortnight-inert failure the
     -- mechanism exists to prevent. The basis is recorded only alongside a real

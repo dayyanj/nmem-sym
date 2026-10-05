@@ -1,6 +1,6 @@
 """Foundational / heuristic guardrail for curated plasticity (docs/integrated-agency-plasticity-design.md).
 
-Michelle (the R&D agent) asked for deliberate control over her own cognitive weight — decay a futile
+Deliberate control over the agent's own cognitive weight — decay a futile
 path, inhibit a dead end, consolidate a cluster — gated by a principle of structural integrity:
 **foundational** memory (identity / self-model / operator-pinned) is IMMUTABLE, while **heuristic**
 memory stays decayable. "Re-evaluate importance, never rewrite history."
@@ -26,8 +26,8 @@ from nmem_sym.self_model import SELF_NODE_TYPES
 
 log = logging.getLogger(__name__)
 
-# The self-model node types are the graph-native "who I am" pillar of foundational (Michelle's "core
-# self-model"). Materialised once as a list for the ANY($1) binds below.
+# The self-model node types are the graph-native "who I am" pillar of foundational (the core
+# self-model). Materialised once as a list for the ANY($1) binds below.
 _SELF_TYPES: list[str] = sorted(SELF_NODE_TYPES)
 
 
@@ -70,7 +70,7 @@ async def foundational_node_ids(pool, node_ids) -> set[int]:
 
 async def decay_by_disuse(pool) -> int:
     """Curated plasticity Phase 2 — autonomous LTD-by-DISUSE. ``traversal_count`` is bumped on every
-    activation but was never fed into decay (the "recorded but never acted on" gap Michelle named). This
+    activation but was never fed into decay (the "recorded but never acted on" gap). This
     weakens edges that are rarely-used AND long-idle: ``traversal_count ≤ disuse_traversal_floor`` AND
     (``last_traversed`` older than ``disuse_min_idle_days`` OR never traversed). Bounded per cycle. It
     calls :func:`plasticity.apply_ltd` with ``cause='disuse'`` — which ALREADY exempts foundational edges

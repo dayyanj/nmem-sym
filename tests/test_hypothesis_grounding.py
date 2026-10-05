@@ -386,7 +386,7 @@ class TestAutoGround:
         last_grounding_check_at on EVERY row it pulled, so the next sweep (which
         orders by that column, NULLS FIRST) rotates to different rows instead of
         re-checking the same un-groundable oldest batch forever. This is the fix
-        for the head-of-line blocking observed live on Michelle 2026-09-14."""
+        for the head-of-line blocking observed live on Agent_M 2026-09-14."""
         pool = FakePool()
         pool.pending_rows = [
             {"id": 42, "description": "h1", "path_edges": [100],

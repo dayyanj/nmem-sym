@@ -190,7 +190,7 @@ CREATE TABLE IF NOT EXISTS symbol_hypotheses (
     -- Fair-rotation grounding queue (also in migrations/029). NULL = never
     -- examined by the auto-grounder; the periodic sweep orders by this column
     -- (NULLS FIRST) so no un-groundable oldest batch can wedge the head of the
-    -- queue and starve newer hypotheses (observed live on Michelle 2026-09-14).
+    -- queue and starve newer hypotheses (observed live in a reference deployment 2026-09-14).
     last_grounding_check_at TIMESTAMPTZ,
 
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -859,3 +859,169 @@ CREATE TABLE IF NOT EXISTS self_capability_scoped (
     UNIQUE (agent_id, scope_node_id, capability)
 );
 CREATE INDEX IF NOT EXISTS idx_self_capability_scoped_node ON self_capability_scoped (scope_node_id);
+
+-- ── remediation spine (migration 068) — durable at-most-once machinery ─────────
+-- Crash-safe idempotency ledger + transactional outbox shared by the root-cause buckets.
+-- Mirrors nmem_sym.spine_pg.{SPINE_RECEIPTS_SCHEMA, SPINE_OUTBOX_SCHEMA}.
+CREATE TABLE IF NOT EXISTS spine_receipts (
+    event_id       TEXT        NOT NULL,
+    consumer       TEXT        NOT NULL,
+    policy_version INTEGER     NOT NULL,
+    binding        TEXT        NOT NULL DEFAULT '',
+    disposition    TEXT        NOT NULL,
+    applications   JSONB       NOT NULL DEFAULT '[]'::jsonb,
+    result         JSONB,
+    detail         TEXT,
+    created_at     TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (event_id, consumer, policy_version, binding)
+);
+CREATE TABLE IF NOT EXISTS spine_outbox (
+    id             BIGSERIAL PRIMARY KEY,
+    event_id       TEXT        NOT NULL,
+    topic          TEXT        NOT NULL,
+    owner_scope    TEXT        NOT NULL,
+    payload_digest TEXT,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    delivered_at   TIMESTAMPTZ,
+    -- delivery bookkeeping for the outbox worker (migration 071; mirrors spine_pg.SPINE_OUTBOX_SCHEMA):
+    attempts        INT         NOT NULL DEFAULT 0,
+    next_attempt_at TIMESTAMPTZ,
+    dead            BOOLEAN     NOT NULL DEFAULT false,
+    last_error      TEXT
+);
+CREATE INDEX IF NOT EXISTS spine_outbox_undelivered ON spine_outbox (id) WHERE delivered_at IS NULL;
+CREATE INDEX IF NOT EXISTS spine_outbox_due ON spine_outbox (id) WHERE delivered_at IS NULL AND dead = false;
+
+-- ── constraint leases (migration 069) — Bucket 2 reversible walls ──────────────
+-- Reversible/expiring/scoped replacement for the auth:<tool> durable suppression (T132).
+-- Mirrors nmem_sym.constraint_lease.CONSTRAINT_LEASES_SCHEMA.
+CREATE TABLE IF NOT EXISTS constraint_leases (
+    constraint_id   TEXT        PRIMARY KEY,
+    owner_agent     TEXT        NOT NULL,
+    kind            TEXT        NOT NULL,
+    issuer          TEXT        NOT NULL,
+    operation       TEXT        NOT NULL,
+    resource_scope  TEXT        NOT NULL,
+    reason_code     TEXT,
+    source_event_id TEXT        NOT NULL,
+    observed_at     TIMESTAMPTZ NOT NULL,
+    expires_at      TIMESTAMPTZ NOT NULL,
+    recheck_after   TIMESTAMPTZ,
+    state           TEXT        NOT NULL DEFAULT 'active',
+    cleared_at      TIMESTAMPTZ,
+    cleared_reason  TEXT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_constraint_leases_active ON constraint_leases (owner_agent, expires_at) WHERE state = 'active';
+CREATE INDEX IF NOT EXISTS idx_constraint_leases_scope
+    ON constraint_leases (owner_agent, operation, resource_scope) WHERE state = 'active';
+
+-- ── outcome evidence (migration 070) — Bucket 2 shadow outcome axis ────────────
+-- Durable, idempotent (by event_id) store of call+run OutcomeEvidence envelopes. ZERO consumer
+-- effect; the shadow axis + lease replay source. Mirrors nmem_sym.outcome_store.OUTCOME_EVIDENCE_SCHEMA.
+CREATE TABLE IF NOT EXISTS outcome_evidence (
+    event_id       TEXT        PRIMARY KEY,
+    owner_scope    TEXT        NOT NULL,
+    subject_kind   TEXT        NOT NULL,
+    outcome_class  TEXT        NOT NULL,
+    tool_name      TEXT,
+    action_key     TEXT,
+    goal_id        BIGINT,
+    created_at     TIMESTAMPTZ NOT NULL,
+    envelope       JSONB       NOT NULL,
+    recorded_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_outcome_evidence_owner_class
+    ON outcome_evidence (owner_scope, outcome_class, created_at);
+CREATE INDEX IF NOT EXISTS idx_outcome_evidence_goal
+    ON outcome_evidence (goal_id) WHERE goal_id IS NOT NULL;
+
+-- ── goal completion shadow (migration 072) — Bucket 5 Phase 1 ──────────────────
+-- Append-only observation of every CONFIRMED goal resolution (at the resolve_goal chokepoint — direct
+-- closes and child-status rollups) and whether admissible RUN evidence backs it (a leaf judged on its
+-- own run evidence, a parent on its children's). ZERO effect on any goal.
+-- Mirrors nmem_sym.goal_completion_shadow.GOAL_COMPLETION_SHADOW_SCHEMA.
+CREATE TABLE IF NOT EXISTS goal_completion_shadow (
+    id               BIGSERIAL PRIMARY KEY,
+    goal_id          BIGINT      NOT NULL,
+    owner_scope      TEXT,
+    resolved_status  TEXT        NOT NULL,
+    closure_path     TEXT        NOT NULL,
+    evidence_basis   TEXT        NOT NULL,
+    evidence_verdict TEXT        NOT NULL,
+    agree            BOOLEAN     NOT NULL,
+    reason           TEXT        NOT NULL,
+    n_units          INT         NOT NULL,
+    n_deliverable    INT         NOT NULL,
+    n_nondeliverable INT         NOT NULL,
+    n_unknown        INT         NOT NULL,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_goal_completion_shadow_disagree
+    ON goal_completion_shadow (created_at) WHERE agree = false;
+CREATE INDEX IF NOT EXISTS idx_goal_completion_shadow_goal
+    ON goal_completion_shadow (goal_id);
+
+-- ── goal contract shadow (migration 073) — Bucket 5 Phase 2 first slice ─────────
+-- Immutable close-time INFERRED completion contracts + typed assessment (lookup vs negative_search
+-- inversion, leaf-only) vs RUN evidence. ZERO effect on any goal.
+-- Mirrors nmem_sym.goal_contract_shadow.GOAL_CONTRACT_SHADOW_SCHEMA.
+CREATE TABLE IF NOT EXISTS goal_contract_shadow (
+    id                 BIGSERIAL PRIMARY KEY,
+    goal_id            BIGINT      NOT NULL,
+    owner_scope        TEXT,
+    resolved_status    TEXT        NOT NULL,
+    closure_path       TEXT        NOT NULL,
+    is_leaf            BOOLEAN     NOT NULL,
+    objective_snapshot TEXT,
+    source_type        TEXT,
+    classifier_version INT         NOT NULL,
+    task_type          TEXT        NOT NULL,
+    contract_status    TEXT        NOT NULL,
+    contract_reason    TEXT,
+    matched_rule       TEXT,
+    candidate_types    TEXT,
+    assessment         TEXT        NOT NULL,
+    assessment_reason  TEXT,
+    coarse_verdict     TEXT        NOT NULL,
+    run_class_counts   JSONB       NOT NULL,
+    n_runs             INT         NOT NULL,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_goal_contract_shadow_xtab
+    ON goal_contract_shadow (task_type, resolved_status, assessment);
+CREATE INDEX IF NOT EXISTS idx_goal_contract_shadow_goal
+    ON goal_contract_shadow (goal_id);
+
+-- ── goal close-gate shadow (migration 074) — Bucket 5 Phase 3 Stage A ───────────
+-- Evidence-gated closure, SHADOW-ENFORCE (measure-only): the exact pre-close gate decision recorded as
+-- what it WOULD do (would_block), the close still proceeds. The would-block population to audit before
+-- any redirect is armed. ZERO effect on any goal; observational ≠ operational.
+-- Mirrors nmem_sym.goal_close_gate.GOAL_CLOSE_GATE_SHADOW_SCHEMA.
+CREATE TABLE IF NOT EXISTS goal_close_gate_shadow (
+    id                 BIGSERIAL   PRIMARY KEY,
+    goal_id            BIGINT      NOT NULL,
+    owner_scope        TEXT,
+    resolved_status    TEXT        NOT NULL,
+    closure_path       TEXT        NOT NULL,
+    task_type          TEXT        NOT NULL,
+    contract_status    TEXT        NOT NULL,
+    is_leaf            BOOLEAN     NOT NULL,
+    latest_run_class   TEXT,
+    latest_run_at      TIMESTAMPTZ,
+    n_run_rows         INT         NOT NULL,
+    decision           TEXT        NOT NULL,
+    would_block        BOOLEAN     NOT NULL,
+    reason             TEXT        NOT NULL,
+    evidence_cause     TEXT        NOT NULL,
+    classifier_version INT         NOT NULL,
+    objective_snapshot TEXT,
+    source_type        TEXT,
+    evidence_asof      TIMESTAMPTZ NOT NULL,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_goal_close_gate_shadow_block
+    ON goal_close_gate_shadow (owner_scope, would_block, created_at);
+CREATE INDEX IF NOT EXISTS idx_goal_close_gate_shadow_goal
+    ON goal_close_gate_shadow (goal_id);

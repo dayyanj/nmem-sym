@@ -695,7 +695,7 @@ async def test_bridge_arm_path_returns_sentinel_under_eval(_eval_on, monkeypatch
     _inject_signals(monkeypatch, SelfSignals(uncertainty_pressure=1.0))
     bridge = SymbolBridge(make_mock_graph())
     out = await bridge.control_recommendations(
-        {"agent_id": "agent-a", "task": "x", "actuators": ["reasoning_effort"], "arm": "on"})
+        {"agent_id": "agent_a", "task": "x", "actuators": ["reasoning_effort"], "arm": "on"})
     assert out["__metacog_arm__"] is True
     assert out["recs"].get("reasoning_effort") == "medium"
     assert out["audit"]["arm"] == "on"
@@ -709,7 +709,7 @@ async def test_bridge_arm_ignored_when_eval_off(_metacog_master_on, monkeypatch)
     monkeypatch.setattr(ccfg.settings, "metacog_recommend_mode", "off", raising=False)
     bridge = SymbolBridge(make_mock_graph())
     out = await bridge.control_recommendations(
-        {"agent_id": "agent-a", "task": "x", "actuators": ["reasoning_effort"], "arm": "on"})
+        {"agent_id": "agent_a", "task": "x", "actuators": ["reasoning_effort"], "arm": "on"})
     assert out == {}                    # not a sentinel dict — arm silently ignored
 
 
@@ -746,7 +746,7 @@ async def test_scoped_writer_pops_scope_and_writes_readers_key(_scoped_writer_on
     ep, sc = _patch_outcome_sinks(monkeypatch)
     graph = make_mock_graph()
     bridge = SymbolBridge(graph)
-    bridge._agent_id = "agent-a"
+    bridge._agent_id = "agent_a"
     await bridge.record_action_outcome(
         scope_node_id=7, action_type="answer",
         status="success", utility={"task_success": 0.9})
@@ -756,7 +756,7 @@ async def test_scoped_writer_pops_scope_and_writes_readers_key(_scoped_writer_on
     # §12.3 #2: scoped write uses the reader's exact key — the learned node + capability='' + agent_id.
     assert len(sc) == 1
     assert sc[0]["scope_node_id"] == 7
-    assert sc[0]["capability"] == "" and sc[0]["agent_id"] == "agent-a"
+    assert sc[0]["capability"] == "" and sc[0]["agent_id"] == "agent_a"
     assert sc[0]["success"] is True and sc[0]["task_success"] == 0.9
 
 

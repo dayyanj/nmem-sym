@@ -746,7 +746,7 @@ class TestStatsMetrics:
     async def test_hit_rate_v06_is_none_below_the_minimum_sample(self):
         """Phase 0 regression guard: 20 grounded / 0 disputed must not report 1.000.
 
-        That is the literal number Michelle reported on 2026-09-20 — a
+        That is the literal number Agent_M reported on 2026-09-20 — a
         "perfect" belief-revision rate from a loop that had never once
         revised a belief, because `disputed` was structurally unreachable.
         A confident rate over a degenerate denominator is worse than no rate.
@@ -773,7 +773,7 @@ class TestStatsMetrics:
 
         from nmem_sym import config as _cfg
         assert _cfg.settings.hypothesis_min_resolved_sample == 20
-        # This is Michelle's EXACT live shape on 2026-09-20: 20 grounded,
+        # This is Agent_M's EXACT live shape on 2026-09-20: 20 grounded,
         # 0 disputed. It clears the sample floor, so a floor alone would let
         # it report a flawless 1.000. It must not: with no refutation ever
         # observed the ratio cannot tell "always right" from "cannot detect

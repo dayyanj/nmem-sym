@@ -68,7 +68,7 @@ ON CONFLICT (agent_id, capability) DO UPDATE SET
     -- actually improves. `(1-alpha)*old + alpha*new` ($6 = capability_mean_alpha)
     -- lets recent outcomes move it: a few successes recover it. sample_size still
     -- accrues for the confidence gate; success/failure counts keep the lifetime
-    -- history. (Michelle's over-smoothing concern.)
+    -- history. (Guards against the over-smoothing concern.)
     mean_task_success = (
         (1.0 - $6::float8) * self_capability_stats.mean_task_success
         + $6::float8 * EXCLUDED.mean_task_success

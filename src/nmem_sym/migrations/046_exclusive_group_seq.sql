@@ -6,7 +6,7 @@
 -- runner never re-ran it, so on those DBs the sequence was never created. recompute_exclusivity_posteriors
 -- (hypothesis.py) then calls `nextval('symbol_hypothesis_exclusive_group_seq')` every dreamstate cycle and
 -- throws `relation ... does not exist`, silently disabling exclusivity/competitor posterior normalisation
--- (observed live on Michelle 2026-09-25). This forward-fix creates the sequence; editing 039 again would
+-- (observed live in a reference deployment 2026-09-25). This forward-fix creates the sequence; editing 039 again would
 -- only re-drift. Fully idempotent — a no-op on any DB where 039 applied cleanly.
 CREATE SEQUENCE IF NOT EXISTS symbol_hypothesis_exclusive_group_seq;
 

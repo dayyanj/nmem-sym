@@ -5,7 +5,7 @@ speculative hypothesis. Three defects corrupted that decision:
 
   T009 — a stored hypothesis is dual-written into the journal (entry_type
     'hypothesis') and consolidated back into LTM, so a speculation came back as
-    its own "confirmation". Measured live on Michelle: 325/686 (47%) of
+    its own "confirmation". Measured live on Agent_M: 325/686 (47%) of
     provenanced LTM rows were self-authored. Every LTM evidence fetch (LLM-judge
     candidates, embedding tier, refute search, fuzzy fallback) and the
     edge-appearance source count must exclude self-authored rows.

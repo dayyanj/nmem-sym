@@ -9,7 +9,7 @@ Two defects, both of the same shape as things this work already fixed once:
 
   B. The expected-gain budget was fed hypothesis generation's STORED-ROW COUNT as
      its yield, so it rewarded volume and shielded the op from throttling —
-     gain_ewma 24.26 against a 0.5 floor. Michelle independently reported
+     gain_ewma 24.26 against a 0.5 floor. Agent_M independently reported
      "burning cycles on hypothesis"; the throttle built to prevent that caused it.
 """
 from datetime import datetime, timezone

@@ -277,7 +277,7 @@ _VALID_TEMPORAL_SCOPES = {"persistent", "windowed", "point"}
 
 # Default watch period before absence of evidence counts against a falsifiable
 # hypothesis. Conservative: long enough that a quiet week does not refute a real
-# claim, short enough that hypotheses stop living forever (95.2% of hers sit in
+# claim, short enough that hypotheses stop living forever (95.2% of them sit in
 # `speculative` having never been revisited).
 _DEFAULT_HORIZON_DAYS = 14
 
@@ -1290,7 +1290,7 @@ async def update_hypothesis_status(
         SET status = $2, grounded_by = $3::jsonb, evaluated_at = NOW(),
             closure_reason = COALESCE($4, closure_reason),
             -- A hypothesis that becomes grounded starts HOLDING now. Recorded
-            -- here so "when did she come to believe this" is answerable, and so
+            -- here so "when did the agent come to believe this" is answerable, and so
             -- a later lapse has a start for its interval.
             valid_from = CASE WHEN $2 = 'grounded' AND valid_from IS NULL
                               THEN NOW() ELSE valid_from END
@@ -1717,7 +1717,7 @@ def _coerce_predicate(raw) -> dict:
 # added exactly this judge — see prediction._llm_judge_grounding).
 #
 # When hypothesis_grounding_llm_enabled (default ON — see the config field for the
-# Michelle A/B that justified the default), _check_ltm_observation casts a WIDE net
+# A/B that justified the default), _check_ltm_observation casts a WIDE net
 # (loose candidate floor) and lets the LLM classify each candidate memory as
 # confirms / refutes / irrelevant, per-candidate so it plugs into the existing
 # accumulation + threshold + dedupe machinery unchanged. Cost is bounded by a
@@ -2802,7 +2802,7 @@ async def _emit_hypothesis_event(
 # is it agreeing with itself?" Three properties are load-bearing, and each one
 # is a correction to how the pre-Phase-0 metrics worked:
 #
-#   1. AGENT-AGNOSTIC. nmem is not Michelle. Nothing here may assume a domain,
+#   1. AGENT-AGNOSTIC. nmem is not tied to any one agent. Nothing here may assume a domain,
 #      an edge vocabulary, or that the deployment has a self-model at all. The
 #      edge vocabulary is read from the live graph; self-confirmation is
 #      resolved through a structural FK-shaped join, never a content prefix
@@ -2819,8 +2819,8 @@ async def _emit_hypothesis_event(
 # per-tick), and the snapshot is what the appraiser reads — so they must not
 # grow without bound as a deployment accumulates history. Each diagnostic query
 # is therefore bounded by hypothesis_metrics_window_days, making cost track
-# RECENT activity rather than lifetime volume. Measured unbounded on
-# michelle_ai (1,716 hypotheses / 1,648 nodes / 520 LTM rows): 1.3ms for the
+# RECENT activity rather than lifetime volume. Measured unbounded on a
+# reference deployment (1,716 hypotheses / 1,648 nodes / 520 LTM rows): 1.3ms for the
 # self-confirmation join and 3.3ms for the endpoint double-join.
 
 
@@ -2839,7 +2839,7 @@ async def live_edge_vocabulary(pool: asyncpg.Pool) -> set[str] | None:
         #
         # idx_symbol_edges_edge_type (migration 033) exists to give the planner
         # a cheaper option at scale. It does NOT make this free, and measurement
-        # says the planner ignores it at small sizes: on michelle_ai (8,381
+        # says the planner ignores it at small sizes: in a reference deployment (8,381
         # edges, 56 distinct types) it still picks Seq Scan + HashAggregate at
         # 0.99ms, which is the right call. Postgres has no loose/skip index
         # scan, so the win at scale is a narrow index-only scan instead of a
@@ -2936,8 +2936,8 @@ async def self_confirmation_stats(pool: asyncpg.Pool) -> dict:
     If it is THIS hypothesis's own journal entry, the hypothesis literally
     confirmed itself.
 
-    This is the Phase-1 acceptance metric. Baseline measured on Michelle
-    2026-09-20: 536/579 evidence rows (0.926) self-derived, 44 literally own.
+    This is the Phase-1 acceptance metric. Baseline measured in a reference
+    deployment 2026-09-20: 536/579 evidence rows (0.926) self-derived, 44 literally own.
 
     Returns zeros with rate=None when the deployment has no linkage columns
     (older nmem) — absence of the join is not evidence of purity.
@@ -3065,7 +3065,7 @@ async def self_model_endpoint_rate(pool: asyncpg.Pool) -> tuple[float | None, in
     telemetry extracted into an ordinary `concept` node — "changing the
     approach/actuator", "verbatim quotes" — is indistinguishable from domain
     content without write-time provenance, which does not exist yet (Phase 5,
-    decision D2). Measured on Michelle 2026-09-20: this metric says 0.603,
+    decision D2). Measured in a reference deployment 2026-09-20: this metric says 0.603,
     while a label-pattern probe put true process contamination near 0.82. Do
     not present this number as "share of process hypotheses"; it is a floor.
     """
@@ -3343,7 +3343,7 @@ async def learning_yield_rate(
         ever being checkable is the ABSENCE of learning; paying the generator for
         unresolvable work is the incentive this removes. Inert until Phase 3.
 
-    THE LIMIT THAT MATTERS MOST: a SELF-CONFIRMED grounding counts. On Michelle
+    THE LIMIT THAT MATTERS MOST: a SELF-CONFIRMED grounding counts. In a reference deployment
     93% of grounding evidence is the agent's own prior hypotheses (Phase 0's
     `self_confirmed_rate` 0.963 -> 0.930), so this signal currently pays the
     generator for the very pathology F25 was raised against — it is a better
@@ -3636,7 +3636,7 @@ async def hypothesis_stats(pool: asyncpg.Pool) -> dict:
             #             and on every deployment measured so far it has been
             #             the latter (refutation was structurally unreachable).
             #
-            # A sample floor alone does NOT catch this: Michelle sat at exactly
+            # A sample floor alone does NOT catch this: a reference deployment sat at exactly
             # 20 grounded / 0 disputed, cleared a 20-row floor, and reported a
             # flawless 1.000. `hit_rate` (grounded/gradable) remains available
             # and unguarded for anyone who wants the raw proportion.

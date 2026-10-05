@@ -85,14 +85,14 @@ def _rows(active_vals, off_vals):
 @pytest.mark.asyncio
 async def test_report_insufficient_data():
     pool = _FakePool(_rows([1.0] * 5, [0.0] * 5))       # < min_per_arm
-    r = await ab_outcome_report(pool, owner_agent="michelle", min_per_arm=20)
+    r = await ab_outcome_report(pool, owner_agent="agent_m", min_per_arm=20)
     assert r["verdict"] == "insufficient_data" and r["n_active"] == 5 and r["n_off"] == 5
 
 
 @pytest.mark.asyncio
 async def test_report_active_better():
     pool = _FakePool(_rows([0.8] * 40, [0.2] * 40))
-    r = await ab_outcome_report(pool, owner_agent="michelle", min_per_arm=20, n_boot=500)
+    r = await ab_outcome_report(pool, owner_agent="agent_m", min_per_arm=20, n_boot=500)
     assert r["verdict"] == "active_better" and r["ci95_low"] > 0
     assert r["mean_active"] == pytest.approx(0.8) and r["mean_off"] == pytest.approx(0.2)
 
@@ -100,7 +100,7 @@ async def test_report_active_better():
 @pytest.mark.asyncio
 async def test_report_off_better():
     pool = _FakePool(_rows([0.1] * 40, [0.9] * 40))
-    r = await ab_outcome_report(pool, owner_agent="michelle", min_per_arm=20, n_boot=500)
+    r = await ab_outcome_report(pool, owner_agent="agent_m", min_per_arm=20, n_boot=500)
     assert r["verdict"] == "off_better" and r["ci95_high"] < 0
 
 
@@ -109,5 +109,5 @@ async def test_report_inconclusive_when_noisy_overlap():
     # Same noisy distribution in both arms → CI straddles 0 → inconclusive (not a false win).
     vals = [0.6, -0.4, 0.5, -0.5, 0.3, -0.3, 0.4, -0.2] * 5
     pool = _FakePool(_rows(vals, vals))
-    r = await ab_outcome_report(pool, owner_agent="michelle", min_per_arm=20, n_boot=500)
+    r = await ab_outcome_report(pool, owner_agent="agent_m", min_per_arm=20, n_boot=500)
     assert r["verdict"] == "inconclusive" and r["ci95_low"] < 0 < r["ci95_high"]

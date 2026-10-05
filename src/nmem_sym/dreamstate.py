@@ -441,7 +441,7 @@ async def run_retention(pool) -> dict:
     # ── NOT DONE: retiring the goal-keyed assessments already written ──
     #
     # The clustering exclusion stops new ones being minted, but ~16 rows already
-    # exist on Michelle and stay live in her prompt and hypothesis seeds. A sweep
+    # exist in a reference deployment and stay live in its prompt and hypothesis seeds. A sweep
     # for them was written and REMOVED after review, because it could not be made
     # sound: it matched the `domain` recorded in `source_ids` against the goal
     # pattern, and `domain` is only the representative CLUSTER LABEL — it says
@@ -1167,7 +1167,7 @@ class DreamstateScheduler:
             except Exception as e:
                 log.warning("  Analogy echo-back confirmation failed: %s", e)
 
-        # Step 8.4c (circuit breaker, Michelle's ask): proactively re-evaluate HELD edges against
+        # Step 8.4c (circuit breaker): proactively re-evaluate HELD edges against
         # fresh high-similarity CONTRADICTING memory and NEUTRALISE (re-test) a held belief a
         # confident contradiction hits — the active "valve" so a myelinated/high-weight edge that's
         # been falsified doesn't linger until it happens to be traversed. Gated on
@@ -1186,7 +1186,7 @@ class DreamstateScheduler:
 
         # Step 8.4d (T120, DEFAULT-OFF): the recovery mirror — re-open a SUPPRESSED edge that fresh
         # CONFIRMING memory re-supports (a regime-change "re-entry path"). Built but armed only once
-        # the T119 falsification loop is confirmed stable (Michelle's sequencing). Fail-open.
+        # the T119 falsification loop is confirmed stable. Fail-open.
         if config.settings.edge_recovery_enabled:
             try:
                 from nmem_sym.plasticity import revalidate_suppressed_edges

@@ -1,9 +1,9 @@
 -- 061: Consolidation (Integrated Agency, Phase 2.5a) — mark a hunch that has GRADUATED into a procedure.
 --
 -- When a hunch+strategy proves itself BOTH accurate (well-established, confidence >= 0.7) AND efficacious
--- (corrective_efficacy rate over enough trials — Michelle's C1), it consolidates into a durable
+-- (corrective_efficacy rate over enough trials — the C1 criterion), it consolidates into a durable
 -- symbol_procedure (trigger->action). `consolidated_procedure_id` links the hunch to that procedure (a
--- PROVENANCE mark that it has graduated); `consolidated_at` is when. Michelle's C2 single-voice RETIREMENT
+-- PROVENANCE mark that it has graduated); `consolidated_at` is when. The C2 single-voice RETIREMENT
 -- (the rungs skipping a consolidated hunch) rides 2.5b — a procedure surfaces via augment_search, not the
 -- chat deliberation path where propositions inject, so 2.5b wires it into that channel THEN retires the
 -- proposition. De-consolidation (2.5b) clears these back to NULL when a procedure is superseded.

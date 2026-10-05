@@ -136,20 +136,20 @@ async def test_reap_skips_goals_without_prediction_id(monkeypatch):
 # ── get_goals_for_principal — the read behind the chat "working on" strip (Phase B) ─────────────
 @pytest.mark.asyncio
 async def test_get_goals_for_principal_scopes_by_principal_and_shows_open():
-    rows = [_row(1, 0.9, {"origin": "chat", "principal": "Dayyan"}, status="pursuing"),
-            _row(2, 0.4, {"origin": "chat", "principal": "Dayyan"}, status="active")]
+    rows = [_row(1, 0.9, {"origin": "chat", "principal": "Operator"}, status="pursuing"),
+            _row(2, 0.4, {"origin": "chat", "principal": "Operator"}, status="active")]
     pool = _Pool(fetch_ret=rows)
-    got = await get_goals_for_principal(pool, "Dayyan", owner_agent="michelle", limit=8)
+    got = await get_goals_for_principal(pool, "Operator", owner_agent="agent_m", limit=8)
     assert [g.id for g in got] == [1, 2]
     sql, args = pool.fetch_calls[0]
     assert "source_ref->>'principal' = $1" in sql              # strictly principal-scoped
     assert "status IN ('pending', 'active', 'decomposed', 'pursuing')" in sql   # OPEN incl in-flight
-    assert args == ("Dayyan", "michelle", 8)
+    assert args == ("Operator", "agent_m", 8)
 
 
 @pytest.mark.asyncio
 async def test_get_goals_for_principal_empty_principal_never_queries():
     """No principal → [] WITHOUT a query, so it can never fall through to the unscoped/drive rows."""
     pool = _Pool(fetch_ret=[_row(1, 0.9, {"principal": "X"})])
-    got = await get_goals_for_principal(pool, "", owner_agent="michelle")
+    got = await get_goals_for_principal(pool, "", owner_agent="agent_m")
     assert got == [] and pool.fetch_calls == []

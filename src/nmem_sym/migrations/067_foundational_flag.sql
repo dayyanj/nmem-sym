@@ -1,5 +1,5 @@
 -- Curated plasticity (docs/integrated-agency-plasticity-design.md): the FOUNDATIONAL / heuristic
--- guardrail. Michelle asked for deliberate control over her own cognitive weight, gated so that
+-- guardrail. The agent asked for deliberate control over its own cognitive weight, gated so that
 -- identity / self-model memory is IMMUTABLE (exempt from weakening) while heuristic memory stays
 -- decayable. Two node flags:
 --   is_identity_anchor — an EXPLICIT, sticky pin (an agent/operator sets it via mark_foundational).

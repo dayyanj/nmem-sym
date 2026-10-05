@@ -197,7 +197,7 @@ class SelfObservationStats:
 # A node label that is ABOUT one specific goal id — "failure of Goal #515",
 # "pursued goal #297" — is a transient reference to the agent's own process, not a
 # durable domain concept. Clustering them mints a self-assessment PER GOAL ID:
-# live on Michelle, 8 `self_capability` rows ("I'm good at predicting Goal #334
+# live in a reference deployment, 8 `self_capability` rows ("I'm good at predicting Goal #334
 # failure outcomes", in two phrasings) plus a matching `self_coverage` for each,
 # growing without bound as goals accumulate — while the genuinely useful
 # assessment from the node_type path ("I'm good at predicting entity outcomes",
@@ -618,8 +618,8 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
     # how the label-identity defect survived: node counts went UP while the signal
     # got harder to read. These separate the two.
     #
-    # `duplication` is rows per distinct assessment — 1.0 is healthy, and Michelle
-    # measured 12 self_limitation rows for ONE assessment before the fix.
+    # `duplication` is rows per distinct assessment — 1.0 is healthy, and a reference
+    # deployment measured 12 self_limitation rows for ONE assessment before the fix.
     # `evidenced` is the share carrying current evidence in metadata, which is what
     # makes an assessment mechanistic rather than a bare claim. `reobserved` is the
     # share with groundedness > 1: proof the dedup is actually firing, since a

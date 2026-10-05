@@ -11,3 +11,5 @@ build/
 .dev-notes/
 .claude/
 /_design/
+.dev_docs/
+CLAUDE.md

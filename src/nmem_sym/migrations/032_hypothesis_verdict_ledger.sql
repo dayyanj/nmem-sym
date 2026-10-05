@@ -12,7 +12,7 @@
 -- A disputed hypothesis is therefore erased 6.4x faster than a grounded one.
 -- Any rate of the form grounded/(grounded+disputed) computed over the live
 -- table is biased toward 1.0 by retention alone, and gets MORE biased the
--- longer the deployment runs. Observed live on Michelle: hit_rate_v06 = 1.000
+-- longer the deployment runs. Observed live in a reference deployment: hit_rate_v06 = 1.000
 -- ("perfect belief revision") against an honest hit_rate of 0.014.
 --
 -- This ledger records the verdict at the moment of transition and is never

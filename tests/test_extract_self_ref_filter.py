@@ -13,7 +13,7 @@ def test_matches_agent_self_references():
 def test_matches_first_person_self_statements():
     # bucket-3: the self-model's own statements — re-extracting journaled copies feeds the
     # coverage-of-coverage regress.
-    for s in ["I have sparse coverage of Dayyan's heuristics", "I have dense knowledge about agent",
+    for s in ["I have sparse coverage of Operator's heuristics", "I have dense knowledge about agent",
               "I'm good at predicting concept outcomes", "I struggle with concept predictions",
               "I have very few nodes about event", "I'm fixated on the recent errors",
               "I'm neglecting the older domains"]:
@@ -23,7 +23,7 @@ def test_matches_first_person_self_statements():
 def test_spares_domain_knowledge():
     # domain terms — incl. "I"-initial ones and titles that START with "I " — must survive; only the
     # self-model's ACTUAL assessment templates are filtered, not any first-person-looking string.
-    for s in ["Spwig", "CocosBotanica", "DJ-AI Qwen-family agent", "e-commerce platform",
+    for s in ["Spwig", "CocosBotanica", "AGENT_A Qwen-family agent", "e-commerce platform",
               "goal-directed reasoning", "pursuit of happiness", "goalkeeper",
               "Map the Spwig architecture", "organizational goals", "goal alignment",
               "Intel", "Israel", "iOS", "Information theory", "I/O throughput",

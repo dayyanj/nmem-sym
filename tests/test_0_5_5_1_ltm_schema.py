@@ -1,7 +1,7 @@
 """
 Acceptance tests for the 0.5.5.1 LTM schema fixes.
 
-Reported by the emergent-gravity deployment after upgrading to 0.5.4:
+Reported by a research deployment after upgrading to 0.5.4:
 three bugs blocking the grounding contract on a real nmem 0.7.0
 deployment.
 

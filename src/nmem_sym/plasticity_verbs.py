@@ -3,7 +3,7 @@
 The agent-facing GRAPH MUTATIONS behind the plasticity tools: ``deprioritise_path`` / ``inhibit`` /
 ``consolidate`` / ``mark_foundational``. Each is a DELIBERATE, gated act — "refining a landscape"
 (distinct from ``give_up``'s "abandoning a direction"). Every WEAKENING verb asserts the foundational
-precondition FAIL-CLOSED (Michelle's steer: immutability is a *precondition of the verb*, not merely a
+precondition FAIL-CLOSED (immutability is a *precondition of the verb*, not merely a
 decay-loop skip) — it refuses to touch an identity / self-model / pinned node BEFORE acting. The graph
 mechanisms are reused verbatim: :func:`plasticity.apply_ltd`, :func:`cluster.merge_nodes`, the concern
 ``suspended_until`` field (T078), and :func:`foundational.set_identity_anchor`.
@@ -149,7 +149,7 @@ async def consolidate(pool, labels: list[str], *, dry_run: bool = False) -> dict
 async def mark_foundational(pool, *, label: str | None = None, node_id: int | None = None,
                             pinned: bool = True) -> dict:
     """The explicit PIN: mark (or unmark) a node as an identity anchor → foundational (immutable). This
-    is the lever that lets an agent DECIDE which of its memories are foundational (Michelle's ask).
+    is the lever that lets an agent DECIDE which of its memories are foundational.
     Resolve by ``node_id`` or ``label``."""
     nid = node_id
     if nid is None and label:

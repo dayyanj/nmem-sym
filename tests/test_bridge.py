@@ -1667,7 +1667,7 @@ class TestConsolidatedPatternSeam:
     async def test_lookup_is_owner_scoped_and_maps_row(self, monkeypatch):
         monkeypatch.setattr(sym_config.settings, "consolidation_enabled", True)
         b = SymbolBridge(make_mock_graph())
-        b._agent_id = "michelle"
+        b._agent_id = "agent_m"
         row = {"situation_key": "search|7", "action_type": "search", "goal_id": 7,
                "kind": "failure", "success_count": 1, "failure_count": 5,
                "mean_task_success": 0.12, "episodes_seen": 6, "description": "d"}
@@ -1678,7 +1678,7 @@ class TestConsolidatedPatternSeam:
         b._graph.pool.fetchrow = fake_fetchrow
         pat = await b.consolidated_pattern("search", 7)
         assert pat is not None and pat.kind == "failure" and pat.failure_count == 5
-        assert captured["args"][0] == "michelle"          # agent_id = effective_owner (owner-scoped)
+        assert captured["args"][0] == "agent_m"          # agent_id = effective_owner (owner-scoped)
         assert captured["args"][1] == "search|7"          # situation_key
 
     @pytest.mark.asyncio
@@ -1764,11 +1764,11 @@ class TestPostmortemMultiOwner:
     async def test_solo_real_owner_is_identical_single_pass(self, monkeypatch):
         distilled_for = self._patch_common(monkeypatch)
         b = SymbolBridge(make_mock_graph())
-        b._agent_id = "michelle"
+        b._agent_id = "agent_m"
         self._wire_graph(b)
-        b._graph.pool.fetch = AsyncMock(return_value=[{"owner_agent": "michelle"}])
+        b._graph.pool.fetch = AsyncMock(return_value=[{"owner_agent": "agent_m"}])
         await b._run_postmortem_distillation()
-        assert distilled_for == ["michelle"]                 # one owner → one pass, as before
+        assert distilled_for == ["agent_m"]                 # one owner → one pass, as before
 
     @pytest.mark.asyncio
     async def test_owner_loop_is_bounded_and_rotates(self, monkeypatch):

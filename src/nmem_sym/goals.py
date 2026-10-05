@@ -268,10 +268,10 @@ async def _find_duplicate_goal(pool, objective: str, embedding, owner_agent,
 
     Two passes, cheapest first:
 
-      1. EXACT objective match — no vector work. On michelle this alone accounted for 373 of 881
-         rows (881 goals, 508 distinct objectives).
+      1. EXACT objective match — no vector work. In a reference deployment this alone accounted for
+         373 of 881 rows (881 goals, 508 distinct objectives).
       2. EMBEDDING SIMILARITY at/above ``goal_dedup_similarity`` — the LLM re-phrases the same
-         intent ("Execute a recursive grep for 'DJ-AI' …" appeared at 225-296 characters across
+         intent ("Execute a recursive grep for 'PROJECT-X' …" appeared at 225-296 characters across
          208 goals), so exact match alone misses most of a runaway.
 
     Both passes consider a goal a duplicate when it is OPEN, or when it ENDED within
@@ -415,6 +415,7 @@ async def create_goal(
     deadline=None,
     owner_agent: str | None = None,
     plan_state: str = "none",
+    proposal_id: str | None = None,
 ) -> int:
     """Create a new goal.
 
@@ -424,8 +425,14 @@ async def create_goal(
     `owner_agent` (Path B / B-i) stamps the goal's owner so a shared-graph agent's
     owner-scoped pursuit sees only its own goals; `None` = unscoped/legacy (additive).
 
+    `proposal_id` (quest commitment kernel K0a, SHADOW): when a PRODUCER captured this proposal
+    upstream it threads its id here so the mint/dedup/skip DECISION is recorded against it; when
+    absent (and the observatory is armed) create_goal self-captures the candidate at honest
+    ``create_goal`` coverage — so every producer reaching this sole-insert is observed. Off → no-op.
+
     Returns the goal ID.
     """
+    from . import quest_observatory as _qobs
     embedding = embedder.embed(objective)
 
     # Determine depth from parent
@@ -441,6 +448,9 @@ async def create_goal(
     if depth >= config.settings.goal_max_depth:
         log.warning("Goal depth %d >= max %d, skipping: %s",
                     depth, config.settings.goal_max_depth, objective[:80])
+        if proposal_id is not None:   # a producer that captured upstream gets its skip recorded
+            _qobs.schedule_decision(pool, proposal_id, legacy_outcome="skipped",
+                                    legacy_detail={"stage": "max_depth"})
         return -1
 
     # §12.x — ORGANIC graph-anchored scope for scoped-competence accrual. Flag-gated + fail-open;
@@ -474,10 +484,30 @@ async def create_goal(
         sref["frame"] = frame
         sref["root_frame"] = root_frame
 
+    # Quest commitment kernel K0a (SHADOW): if no producer captured upstream, self-capture the
+    # CANDIDATE here (create_goal is the sole insert) at honest 'create_goal' coverage — covering
+    # every producer (obligation/decomposition/workaround/acquisition/schema_gap/external) that
+    # reaches this point. A producer that captured upstream threads its proposal_id, so we don't
+    # double-capture. `producer` = source_type verbatim. OFF → no id, no schedule, no write.
+    _obs_pid = proposal_id
+    if _obs_pid is None and _qobs.enabled():
+        try:
+            _obs_pid = _qobs.new_proposal_id()
+            # drop embedding-ish keys; the isinstance guard tolerates a non-string key without raising
+            # (json then coerces it), and the whole block is contained so capture can't break creation.
+            _src = {k: v for k, v in sref.items() if not (isinstance(k, str) and "emb" in k)}
+            _qobs.schedule_candidate(
+                pool, _obs_pid, producer=source_type, owner_scope=owner_agent,
+                raw_payload={"objective": objective[:500], "parent_id": parent_id, "source_ref": _src},
+                coverage="create_goal")
+        except Exception as e:  # noqa: BLE001 — observer must never affect goal creation
+            _obs_pid = proposal_id
+            log.debug("quest observatory: central candidate capture failed (ignored): %s", e)
+
     # ── Dedup on mint (§16) ─────────────────────────────────────────────────────────────
     # `create_goal` had no dedup: the persona path deduped externally before calling it, and every
     # other producer (drive intents, decomposition, remedy acquisition) minted unconditionally.
-    # Live consequence on michelle: 881 goals for 508 distinct objectives, ONE objective re-derived
+    # Live consequence in a reference deployment: 881 goals for 508 distinct objectives, ONE objective re-derived
     # 208 times, and 368 pending near-duplicate acquisition goals for a single underlying need.
     #
     # Returns the EXISTING goal's id rather than minting: the caller asked for a goal covering this
@@ -491,6 +521,8 @@ async def create_goal(
             log.info("goal dedup: %r already covered by goal #%d — not minting",
                      objective[:70], existing)
             await viz_emit("goal.deduped", {"objective": objective[:120], "existing_id": existing})
+            _qobs.schedule_decision(pool, _obs_pid, legacy_outcome="deduped",
+                                    legacy_detail={"deduped_to": int(existing), "stage": "create_goal"})
             return existing
 
     row = await pool.fetchrow("""
@@ -513,6 +545,7 @@ async def create_goal(
     )
 
     goal_id = row["id"]
+    _qobs.schedule_decision(pool, _obs_pid, legacy_outcome="minted", legacy_detail={"goal_id": goal_id})
 
     await viz_emit("goal.created", {
         "goal_id": goal_id,
@@ -540,7 +573,7 @@ REINFORCE_TOPIC_KINDS = frozenset({"curiosity_signal", "recall_query", "self_cov
 async def create_goal_from_intent(
     pool, embedder, intent: "Intent", *, objective: str | None = None,
     owner_agent: str | None = None, parent_id: int | None = None,
-    quest_root: bool = False,
+    quest_root: bool = False, proposal_id: str | None = None,
 ) -> int:
     """Create a goal from a drive intent (A5 — reconnects the drives->goals edge).
 
@@ -599,6 +632,7 @@ async def create_goal_from_intent(
         source_ref=source_ref,
         parent_id=parent_id,
         owner_agent=owner_agent,
+        proposal_id=proposal_id,
     )
 
 
@@ -820,12 +854,13 @@ async def update_goal_progress(pool, goal_id: int, owner_agent: str | None = Non
     if progress >= 1.0:
         # anything-but-'achieved' → 'achieved': completes an open parent AND recovers one the failure
         # branch below had marked failed/abandoned; a no-op on an already-achieved parent (no re-emit).
-        await resolve_goal(pool, goal_id, "achieved",
-                           owner_agent=owner_agent, require_status=NON_ACHIEVED_STATUSES)
+        # _via_rollup tags the Bucket-5 Phase-1 shadow observation inside resolve_goal (flag-gated).
+        await resolve_goal(pool, goal_id, "achieved", owner_agent=owner_agent,
+                           require_status=NON_ACHIEVED_STATUSES, _via_rollup=True)
     elif terminal == total:
         # only an OPEN parent may be failed/abandoned — never overwrite an independently-resolved one.
         await resolve_goal(pool, goal_id, "failed" if failed else "abandoned",
-                           owner_agent=owner_agent, require_status=ACTIVE_STATUSES)
+                           owner_agent=owner_agent, require_status=ACTIVE_STATUSES, _via_rollup=True)
 
     return progress
 
@@ -837,8 +872,13 @@ async def resolve_goal(
     credit_procedures: bool = True,
     owner_agent: str | None = None,
     require_status: tuple[str, ...] | None = None,
+    _via_rollup: bool = False,
 ) -> None:
     """Mark a goal as achieved, failed, or abandoned.
+
+    ``_via_rollup`` (internal): True when called from ``update_goal_progress``'s child-status rollup,
+    False for a direct close. Used ONLY to tag the Bucket-5 Phase-1 shadow observation (flag-gated);
+    it has no effect on the resolution itself.
 
     ``credit_procedures=False`` suppresses the A2 utility-plasticity trial (both the
     success and failed paths). Use it when the resolution is NOT an actuator outcome —
@@ -893,6 +933,54 @@ async def resolve_goal(
     # and propagate NOTHING. ('shelved' is a plan_state, not a status → a shelved goal still resolves.)
     if resolved is None:
         return
+
+    # Bucket 5 Phase 1 — SHADOW ONLY (NMEM_SYM_GOAL_COMPLETION_SHADOW). resolve_goal is the chokepoint
+    # nearly every close passes through — a DIRECT close (executor/pursuit asserting a terminal status,
+    # the dominant path) and the child-status ROLLUP alike. Record whether this close is backed by
+    # admissible RUN evidence (a leaf judged on its own run, a parent on its children's). Fires on a
+    # MATCHED resolution (the UPDATE above affected the row) — in rare re-affirm paths (remedy's
+    # notify-after-terminalize passes the status it just set) the status may be unchanged; the metric
+    # counts matched resolutions, which is fine for an aggregate. SCHEDULED fire-and-forget → the
+    # observation runs on a detached task, so no shadow I/O, stall, or cancellation can block or affect
+    # this committed transition; the lazy import is wrapped too. OFF (default) → never runs →
+    # byte-identical.
+    if config.settings.goal_completion_shadow:
+        try:
+            from . import goal_completion_shadow as _gcs
+            _gcs.schedule_resolution_shadow(
+                pool, goal_id, status,
+                closure_path=(_gcs.ROLLUP if _via_rollup else _gcs.DIRECT),
+                owner_scope=owner_agent)
+        except Exception as e:  # noqa: BLE001 — the observer must NEVER affect resolution
+            log.debug("goal resolution shadow for #%s failed to schedule (ignored): %s", goal_id, e)
+
+    # Bucket 5 Phase 2 (first slice) — SHADOW ONLY (NMEM_SYM_GOAL_CONTRACTS_SHADOW), independent of the
+    # Phase-1b observer above (own flag/table/read/budget). Same chokepoint; typed completion-contract
+    # observation. Fire-and-forget, fail-open. OFF (default) → never runs → byte-identical.
+    if config.settings.goal_contracts_shadow:
+        try:
+            from . import goal_contract_shadow as _gct
+            _gct.schedule_contract_shadow(
+                pool, goal_id, status,
+                closure_path=("rollup" if _via_rollup else "direct"),
+                owner_scope=owner_agent)
+        except Exception as e:  # noqa: BLE001 — the observer must NEVER affect resolution
+            log.debug("goal contract shadow for #%s failed to schedule (ignored): %s", goal_id, e)
+
+    # Bucket 5 Phase 3 STAGE A — SHADOW-ENFORCE, MEASURE-ONLY (NMEM_SYM_GOAL_CLOSE_GATE_SHADOW),
+    # independent of the two observers above. Computes the exact pre-close gate decision and records
+    # what it WOULD do (would_block) — this close STILL PROCEEDS unchanged (no enforcement yet). The
+    # observational would-block population to audit before any redirect is armed (a separate later
+    # flag). Fire-and-forget, fail-open. OFF (default) → never runs → byte-identical.
+    if config.settings.goal_close_gate_shadow:
+        try:
+            from . import goal_close_gate as _gcg
+            _gcg.schedule_close_gate_shadow(
+                pool, goal_id, status,
+                closure_path=("rollup" if _via_rollup else "direct"),
+                owner_scope=owner_agent)
+        except Exception as e:  # noqa: BLE001 — the observer must NEVER affect resolution
+            log.debug("goal close-gate shadow for #%s failed to schedule (ignored): %s", goal_id, e)
 
     # T123 v2: a goal that ACHIEVED against a shelved boundary proves the wall is GONE → fully clear
     # the boundary (drop its cost row + lift topic suppression). This is the ONLY full clear; a scout
@@ -1023,7 +1111,7 @@ async def abandon_stale_goals(pool, max_impasse_cycles: int | None = None,
 async def abandon_stale_acquisitions(pool, owner_agent: str | None = None,
                                      max_per_cycle: int | None = None) -> int:
     """T072: abandon pending awaiting_approval ACQUISITION goals left unapproved past
-    ``retention_acquisition_stale_days``. An acquisition surfaced for founder approval is inert
+    ``retention_acquisition_stale_days``. An acquisition surfaced for operator approval is inert
     (never auto-run) and the observed backlog is 369 near-duplicates for a single underlying need;
     one that sits unapproved for a week is declined-by-neglect → abandon it (it then ages into the
     terminal prune). Keyed on updated_at so a re-surfaced/re-affirmed acquisition survives. Direct
@@ -1129,7 +1217,7 @@ async def collapse_duplicate_goals(pool, owner_agent: str | None = None,
     Merge = abandon-with-provenance (_merge_goal_into), not delete — a false merge is recoverable and
     the dup ages into terminal retention. Bounded by goal_collapse_max_per_cycle. Inert unless BOTH
     goal_retention_enabled AND goal_collapse_enabled (the second gate lets the safer terminal/acq
-    drains arm first — founder's staged arm)."""
+    drains arm first — a staged arm)."""
     if not (config.settings.goal_retention_enabled and config.settings.goal_collapse_enabled):
         return 0
     cap = int(max_per_cycle if max_per_cycle is not None
@@ -1264,7 +1352,7 @@ async def reap_orphaned_children(pool, owner_agent: str | None = None,
 
     ``resolve_goal`` propagates UP (T071 child→parent) and ``manage_goal`` cascades DOWN on a manual
     invoke, but nothing auto-reaps a parent's open children when the parent terminates on its own —
-    so plan-steps + remedy attempts OUTLIVE their dead quest and pile up (live: 403 such on Michelle,
+    so plan-steps + remedy attempts OUTLIVE their dead quest and pile up (live: 403 such in a reference deployment,
     313 stuck plan_state='planned'). Abandon-with-provenance (``source_ref.managed``) any OPEN child
     (pending/active/decomposed — NOT in-flight 'pursuing', which is left to finish) whose parent is
     terminal and has BEEN terminal for > ``grace_hours`` (COALESCE(resolved_at, updated_at)). The grace
@@ -1424,7 +1512,7 @@ async def rescout_shelved_boundaries(pool, owner_agent: str | None = None) -> in
     from . import planning, giveup
     current_gen = await planning.registry_generation(pool, owner_agent)
     decay = float(config.settings.giveup_rescout_count_decay)
-    # T123 v2 / re-awakening-storm cap (Michelle's watch-item): bound un-shelves per cycle so a large
+    # T123 v2 / re-awakening-storm cap (watch-item): bound un-shelves per cycle so a large
     # shelved backlog can't all reopen at once on an env change (mirrors T109's plan-fan-out throttle).
     cap = config.settings.giveup_rescout_max_per_cycle
     decayed: set = set()
@@ -1632,7 +1720,7 @@ async def assess_and_defer_goals(pool, *, owner_agent: str | None = None, graph=
     # call); a few are cheap no-ops (empty registry / deterministic catch-all), so the count is a
     # CONSERVATIVE over-estimate — the safe direction for a cap: never MORE than plan_budget real calls,
     # at worst a mixed-owner burst defers an expensive plan by a cycle (self-correcting). Fine on
-    # single-owner Michelle where every invocation is same-owner (review Finding 2).
+    # single-owner deployment where every invocation is same-owner (review Finding 2).
     plan_budget = config.settings.goal_plan_llm_max_per_cycle
     plans_attempted = 0
     deferred = 0

@@ -11,7 +11,7 @@ from tests.test_bridge import make_mock_graph
 
 def _bridge():
     b = SymbolBridge(make_mock_graph())
-    b.effective_owner = lambda: "michelle"
+    b.effective_owner = lambda: "agent_m"
     return b
 
 
@@ -19,14 +19,14 @@ def _bridge():
 async def test_goal_map_shapes_quests_and_graveyard(monkeypatch):
     b = _bridge()
     b._graph.pool.fetch = AsyncMock(return_value=[
-        {"id": 736, "objective": "locate the DJ-AI config", "status": "decomposed",
+        {"id": 736, "objective": "locate the AGENT_A config", "status": "decomposed",
          "plan_state": "planned", "priority": 1.2, "is_quest_root": True, "age_days": 11.5,
          "attempts": 40, "failed": 28},
     ])
     b._graph.pool.fetchrow = AsyncMock(return_value={"active": 200, "quests": 84})
     import nmem_sym.giveup as giveup
     monkeypatch.setattr(giveup, "active_giveups", AsyncMock(return_value=[
-        {"boundary_key": "github-403", "representative_objective": "grep GitHub for DJ-AI",
+        {"boundary_key": "github-403", "representative_objective": "grep GitHub for AGENT_A",
          "seen_count": 6}]))
     m = await b.goal_map(limit=10)
     assert m["quests"][0]["id"] == 736

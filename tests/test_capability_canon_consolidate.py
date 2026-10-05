@@ -19,7 +19,7 @@ pytestmark = [
     pytest.mark.skipif(not _DSN, reason="set NMEM_SYM_TEST_DSN to a throwaway Postgres"),
     pytest.mark.asyncio,
 ]
-_A = "michelle"
+_A = "agent_m"
 _V1 = [1.0] + [0.0] * 383                                 # "repo/filesystem access" cluster
 _V1B = [0.98, 0.02] + [0.0] * 382                         # ~cos 0.9997 to _V1 (a near variant)
 _V2 = [0.0, 1.0] + [0.0] * 382                            # orthogonal (cos 0) — a different need

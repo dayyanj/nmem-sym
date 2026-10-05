@@ -6,7 +6,7 @@
 -- ORPHANED the node: the next cycle found no match, inserted a fresh
 -- "I struggle with X predictions", and enrichment orphaned that one in turn.
 --
--- Observed live on Michelle (agent_nmem, 2026-09-21): ONE canonical
+-- Observed live in a reference deployment (2026-09-21): ONE canonical
 -- self_limitation at groundedness 11 beside ELEVEN abandoned rows each stuck at
 -- 1 — one orphan per enrichment cycle. The enrichment also appended to labels
 -- that already carried a clause, so the text grew without bound; the worst live
@@ -63,7 +63,7 @@ WHERE o.node_type IN ('self_limitation', 'self_capability')
 -- format_self_context's node-type list, so a legacy row sits in the agent's own
 -- prompt beside the new stable one until salience decay retires it.
 -- A cleanup for them was written and removed: migrations run ONCE, and on
--- Michelle ALL 26 live self_observation rows are metric-bearing, so no
+-- that deployment ALL 26 live self_observation rows are metric-bearing, so no
 -- stable-label twin exists yet for the twin-guard to find. The statement would
 -- archive nothing on the only run it gets. A migration that depends on the new
 -- code having already run a cycle is the wrong vehicle.

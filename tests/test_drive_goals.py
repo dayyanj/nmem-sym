@@ -273,7 +273,7 @@ async def test_do_recall_surfaced_clears_backoff(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_do_recall_hollow_surface_treated_as_no_match(monkeypatch):
-    """Measured-on-michelle fix: a 'surfaced' receipt with 0 MEMORY results (only incidental skill
+    """Measured-on-agent_m fix: a 'surfaced' receipt with 0 MEMORY results (only incidental skill
     matches) is futility FOR RECALL → treated as no_match so the hollow query backs off + gates the
     pump, instead of reading as success and re-seeding every pursuit."""
     b = SymbolBridge(make_mock_graph())
@@ -385,7 +385,7 @@ async def test_competence_projection_no_false_discharge_when_unmeasured(monkeypa
 @pytest.mark.asyncio
 async def test_competence_projection_ignores_healthy_capability(monkeypatch):
     b = _competence_bridge(monkeypatch)
-    # michelle's real case: pursue_knowledge @0.68 (> 0.3) → no competence concern (dormant)
+    # agent_m's real case: pursue_knowledge @0.68 (> 0.3) → no competence concern (dormant)
     b._graph.pool.fetch = AsyncMock(return_value=[{"capability": "pursue_knowledge", "mean_task_success": 0.68}])
     await b._refresh_competence_projection()
     assert _cap_concern(b, "pursue_knowledge") is None
@@ -573,9 +573,9 @@ async def test_do_recall_flag_off_uses_legacy_bool(monkeypatch):
 def _recall_topic_intent():
     return Intent(
         drive_name="recall", action="recall", pressure=1.4,
-        context={"reason": "find DJ-AI config",
+        context={"reason": "find AGENT_A config",
                  "target": {"key": "recall:recall_query:signal=1", "kind": "recall_query",
-                            "activation": "locate the DJ-AI configuration file"}},
+                            "activation": "locate the AGENT_A configuration file"}},
     )
 
 
@@ -642,4 +642,91 @@ async def test_giveup_disabled_never_consults_store(monkeypatch):
     b._graph.pool.fetchval = AsyncMock(return_value=None)
     await b._maybe_create_goal_from_intent(_recall_topic_intent())
     assert consulted["n"] == 0                               # gate inert when flag off
+    cgfi.assert_awaited_once()
+
+
+# ── quest commitment kernel K0a — SHADOW observatory wiring on the drive-intent producer ──────────
+# The observatory's own recording is unit-tested in test_quest_observatory.py; these pin that the
+# PRODUCER calls it at the right proposal/decision points with the right outcome, and that OFF mints
+# no proposal_id (so every schedule_* no-ops → byte-identical).
+
+@pytest.mark.asyncio
+async def test_observatory_captures_mint(monkeypatch):
+    from nmem_sym import quest_observatory as qobs
+    monkeypatch.setattr(sym_config.settings, "drives_create_goals", True)
+    monkeypatch.setattr(sym_config.settings, "goals_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "quest_kernel_shadow", True)
+    cand = MagicMock()
+    monkeypatch.setattr(qobs, "schedule_candidate", cand)
+    cgfi = AsyncMock(return_value=42)
+    monkeypatch.setattr(goals, "create_goal_from_intent", cgfi)
+    b = SymbolBridge(make_mock_graph())
+    b._graph.pool.fetchval = AsyncMock(return_value=None)   # no existing → falls through to mint
+    await b._maybe_create_goal_from_intent(_targeted_intent())
+
+    cand.assert_called_once()
+    pid = cand.call_args.args[1]
+    assert pid is not None                                  # a proposal_id was minted (flag on)
+    assert cand.call_args.kwargs["producer"] == "drive_intent"
+    # the mint DECISION is owned by create_goal — the bridge threads the pid so it's recorded there
+    cgfi.assert_awaited_once()
+    assert cgfi.await_args.kwargs["proposal_id"] == pid
+
+
+@pytest.mark.asyncio
+async def test_observatory_captures_dedup(monkeypatch):
+    from nmem_sym import quest_observatory as qobs
+    monkeypatch.setattr(sym_config.settings, "drives_create_goals", True)
+    monkeypatch.setattr(sym_config.settings, "goals_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "quest_kernel_shadow", True)
+    cand, dec = MagicMock(), MagicMock()
+    monkeypatch.setattr(qobs, "schedule_candidate", cand)
+    monkeypatch.setattr(qobs, "schedule_decision", dec)
+    cgfi = AsyncMock()
+    monkeypatch.setattr(goals, "create_goal_from_intent", cgfi)
+    b = SymbolBridge(make_mock_graph())
+    b._graph.pool.fetchval = AsyncMock(return_value=7)      # existing → exact-key dedup
+    await b._maybe_create_goal_from_intent(_targeted_intent())
+
+    cand.assert_called_once()
+    dec.assert_called_once()
+    assert dec.call_args.kwargs["legacy_outcome"] == "deduped"
+    assert dec.call_args.kwargs["legacy_detail"]["deduped_to"] == 7
+    cgfi.assert_not_awaited()                                # deduped → no mint
+
+
+@pytest.mark.asyncio
+async def test_observatory_off_mints_no_proposal_id(monkeypatch):
+    # Flag OFF: the producer still calls schedule_* (they self-guard), but with proposal_id=None,
+    # so every observation no-ops → byte-identical. Assert the id threaded through is None.
+    from nmem_sym import quest_observatory as qobs
+    monkeypatch.setattr(sym_config.settings, "drives_create_goals", True)
+    monkeypatch.setattr(sym_config.settings, "goals_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "quest_kernel_shadow", False)
+    cand = MagicMock()
+    monkeypatch.setattr(qobs, "schedule_candidate", cand)
+    cgfi = AsyncMock(return_value=42)
+    monkeypatch.setattr(goals, "create_goal_from_intent", cgfi)
+    b = SymbolBridge(make_mock_graph())
+    b._graph.pool.fetchval = AsyncMock(return_value=None)
+    await b._maybe_create_goal_from_intent(_targeted_intent())
+
+    cand.assert_not_called()                                # off → observer arg-construction never runs
+    assert cgfi.await_args.kwargs["proposal_id"] is None    # threaded None → create_goal no-ops
+
+
+@pytest.mark.asyncio
+async def test_observatory_off_pressure_none_does_not_raise(monkeypatch):
+    # P1 regression: observer arg-construction must not run when off (a None-pressure intent must not
+    # raise in the capture path that the legacy exact-key dedup never touched).
+    monkeypatch.setattr(sym_config.settings, "drives_create_goals", True)
+    monkeypatch.setattr(sym_config.settings, "goals_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "quest_kernel_shadow", False)
+    cgfi = AsyncMock(return_value=42)
+    monkeypatch.setattr(goals, "create_goal_from_intent", cgfi)
+    b = SymbolBridge(make_mock_graph())
+    b._graph.pool.fetchval = AsyncMock(return_value=None)
+    intent = Intent(drive_name="coherence", action="dreamstate", pressure=None,
+                    context={"reason": "r", "target": {"key": "k", "description": "d"}})
+    await b._maybe_create_goal_from_intent(intent)   # must not raise
     cgfi.assert_awaited_once()

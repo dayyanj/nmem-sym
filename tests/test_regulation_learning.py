@@ -2,7 +2,7 @@
 
 Pre-fix `_last_action`/`_last_action_tick` were overwritten on EVERY regulate() call, so the
 measured age of the action-to-score was always 1 (< EFFECTIVENESS_LOOKBACK=5) and `_score_previous`
-never fired — 114k rows recorded on michelle, 0 ever scored → regulation never learned. The fix
+never fired — 114k rows recorded on agent_m, 0 ever scored → regulation never learned. The fix
 holds the pending action in a dedicated slot until its window elapses, then scores + frees it.
 
 These are DB-free: a tiny fake pool captures the INSERT (assigns a record id), the strategy-select

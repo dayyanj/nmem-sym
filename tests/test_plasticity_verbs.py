@@ -70,7 +70,7 @@ async def test_deprioritise_happy_path_applies_ltd():
 
 
 async def test_deprioritise_matches_edge_on_non_top_duplicate_node():
-    # Regression (Timmy's auth:web_fetch→Blocked): 'blocked' has 3 duplicate nodes; the real edge
+    # Regression (Agent_T's auth:web_fetch→Blocked): 'blocked' has 3 duplicate nodes; the real edge
     # connects the LOWER-groundedness 482, not the top 875. The verb must consider ALL same-label nodes,
     # not just the highest-groundedness one (the old _resolve_node LIMIT 1 reported a phantom no_edge).
     pool = Pool(multi={_n("auth:web_fetch"): [481], _n("blocked"): [875, 723, 482]},
@@ -100,11 +100,11 @@ async def test_deprioritise_unresolved_or_no_edge():
 
 async def test_inhibit_suspends_concern():
     pool = Pool()
-    r = await pv.inhibit(pool, "social:relational_thread:x", hours=6, owner="michelle")
+    r = await pv.inhibit(pool, "social:relational_thread:x", hours=6, owner="agent_m")
     assert r["ok"] and r["matched"] == 1
     sql, args = pool.execute_calls[0]
     assert "UPDATE symbol_concerns SET suspended_until" in sql and "owner_agent = $3" in sql
-    assert args[0] == "social:relational_thread:x" and args[2] == "michelle"
+    assert args[0] == "social:relational_thread:x" and args[2] == "agent_m"
     assert args[1] > 0    # a future epoch
 
 

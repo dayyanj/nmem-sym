@@ -1,6 +1,6 @@
 """
-Acceptance tests for the 0.5.5 follow-ups driven by the
-emergent-gravity deployment artefact bundle.
+Acceptance tests for the 0.5.5 follow-ups driven by a
+research deployment artefact bundle.
 
 Three follow-ups:
 

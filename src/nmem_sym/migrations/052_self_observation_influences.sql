@@ -3,7 +3,7 @@
 -- Closes the reflect→act→learn loop: one row per (self-observation, action) influence event — which hunch
 -- influenced which action, at what rung and confidence, and (on resolution) whether acting CONFIRMED or
 -- REFUTED the hunch's claim, or was an unrelated execution failure (→ abstain: the claim was never tested,
--- so the hunch is neither credited nor punished — Michelle's survivor-bias guard). The strength change is
+-- so the hunch is neither credited nor punished — a survivor-bias guard). The strength change is
 -- applied to symbol_self_observations only when reflection_learning_enabled; otherwise the ledger records
 -- what WOULD have scored (shadow mode), so the loop is verifiable before any self-belief moves. Also
 -- created lazily at runtime by reflection._ensure_table (this migration is schema-tracking).

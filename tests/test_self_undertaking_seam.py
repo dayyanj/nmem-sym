@@ -2,7 +2,7 @@
 
 Every other way into that lane is update-only or keyed to an utterance the agent itself initiated,
 so the only creator of a Relationship was a commitment extracted from conversation — which requires
-having been ASKED for something with a deadline. On michelle that produced zero rows across months
+having been ASKED for something with a deadline. On agent_m that produced zero rows across months
 of real chat. note_thread creates the Relationship when absent, so a volunteered promise in
 ordinary conversation is now enough to start knowing someone.
 """
@@ -22,7 +22,7 @@ def b(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "companion_mode", True)
     monkeypatch.setattr(sym_config.settings, "companion_self_undertaking_enabled", True)
     br = SymbolBridge(make_mock_graph())
-    monkeypatch.setattr(br, "_agent_id", "michelle")
+    monkeypatch.setattr(br, "_agent_id", "agent_m")
     return br
 
 
@@ -39,11 +39,11 @@ async def _spy(monkeypatch):
 async def test_records_a_thread_against_the_person(b, monkeypatch):
     calls = await _spy(monkeypatch)
     tid = await b.note_self_undertaking(
-        person_ref="person:42", description="get back to Dayyan about the invoice format")
+        person_ref="person:42", description="get back to Operator about the invoice format")
     assert tid and tid.startswith("undertook:")
     assert calls[0]["person_ref"] == "person:42"
-    assert calls[0]["owner_agent"] == "michelle"
-    assert calls[0]["summary"] == "get back to Dayyan about the invoice format"
+    assert calls[0]["owner_agent"] == "agent_m"
+    assert calls[0]["summary"] == "get back to Operator about the invoice format"
 
 
 async def test_salience_sits_between_a_commitment_and_a_soft_matter(b, monkeypatch):
