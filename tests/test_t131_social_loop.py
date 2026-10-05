@@ -21,7 +21,7 @@ from tests.test_bridge import make_mock_graph
 
 
 def _social_intent(kind="relational_thread"):
-    ref = {"thread_id": "matter:abc", "person_ref": "person:Dayyan"}
+    ref = {"thread_id": "matter:abc", "person_ref": "person:Operator"}
     key = concern_key("social", kind, ref)
     return Intent(drive_name="social", action="socialize", pressure=1.0,
                   context={"reason": "follow up on AI safety",
@@ -103,7 +103,7 @@ def _bridge_with_social_concern(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "drives_honest_discharge", True)
     b = SymbolBridge(make_mock_graph())
     store = ConcernStore(floor=0.05, max_per_drive=50, decay_rate=0.1)
-    ref = {"thread_id": "matter:abc", "person_ref": "person:Dayyan"}
+    ref = {"thread_id": "matter:abc", "person_ref": "person:Operator"}
     store.reinforce("social", "relational_thread", ref, 1.0, "AI safety", 3.0)
     key = concern_key("social", "relational_thread", ref)
     # a minimal drives stub carrying the real concern store; _do_social is mocked to a no-op

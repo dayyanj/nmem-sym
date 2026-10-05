@@ -215,7 +215,7 @@ def approval_event_kwargs(
 # peer), distinct from deference (an authority who judges me) and from the ecological self.
 # Like trust/obligation it has NO organic in-stack signal (delegation lives at the hive/host
 # level); a host wires it via bridge.record_delegation_outcome when a hand-off resolves.
-# Hive-relevant: wheel-based agents (refinery, DJ-AI) have real agent_delegations. Recorded
+# Hive-relevant: wheel-based agents have real agent_delegations. Recorded
 # on OUTCOME (a completed hand-off warms the collaboration; a failed/declined one cools it).
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -536,9 +536,9 @@ ENGAGEMENT_OUTCOME_FLOOR = 0.15
 # off" — the things/beings I engage, NOT the intentions/tasks I pursue. Left
 # unchecked, the agent's OWN goal/task nodes (which re-activate every turn a goal is
 # worked) accrue engagement mass and masquerade as durable relationships — a
-# self-reinforcing task-lock loop, confirmed on the michelle testbed 2026-09-12 where
-# half the top grounded "relationships" were her own task descriptions. We exclude
-# three structural kinds, AGENT-AGNOSTICALLY (no michelle specifics, no per-agent
+# self-reinforcing task-lock loop, confirmed on a reference testbed 2026-09-12 where
+# half the top grounded "relationships" were the agent's own task descriptions. We exclude
+# three structural kinds, AGENT-AGNOSTICALLY (no agent-specific logic, no per-agent
 # tuning, no hardcoded domain verbs):
 #   1. self-references — "goal #N", "pursuit of goal #N", self-model statements
 #      (reusing extract._is_self_reference, the canonical filter);

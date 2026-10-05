@@ -58,7 +58,7 @@ async def test_drive_prose_surfaces_secondary_pressures_over_threshold(monkeypat
     monkeypatch.setattr(goals_mod, "get_actionable_goals", AsyncMock(return_value=[]))
     monkeypatch.setattr(cap_mod, "format_capability_context", AsyncMock(return_value=""))
 
-    b = SymbolBridge(make_mock_graph(), agent_id="agent-b")
+    b = SymbolBridge(make_mock_graph(), agent_id="agent_b")
     b._drives = _fake_multi_drives()
     b._emotion = None
 
@@ -94,7 +94,7 @@ async def test_continuity_inputs_composes_owner_scoped(monkeypatch):
     monkeypatch.setattr(goals_mod, "get_actionable_goals", fake_goals)
     monkeypatch.setattr(cap_mod, "format_capability_context", fake_cap)
 
-    b = SymbolBridge(make_mock_graph(), agent_id="agent-b")
+    b = SymbolBridge(make_mock_graph(), agent_id="agent_b")
     b._drives = _fake_drives()
     b._emotion = MagicMock()
     b._emotion.current_emotion.as_dict.return_value = {"category": "curious"}
@@ -102,10 +102,10 @@ async def test_continuity_inputs_composes_owner_scoped(monkeypatch):
     out = await b.continuity_inputs()
 
     # Goals are owner-scoped (their write path is owner-scoped too).
-    assert seen["goals_owner"] == "agent-b"
+    assert seen["goals_owner"] == "agent_b"
     # Capability is read SCOPED to this agent (§23.6): the coarse WRITE path is now owner-scoped,
     # so the read must be too — read/write scope must agree, else a scoped read finds nothing.
-    assert seen["cap_agent"] == "agent-b"
+    assert seen["cap_agent"] == "agent_b"
     assert out["active_goals"] == ["ship the continuity seam", "close the drift loop"]
     assert "strong at synthesis" in out["self_model_summary"]
     # drive prose: name + bound concern + emotion, NEVER the raw scalar
@@ -122,7 +122,7 @@ async def test_drive_prose_none_when_drives_disabled(monkeypatch):
     monkeypatch.setattr(goals_mod, "get_actionable_goals", AsyncMock(return_value=[]))
     monkeypatch.setattr(cap_mod, "format_capability_context", AsyncMock(return_value=""))
 
-    b = SymbolBridge(make_mock_graph(), agent_id="agent-b")
+    b = SymbolBridge(make_mock_graph(), agent_id="agent_b")
     b._drives = None  # drives subsystem off
 
     out = await b.continuity_inputs()
@@ -138,7 +138,7 @@ async def test_drive_prose_degrades_without_concerns(monkeypatch):
     monkeypatch.setattr(goals_mod, "get_actionable_goals", AsyncMock(return_value=[]))
     monkeypatch.setattr(cap_mod, "format_capability_context", AsyncMock(return_value=""))
 
-    b = SymbolBridge(make_mock_graph(), agent_id="agent-b")
+    b = SymbolBridge(make_mock_graph(), agent_id="agent_b")
     b._drives = _fake_drives(concern=None)  # no bound concern
     b._emotion = None
 
@@ -155,14 +155,19 @@ async def test_continuity_inputs_is_fail_open(monkeypatch):
         raise RuntimeError("goals table unavailable")
     monkeypatch.setattr(goals_mod, "get_actionable_goals", boom)
 
-    b = SymbolBridge(make_mock_graph(), agent_id="agent-b")
+    b = SymbolBridge(make_mock_graph(), agent_id="agent_b")
     b._drives = None
     # Must not raise; the failed lane degrades to [].
     out = await b.continuity_inputs()
     assert out["active_goals"] == []
     assert out["self_observations"] == []               # KI-3 boot lane also degrades to [] (64ad6d9)
+    # Graduated default-on 2026-10-03: the wake block now also carries, by default, the
+    # prediction loop (open/resolved/learning_predictions), the subgraph diff, and the Chronos
+    # TEMPORAL SELF block — all empty/degraded here (the reads are fail-open).
     assert set(out) == {"self_model_summary", "drive_state_prose", "active_goals",
-                        "relational_self_prose", "relational_self_role", "self_observations"}
+                        "relational_self_prose", "relational_self_role", "self_observations",
+                        "open_predictions", "resolved_predictions", "learning_predictions",
+                        "subgraph_diff", "temporal_self"}
 
 
 @pytest.mark.asyncio

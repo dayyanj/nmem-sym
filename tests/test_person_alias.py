@@ -48,12 +48,12 @@ def _ready(monkeypatch):
 @pytest.mark.asyncio
 async def test_record_and_read_symmetric(_ready):
     p = _AliasPool()
-    assert await pa.record_alias(p, owner_agent="m", ref_a="person:7", ref_b="Dayyan") is True
+    assert await pa.record_alias(p, owner_agent="m", ref_a="person:7", ref_b="Operator") is True
     # symmetric: queried from either side returns the other, regardless of insertion order
-    assert await pa.aliases_of(p, owner_agent="m", ref="person:7") == {"Dayyan"}
-    assert await pa.aliases_of(p, owner_agent="m", ref="Dayyan") == {"person:7"}
+    assert await pa.aliases_of(p, owner_agent="m", ref="person:7") == {"Operator"}
+    assert await pa.aliases_of(p, owner_agent="m", ref="Operator") == {"person:7"}
     # recording the reverse pair is the SAME row (canonical order) — no duplicate
-    assert await pa.record_alias(p, owner_agent="m", ref_a="Dayyan", ref_b="person:7") is True
+    assert await pa.record_alias(p, owner_agent="m", ref_a="Operator", ref_b="person:7") is True
     assert len(p.rows) == 1
 
 
@@ -69,23 +69,23 @@ async def test_record_noop_on_empty_or_self(_ready):
 @pytest.mark.asyncio
 async def test_aliases_of_is_per_owner(_ready):
     p = _AliasPool()
-    await pa.record_alias(p, owner_agent="alice", ref_a="person:7", ref_b="Dayyan")
+    await pa.record_alias(p, owner_agent="alice", ref_a="person:7", ref_b="Operator")
     assert await pa.aliases_of(p, owner_agent="bob", ref="person:7") == set()   # not bob's view
 
 
 @pytest.mark.asyncio
 async def test_aliases_of_multiple_and_excludes_self(_ready):
     p = _AliasPool()
-    await pa.record_alias(p, owner_agent="m", ref_a="person:7", ref_b="Dayyan")
+    await pa.record_alias(p, owner_agent="m", ref_a="person:7", ref_b="Operator")
     await pa.record_alias(p, owner_agent="m", ref_a="person:7", ref_b="dj@host")
     aset = await pa.aliases_of(p, owner_agent="m", ref="person:7")
-    assert aset == {"Dayyan", "dj@host"} and "person:7" not in aset
+    assert aset == {"Operator", "dj@host"} and "person:7" not in aset
 
 
 @pytest.mark.asyncio
 async def test_delete_cascade_removes_touching_rows(_ready):
     p = _AliasPool()
-    await pa.record_alias(p, owner_agent="m", ref_a="person:7", ref_b="Dayyan")
+    await pa.record_alias(p, owner_agent="m", ref_a="person:7", ref_b="Operator")
     await pa.record_alias(p, owner_agent="m", ref_a="person:7", ref_b="dj@host")
     await pa.record_alias(p, owner_agent="m", ref_a="person:9", ref_b="Someone")
     n = await pa.delete_aliases_for(p, owner_agent="m", refs=["person:7"])

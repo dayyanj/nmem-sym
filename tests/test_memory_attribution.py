@@ -9,8 +9,8 @@ breaks two things concretely:
   * `nmem_agent_trust` is keyed by agent_id — on a hive, EVERY agent's symbolic layer would share
     one trust record, so one agent's bad inferences would move another's reputation.
 
-Observed on the michelle deployment before the fix: 560 journal + 72 curiosity + 33 LTM rows
-attributed to "nmem-sym" against ~239 under "michelle", and `entity_reference` present under BOTH
+Observed on the agent_m deployment before the fix: 560 journal + 72 curiosity + 33 LTM rows
+attributed to "nmem-sym" against ~239 under "agent_m", and `entity_reference` present under BOTH
 keys — the same record type with two attributions depending on the code path.
 """
 import pytest
@@ -20,8 +20,8 @@ from nmem_sym.api import memory_agent_id
 
 
 def test_resolves_to_the_agent_when_one_is_configured(monkeypatch):
-    monkeypatch.setattr(sym_config.settings, "recall_agent_id", "michelle")
-    assert memory_agent_id() == "michelle"
+    monkeypatch.setattr(sym_config.settings, "recall_agent_id", "agent_m")
+    assert memory_agent_id() == "agent_m"
 
 
 def test_falls_back_to_the_literal_only_for_an_anonymous_agent(monkeypatch):
@@ -48,7 +48,7 @@ def test_no_hardcoded_identity_remains_at_a_memory_write_site():
         + "\n  ".join(offenders))
 
 
-@pytest.mark.parametrize("owner,expected", [("michelle", "michelle"), ("", "nmem-sym")])
+@pytest.mark.parametrize("owner,expected", [("agent_m", "agent_m"), ("", "nmem-sym")])
 def test_bridge_write_and_readback_resolve_identically(monkeypatch, owner, expected):
     """The journal dual-write and the tier readback MUST agree. A readback under a different key is
     precisely the write≠read split `effective_owner()` was introduced to remove — it would silently

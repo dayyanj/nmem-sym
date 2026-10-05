@@ -27,7 +27,7 @@ def _gate_bridge(monkeypatch):
     b._graph.pool.fetchval = AsyncMock(return_value=None)   # no exact target_key dup
     b._graph.pool.fetch = AsyncMock(return_value=[])         # no semantic-reinforce candidates
     b._graph.pool.execute = AsyncMock()
-    b.effective_owner = lambda: "michelle"
+    b.effective_owner = lambda: "agent_m"
     return b
 
 
@@ -168,7 +168,7 @@ async def test_admit_hallucinated_reinforce_id_falls_back_to_mint(monkeypatch):
         async def post(self, *a, **k): return _Resp()
 
     monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: _Client())
-    r = await b._admit_goal(_topic_intent(), "grep for DJ-AI")
+    r = await b._admit_goal(_topic_intent(), "grep for AGENT_A")
     assert r["decision"] == "mint"      # bogus id (not among shown quests) → mint, never a bad bump
     assert r["reinforce_goal_id"] is None
 
@@ -214,5 +214,5 @@ async def test_admit_failopen_on_llm_error(monkeypatch):
         async def post(self, *a, **k): raise RuntimeError("timeout")
 
     monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: _Client())
-    r = await b._admit_goal(_topic_intent(), "grep for DJ-AI")
+    r = await b._admit_goal(_topic_intent(), "grep for AGENT_A")
     assert r == {"decision": "mint", "objective": None}

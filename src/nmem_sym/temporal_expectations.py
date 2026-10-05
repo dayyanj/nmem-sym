@@ -4,7 +4,7 @@ anticipate them ("they'll probably appear soon") and notice deviations ("this is
 This is the anticipation half of the temporal organism. It learns, per (owner, person), a distribution
 over the local hour-of-day: on how many distinct days has this person interacted in each hour. From
 that it derives a per-hour probability p(hour) = days_with_activity(hour) / days_active, and reads the
-CURRENT moment against it — the founder's model, where the thoughts "he'll appear soon" / "this is
+CURRENT moment against it — the anticipatory model, where the thoughts "he'll appear soon" / "this is
 unusual" arise from prediction error against a learned pattern, not a schedule.
 
 Design mirrors ``surprise.py``: a small, standalone learner over a per-key table, folded incrementally.
@@ -26,7 +26,7 @@ log = logging.getLogger(__name__)
 TEMPORAL_EXPECTATIONS_TABLE_SQL = (
     "CREATE TABLE IF NOT EXISTS symbol_temporal_expectations ("
     " owner_agent text NOT NULL,"
-    " counterpart_ref text NOT NULL,"           # the person, e.g. 'person:Dayyan'
+    " counterpart_ref text NOT NULL,"           # the person, e.g. 'person:Alex'
     " buckets jsonb NOT NULL DEFAULT '{}'::jsonb,"   # {hour: {"days": int, "last_day": "YYYY-MM-DD"}}
     " days_active integer NOT NULL DEFAULT 0,"       # distinct local days with any interaction
     " last_active_day text,"                          # 'YYYY-MM-DD' of the most recent active day

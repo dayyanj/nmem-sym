@@ -1,7 +1,7 @@
 -- 048: Active Reflection (Integrated Agency, Phase 1) — the self-observation store + the reflection clock.
 --
 -- symbol_self_observations holds grounded self-observations the agent forms by reflecting on its own
--- reasoning history. DAMPED by construction (Michelle's "feedback explosion" risk): one row per (owner,
+-- reasoning history. DAMPED by construction (a "feedback explosion" risk): one row per (owner,
 -- kind, subject) whose `strength` accumulates with corroboration (EWMA) and decays with time, so a
 -- one-off can't rewrite the self; only a durable, repeatedly-evidenced pattern integrates (status
 -- 'integrated' past the threshold) and reaches the boot-state. Also created lazily by

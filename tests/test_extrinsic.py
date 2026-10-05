@@ -229,16 +229,16 @@ def test_reregister_updates_authority_preserving_track_record():
     # re-registering by name UPDATES it in place (so a later impose snapshots the new value),
     # while the reliability track record is preserved and no duplicate requestor is created.
     L = _ledger()
-    r0 = L.register_requestor("dayyan", authority=0.5)          # first contact, ungrounded
+    r0 = L.register_requestor("operator", authority=0.5)          # first contact, ungrounded
     r0.obligations_fulfilled, r0.obligations_missed = 3, 1      # accrued track record
     early = L.impose(r0.id, "a", deadline=NOW + timedelta(hours=1), now=NOW)
     assert early.authority_weight == pytest.approx(0.5)
 
-    r1 = L.register_requestor("dayyan", authority=0.875)        # deference later grounds
+    r1 = L.register_requestor("operator", authority=0.875)        # deference later grounds
     assert r1.id == r0.id                                       # same requestor (dedup)
     assert r1.authority == pytest.approx(0.875)                 # standing updated in place
     assert (r1.obligations_fulfilled, r1.obligations_missed) == (3, 1)   # track record kept
-    assert len([r for r in L._requestors.values() if r.name == "dayyan"]) == 1  # no dup
+    assert len([r for r in L._requestors.values() if r.name == "operator"]) == 1  # no dup
 
     late = L.impose(r1.id, "b", deadline=NOW + timedelta(hours=1), now=NOW)
     assert late.authority_weight == pytest.approx(0.875)        # new obligation binds harder

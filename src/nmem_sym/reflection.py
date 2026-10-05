@@ -4,7 +4,7 @@ accumulates grounded self-observations that (past a threshold) become part of it
 Design: ``docs/integrated-agency-design.md``. This module is the STORE + the damping. The producer that
 reads the reasoning record and calls an LLM to draft observations is wired from the bridge (KI-2).
 
-The critical property (Michelle's "feedback explosion" risk): integration is EVIDENCE-ACCUMULATION,
+The critical property (the "feedback explosion" risk): integration is EVIDENCE-ACCUMULATION,
 never single-shot. A self-observation about the same (kind, subject) REINFORCES one row rather than
 spawning duplicates; its ``strength`` rises with corroboration (EWMA toward 1) and DECAYS with time
 since last reinforced (exp decay). Only observations whose strength crosses ``integrate_threshold`` are
@@ -98,7 +98,7 @@ PROBE_PROPOSALS_TABLE_SQL = (
 
 _VALID_RUNGS = ("surface", "probe", "modulate", "disclose", "guard")
 _VALID_CAUSES = ("confirmed", "refuted", "abstain")
-# Modulate 2.3c efficacy verdicts (Michelle's D2): helped/neutral/hurt are the operational-utility signal
+# Modulate 2.3c efficacy verdicts: helped/neutral/hurt are the operational-utility signal
 # (+1/0/-1 to the strategy's durable score); `untested` is the conservative default (the record doesn't show
 # whether the step was applied) — like accuracy's `abstain`, it is NOT counted as a trial.
 _VALID_EFFICACY = ("helped", "neutral", "hurt", "untested")
@@ -106,7 +106,7 @@ _EFFICACY_TRIAL = {"helped": 1.0, "neutral": 0.0, "hurt": -1.0}   # score contri
 
 _VALID_KINDS = ("bias", "contradiction", "calibration", "drift", "strength", "value")
 # Failure-DERIVED kinds — observations born from a miss (miscalibration, a self-contradiction, a shifted
-# view). In the WAKE boot-state these decay faster and are capped (KI-3, Michelle's steer): a run of bad
+# view). In the WAKE boot-state these decay faster and are capped (KI-3): a run of bad
 # predictions must not bake a permanently over-cautious, low-entropy persona ("trauma loop").
 _FAILURE_KINDS = ("bias", "contradiction", "calibration", "drift")
 
@@ -323,7 +323,7 @@ async def recent_self_observations(pool, owner_agent: str, *, limit: int = 5) ->
 
 
 def _confidence(live_strength: float, evidence_count: int) -> tuple[float, str]:
-    """Graded confidence for an integrated self-observation (Michelle's step-2 ask): how much the wake
+    """Graded confidence for an integrated self-observation: how much the wake
     should WEIGHT this hunch. Blends live strength (currently-active) with corroboration breadth (how many
     reflection cycles have survived it) so a freshly-integrated observation reads 'tentative' and can't
     override a long-corroborated pattern, while a repeatedly-evidenced one reads 'well-established'.
@@ -347,8 +347,8 @@ def _live_confidence(h: dict) -> tuple[float, str]:
 
 
 async def self_model_for_boot(pool, owner_agent: str, *, cap: int | None = None) -> list[dict]:
-    """The INTEGRATED self-observations projected into the WAKE boot-state (KI-3), shaped by Michelle's
-    steer so the waking self stays PLASTIC rather than caged:
+    """The INTEGRATED self-observations projected into the WAKE boot-state (KI-3), shaped so the waking
+    self stays PLASTIC rather than caged:
 
       * **Provisional, not factual** — every item carries ``provisional=True`` so the host frames it as a
         self-model *hypothesis subject to immediate falsification*, not a settled truth.
@@ -488,7 +488,7 @@ async def _gather_reasoning_digest(pool, owner_agent: str, *, limit: int = 25,
                 owner_agent, int(limit))
         # Fallback: under postmortem_mode="off" episodes are written with owner_agent NULL, so the
         # owner-scoped read comes back empty and reflection would be a silent no-op forever (adversarial
-        # finding #1). On an isolated single-agent DB (michelle) every episode is this agent's regardless,
+        # finding #1). On an isolated single-agent DB every episode is this agent's regardless,
         # so read unscoped when scoping yields nothing. On a shared graph reflection is default-OFF, so
         # this fallback never mixes agents there. (When isolated the combined query above already covers
         # NULL-owned, so this only trips for a truly empty owner+NULL isolated DB — a harmless no-op.)
@@ -661,19 +661,25 @@ async def find_similar_self_observations(pool, owner_agent: str, query, *, embed
     clauses = ""
     if kind:                                            # dynamic placeholder numbering for the optionals
         args.append(kind)
-        clauses += f" AND kind = ${len(args)}"
+        clauses += f" AND o.kind = ${len(args)}"
     if status:
         args.append(status)
-        clauses += f" AND status = ${len(args)}"
+        clauses += f" AND o.status = ${len(args)}"
     try:
         await _ensure_table(pool)
         rows = await pool.fetch(
-            "SELECT kind, subject, observation, reasoning, status, strength, evidence_count, "
-            "       last_reinforced, 1 - (reasoning_embedding <=> $2::vector) AS similarity "
-            "FROM symbol_self_observations "
-            "WHERE owner_agent=$1 AND reasoning_embedding IS NOT NULL "
-            "  AND NOT (kind = $4 AND subject = $5)" + clauses + " "
-            "ORDER BY reasoning_embedding <=> $2::vector LIMIT $3",
+            "SELECT o.kind, o.subject, o.observation, o.reasoning, o.status, o.strength, o.evidence_count, "
+            "       o.last_reinforced, "
+            # 2.5b: report the graduation link ONLY while the linked procedure is ACTIVE — so a retired/
+            # superseded procedure (abandon_skill/supersede_skill) neither surfaces as authoritative guidance
+            # nor C2-retires the proposition (which would leave a silent gap); the hunch falls back to its rung.
+            "       CASE WHEN p.status = 'active' THEN o.consolidated_procedure_id END AS consolidated_procedure_id, "
+            "       1 - (o.reasoning_embedding <=> $2::vector) AS similarity "
+            "FROM symbol_self_observations o "
+            "LEFT JOIN symbol_procedures p ON p.id = o.consolidated_procedure_id "
+            "WHERE o.owner_agent=$1 AND o.reasoning_embedding IS NOT NULL "
+            "  AND NOT (o.kind = $4 AND o.subject = $5)" + clauses + " "
+            "ORDER BY o.reasoning_embedding <=> $2::vector LIMIT $3",
             *args)
     except Exception as e:  # noqa: BLE001
         log.debug("find_similar_self_observations failed: %s", e)
@@ -685,7 +691,9 @@ async def find_similar_self_observations(pool, owner_agent: str, query, *, embed
             out.append({"kind": r["kind"], "subject": r["subject"], "observation": r["observation"],
                         "reasoning": r["reasoning"], "status": r["status"],
                         "strength": float(r["strength"] or 0.0), "evidence_count": int(r["evidence_count"] or 0),
-                        "last_reinforced": r["last_reinforced"], "similarity": round(sim, 4)})
+                        "last_reinforced": r["last_reinforced"],
+                        "consolidated_procedure_id": r["consolidated_procedure_id"],   # 2.5b: C2 retire + surface
+                        "similarity": round(sim, 4)})
     return out
 
 
@@ -729,7 +737,7 @@ async def surface_for_decision(pool, owner_agent: str, context, *, embedder=None
     current decision context (by reasoning-account similarity), record each as a pending influence
     (rung=surface) — the loop's provenance — and return them as PROPOSITIONS for the host to inject into
     deliberation ('you've noted X here; test it, don't assume it'). Propositional, never imperative;
-    top-K + a relevance floor (Michelle's compute budget). The influence is scored later by
+    top-K + a relevance floor (the compute budget). The influence is scored later by
     resolve_surface_influences in the reflection tick. Inert unless reflection_surface_enabled. The ledger
     write is fail-open and never blocks the turn → returns [] on any error. ``action_ref`` links the
     influence to this turn (the caller's turn/episode id)."""
@@ -763,7 +771,11 @@ async def surface_for_decision(pool, owner_agent: str, context, *, embedder=None
         import uuid                                     # orphaned (NULL action_ref can't be grouped/resolved)
         action_ref = "surface:" + uuid.uuid4().hex
     out: list[dict] = []
-    for h in hits[:cap]:
+    for h in hits:
+        if len(out) >= cap:
+            break
+        if config.settings.reflection_consolidate_enabled and h.get("consolidated_procedure_id") is not None:
+            continue                                        # 2.5b C2: graduated → its procedure speaks, not Surface
         conf, label = _live_confidence(h)
         out.append({"kind": h["kind"], "subject": h["subject"], "observation": h["observation"],
                     "confidence": conf, "confidence_label": label, "similarity": h.get("similarity")})
@@ -785,7 +797,7 @@ async def modulate_for_decision(pool, owner_agent: str, context, *, embedder=Non
     X', Modulate offers the bespoke corrective step derived off-path (2.3a) — still propositional, never
     imperative. ONE per turn (never a wall stacked on Surface). moderate+ only (tentative → Surface only).
     ``exclude``: (kind, subject) keys the caller has already spoken to via a STRONGER rung this turn (Guard
-    2.4 supersedes Modulate for the same hunch and folds in its strategy — Michelle's G4) so Modulate never
+    2.4 supersedes Modulate for the same hunch and folds in its strategy — G4) so Modulate never
     double-injects the guarded hunch. Inert unless reflection_modulate_enabled; fail-open → []."""
     if not config.settings.reflection_modulate_enabled:
         return []
@@ -816,6 +828,8 @@ async def modulate_for_decision(pool, owner_agent: str, context, *, embedder=Non
     for h in hits:                                       # top relevant approach-bearing, moderate+, with a strategy
         if h["kind"] not in _FAILURE_KINDS:
             continue
+        if config.settings.reflection_consolidate_enabled and h.get("consolidated_procedure_id") is not None:
+            continue                                        # 2.5b C2: graduated → its DURABLE procedure speaks
         if _norm_key(h["kind"], h["subject"]) in exclude:   # a stronger rung (Guard) already spoke to it (G4)
             continue
         conf, label = _live_confidence(h)
@@ -869,16 +883,16 @@ async def modulate_for_decision(pool, owner_agent: str, context, *, embedder=Non
 
 async def guard_for_decision(pool, owner_agent: str, context, *, embedder=None,
                              action_ref=None) -> list[dict]:
-    """Phase 2.4 Guard (front half) — the top of the propositional ladder, a GATE not a wall (Michelle's
-    line). At decision time, when a WELL-ESTABLISHED failure-kind hunch (confidence >= 0.7, the top band) is
+    """Phase 2.4 Guard (front half) — the top of the propositional ladder, a GATE not a wall.
+    At decision time, when a WELL-ESTABLISHED failure-kind hunch (confidence >= 0.7, the top band) is
     relevant to the turn, return ONE HIGH-FRICTION proposition for the host to inject — 'you've failed this
     way before (pattern X, well-established); pause & verify before proceeding, and if you go ahead, state
-    why' — CARRYING the hunch's pre-derived corrective_strategy when it has one (Michelle's G4: Guard =
+    why' — CARRYING the hunch's pre-derived corrective_strategy when it has one (G4: Guard =
     *whether* to act, Modulate = *how*, fused into ONE voice so there's no double-friction). Records a
-    `guard` influence; the resolver scores it for ACCURACY like any rung — and that is where Michelle's G3
+    `guard` influence; the resolver scores it for ACCURACY like any rung — and that is where G3
     'quiet-it' falls out for FREE: a reasoned bypass that succeeds reads as 'the failure did NOT recur this
     time' → refute → the hunch's strength drops out of the well-established band → the Guard stops firing (it
-    adapts to her growing competence). Never imperative — she can always proceed; the stated reason is
+    adapts to the agent's growing competence). Never imperative — it can always proceed; the stated reason is
     captured as evidence. ONE per turn; SUPERSEDES Modulate for the same hunch (the host passes this hunch's
     key to modulate_for_decision's ``exclude``). Inert unless reflection_guard_enabled; fail-open → []."""
     if not config.settings.reflection_guard_enabled:
@@ -910,14 +924,31 @@ async def guard_for_decision(pool, owner_agent: str, context, *, embedder=None,
     for h in hits:                                       # top relevant WELL-ESTABLISHED failure-kind hunch
         if h["kind"] not in _FAILURE_KINDS:              # Guard gates only on FAILURE-derived patterns
             continue
+        if config.settings.reflection_consolidate_enabled and h.get("consolidated_procedure_id") is not None:
+            continue                                        # 2.5b C2: graduated → its procedure speaks, not Guard
         conf, label = _live_confidence(h)
         if label != "well-established":                  # Guard needs the TOP band (>= 0.7); weaker → Modulate
             continue
         strat = None                                     # a strategy is a BONUS (G4), not a requirement
         try:
-            strat = await pool.fetchval(
-                "SELECT corrective_strategy FROM symbol_self_observations "
+            row = await pool.fetchrow(
+                "SELECT corrective_strategy AS strategy, corrective_efficacy_trials AS trials, "
+                "corrective_efficacy_score AS score FROM symbol_self_observations "
                 "WHERE owner_agent=$1 AND kind=$2 AND subject=$3", owner_agent, h["kind"], h["subject"])
+            strat = row["strategy"] if row else None
+            # Curated plasticity — efficacy gate PARITY with Modulate (see modulate_for_decision above).
+            # Guard fires on the TOP band and SUPERSEDES Modulate for the hunch (the host passes Guard's key
+            # to modulate's ``exclude``), so a persistently-hurt step attached to a well-established hunch would
+            # otherwise BYPASS the Modulate gate entirely. Drop just the STEP — Guard still gates STEPLESS (its
+            # 'you've failed this way before, pause & verify' value is independent of the how, and keeps adapting
+            # via refutation). Does NOT mutate the efficacy rollup (Consolidation still sees true history).
+            # Same flag + thresholds as Modulate; flag-gated → byte-identical when off.
+            if (strat and config.settings.reflection_modulate_efficacy_gate_enabled
+                    and (row["trials"] or 0) >= config.settings.reflection_modulate_efficacy_min_trials
+                    and (row["score"] or 0.0) <= config.settings.reflection_modulate_efficacy_floor):
+                log.debug("guard: drop persistently-hurt step (%s,%s) score=%s trials=%s; gate stays stepless",
+                          h["kind"], h["subject"], row["score"], row["trials"])
+                strat = None
         except Exception as e:  # noqa: BLE001
             log.debug("guard strategy fetch failed: %s", e)     # non-fatal — gate still fires without a step
         chosen = {"kind": h["kind"], "subject": h["subject"], "observation": h["observation"],
@@ -938,13 +969,69 @@ async def guard_for_decision(pool, owner_agent: str, context, *, embedder=None,
     return [chosen]
 
 
-# ── Phase 2.4b: the verification-availability gate — the hunch-independent 'dark room' (Michelle's G1) ──
+# ── Phase 2.5b: surface the GRADUATED procedure — "put the learning into practice" ─────────────────
+async def consolidated_steps_for_decision(pool, owner_agent: str, context, *, embedder=None,
+                                          limit: int | None = None) -> list[dict]:
+    """Phase 2.5b: at decision time, surface the DURABLE learned procedure(s) for hunch(es) relevant to the
+    turn that have GRADUATED (consolidated_procedure_id set) — the single AUTHORITATIVE 'you've learned this
+    works here: <action>' that supersedes the provisional Surface/Modulate/Guard proposition (the C2 single
+    voice; the rungs skip a consolidated hunch when this is active). Reads the linked symbol_procedure's
+    action. Read-only — the procedure's OWN success/trial counters (plasticity) carry its efficacy, so no
+    influence is recorded here (that, + the C3 de-consolidation monitor, is slice 2). Inert unless
+    reflection_consolidate_enabled; top-K + the same relevance floor the rungs use; fail-open → []."""
+    if not config.settings.reflection_consolidate_enabled:
+        return []
+    if not context or not str(context).strip():
+        return []
+    cap = int(limit if limit is not None else 1)
+    floor = float(config.settings.reflection_surface_sim_floor)
+    import asyncio
+    try:
+        await _ensure_table(pool)
+        # Cheap pre-check: skip the per-turn embed + vector search when NO hunch has graduated yet.
+        has_any = await pool.fetchval(
+            "SELECT 1 FROM symbol_self_observations WHERE owner_agent=$1 AND status='integrated' "
+            "AND reasoning_embedding IS NOT NULL AND consolidated_procedure_id IS NOT NULL LIMIT 1", owner_agent)
+        if not has_any:
+            return []
+        qvec = await asyncio.to_thread(_embed, embedder, str(context)[:2000])   # embed OFF the event loop
+        if not qvec:
+            return []
+        hits = await find_similar_self_observations(
+            pool, owner_agent, qvec, limit=8, min_sim=floor, status="integrated")
+    except Exception as e:  # noqa: BLE001
+        log.debug("consolidated steps retrieve failed: %s", e)
+        return []
+    out: list[dict] = []
+    for h in hits:
+        if len(out) >= cap:
+            break
+        pid = h.get("consolidated_procedure_id")
+        if pid is None:
+            continue
+        try:
+            prow = await pool.fetchrow(                   # status='active' = defence-in-depth (find_similar
+                "SELECT expected_outcome, description FROM symbol_procedures "   # already nulls a retired link)
+                "WHERE id=$1 AND status='active'", int(pid))
+        except Exception as e:  # noqa: BLE001
+            log.debug("consolidated procedure fetch failed: %s", e)
+            continue
+        action = (prow["expected_outcome"] or prow["description"] if prow else "") or ""
+        action = action.strip()
+        if not action:                                   # a procedure with no usable action can't carry the default
+            continue
+        out.append({"kind": h["kind"], "subject": h["subject"], "observation": h["observation"],
+                    "action": action, "procedure_id": int(pid), "similarity": h.get("similarity")})
+    return out
+
+
+# ── Phase 2.4b: the verification-availability gate — the hunch-independent 'dark room' (G1) ──
 _THRASH_MARKER = "repeated attempts made no progress"   # the phrase UNIQUE to thrash reasons — the Unknown
                                                         # Unknown; auth/capability 'walls' never carry it.
 
 
 def _thrash_task(reason: str) -> str:
-    """The TASK portion of a thrash verification_reason (the topic she's stuck on), stripped of the constant
+    """The TASK portion of a thrash verification_reason (the topic the agent is stuck on), stripped of the constant
     'Blocked… thrash:' / '. What would unblock it…' boilerplate so topic-matching sees the task, not the frame."""
     r = reason or ""
     if "thrash:" in r:
@@ -978,7 +1065,7 @@ def _embed_raw(embedder, text: str):
 
 async def _recent_thrash(pool, owner_agent: str, window: int,
                          *, isolated: bool = False) -> tuple[int, int, list]:
-    """Recent THRASH episodes (Michelle's 'dark room' — no-progress-no-clear-reason) over the last ``window``
+    """Recent THRASH episodes (the 'dark room' — no-progress-no-clear-reason) over the last ``window``
     episodes: returns (thrash_count, total_count, task_list) — the DISTINCT recent thrash TASK texts, each
     individually bounded (so a burst of unrelated long tasks can't truncate a still-in-window repeated topic
     out of the match — the review's P2; matched one-by-one, not as a truncated concatenation). The phrase
@@ -992,7 +1079,7 @@ async def _recent_thrash(pool, owner_agent: str, window: int,
     operational — enabling it on a shared graph additionally needs postmortem owner-stamping). Read-only,
     fail-open → (0,0,'')."""
     try:
-        if isolated:                                    # single-tenant: owner-stamped AND NULL-owned are hers
+        if isolated:                                    # single-tenant: owner-stamped AND NULL-owned are this agent's
             rows = await pool.fetch(
                 "SELECT verification_reason FROM symbol_episodes "
                 "WHERE owner_agent = $1 OR owner_agent IS NULL ORDER BY created_at DESC LIMIT $2",
@@ -1021,7 +1108,7 @@ async def _recent_thrash(pool, owner_agent: str, window: int,
 
 async def thrash_gate_for_decision(pool, owner_agent: str, context, *, embedder=None,
                                    action_ref=None, isolated: bool = False) -> list[dict]:
-    """Phase 2.4b Guard (Michelle's G1) — the hunch-INDEPENDENT verification-availability gate. When recent
+    """Phase 2.4b Guard (G1) — the hunch-INDEPENDENT verification-availability gate. When recent
     episodes show a run of THRASH (the 'dark room': no progress, no clear reason — distinct from an
     auth/capability 'wall', which is a verified, actionable Known Unknown), return ONE high-friction gate
     PROPOSITION for the host ('you've been going in circles here with no way to confirm progress — pause; a
@@ -1043,7 +1130,7 @@ async def thrash_gate_for_decision(pool, owner_agent: str, context, *, embedder=
     glob = density >= float(config.settings.reflection_guard_thrash_global_ratio)   # 'dizzy' — topic-agnostic
     floor = float(config.settings.reflection_surface_sim_floor)
     import asyncio
-    # SCOPED (Michelle's primary): is THIS turn about what she's been THRASHING on? Compare the current
+    # SCOPED (the primary trigger): is THIS turn about what the agent has been THRASHING on? Compare the current
     # context to EACH distinct recent thrash task (individually, so an unrelated burst can't hide a relevant
     # repeated topic — the review's P2) and take the max. Genuinely ties the trigger to the thrashing episodes
     # (not merely 'some failure hunch is relevant to the turn'). Embeds OFF the event loop.
@@ -1193,7 +1280,7 @@ async def record_influence(pool, owner_agent: str, kind: str, subject: str, *, a
 async def resolve_influence(pool, influence_id: int, cause: str, *, weight: float = 1.0,
                             score: bool = True, refute_reason: str | None = None) -> dict | None:
     """Resolve a pending influence with the outcome CAUSE (Phase 2.0) — the back half of the loop.
-    ``cause``: 'confirmed' | 'refuted' (score the hunch) | 'abstain'. ABSTAIN is Michelle's survivor-bias
+    ``cause``: 'confirmed' | 'refuted' (score the hunch) | 'abstain'. ABSTAIN is the survivor-bias
     guard: an execution failure UNRELATED to the hunch's claim (a 404/timeout/transient error) — the claim
     was never tested, so NOTHING is applied and the hunch is not punished. ``score=False`` resolves the
     ledger row (provenance) WITHOUT applying the strength delta — used when ONE judgment about a hunch
@@ -1266,7 +1353,7 @@ async def resolve_influence(pool, influence_id: int, cause: str, *, weight: floa
 
 async def record_efficacy(pool, influence_id: int, efficacy: str, *, reason: str | None = None,
                           count_trial: bool = True) -> bool:
-    """Modulate 2.3c (Michelle's D2): stamp the OPERATIONAL-UTILITY verdict on a strategy-bearing influence
+    """Modulate 2.3c: stamp the OPERATIONAL-UTILITY verdict on a strategy-bearing influence
     (`modulate` or `guard` — Guard carries the Modulate step, G4) — did applying the corrective strategy
     actually help? This NEVER touches the hunch's strength (that is
     ACCURACY, resolved separately). ``efficacy``: helped | neutral | hurt | untested. When ``count_trial``
@@ -1340,7 +1427,7 @@ async def consolidation_candidates(pool, owner_agent: str, *, cap: int | None = 
     """The validated hunch+strategy pairs eligible to GRADUATE into a durable procedure (2.5a): integrated
     FAILURE-kind hunches that carry a corrective_strategy, are WELL-ESTABLISHED (accuracy — live confidence
     >= 0.7, the top band), AND clear the EFFICACY gate (corrective_efficacy rate >= threshold over >= min
-    distinct trials — Michelle's C1 'mass requirement' that stops a lucky streak becoming a habit), and are
+    distinct trials — the C1 'mass requirement' that stops a lucky streak becoming a habit), and are
     NOT already consolidated. Ranked strongest-first. Read-only, fail-open → []."""
     rate_min = float(config.settings.reflection_consolidate_efficacy_rate)
     trials_min = int(config.settings.reflection_consolidate_min_trials)
@@ -1434,24 +1521,26 @@ async def _mint_consolidated_procedure(pool, owner_agent: str, candidate: dict, 
 
 
 async def consolidate_validated_hunches(pool, owner_agent: str, *, embedder=None,
-                                        learning_enabled: bool = False) -> int:
+                                        mint_enabled: bool = False) -> int:
     """Phase 2.5a — the capstone. Graduate validated hunch+strategy pairs (accurate AND efficacious) into
     durable procedures. SHADOW (learning off): LOG the proposed consolidations (Trigger / Action / Efficacy —
-    Michelle's ledger) and mint NOTHING. Learning on: mint a symbol_procedure per candidate + link it on the
+    the ledger) and mint NOTHING. Learning on: mint a symbol_procedure per candidate + link it on the
     hunch (consolidated_procedure_id — a PROVENANCE mark that this hunch has graduated). Bounded by
     reflection_consolidate_cap. NOTE (2.5a scope): the C2 single-voice RETIREMENT of the proposition (having
     Surface/Modulate/Guard skip a consolidated hunch) is deferred to 2.5b — because a symbol_procedure surfaces
     via `augment_search`, NOT via the chat deliberation path where the propositions inject, retiring the
     proposition now would leave a guidance gap. 2.5b wires the procedure into the same channel THEN retires the
     proposition (a clean hand-off, no orphaned retirement). Inert unless reflection_consolidate_enabled;
-    minting additionally requires reflection_learning_enabled AND procedures_enabled. Returns the number
-    minted (0 in shadow). Fail-open → 0."""
+    minting additionally requires ``mint_enabled`` (the dedicated reflection_consolidate_mint flag — 2.5b
+    DECOUPLED this from reflection_learning_enabled so "learn what WORKS → consolidate → practice" can run
+    while belief-STRENGTH learning stays guarded) AND procedures_enabled. Returns the number minted (0 in
+    shadow). Fail-open → 0."""
     if not config.settings.reflection_consolidate_enabled:
         return 0
     cands = await consolidation_candidates(pool, owner_agent)
     if not cands:
         return 0
-    if not learning_enabled:                             # SHADOW: log the ledger, mint nothing
+    if not mint_enabled:                                 # SHADOW: log the ledger, mint nothing
         for c in cands:
             log.info("[consolidation] PROPOSED (shadow): when '%s' → '%s' | efficacy rate=%.2f over %d "
                      "trials, conf=%.2f", str(c.get("observation") or c["subject"])[:80],
@@ -1591,12 +1680,82 @@ async def _llm_judge_hunches(backends: list, model: str, hunches: list[dict], di
     return out
 
 
+# ── Phase 2.3c+: link an injected step back to the pursuit it rode into, so efficacy is graded on the REAL
+#    outcome instead of defaulting to 'untested' off a generic digest (the untested-heavy verdict fix) ──────
+def _goal_id_from_action_ref(action_ref) -> int | None:
+    """Parse the goal id out of a 2.6 pursuit action_ref. The host encodes 'pursuit:<goalid>:<hex>' so the
+    resolver can trace an injected step to THIS pursuit's outcome; older/other forms ('pursuit:<hex>',
+    'surface:..', 'guard:..', 'modulate:..', an episode id) carry no goal → None. Never raises."""
+    if not action_ref or not isinstance(action_ref, str) or not action_ref.startswith("pursuit:"):
+        return None
+    parts = action_ref.split(":")
+    if len(parts) >= 3 and parts[1].isdigit():
+        return int(parts[1])
+    return None
+
+
+async def _strategy_application_evidence(pool, owner_agent: str, applications) -> dict:
+    """For each (goal_id, injected_at_epoch) a corrective step rode into, a one-line 'what came of it' — the
+    objective + the outcome of the SPECIFIC attempt the step was injected into: the goal's FIRST episode
+    at/after the injection time (NOT the latest — so a later retry can't be mis-credited, and an episode that
+    PREDATES the step is never judged as its result — the review's P2). Prefers the VERIFIED outcome (goal
+    resolution, else the episode's verified status) over the executor's raw self-report, and surfaces the
+    rejection reason, so a step that led to verification-FAILED work is never scored as a win (the review's
+    other P2). Keyed by (goal_id, injected_at). Owner-scoped, fail-open per item → {} (judge then falls back
+    to digest-only, i.e. the prior untested-default behaviour)."""
+    pairs = []
+    seen: set = set()
+    for g, t in applications:
+        if g is None or t is None:
+            continue
+        key = (int(g), float(t))
+        if key in seen:
+            continue
+        seen.add(key)
+        pairs.append(key)
+    if not pairs:
+        return {}
+    out: dict = {}
+    for gid, after in pairs:
+        try:
+            r = await pool.fetchrow(
+                "SELECT g.status AS gstatus, left(g.objective, 160) AS objective, "
+                "  e.outcome_status, e.status AS estatus, left(e.lessons, 240) AS lessons, "
+                "  left(e.error_text, 160) AS error_text, e.verification_reason "
+                "FROM symbol_goals g "
+                "LEFT JOIN LATERAL (SELECT outcome_status, status, lessons, error_text, verification_reason "
+                "                   FROM symbol_episodes ep WHERE ep.goal_id = g.id "
+                "                     AND ep.created_at >= to_timestamp($2) "
+                "                   ORDER BY ep.created_at ASC LIMIT 1) e ON TRUE "
+                "WHERE g.id = $1 AND (g.owner_agent = $3 OR g.owner_agent IS NULL)",
+                gid, after, owner_agent)
+        except Exception as e:  # noqa: BLE001 — evidence is additive; absence just means digest-only judging
+            log.debug("strategy application evidence read failed: %s", e)
+            continue
+        if r is None:
+            continue
+        verified = r["gstatus"] or r["estatus"]             # the TRUTH: goal resolution, else verified episode
+        raw = r["outcome_status"]                            # the executor's own self-report (may over-claim)
+        outcome = verified or raw or "in progress"
+        if verified and raw and raw != verified:            # self-report disagrees with verification → flag it
+            outcome = f"{verified} (self-reported {raw})"
+        line = f"pursuit of '{(r['objective'] or '').strip()}' → {outcome}"
+        # rejection reason FIRST so a rosy lesson can't hide why verification failed; lessons only otherwise.
+        extra = (r["verification_reason"] or r["error_text"] or r["lessons"] or "").strip().replace(chr(10), " ")
+        if extra:
+            line += f"; {extra}"
+        out[(gid, after)] = line
+    return out
+
+
 # ── Phase 2.3c: the efficacy judge — did the CORRECTIVE STEP help (separate from the hunch's accuracy) ──
 _EFFICACY_SYSTEM = (
     "You are judging whether a CORRECTIVE STEP you had given yourself actually HELPED — a question SEPARATE "
     "from whether the underlying pattern was real. For each item you have: the pattern you'd noticed about "
-    "yourself (`observation`), the concrete corrective step you offered yourself for it (`strategy`), and "
-    "your recent reasoning record. Judge the STEP's USEFULNESS, NOT the pattern's accuracy — a perfectly real "
+    "yourself (`observation`), the concrete corrective step you offered yourself for it (`strategy`), where it "
+    "was actually applied and what came of it (`applied` — the pursuit(s) this step rode into and their "
+    "outcome; may be empty), and your recent reasoning record. When `applied` is present, weigh it FIRST — it "
+    "is the direct outcome of using this step. Judge the STEP's USEFULNESS, NOT the pattern's accuracy — a perfectly real "
     "pattern can carry a useless or even counterproductive fix. Return one verdict per `i`:\n"
     "- 'helped' — the record shows you took an action CONSISTENT with the strategy AND it improved the "
     "outcome (a failure avoided, a loop broken, progress unblocked, uncertainty cut).\n"
@@ -1628,7 +1787,7 @@ async def _llm_judge_efficacy(backends: list, model: str, items: list[dict], dig
                               timeout_s: float) -> dict | None:
     """One LLM call → {index: {efficacy, reason}} for modulate hunches (order-aligned with ``items``, each
     {observation, strategy}), judged against the reasoning digest. Separate from the accuracy judge so the
-    'did the pattern hold' question never contaminates the 'did the fix help' question (Michelle's D2). Keyed
+    'did the pattern hold' question never contaminates the 'did the fix help' question. Keyed
     by INDEX. Returns None on FAILURE (timeout/backend/parse) so the caller can leave efficacy unstamped and
     retry — distinct from a genuine empty result. Conservative (untested-default)."""
     import asyncio
@@ -1646,6 +1805,9 @@ async def _llm_judge_efficacy(backends: list, model: str, items: list[dict], dig
     for i, it in enumerate(items):
         entry = {"i": i, "observation": str(it.get("observation") or "")[:_FIELD_CAP],
                  "strategy": str(it.get("strategy") or "")[:_FIELD_CAP]}
+        applied = str(it.get("applied") or "")[:_FIELD_CAP * 2]   # outcome evidence earns a larger cap
+        if applied:
+            entry["applied"] = applied
         enc = len(_json.dumps(entry))
         if listing and used + enc > _BUDGET:            # stop at the first overflow; keep the whole prefix
             break
@@ -1698,7 +1860,7 @@ async def resolve_surface_influences(pool, owner_agent: str, backends: list, mod
     DECISION-TIME influences (rung 'surface', 'modulate' AND 'guard') against the agent's reasoning record and
     resolve them (confirmed / refuted / abstain, conservative). All three rungs score HUNCH ACCURACY the same
     way — Surface asks 'did I heed/ignore X and did it bear out', Modulate 'did the pattern the corrective step
-    targets hold', Guard 'did the well-established failure recur, or did a reasoned bypass succeed' (Michelle's
+    targets hold', Guard 'did the well-established failure recur, or did a reasoned bypass succeed' (the
     G3 quiet-it: a bypass-success is 'the failure did NOT hold this time' → refute → the hunch fades out of the
     well-established band, so an over-cautious Guard stops firing). One judgment per HUNCH scores it at most
     once even if it was surfaced AND modulated AND guarded across turns (the sibling influences resolve as
@@ -1709,7 +1871,8 @@ async def resolve_surface_influences(pool, owner_agent: str, backends: list, mod
     try:
         await _ensure_table(pool)
         rows = await pool.fetch(
-            "SELECT i.id, i.obs_kind, i.obs_subject, i.rung, i.injected_strategy, o.observation, o.reasoning "
+            "SELECT i.id, i.obs_kind, i.obs_subject, i.rung, i.injected_strategy, i.action_ref, i.created_at, "
+            "o.observation, o.reasoning "
             "FROM symbol_self_observation_influences i "
             "JOIN symbol_self_observations o ON o.owner_agent = i.owner_agent "
             "  AND o.kind = i.obs_kind AND o.subject = i.obs_subject "
@@ -1724,19 +1887,23 @@ async def resolve_surface_influences(pool, owner_agent: str, backends: list, mod
     details: dict = {}
     strategy_ids: dict = {}                             # 2.3c/2.4a: strategy-bearing influence ids per hunch
     strategies: dict = {}                               # 2.3c: the injected corrective strategy per hunch
+    applied_goals: dict = {}                            # 2.3c+: goal ids a step rode into, per hunch (ASC → recent last)
     for r in rows:
         key = _norm_key(r["obs_kind"], r["obs_subject"])
         by_hunch.setdefault(key, []).append(int(r["id"]))
         details.setdefault(key, {"kind": key[0], "subject": key[1],
                                  "observation": r["observation"], "reasoning": r["reasoning"]})
         # efficacy applies to any influence that ACTUALLY INJECTED a corrective step — Modulate (always) and
-        # Guard when it carried one (Michelle's G4). Keyed on the INFLUENCE's injected_strategy, not the
+        # Guard when it carried one (G4). Keyed on the INFLUENCE's injected_strategy, not the
         # observation's current one, so a stepless Guard is never credited a phantom step and a strategy
         # derived AFTER this injection can't corrupt the rollup (the review's P2). Surface never has a step.
         if r["rung"] in ("modulate", "guard") and r["injected_strategy"]:
             strategy_ids.setdefault(key, []).append(int(r["id"]))
             if key not in strategies:
                 strategies[key] = r["injected_strategy"]
+            _gid = _goal_id_from_action_ref(r["action_ref"])    # autonomous-pursuit step → its own outcome (2.3c+)
+            if _gid is not None:
+                applied_goals.setdefault(key, []).append((_gid, r["created_at"]))
     digest = await _gather_reasoning_digest(pool, owner_agent, isolated=isolated)
     if _digest_is_thin(digest):                         # nothing to judge against yet — leave pending (LOW-4)
         return 0
@@ -1744,14 +1911,22 @@ async def resolve_surface_influences(pool, owner_agent: str, backends: list, mod
     verdicts = await _llm_judge_hunches(backends, model, [details[k] for k in keys], digest, timeout_s)
     if verdicts is None:                                # judge FAILED (not all-abstain) — leave the batch
         return 0                                        # pending for the next tick (HIGH-1), don't burn it
-    # 2.3c efficacy (Michelle's D2): a SEPARATE judgment, same resolver pass + same digest, over just the
+    # 2.3c efficacy: a SEPARATE judgment, same resolver pass + same digest, over just the
     # modulate hunches that carry a strategy — 'did the corrective step help?' It never moves the belief; it
     # bumps the strategy's durable utility rollup and feeds 2.5 Consolidation. Best-effort: a judge failure
     # leaves efficacy unstamped (the accuracy resolution below still runs) — a lost trial, not a lost belief.
     eff_keys = [k for k in keys if strategies.get(k)]
     eff_verdicts: dict = {}
     if eff_keys:
-        eff_items = [{"observation": details[k]["observation"], "strategy": strategies[k]} for k in eff_keys]
+        # 2.3c+: surface what actually came of each step in the pursuit(s) it rode into, so the judge grades on
+        # the real outcome (helped/hurt) rather than defaulting to 'untested' off the generic digest.
+        all_pairs = [p for k in eff_keys for p in applied_goals.get(k, [])]
+        evidence = await _strategy_application_evidence(pool, owner_agent, all_pairs)
+        eff_items = []
+        for k in eff_keys:
+            apps = [evidence[p] for p in reversed(applied_goals.get(k, [])) if p in evidence][:3]  # recent first
+            eff_items.append({"observation": details[k]["observation"], "strategy": strategies[k],
+                              "applied": " | ".join(apps)})
         eff_raw = await _llm_judge_efficacy(backends, model, eff_items, digest, timeout_s)
         if eff_raw:
             eff_verdicts = {eff_keys[i]: ev for i, ev in eff_raw.items() if 0 <= i < len(eff_keys)}
@@ -1779,7 +1954,7 @@ async def resolve_surface_influences(pool, owner_agent: str, backends: list, mod
 # ── Phase 2.2: the Probe — pick the "unstable middle" and design falsification experiments ──────────
 def _select_unstable_middle(rows: list, now: float, cap: int) -> list[dict]:
     """Pure: from candidate observations (each with strength/evidence_count/last_reinforced +
-    failure_proximity), keep those in the MODERATE confidence band AND near a failure cluster (Michelle's
+    failure_proximity), keep those in the MODERATE confidence band AND near a failure cluster (the
     'edges where I'm fluently wrong'), ranked by failure-proximity, top-``cap``. Testable without a DB."""
     band_lo = float(config.settings.reflection_probe_band_lo)
     band_hi = float(config.settings.reflection_probe_band_hi)
@@ -1902,7 +2077,7 @@ async def _llm_design_probes(backends: list, model: str, candidates: list[dict],
         if isinstance(p, dict) and isinstance(p.get("i"), int) and 0 <= p["i"] < n \
                 and (p.get("claim") or p.get("plan")):
             # interference defaults to 'high' when missing/unrecognised — conservative: an unclassified
-            # probe is treated as observer-effect-risky and flagged for review (Michelle's Probe-to-State).
+            # probe is treated as observer-effect-risky and flagged for review (the Probe-to-State constraint).
             interference = "low" if p.get("interference") == "low" else "high"
             out[p["i"]] = {"claim": (p.get("claim") or "").strip()[:500],
                            "plan": (p.get("plan") or "").strip()[:800], "interference": interference}
@@ -2088,7 +2263,7 @@ async def _llm_run_probe(backends: list, model: str, proposal: dict, digest: dic
 
 async def run_probe_execution(pool, owner_agent: str, backends: list, model: str, *, embedder=None) -> int:
     """Phase 2.2a′: EXECUTE open LOW-INTERFERENCE probe proposals and close the loop through the learning
-    spine. The HARD GATE (Michelle's Probe-to-State / observer-effect constraint): only ``interference='low'``
+    spine. The HARD GATE (the Probe-to-State / observer-effect constraint): only ``interference='low'``
     proposals are ever selected — a high-interference (or unclassified→NULL) probe is NEVER auto-run, because
     it could force its own hunch true by mutating what it measures. Each selected probe is adjudicated
     read-only against the reasoning record (a pre-registered falsification test), recorded as a probe
@@ -2158,8 +2333,8 @@ async def run_probe_execution(pool, owner_agent: str, backends: list, model: str
     return n
 
 
-# ── Phase 2.3: Modulate — pre-derive a bespoke corrective STRATEGY off the hot path (Michelle's D1(b)) ──
-# The primitives a corrective strategy embodies. "raise-effort" is DELIBERATELY absent (Michelle: "a
+# ── Phase 2.3: Modulate — pre-derive a bespoke corrective STRATEGY off the hot path (D1(b)) ──
+# The primitives a corrective strategy embodies. "raise-effort" is DELIBERATELY absent ("a
 # direction, not a strategy — a somatic command that leads to the very hollow-thinking we're avoiding");
 # effort stays a LATENT property of the other five, never a standalone instruction.
 _MODULATE_PRIMITIVES = ("verify", "decompose", "try-alternative", "ask", "constrain")
@@ -2239,7 +2414,7 @@ async def _llm_derive_strategies(backends: list, model: str, hunches: list[dict]
 
 async def derive_corrective_strategies(pool, owner_agent: str, backends: list, model: str, *,
                                        max_items: int | None = None) -> int:
-    """Phase 2.3 Modulate (off-path producer, Michelle's D1(b)): for INTEGRATED approach-bearing hunches
+    """Phase 2.3 Modulate (off-path producer, D1(b)): for INTEGRATED approach-bearing hunches
     (the failure-derived kinds — bias/contradiction/calibration/drift) that carry a reasoning account but no
     corrective strategy yet, derive a bespoke one-line corrective step in the calm reflection tick and STORE
     it on the observation — so the HOT path can later inject something concrete-to-the-pattern (never a

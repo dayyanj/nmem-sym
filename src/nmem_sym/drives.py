@@ -292,7 +292,7 @@ def _is_starved_simmer_drive(spec: "drive_registry.DriveSpec", decay_rate: float
 def _apply_starved_simmer(spec: "drive_registry.DriveSpec", params: DriveParams) -> DriveParams:
     """RC2: soften the DIFFUSE decay for a starved drive (``_is_starved_simmer_drive``) so weak/
     infrequent event pressure LINGERS long enough to accumulate toward threshold instead of draining
-    between events (Michelle's 'simmer' — boredom → purposeful investigation without a sudden event).
+    between events (the 'simmer' — boredom → purposeful investigation without a sudden event).
 
     Softening scales the net-drain MARGIN above passive input, NOT the raw decay:
     ``new_decay = passive_rate + (decay_rate - passive_rate) * factor``. This keeps net drift STRICTLY
@@ -903,7 +903,7 @@ class DriveAccumulator:
         The concern aggregate IS still bounded at the arbitration cap — this is what tames the
         always-on curiosity-mirror channel (novelty's concern aggregate otherwise pins at
         ``max_pressure`` regardless of genuine need, per ``novelty_concern_cap``); a concern-backed
-        drive (a contradiction/speculation flood) therefore still registers in mood (Michelle's
+        drive (a contradiction/speculation flood) therefore still registers in mood (the
         'stoic/numb' case) without a mirror runaway. Diffuse-only when there is no concern store."""
         if self.concerns is None:
             return min(drive.params.max_pressure, drive.pressure)
@@ -1144,8 +1144,8 @@ class DriveAccumulator:
         # pressure ABOVE the ceiling each tick via a NON-CREDIT relieve (Drive.relieve — no maturity
         # credit, no _record_discharge), so the felt floor sits at the ceiling (still elevated, still
         # signals a standing social need) instead of pinning at max. ⚠ This relaxes social WITHOUT
-        # reciprocation — contra the non-instrumentality invariant + Michelle's 'phantom > hallucinated'
-        # — hence default OFF, Michelle-validated. In practice not abrupt: diffuse resets to 0 on
+        # reciprocation — contra the non-instrumentality invariant + the 'phantom > hallucinated'
+        # principle — hence default OFF. In practice not abrupt: diffuse resets to 0 on
         # restart, so social re-accumulates UP to the ceiling and this just holds it there. The
         # legitimate reciprocation discharge (warm reply → discharge_drive) is unaffected.
         if config.settings.drives_social_floor_relief:

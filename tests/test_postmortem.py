@@ -101,13 +101,13 @@ async def test_active_writes_and_forwards_fields(_lesson, monkeypatch):
     pool = _Pool(rows=[_ep(id=9, goal=7)])
     out = await postmortem.distill_failures(
         pool, _Emb(), backends=["http://x"], model="m",
-        agent_id="michelle", mode="active")
+        agent_id="agent_m", mode="active")
     assert out["written"] == 1
     k = wrote[0]
     assert k["failure_class"] == "external_precondition"
     assert k["remedy"] == "capability_gap"        # external_precondition → capability_gap
     assert k["episode_id"] == 9
-    assert k["agent_id"] == "michelle"
+    assert k["agent_id"] == "agent_m"
     assert k["recovery_action"] == "obtain a session"
     assert _stamped(pool)
 
@@ -136,10 +136,10 @@ async def test_owner_scoped_when_agent_id_given(_lesson, monkeypatch):
 
     pool = _Pool(rows=[_ep(id=1)])
     await postmortem.distill_failures(
-        pool, _Emb(), backends=["http://x"], model="m", agent_id="michelle", mode="active")
+        pool, _Emb(), backends=["http://x"], model="m", agent_id="agent_m", mode="active")
     sql, args = pool.fetches[0]
     assert "owner_agent = $2" in sql
-    assert args == (20, "michelle")           # (limit, agent_id)
+    assert args == (20, "agent_m")           # (limit, agent_id)
 
     pool2 = _Pool(rows=[_ep(id=2)])
     await postmortem.distill_failures(
@@ -180,7 +180,7 @@ async def test_transient_remedy_error_does_not_stamp(_lesson, monkeypatch):
     monkeypatch.setattr(remedy, "apply_remedy", remedy_errors)
     pool = _Pool(rows=[_ep(id=21)])
     out = await postmortem.distill_failures(
-        pool, _Emb(), backends=["http://x"], model="m", agent_id="michelle", mode="active")
+        pool, _Emb(), backends=["http://x"], model="m", agent_id="agent_m", mode="active")
     assert out["written"] == 1                            # lesson DID persist
     assert not _stamped(pool)                             # but episode NOT retired — retry
 
@@ -197,7 +197,7 @@ async def test_deterministic_remedy_error_still_stamps(_lesson, monkeypatch):
     monkeypatch.setattr(remedy, "apply_remedy", remedy_errors)
     pool = _Pool(rows=[_ep(id=23)])
     out = await postmortem.distill_failures(
-        pool, _Emb(), backends=["http://x"], model="m", agent_id="michelle", mode="active")
+        pool, _Emb(), backends=["http://x"], model="m", agent_id="agent_m", mode="active")
     assert out["written"] == 1
     assert _stamped(pool)                                 # retired — no unbounded retry loop
 
@@ -214,6 +214,6 @@ async def test_terminal_remedy_outcome_still_stamps(_lesson, monkeypatch):
     monkeypatch.setattr(remedy, "apply_remedy", remedy_ok)
     pool = _Pool(rows=[_ep(id=22)])
     out = await postmortem.distill_failures(
-        pool, _Emb(), backends=["http://x"], model="m", agent_id="michelle", mode="active")
+        pool, _Emb(), backends=["http://x"], model="m", agent_id="agent_m", mode="active")
     assert out["written"] == 1
     assert _stamped(pool)                                 # retired normally

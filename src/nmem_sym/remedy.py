@@ -64,7 +64,7 @@ _MISSING_MARKERS = ("not found", "does not exist", "no such", "404", "could not 
 # a misclassification (a not-found goal_id / empty search / bad arg the LLM distilled with confabulated
 # "needs a credential/token/permission" language). Bucketing those as auth:<tool> durably suppressed
 # the tool's topic AND seeded a "I lack an access token" confabulation into the symbol graph (live
-# Michelle+Timmy, 2026-09-29). A genuinely-ABSENT tool (e.g. pursue_knowledge not wired) is still a
+# reference deployments, 2026-09-29). A genuinely-ABSENT tool (e.g. pursue_knowledge not wired) is still a
 # real capability gap — it stays missing:/cap:, which does NOT carry the credential framing — so this
 # only strips the auth/net/fs FAMILIES, never the missing-capability path. Not exhaustive by design:
 # an unknown tool is treated as auth-capable (conservative — only KNOWN-internal tools are exempted).
@@ -169,7 +169,7 @@ def _structural_boundary(lesson: dict) -> bool:
 
 async def _is_thrashing(pool, agent_id: str, goal_id) -> bool:
     """T123 v2 slice 3: is this goal THRASHING — repeatedly failing the SAME way despite 'different
-    strategies' (Michelle's illusion-of-agency)? One pgvector query, no re-embed: cluster the goal's
+    strategies' (the illusion-of-agency)? One pgvector query, no re-embed: cluster the goal's
     symbol_failures around its MOST-RECENT signature and SUM seen_count over that cluster; a sum ≥
     giveup_thrash_attempts is repetition, not novelty (the seen_count weighting also folds in the
     somatic-marker/INTENSITY signal). Fails OPEN to False (no history / no failure table → normal

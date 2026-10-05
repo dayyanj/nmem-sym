@@ -24,7 +24,7 @@ pytestmark = [
     pytest.mark.asyncio,
 ]
 _MIG = os.path.join(os.path.dirname(os.path.dirname(__file__)), "src", "nmem_sym", "migrations")
-_OWNER = "michelle"
+_OWNER = "agent_m"
 _V1 = [1.0] + [0.0] * 383
 _V2 = [0.0, 1.0] + [0.0] * 382
 
@@ -112,7 +112,7 @@ async def test_scout_inert_when_v2_off(conn, monkeypatch):
 
 
 async def test_scout_caps_reactivations_per_cycle(conn, _v2_on, monkeypatch):
-    """Re-awakening-storm guard (Michelle's watch-item): the scout un-shelves at most
+    """Re-awakening-storm guard (Agent_M's watch-item): the scout un-shelves at most
     giveup_rescout_max_per_cycle goals per cycle; the rest stay shelved (still env-eligible) and
     reopen next cycle."""
     monkeypatch.setattr(sym_config.settings, "giveup_rescout_max_per_cycle", 2)

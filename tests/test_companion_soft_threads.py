@@ -223,7 +223,7 @@ async def test_ceiling_zero_disables_pass_without_llm(bridge_soft, monkeypatch):
 @pytest.mark.asyncio
 async def test_recall_joins_entity_and_ltm(bridge_soft):
     b, pool = bridge_soft
-    b._agent_id = "agent-a"                          # a named owner → the LTM person_note is reachable
+    b._agent_id = "agent_a"                          # a named owner → the LTM person_note is reachable
     b._memory = _mem({"person:alice": ["dossier one", "dossier two"]},
                      notes={"conversations_with_person:alice": "About Alice: the note"})
     text = await b._recall_person_content("person:alice")

@@ -1,7 +1,7 @@
 """Guardrail: BridgeConfig / PredictionConfig defaults must not drift.
 
-These dataclasses are consumed by 6+ downstream apps (nmem-immune, physics-advisor,
-acme-refinery, simcorp-agent, emergent-measurement, acme-medical-viewer). Several fields
+These dataclasses are consumed by 6+ downstream apps (nmem-immune, research agents,
+a reference deployment, a finance agent, a research deployment, a medical-viewer agent). Several fields
 were made env-sourceable (default now reads a config global) so a host can configure
 nmem-sym entirely from the environment — but the DEFAULT VALUE (env unset) must stay exactly
 what it was, or those consumers silently change behavior. This test pins the defaults.

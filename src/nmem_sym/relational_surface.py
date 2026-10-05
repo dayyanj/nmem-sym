@@ -111,7 +111,7 @@ def compute_directive(stance: list[StanceItem], *, max_boost: float | None = Non
 #
 # The eval proved that applying the situated boost as a plain re-rank of the attended
 # set (priority = base + boost) erodes the novelty budget REGARDLESS of boost size:
-# michelle's salience is saturated (73% of activated nodes at ≥0.99), so any positive
+# a reference deployment's salience is saturated (73% of activated nodes at ≥0.99), so any positive
 # boost tie-breaks against equally-scored novel nodes and evicts them (displacement
 # plateaus ~0.33, never passing the gate). Shrinking the boost cannot fix it.
 #

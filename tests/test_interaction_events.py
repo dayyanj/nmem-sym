@@ -110,11 +110,11 @@ async def test_disabled_by_default_is_noop(monkeypatch):
     monkeypatch.setattr(cfg.settings, "relational_self_enabled", False)
     pool = FakePool()
     ok = await record_interaction_event(
-        pool, event_id="episode:1", owner_agent="michelle",
-        counterpart_ref="dj-ai", counterpart_type="agent", outcome="relied_on")
+        pool, event_id="episode:1", owner_agent="agent_m",
+        counterpart_ref="agent_a", counterpart_type="agent", outcome="relied_on")
     assert ok is False
     assert pool.rows == []
-    assert await unconsumed_events(pool, owner_agent="michelle") == []
+    assert await unconsumed_events(pool, owner_agent="agent_m") == []
 
 
 # ── idempotency on event_id ───────────────────────────────────────────────
@@ -123,12 +123,12 @@ async def test_disabled_by_default_is_noop(monkeypatch):
 async def test_record_is_idempotent_on_event_id(on):
     pool = FakePool()
     first = await record_interaction_event(
-        pool, event_id="episode:42", owner_agent="michelle",
-        counterpart_ref="dj-ai", counterpart_type="agent",
+        pool, event_id="episode:42", owner_agent="agent_m",
+        counterpart_ref="agent_a", counterpart_type="agent",
         role="beneficiary", outcome="relied_on", domain="reasoning", valence=0.8)
     dup = await record_interaction_event(
-        pool, event_id="episode:42", owner_agent="michelle",
-        counterpart_ref="dj-ai", counterpart_type="agent",
+        pool, event_id="episode:42", owner_agent="agent_m",
+        counterpart_ref="agent_a", counterpart_type="agent",
         role="beneficiary", outcome="relied_on", domain="reasoning", valence=0.8)
     assert first is True
     assert dup is False                       # re-emitting the same outcome is a no-op
@@ -151,15 +151,15 @@ async def test_missing_keys_rejected(on):
 async def test_counterpart_can_be_a_tool_or_domain(on):
     pool = FakePool()
     await record_interaction_event(
-        pool, event_id="episode:7", owner_agent="michelle",
+        pool, event_id="episode:7", owner_agent="agent_m",
         counterpart_ref="writer-27b", counterpart_type="tool",
         role="operator", outcome="failed", domain="content", valence=-0.6,
         source_kind="episode", source_ref={"episode_id": 7})
     await record_interaction_event(
-        pool, event_id="episode:8", owner_agent="michelle",
+        pool, event_id="episode:8", owner_agent="agent_m",
         counterpart_ref="content-pipeline", counterpart_type="domain",
         role="actor", outcome="succeeded", domain="content", valence=0.4)
-    evs = await unconsumed_events(pool, owner_agent="michelle")
+    evs = await unconsumed_events(pool, owner_agent="agent_m")
     kinds = {e.counterpart_type for e in evs}
     assert kinds == {"tool", "domain"}
     tool_ev = next(e for e in evs if e.counterpart_type == "tool")
@@ -173,29 +173,29 @@ async def test_counterpart_can_be_a_tool_or_domain(on):
 @pytest.mark.asyncio
 async def test_unconsumed_scan_is_owner_scoped_and_ordered(on):
     pool = FakePool()
-    await record_interaction_event(pool, event_id="e:1", owner_agent="michelle",
+    await record_interaction_event(pool, event_id="e:1", owner_agent="agent_m",
                                    counterpart_ref="founder", outcome="approved")
-    await record_interaction_event(pool, event_id="e:2", owner_agent="michelle",
+    await record_interaction_event(pool, event_id="e:2", owner_agent="agent_m",
                                    counterpart_ref="founder", outcome="corrected")
-    await record_interaction_event(pool, event_id="e:3", owner_agent="dj-ai",
+    await record_interaction_event(pool, event_id="e:3", owner_agent="agent_a",
                                    counterpart_ref="founder", outcome="approved")
-    evs = await unconsumed_events(pool, owner_agent="michelle")
+    evs = await unconsumed_events(pool, owner_agent="agent_m")
     assert [e.event_id for e in evs] == ["e:1", "e:2"]   # oldest-first, scoped to owner
 
 
 @pytest.mark.asyncio
 async def test_mark_consumed_is_exactly_once(on):
     pool = FakePool()
-    await record_interaction_event(pool, event_id="e:1", owner_agent="michelle",
+    await record_interaction_event(pool, event_id="e:1", owner_agent="agent_m",
                                    counterpart_ref="founder", outcome="approved")
-    await record_interaction_event(pool, event_id="e:2", owner_agent="michelle",
+    await record_interaction_event(pool, event_id="e:2", owner_agent="agent_m",
                                    counterpart_ref="founder", outcome="corrected")
 
     first = await mark_consumed(pool, ["e:1", "e:2"])
     second = await mark_consumed(pool, ["e:1", "e:2"])   # re-run over same window
     assert first == 2
     assert second == 0                                   # frequency-independent
-    assert await unconsumed_events(pool, owner_agent="michelle") == []
+    assert await unconsumed_events(pool, owner_agent="agent_m") == []
 
 
 # ── per-relationship history ──────────────────────────────────────────────
@@ -203,21 +203,21 @@ async def test_mark_consumed_is_exactly_once(on):
 @pytest.mark.asyncio
 async def test_events_for_pair_scopes_by_counterpart_and_domain(on):
     pool = FakePool()
-    await record_interaction_event(pool, event_id="e:1", owner_agent="michelle",
+    await record_interaction_event(pool, event_id="e:1", owner_agent="agent_m",
                                    counterpart_ref="founder", outcome="approved",
                                    domain="outreach")
-    await record_interaction_event(pool, event_id="e:2", owner_agent="michelle",
+    await record_interaction_event(pool, event_id="e:2", owner_agent="agent_m",
                                    counterpart_ref="founder", outcome="corrected",
                                    domain="engineering")
-    await record_interaction_event(pool, event_id="e:3", owner_agent="michelle",
-                                   counterpart_ref="dj-ai", outcome="relied_on",
+    await record_interaction_event(pool, event_id="e:3", owner_agent="agent_m",
+                                   counterpart_ref="agent_a", outcome="relied_on",
                                    domain="reasoning")
 
-    all_founder = await events_for_pair(pool, owner_agent="michelle",
+    all_founder = await events_for_pair(pool, owner_agent="agent_m",
                                         counterpart_ref="founder")
-    assert {e.event_id for e in all_founder} == {"e:1", "e:2"}   # not dj-ai
+    assert {e.event_id for e in all_founder} == {"e:1", "e:2"}   # not agent_a
 
-    outreach = await events_for_pair(pool, owner_agent="michelle",
+    outreach = await events_for_pair(pool, owner_agent="agent_m",
                                      counterpart_ref="founder", domain="outreach")
     assert [e.event_id for e in outreach] == ["e:1"]             # domain-scoped
 

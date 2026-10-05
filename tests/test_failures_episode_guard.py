@@ -201,15 +201,15 @@ async def test_owner_normalization_preserves_distilled_marker():
             reason_failed="root cause D", recovery_action="fix D", preventative_rule="avoid D",
             failure_class="wrong_strategy", remedy="remedy-D", episode_id=100,
             distilled=True, agent_id="")
-        await owner_normalize.normalize_owner_scope(conn, "michelle")
+        await owner_normalize.normalize_owner_scope(conn, "agent_m")
         assert await conn.fetchval(
-            "SELECT distilled FROM symbol_failures WHERE agent_id='michelle' "
+            "SELECT distilled FROM symbol_failures WHERE agent_id='agent_m' "
             "AND situation_key='web_research|7'") is True           # marker carried across the fold
         await failures.record_failure(              # raw recurrence under the owner
             conn, _Emb(), action_type="web_research", goal_id=7, failure_signature="sig-raw",
-            reason_failed="raw error", agent_id="michelle")
+            reason_failed="raw error", agent_id="agent_m")
         r = await conn.fetchrow(
-            "SELECT reason_failed, recovery_action FROM symbol_failures WHERE agent_id='michelle'")
+            "SELECT reason_failed, recovery_action FROM symbol_failures WHERE agent_id='agent_m'")
         assert r["reason_failed"] == "root cause D"                 # protection held
         assert r["recovery_action"] == "fix D"
     finally:
@@ -229,22 +229,22 @@ async def test_owner_fold_collision_keeps_owner_marker():
         await failures._ensure_table(conn)
         await failures.record_failure(              # owner already has a RAW row for this situation
             conn, _Emb(), action_type="web_research", goal_id=7, failure_signature="sig-ownerraw",
-            reason_failed="owner raw error", agent_id="michelle")
+            reason_failed="owner raw error", agent_id="agent_m")
         await failures.record_failure(              # a legacy '' DISTILLED lesson, same situation
             conn, _Emb(), action_type="web_research", goal_id=7, failure_signature="sig-D",
             reason_failed="cause D", recovery_action="fix D", preventative_rule="avoid D",
             failure_class="wrong_strategy", remedy="remedy-D", episode_id=100,
             distilled=True, agent_id="")
-        await owner_normalize.normalize_owner_scope(conn, "michelle")
+        await owner_normalize.normalize_owner_scope(conn, "agent_m")
         row = await conn.fetchrow(
-            "SELECT reason_failed, distilled FROM symbol_failures WHERE agent_id='michelle'")
+            "SELECT reason_failed, distilled FROM symbol_failures WHERE agent_id='agent_m'")
         assert row["distilled"] is False                 # owner's raw marker, not falsely protected
         assert row["reason_failed"] == "owner raw error" # owner fields won
         await failures.record_failure(              # a later raw recurrence CAN still refresh reason
             conn, _Emb(), action_type="web_research", goal_id=7, failure_signature="sig-raw2",
-            reason_failed="newer raw error", agent_id="michelle")
+            reason_failed="newer raw error", agent_id="agent_m")
         assert await conn.fetchval(
-            "SELECT reason_failed FROM symbol_failures WHERE agent_id='michelle'") == "newer raw error"
+            "SELECT reason_failed FROM symbol_failures WHERE agent_id='agent_m'") == "newer raw error"
     finally:
         await conn.execute("DROP TABLE IF EXISTS symbol_failures")
         await conn.close()
@@ -267,9 +267,9 @@ async def test_owner_normalization_upgrades_schema_first():
             "INSERT INTO symbol_failures (agent_id, situation_key, failure_signature, reason_failed, "
             "recovery_action, episode_id) VALUES ('', 'web_research|7', 'sig', 'old cause', 'old fix', 100)")
         failures._table_ready = False              # nothing has ensured the CURRENT schema yet
-        await owner_normalize.normalize_owner_scope(conn, "michelle")   # must self-upgrade + move
+        await owner_normalize.normalize_owner_scope(conn, "agent_m")   # must self-upgrade + move
         row = await conn.fetchrow(
-            "SELECT distilled FROM symbol_failures WHERE agent_id='michelle' "
+            "SELECT distilled FROM symbol_failures WHERE agent_id='agent_m' "
             "AND situation_key='web_research|7'")
         assert row is not None and row["distilled"] is True   # row moved AND its marker backfilled
     finally:

@@ -93,10 +93,10 @@ async def test_build_card_composes_filtered_caps_and_reputation(monkeypatch):
     monkeypatch.setattr("nmem_sym.planning.live_descriptors", fake_live)
     monkeypatch.setattr("nmem_sym.relational_consolidator.relational_edges_for_owner", fake_edges)
 
-    card = await build_card(None, agent_id="michelle", display_name="Michelle",
+    card = await build_card(None, agent_id="agent_m", display_name="Agent_M",
                             issued_ts=1000.0, ttl_seconds=1800)
-    assert card["v"] == xd.CARD_VERSION and card["agent_id"] == "michelle"
-    assert card["display_name"] == "Michelle" and card["issued_ts"] == 1000.0
+    assert card["v"] == xd.CARD_VERSION and card["agent_id"] == "agent_m"
+    assert card["display_name"] == "Agent_M" and card["issued_ts"] == 1000.0
     names = [c["name"] for c in card["capabilities"]]
     assert names == ["web_search"]                 # only the advertisable one
     assert "action_schema" not in card["capabilities"][0]
@@ -121,8 +121,8 @@ async def test_build_card_owner_scopes_reads_distinct_from_advertised_id(monkeyp
 
     monkeypatch.setattr("nmem_sym.planning.live_descriptors", fake_live)
     monkeypatch.setattr("nmem_sym.relational_consolidator.relational_edges_for_owner", fake_edges)
-    card = await build_card(None, agent_id="michelle-route", owner="")
-    assert card["agent_id"] == "michelle-route"           # advertised = routable id
+    card = await build_card(None, agent_id="agent_m-route", owner="")
+    assert card["agent_id"] == "agent_m-route"           # advertised = routable id
     assert seen["caps_scope"] == "" and seen["rep_scope"] == ""   # both reads scoped to owner, not id
     assert [c["name"] for c in card["capabilities"]] == ["ask"]
 
@@ -225,8 +225,8 @@ def test_is_fresh_rejects_non_finite():
 
 
 def test_peer_recipient_from_card_projection():
-    r = xd.peer_recipient_from_card(_card("djai", caps=[{"name": "web_search"}, {"name": "summarize"}]))
-    assert r is not None and r.kind == "peer" and r.id == "djai"
+    r = xd.peer_recipient_from_card(_card("agent_b", caps=[{"name": "web_search"}, {"name": "summarize"}]))
+    assert r is not None and r.kind == "peer" and r.id == "agent_b"
     assert r.can_do == ["web_search", "summarize"] and r.present_now is True
     assert xd.peer_recipient_from_card({"capabilities": []}) is None   # no agent_id → None
 
@@ -235,15 +235,15 @@ def test_peer_recipient_from_card_projection():
 async def test_upsert_and_list_newer_wins(monkeypatch):
     monkeypatch.setattr(xd, "_dir_ready", False)
     pool = _DirPool()
-    assert await xd.upsert_peer_card(pool, owner_agent="michelle", card=_card("djai", issued_ts=100.0), received_at=1000.0) is True
+    assert await xd.upsert_peer_card(pool, owner_agent="agent_m", card=_card("agent_b", issued_ts=100.0), received_at=1000.0) is True
     # a STALER card (lower issued_ts) must NOT overwrite
-    await xd.upsert_peer_card(pool, owner_agent="michelle", card=_card("djai", caps=[{"name": "STALE"}], issued_ts=50.0), received_at=1001.0)
-    cards = await xd.list_peer_cards(pool, owner_agent="michelle", now=1010.0)
-    assert len(cards) == 1 and cards[0]["agent_id"] == "djai"
+    await xd.upsert_peer_card(pool, owner_agent="agent_m", card=_card("agent_b", caps=[{"name": "STALE"}], issued_ts=50.0), received_at=1001.0)
+    cards = await xd.list_peer_cards(pool, owner_agent="agent_m", now=1010.0)
+    assert len(cards) == 1 and cards[0]["agent_id"] == "agent_b"
     assert cards[0]["capabilities"] == [{"name": "web_search"}]     # stale card rejected
     # a NEWER card overwrites
-    await xd.upsert_peer_card(pool, owner_agent="michelle", card=_card("djai", caps=[{"name": "fresh"}], issued_ts=200.0), received_at=1002.0)
-    cards = await xd.list_peer_cards(pool, owner_agent="michelle", now=1010.0)
+    await xd.upsert_peer_card(pool, owner_agent="agent_m", card=_card("agent_b", caps=[{"name": "fresh"}], issued_ts=200.0), received_at=1002.0)
+    cards = await xd.list_peer_cards(pool, owner_agent="agent_m", now=1010.0)
     assert cards[0]["capabilities"] == [{"name": "fresh"}]
 
 
@@ -251,9 +251,9 @@ async def test_upsert_and_list_newer_wins(monkeypatch):
 async def test_upsert_rejects_self_and_missing_id(monkeypatch):
     monkeypatch.setattr(xd, "_dir_ready", False)
     pool = _DirPool()
-    assert await xd.upsert_peer_card(pool, owner_agent="michelle", card=_card("michelle"), received_at=1.0) is False  # self
-    assert await xd.upsert_peer_card(pool, owner_agent="michelle", card={"capabilities": []}, received_at=1.0) is False  # no id
-    assert await xd.list_peer_cards(pool, owner_agent="michelle", now=1.0) == []
+    assert await xd.upsert_peer_card(pool, owner_agent="agent_m", card=_card("agent_m"), received_at=1.0) is False  # self
+    assert await xd.upsert_peer_card(pool, owner_agent="agent_m", card={"capabilities": []}, received_at=1.0) is False  # no id
+    assert await xd.list_peer_cards(pool, owner_agent="agent_m", now=1.0) == []
 
 
 @pytest.mark.asyncio
@@ -311,13 +311,13 @@ async def test_sync_registers_fresh_and_retracts_expired(monkeypatch):
     xd._owner_projections.pop("m", None)
     recipients.clear_recipients()
     pool = _DirPool()
-    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("djai", caps=[{"name": "web_search"}], ttl=100), received_at=1000.0)
-    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("timmy", caps=[{"name": "summarize"}], ttl=10), received_at=1000.0)
-    n = await xd.sync_peer_recipients(pool, owner_agent="m", now=1050.0)   # timmy already expired
+    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("agent_b", caps=[{"name": "web_search"}], ttl=100), received_at=1000.0)
+    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("agent_t", caps=[{"name": "summarize"}], ttl=10), received_at=1000.0)
+    n = await xd.sync_peer_recipients(pool, owner_agent="m", now=1050.0)   # agent_t already expired
     assert n == 1
     peers = {r.id: r for r in recipients.get_recipients()}
-    assert set(peers) == {"djai"} and peers["djai"].kind == "peer" and peers["djai"].can_do == ["web_search"]
-    # later: djai's card also expires → next sync RETRACTS it (no lingering dead routing target)
+    assert set(peers) == {"agent_b"} and peers["agent_b"].kind == "peer" and peers["agent_b"].can_do == ["web_search"]
+    # later: agent_b's card also expires → next sync RETRACTS it (no lingering dead routing target)
     n2 = await xd.sync_peer_recipients(pool, owner_agent="m", now=1200.0)
     assert n2 == 0 and recipients.get_recipients() == []
     recipients.clear_recipients()
@@ -351,11 +351,11 @@ async def test_retract_owner_projections_unregisters_only_directory_ids(monkeypa
     xd._owner_projections.pop("m", None)
     recipients.clear_recipients()
     pool = _DirPool()
-    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("djai", caps=[{"name": "x"}], ttl=100), received_at=1000.0)
+    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("agent_b", caps=[{"name": "x"}], ttl=100), received_at=1000.0)
     await xd.sync_peer_recipients(pool, owner_agent="m", now=1010.0)
     # a host-registered (non-directory) recipient must survive teardown
     recipients.register_recipient(recipients.Recipient(id="host_tool", name="host", kind="tool", can_do=["y"]))
-    assert {r.id for r in recipients.get_recipients()} == {"djai", "host_tool"}
+    assert {r.id for r in recipients.get_recipients()} == {"agent_b", "host_tool"}
 
     removed = xd.retract_owner_projections("m")
     assert removed == 1
@@ -373,7 +373,7 @@ async def test_sync_active_guard_skips_all_mutation_when_inactive(monkeypatch):
     xd._owner_projections.pop("m", None)
     recipients.clear_recipients()
     pool = _DirPool()
-    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("djai", caps=[{"name": "x"}], ttl=100), received_at=1000.0)
+    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("agent_b", caps=[{"name": "x"}], ttl=100), received_at=1000.0)
     n = await xd.sync_peer_recipients(pool, owner_agent="m", now=1010.0, active=lambda: False)
     assert n == 0 and recipients.get_recipients() == [] and "m" not in xd._owner_projections
     recipients.clear_recipients()
@@ -391,13 +391,13 @@ async def test_owner_projections_survive_generation_handoff(monkeypatch):
     xd._owner_generation.clear()
     recipients.clear_recipients()
     pool = _DirPool()
-    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("djai", caps=[{"name": "x"}], ttl=100), received_at=1000.0)
+    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("agent_b", caps=[{"name": "x"}], ttl=100), received_at=1000.0)
     old_gen, new_gen = object(), object()
 
     xd.claim_owner_generation("m", old_gen)
     await xd.sync_peer_recipients(pool, owner_agent="m", now=1010.0,
                                   active=lambda: xd.is_current_generation("m", old_gen))
-    assert set(xd._owner_projections["m"]) == {"djai"}
+    assert set(xd._owner_projections["m"]) == {"agent_b"}
 
     xd.claim_owner_generation("m", new_gen)              # replacement supersedes old
     # old's late refresh: superseded → active False → mutates nothing
@@ -405,7 +405,7 @@ async def test_owner_projections_survive_generation_handoff(monkeypatch):
                                       active=lambda: xd.is_current_generation("m", old_gen))
     assert n == 0
     # replacement INHERITS the owner-scoped projection and retracts it fully at its (current) teardown
-    assert set(xd._owner_projections["m"]) == {"djai"}
+    assert set(xd._owner_projections["m"]) == {"agent_b"}
     assert xd.retract_owner_projections("m") == 1
     assert recipients.get_recipients() == [] and "m" not in xd._owner_projections
     recipients.clear_recipients()
@@ -433,17 +433,17 @@ def test_reputation_score_is_grounded_count():
 
 def test_rank_peer_matches_own_experience_outranks_self_report():
     cards = [
-        {"agent_id": "djai", "capabilities": [{"name": "web_search"}],
+        {"agent_id": "agent_b", "capabilities": [{"name": "web_search"}],
          "reputation": {"grounded_relationships": 5, "mean_valence": 0.4}},
-        {"agent_id": "timmy", "capabilities": [{"name": "web_search"}, {"name": "summarize"}],
+        {"agent_id": "agent_t", "capabilities": [{"name": "web_search"}, {"name": "summarize"}],
          "reputation": {"grounded_relationships": 9, "mean_valence": 0.1}},   # glossier self-report
         {"agent_id": "quinn", "capabilities": [{"name": "paint"}],
          "reputation": {"grounded_relationships": 20, "mean_valence": 0.9}},   # wrong capability
     ]
-    # searcher has POSITIVE first-hand experience with djai
-    own = {"djai": {"valence": 0.8, "relation": "self_collaborates_with"}}
+    # searcher has POSITIVE first-hand experience with agent_b
+    own = {"agent_b": {"valence": 0.8, "relation": "self_collaborates_with"}}
     out = xd.rank_peer_matches(cards, capability="web_search", own_edges=own)
-    assert [m["agent_id"] for m in out] == ["djai", "timmy"]   # quinn filtered; djai first (own edge)
+    assert [m["agent_id"] for m in out] == ["agent_b", "agent_t"]   # quinn filtered; agent_b first (own edge)
     assert out[0]["own_edge"]["valence"] == 0.8 and out[1]["own_edge"] is None
 
 
@@ -495,11 +495,11 @@ async def test_list_peer_cards_targeted_and_strict(monkeypatch):
     monkeypatch.setattr(xd, "_dir_ready", False)
     xd._owner_projections.pop("m", None)
     pool = _DirPool()
-    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("djai", caps=[{"name": "x"}], ttl=100), received_at=1000.0)
-    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("timmy", caps=[{"name": "y"}], ttl=100), received_at=1000.0)
+    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("agent_b", caps=[{"name": "x"}], ttl=100), received_at=1000.0)
+    await xd.upsert_peer_card(pool, owner_agent="m", card=_card("agent_t", caps=[{"name": "y"}], ttl=100), received_at=1000.0)
     # targeted: only the requested peer
-    got = await xd.list_peer_cards(pool, owner_agent="m", now=1010.0, peer_agent="djai")
-    assert [c["agent_id"] for c in got] == ["djai"]
+    got = await xd.list_peer_cards(pool, owner_agent="m", now=1010.0, peer_agent="agent_b")
+    assert [c["agent_id"] for c in got] == ["agent_b"]
     got_none = await xd.list_peer_cards(pool, owner_agent="m", now=1010.0, peer_agent="ghost")
     assert got_none == []
 

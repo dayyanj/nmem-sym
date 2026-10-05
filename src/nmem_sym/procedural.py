@@ -805,7 +805,7 @@ async def find_matching_procedures(
     # invisible to rank unless they crossed the myelination threshold. Bounded by
     # `procedure_plasticity_rank_weight` and added as a MIDDLE sort tier (under
     # `myelinated`, above similarity), so a bad run demotes a procedure but never
-    # removes it from the candidate set (Michelle's safety-floor: no paralysis). At
+    # removes it from the candidate set (safety-floor: no paralysis). At
     # weight 0.0 both clauses are byte-identical to pre-T026 (`+ 0*·` / a constant
     # middle key that can't reorder). The coefficient is a bound $ parameter — no
     # interpolation, no injection surface.

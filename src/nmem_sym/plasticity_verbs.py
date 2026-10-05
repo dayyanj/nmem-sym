@@ -3,7 +3,7 @@
 The agent-facing GRAPH MUTATIONS behind the plasticity tools: ``deprioritise_path`` / ``inhibit`` /
 ``consolidate`` / ``mark_foundational``. Each is a DELIBERATE, gated act — "refining a landscape"
 (distinct from ``give_up``'s "abandoning a direction"). Every WEAKENING verb asserts the foundational
-precondition FAIL-CLOSED (Michelle's steer: immutability is a *precondition of the verb*, not merely a
+precondition FAIL-CLOSED (immutability is a *precondition of the verb*, not merely a
 decay-loop skip) — it refuses to touch an identity / self-model / pinned node BEFORE acting. The graph
 mechanisms are reused verbatim: :func:`plasticity.apply_ltd`, :func:`cluster.merge_nodes`, the concern
 ``suspended_until`` field (T078), and :func:`foundational.set_identity_anchor`.
@@ -41,30 +41,51 @@ async def _resolve_node(pool, label: str):
     return (int(row["id"]), bool(row["is_foundational"])) if row else None
 
 
+async def _resolve_all_nodes(pool, label: str) -> list[int]:
+    """Resolve a concept label to ALL live nodes sharing its normalized label → their ids
+    (highest-groundedness first). A label often maps to SEVERAL nodes (e.g. repeated ``Blocked``
+    concepts), and an edge may connect ANY of them — so a path verb must consider the whole set, not
+    just the top node (else it reports ``no_edge`` while ``graph_path`` traverses a real edge to a
+    different same-label instance). Archived nodes are ignored."""
+    norm = normalize_label(label or "")
+    if not norm:
+        return []
+    rows = await pool.fetch(
+        """SELECT id FROM symbol_nodes
+            WHERE normalized_label = $1 AND NOT archived
+            ORDER BY groundedness DESC, id ASC""",
+        norm)
+    return [int(r["id"]) for r in rows]
+
+
 async def deprioritise_path(pool, from_label: str, to_label: str, *, relation: str | None = None,
                             strength: float | None = None) -> dict:
     """DE-WEIGHT the edge(s) connecting two concepts — the agent acting on its own futility evidence
     ("this way of doing X keeps failing"). FAIL-CLOSED if either endpoint is foundational. Applies
     ``apply_ltd(cause='deliberate')``; the edge recovers naturally via LTP on genuine re-use."""
-    a = await _resolve_node(pool, from_label)
-    b = await _resolve_node(pool, to_label)
-    if a is None or b is None:
+    from_ids = await _resolve_all_nodes(pool, from_label)
+    to_ids = await _resolve_all_nodes(pool, to_label)
+    if not from_ids or not to_ids:
         return {"ok": False, "reason": "unresolved", "from": from_label, "to": to_label}
-    from_id, to_id = a[0], b[0]
-    if await foundational_node_ids(pool, [from_id, to_id]):
-        raise FoundationalRefusal(
-            f"'{from_label}' / '{to_label}' includes a foundational (identity/self-model/pinned) node — "
-            f"deprioritise refuses to weaken it.")
-    args = [from_id, to_id]
-    sql = ("SELECT id FROM symbol_edges "
-           "WHERE ((source_id = $1 AND target_id = $2) OR (source_id = $2 AND target_id = $1))")
+    args: list = [from_ids, to_ids]
+    sql = ("SELECT id, source_id, target_id FROM symbol_edges "
+           "WHERE ((source_id = ANY($1::bigint[]) AND target_id = ANY($2::bigint[])) "
+           "OR (source_id = ANY($2::bigint[]) AND target_id = ANY($1::bigint[])))")
     if relation:
         sql += " AND edge_type = $3"
         args.append(relation)
     rows = await pool.fetch(sql, *args)
-    edge_ids = [int(r["id"]) for r in rows]
-    if not edge_ids:
+    if not rows:
         return {"ok": False, "reason": "no_edge", "from": from_label, "to": to_label}
+    # Fail-closed on the ACTUAL endpoints of the matched edges (not merely the top-groundedness pair):
+    # refuse iff a node truly on a to-be-weakened edge is foundational.
+    endpoint_ids = {int(r["source_id"]) for r in rows} | {int(r["target_id"]) for r in rows}
+    found = await foundational_node_ids(pool, list(endpoint_ids))
+    if found:
+        raise FoundationalRefusal(
+            f"'{from_label}' / '{to_label}' connects via a foundational (identity/self-model/pinned) "
+            f"node (ids {sorted(found)}) — deprioritise refuses to weaken it.")
+    edge_ids = [int(r["id"]) for r in rows]
     from nmem_sym.plasticity import apply_ltd
     await apply_ltd(pool, edge_ids, strength=strength, cause="deliberate")
     log.info("[plasticity_verbs] deprioritise %r→%r: %d edge(s) weakened", from_label, to_label, len(edge_ids))
@@ -128,7 +149,7 @@ async def consolidate(pool, labels: list[str], *, dry_run: bool = False) -> dict
 async def mark_foundational(pool, *, label: str | None = None, node_id: int | None = None,
                             pinned: bool = True) -> dict:
     """The explicit PIN: mark (or unmark) a node as an identity anchor → foundational (immutable). This
-    is the lever that lets an agent DECIDE which of its memories are foundational (Michelle's ask).
+    is the lever that lets an agent DECIDE which of its memories are foundational.
     Resolve by ``node_id`` or ``label``."""
     nid = node_id
     if nid is None and label:

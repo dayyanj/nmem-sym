@@ -23,6 +23,7 @@ class _Pool:
         self.proposals: dict = {}     # (owner, kind, subject) -> probe proposal (open)
         self.episodes: list = []      # 2.4b: symbol_episodes (chronological; {owner_agent, verification_reason})
         self.procedures: list = []    # 2.5a: symbol_procedures minted by consolidation
+        self.goals: dict = {}         # 2.3c+: symbol_goals by id -> {owner_agent, status, objective}
         self._next_id = 1
         self._next_proc_id = 1
 
@@ -146,6 +147,13 @@ class _Pool:
                         and v.get("reasoning_embedding") is not None and k in kinds):
                     return 1
             return None
+        if "consolidated_procedure_id IS NOT NULL" in sql:                    # 2.5b consolidated_steps has_any
+            owner = args[0]
+            for (o, _k, _s), v in self.rows.items():
+                if (o == owner and v.get("status") == "integrated" and v.get("reasoning_embedding") is not None
+                        and v.get("consolidated_procedure_id") is not None):
+                    return 1
+            return None
         if "SELECT 1 FROM symbol_self_observations" in sql:                   # surface pre-check
             owner = args[0]
             for (o, _k, _s), v in self.rows.items():
@@ -172,6 +180,25 @@ class _Pool:
         return None
 
     async def fetchrow(self, sql, *args):
+        if "FROM symbol_procedures WHERE id" in sql:                          # 2.5b consolidated_steps_for_decision
+            want_active = "status='active'" in sql or "status = 'active'" in sql
+            for p in self.procedures:
+                if p.get("id") == args[0] and (not want_active or p.get("status", "active") == "active"):
+                    return {"expected_outcome": p.get("expected_outcome"), "description": p.get("description")}
+            return None
+        if "FROM symbol_goals g" in sql and "LATERAL" in sql:                 # _strategy_application_evidence
+            gid, after, owner = args[0], args[1], args[2]                     # time-matched to the attempt (>= after)
+            g = self.goals.get(gid)
+            if g is None or (g.get("owner_agent") not in (owner, None)):
+                return None
+            eps = sorted([e for e in self.episodes if e.get("goal_id") == gid
+                          and (e.get("created_at") is None or e.get("created_at") >= after)],
+                         key=lambda e: e.get("created_at") or 0)
+            ep = eps[0] if eps else {}                                        # LEFT JOIN LATERAL → NULLs if none
+            return {"gstatus": g.get("status"), "objective": g.get("objective"),
+                    "outcome_status": ep.get("outcome_status"), "estatus": ep.get("status"),
+                    "lessons": ep.get("lessons"), "error_text": ep.get("error_text"),
+                    "verification_reason": ep.get("verification_reason")}
         if "FOR UPDATE" in sql and "consolidated_procedure_id FROM symbol_self_observations" in sql:  # 2.5a mint lock
             r = self.rows.get((args[0], args[1], args[2]))
             if r is None:
@@ -188,11 +215,12 @@ class _Pool:
                 return {"owner_agent": inf["owner_agent"], "obs_kind": inf["obs_kind"],
                         "obs_subject": inf["obs_subject"]}
             return None
-        if "corrective_efficacy_trials AS trials" in sql:                     # corrective_efficacy read (2.3c)
+        if "corrective_efficacy_trials AS trials" in sql:                     # corrective_efficacy read (2.3c) + Guard combined fetch
             r = self.rows.get((args[0], args[1], args[2]))
             if r is None:
                 return None
-            return {"trials": r.get("corrective_efficacy_trials") or 0,
+            return {"strategy": r.get("corrective_strategy"),                  # present for Guard's strategy+efficacy row (ignored by trials/score-only readers)
+                    "trials": r.get("corrective_efficacy_trials") or 0,
                     "score": r.get("corrective_efficacy_score") or 0.0}
         if "ORDER BY strength DESC LIMIT 1" in sql and "kind = ANY" in sql:   # thrash gate global-fallback hunch
             owner, kinds = args[0], args[1]
@@ -256,6 +284,7 @@ class _Pool:
                         continue
                     out.append({"id": inf["id"], "obs_kind": inf["obs_kind"],
                                 "obs_subject": inf["obs_subject"], "rung": inf["rung"],
+                                "action_ref": inf.get("action_ref"), "created_at": inf.get("created_at"),
                                 "observation": obs.get("observation"), "reasoning": obs.get("reasoning"),
                                 "injected_strategy": inf.get("injected_strategy")})
             return sorted(out, key=lambda r: r["id"])[:limit]
@@ -296,10 +325,10 @@ class _Pool:
 async def test_one_off_stays_forming_and_is_not_surfaced():
     pool = _Pool()
     out = await refl.record_self_observation(
-        pool, "michelle", "bias", "over-confidence on pricing", "I've been over-confident about pricing")
+        pool, "agent_m", "bias", "over-confidence on pricing", "I've been over-confident about pricing")
     assert out["status"] == "forming"                       # a single observation never rewrites the self
     assert out["strength"] < config.settings.reflection_integrate_threshold
-    surfaced = await refl.recent_self_observations(pool, "michelle")
+    surfaced = await refl.recent_self_observations(pool, "agent_m")
     assert surfaced == []                                    # 'forming' is not part of the self yet
 
 
@@ -309,10 +338,10 @@ async def test_corroboration_accumulates_to_integration():
     out = None
     for _ in range(3):                                       # repeated evidence, same (kind, subject)
         out = await refl.record_self_observation(
-            pool, "michelle", "bias", "over-confidence on pricing", "over-confident on pricing again")
+            pool, "agent_m", "bias", "over-confidence on pricing", "over-confident on pricing again")
     assert out["status"] == "integrated" and out["evidence_count"] == 3
     assert out["newly_integrated"] in (True, False)         # crossed at some corroboration
-    surfaced = await refl.recent_self_observations(pool, "michelle")
+    surfaced = await refl.recent_self_observations(pool, "agent_m")
     assert len(surfaced) == 1 and surfaced[0]["kind"] == "bias"
 
 
@@ -320,12 +349,12 @@ async def test_corroboration_accumulates_to_integration():
 async def test_decay_drops_a_stale_observation_out_of_the_readout(monkeypatch):
     pool = _Pool()
     for _ in range(3):
-        await refl.record_self_observation(pool, "michelle", "drift", "view on X", "my view on X shifted")
-    assert len(await refl.recent_self_observations(pool, "michelle")) == 1
+        await refl.record_self_observation(pool, "agent_m", "drift", "view on X", "my view on X shifted")
+    assert len(await refl.recent_self_observations(pool, "agent_m")) == 1
     # age it far past the decay time-constant → live strength falls below the integrate threshold
-    key = ("michelle", "drift", "view on X")
+    key = ("agent_m", "drift", "view on X")
     pool.rows[key]["last_reinforced"] = time.time() - 40 * 86400   # ~40 days, tau default 7d
-    assert await refl.recent_self_observations(pool, "michelle") == []
+    assert await refl.recent_self_observations(pool, "agent_m") == []
 
 
 @pytest.mark.asyncio
@@ -356,9 +385,9 @@ async def test_reflect_records_drafts_into_the_damped_store(monkeypatch):
 
     monkeypatch.setattr(refl, "_gather_reasoning_digest", fake_digest)
     monkeypatch.setattr(refl, "_llm_reflect", fake_llm)
-    n = await refl.reflect(pool, "michelle", ["http://x/v1"], "gemma")
+    n = await refl.reflect(pool, "agent_m", ["http://x/v1"], "gemma")
     assert n == 2                                            # both drafts folded into the store (as 'forming')
-    assert ("michelle", "calibration", "pricing confidence") in pool.rows
+    assert ("agent_m", "calibration", "pricing confidence") in pool.rows
 
 
 @pytest.mark.asyncio
@@ -745,7 +774,7 @@ async def test_learning_spine_refute_can_de_integrate(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_learning_spine_abstain_is_a_noop(monkeypatch):
-    # Michelle's survivor-bias guard: an execution failure unrelated to the hunch's claim scores NOTHING —
+    # Agent_M's survivor-bias guard: an execution failure unrelated to the hunch's claim scores NOTHING —
     # a correct-but-unlucky hunch is never punished.
     monkeypatch.setattr(config.settings, "reflection_learning_enabled", True)
     pool = _Pool()
@@ -897,7 +926,7 @@ async def test_surface_resolver_leaves_batch_pending_on_judge_failure(monkeypatc
 
 
 def test_select_unstable_middle_picks_moderate_confidence_near_failure(monkeypatch):
-    # Phase 2.2: probe targets = MODERATE confidence AND near a failure cluster (Michelle's unstable
+    # Phase 2.2: probe targets = MODERATE confidence AND near a failure cluster (Agent_M's unstable
     # middle). Exclude the well-established (ritual), the tentative (noise), and the far-from-failure.
     monkeypatch.setattr(config.settings, "reflection_probe_band_lo", 0.4)
     monkeypatch.setattr(config.settings, "reflection_probe_band_hi", 0.72)
@@ -943,7 +972,7 @@ async def test_probe_cycle_propose_only_logs_without_executing(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_probe_cycle_defaults_interference_high_when_unclassified(monkeypatch):
-    # Michelle's Probe-to-State gate: a probe the designer didn't classify defaults to HIGH (observer-effect
+    # Agent_M's Probe-to-State gate: a probe the designer didn't classify defaults to HIGH (observer-effect
     # risky → flagged for review), never silently low.
     monkeypatch.setattr(config.settings, "reflection_probe_enabled", True)
     pool = _Pool()
@@ -1276,7 +1305,7 @@ def test_probe_evidence_includes_confidence_and_verification_fields():
     assert len(capped["error_text"]) == 300 and capped["confidence_before"] == 0.3   # number untouched
 
 
-# ── Phase 2.3 Modulate — off-path corrective-strategy producer (D1(b), Michelle) ────────────────────
+# ── Phase 2.3 Modulate — off-path corrective-strategy producer (D1(b), Agent_M) ────────────────────
 def _seed_modulate_obs(pool, *, kind, subject, status="integrated", reasoning="acct", strength=0.55,
               corrective_strategy=None):
     pool.rows[("m", kind, subject)] = {
@@ -1436,7 +1465,7 @@ async def test_resolver_scores_modulate_influences_too(monkeypatch):
     assert pool.influences[iid]["applied"] is False                    # shadow: recorded, belief frozen
 
 
-# ── Phase 2.3c Modulate efficacy — the operational-utility signal (Michelle's D2) ───────────────────
+# ── Phase 2.3c Modulate efficacy — the operational-utility signal (Agent_M's D2) ───────────────────
 @pytest.mark.asyncio
 async def test_record_efficacy_stamps_and_bumps_rollup():
     pool = _Pool()
@@ -1589,6 +1618,93 @@ async def test_resolver_captures_efficacy_alongside_accuracy(monkeypatch):
     assert track["trials"] == 1 and track["score"] == 0.0            # neutral → a trial worth 0
 
 
+def test_goal_id_from_action_ref():
+    # 2.3c+: the host encodes the goal id so the resolver can trace a step to its pursuit's outcome.
+    assert refl._goal_id_from_action_ref("pursuit:4013:deadbeef") == 4013
+    assert refl._goal_id_from_action_ref("pursuit:deadbeef") is None     # legacy goal-less pursuit ref
+    assert refl._goal_id_from_action_ref("guard:abc") is None            # chat/other rungs
+    assert refl._goal_id_from_action_ref("surface:xyz") is None
+    assert refl._goal_id_from_action_ref(None) is None
+    assert refl._goal_id_from_action_ref("pursuit::deadbeef") is None    # malformed (empty id) → no crash
+
+
+@pytest.mark.asyncio
+async def test_strategy_application_evidence_builds_outcome_line():
+    # 2.3c+: the evidence helper joins a goal + the episode of the attempt the step rode into (first at/after
+    # the injection time) into a one-line 'what came of it'.
+    pool = _Pool()
+    pool.goals[4013] = {"owner_agent": "m", "status": "achieved",
+                        "objective": "Investigate the under-confidence pattern"}
+    pool.episodes.append({"goal_id": 4013, "created_at": 100.0, "status": "success",
+                          "outcome_status": "success",
+                          "lessons": "decompose clarified the confidence score"})
+    ev = await refl._strategy_application_evidence(pool, "m", [(4013, 50.0), (None, 1.0), (4013, 50.0)])  # dedup+None
+    assert (4013, 50.0) in ev
+    assert "Investigate the under-confidence pattern" in ev[(4013, 50.0)]
+    assert "achieved" in ev[(4013, 50.0)] and "decompose clarified" in ev[(4013, 50.0)]
+    assert await refl._strategy_application_evidence(pool, "m", []) == {}           # empty → no query
+
+
+@pytest.mark.asyncio
+async def test_strategy_evidence_ignores_pre_injection_episode_and_flags_unverified():
+    # 2.3c+ (review P2s): an episode PREDATING the injection is not credited as the step's result; and an
+    # executor 'success' that FAILED verification must not read as a win.
+    pool = _Pool()
+    pool.goals[7] = {"owner_agent": "m", "status": "failed", "objective": "Fetch from GitHub"}
+    pool.episodes.append({"goal_id": 7, "created_at": 10.0, "status": "success",       # BEFORE injection(50) → ignored
+                          "outcome_status": "success", "lessons": "old win"})
+    pool.episodes.append({"goal_id": 7, "created_at": 90.0, "status": "failure",       # the real attempt (after 50)
+                          "outcome_status": "success",                                 # executor over-claimed
+                          "verification_reason": "404 — target never fetched"})
+    ev = await refl._strategy_application_evidence(pool, "m", [(7, 50.0)])
+    line = ev[(7, 50.0)]
+    assert "old win" not in line                                   # pre-injection episode excluded
+    assert "self-reported success" in line                         # verified≠raw → mismatch surfaced
+    assert "404" in line                                           # rejection reason preserved, not hidden
+
+
+@pytest.mark.asyncio
+async def test_resolver_feeds_pursuit_outcome_to_efficacy_judge(monkeypatch):
+    # 2.3c+ end-to-end: a step injected into an AUTONOMOUS pursuit (goal-encoded action_ref) reaches the
+    # efficacy judge WITH its pursuit outcome as `applied` — so the judge can grade helped/hurt, not untested.
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", False)      # shadow
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="calibration", subject="under-confidence", strength=0.6,
+                       corrective_strategy="[decompose] force a numeric self-assessment")
+    pool.goals[4013] = {"owner_agent": "m", "status": "achieved",
+                        "objective": "Investigate the under-confidence pattern"}
+    iid = await refl.record_influence(pool, "m", "calibration", "under-confidence",
+                                      action_ref="pursuit:4013:abc123", rung="guard", confidence=0.72,
+                                      strategy="[decompose] force a numeric self-assessment")
+    inj_at = pool.influences[iid]["created_at"]
+    pool.episodes.append({"goal_id": 4013, "created_at": inj_at + 1, "status": "success",   # attempt AFTER the step
+                          "outcome_status": "success",
+                          "lessons": "decompose clarified the confidence score"})
+
+    seen = {}
+
+    async def fake_judge(backends, model, hunches, digest, timeout_s):
+        return {0: {"verdict": "confirmed", "reason": None}}
+
+    async def capture_eff(backends, model, items, digest, timeout_s):
+        seen["applied"] = items[0].get("applied")
+        return {0: {"efficacy": "helped", "reason": "pursuit achieved after decompose"}}
+
+    async def fat_digest(pool_, owner, **k):
+        return {"episodes": [{"id": i} for i in range(5)], "calibration": {"confirmed": {"n": 3}}}
+
+    monkeypatch.setattr(refl, "_llm_judge_hunches", fake_judge)
+    monkeypatch.setattr(refl, "_llm_judge_efficacy", capture_eff)
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", fat_digest)
+    n = await refl.resolve_surface_influences(pool, "m", ["http://x"], "model")
+    assert n == 1
+    assert seen.get("applied")                                            # evidence reached the judge
+    assert "Investigate the under-confidence pattern" in seen["applied"]
+    assert "achieved" in seen["applied"]
+    track = await refl.corrective_efficacy(pool, "m", "calibration", "under-confidence")
+    assert track["trials"] == 1 and track["score"] == 1.0                 # helped → +1 trial
+
+
 @pytest.mark.asyncio
 async def test_resolver_skips_efficacy_when_no_strategy(monkeypatch):
     # A surface-only hunch (no strategy) is scored for accuracy but the efficacy judge is NEVER called.
@@ -1672,7 +1788,7 @@ async def test_resolver_efficacy_one_trial_across_repeat_injections(monkeypatch)
     assert track["trials"] == 1 and track["score"] == 1.0            # counted ONCE, not twice
 
 
-# ── Phase 2.4 Guard — the high-friction gate (Michelle's safety rung, co-designed 2026-09-27) ───────
+# ── Phase 2.4 Guard — the high-friction gate (Agent_M's safety rung, co-designed 2026-09-27) ───────
 @pytest.mark.asyncio
 async def test_guard_off_by_default(monkeypatch):
     monkeypatch.setattr(config.settings, "reflection_guard_enabled", False)
@@ -1870,7 +1986,7 @@ async def test_faded_hunch_no_longer_trips_guard(monkeypatch):
     assert out == []                                                # faded → no longer well-established → no gate
 
 
-# ── Phase 2.4b Guard — the verification-availability 'dark room' gate (Michelle's G1, co-designed) ───
+# ── Phase 2.4b Guard — the verification-availability 'dark room' gate (Agent_M's G1, co-designed) ───
 _WALL = ("Blocked: cannot complete this — auth:repo_list_repos. What would unblock it: a valid "
          "credential/token for the target.")
 
@@ -1989,7 +2105,7 @@ async def test_thrash_gate_armed_but_off_topic_and_not_dizzy_stays_silent(monkey
 @pytest.mark.asyncio
 async def test_thrash_gate_influence_scored_and_shadow_frozen(monkeypatch):
     # The scoped 2.4b guard influence rides the SAME resolver: confirmed (thrash held) → would strengthen, but
-    # shadow keeps applied=False — Michelle's graduation fuel accruing without moving the belief yet.
+    # shadow keeps applied=False — Agent_M's graduation fuel accruing without moving the belief yet.
     monkeypatch.setattr(config.settings, "reflection_guard_thrash_enabled", True)
     monkeypatch.setattr(config.settings, "reflection_guard_thrash_min", 2)
     monkeypatch.setattr(config.settings, "reflection_learning_enabled", False)
@@ -2091,7 +2207,7 @@ async def test_thrash_gate_unrelated_tasks_dont_hide_relevant_topic(monkeypatch)
     assert len(out) == 1 and out[0]["trigger"] == "scoped"          # repo topic preserved despite newer math
 
 
-# ── Phase 2.5a Consolidation — graduate a validated hunch+strategy into a durable procedure (Michelle) ──
+# ── Phase 2.5a Consolidation — graduate a validated hunch+strategy into a durable procedure (Agent_M) ──
 def _seed_consolidation_ready(pool, *, kind="bias", subject="repeats a dead-end", strength=0.9, count=5,
                               eff_trials=6, eff_score=5.0, strategy="[try-alternative] pivot",
                               consolidated=None):
@@ -2108,12 +2224,12 @@ async def test_consolidate_off_by_default(monkeypatch):
     monkeypatch.setattr(config.settings, "reflection_consolidate_enabled", False)
     pool = _Pool()
     _seed_consolidation_ready(pool)
-    assert await refl.consolidate_validated_hunches(pool, "m", embedder=_Emb(), learning_enabled=True) == 0
+    assert await refl.consolidate_validated_hunches(pool, "m", embedder=_Emb(), mint_enabled=True) == 0
 
 
 @pytest.mark.asyncio
 async def test_consolidation_candidates_gates(monkeypatch):
-    # Both gates: well-established (accuracy) AND rate >= 0.5 over >= 5 trials (efficacy, Michelle's C1).
+    # Both gates: well-established (accuracy) AND rate >= 0.5 over >= 5 trials (efficacy, Agent_M's C1).
     monkeypatch.setattr(config.settings, "reflection_consolidate_enabled", True)
     pool = _Pool()
     _seed_consolidation_ready(pool, subject="ready", strength=0.9, eff_trials=6, eff_score=5.0)   # passes
@@ -2130,12 +2246,12 @@ async def test_consolidation_candidates_gates(monkeypatch):
 @pytest.mark.asyncio
 async def test_consolidate_shadow_logs_but_mints_nothing(monkeypatch):
     # Shadow (learning off): proposed consolidations are logged, but NO procedure is minted and the hunch is
-    # NOT marked consolidated — Michelle sees the ledger before anything changes her behaviour.
+    # NOT marked consolidated — Agent_M sees the ledger before anything changes her behaviour.
     monkeypatch.setattr(config.settings, "reflection_consolidate_enabled", True)
     monkeypatch.setattr(config.settings, "reflection_learning_enabled", False)
     pool = _Pool()
     _seed_consolidation_ready(pool)
-    n = await refl.consolidate_validated_hunches(pool, "m", embedder=_Emb(), learning_enabled=False)
+    n = await refl.consolidate_validated_hunches(pool, "m", embedder=_Emb(), mint_enabled=False)
     assert n == 0 and pool.procedures == []
     assert pool.rows[("m", "bias", "repeats a dead-end")]["consolidated_procedure_id"] is None
 
@@ -2146,7 +2262,7 @@ async def test_consolidate_learning_mints_and_retires(monkeypatch):
     monkeypatch.setattr(config.settings, "reflection_consolidate_enabled", True)
     pool = _Pool()
     _seed_consolidation_ready(pool, strategy="[try-alternative] pivot on repeat")
-    n = await refl.consolidate_validated_hunches(pool, "m", embedder=_Emb(), learning_enabled=True)
+    n = await refl.consolidate_validated_hunches(pool, "m", embedder=_Emb(), mint_enabled=True)
     assert n == 1 and len(pool.procedures) == 1
     proc = pool.procedures[0]
     assert proc["metadata"] and "consolidation" in proc["metadata"]        # tagged source
@@ -2161,7 +2277,7 @@ async def test_consolidate_idempotent_skips_already_graduated(monkeypatch):
     pool = _Pool()
     _seed_consolidation_ready(pool, consolidated=99)                       # already graduated
     assert await refl.consolidation_candidates(pool, "m") == []           # excluded from candidates
-    assert await refl.consolidate_validated_hunches(pool, "m", embedder=_Emb(), learning_enabled=True) == 0
+    assert await refl.consolidate_validated_hunches(pool, "m", embedder=_Emb(), mint_enabled=True) == 0
 
 
 @pytest.mark.asyncio
@@ -2190,7 +2306,7 @@ async def test_consolidate_requires_procedures_enabled(monkeypatch):
     monkeypatch.setattr(config.settings, "procedures_enabled", False)
     pool = _Pool()
     _seed_consolidation_ready(pool)
-    n = await refl.consolidate_validated_hunches(pool, "m", embedder=_Emb(), learning_enabled=True)
+    n = await refl.consolidate_validated_hunches(pool, "m", embedder=_Emb(), mint_enabled=True)
     assert n == 0 and pool.procedures == []
     assert pool.rows[("m", "bias", "repeats a dead-end")]["consolidated_procedure_id"] is None
 
@@ -2203,6 +2319,88 @@ async def test_consolidate_requires_usable_embedding(monkeypatch):
     monkeypatch.setattr(config.settings, "procedures_enabled", True)
     pool = _Pool()
     _seed_consolidation_ready(pool)
-    n = await refl.consolidate_validated_hunches(pool, "m", embedder=None, learning_enabled=True)
+    n = await refl.consolidate_validated_hunches(pool, "m", embedder=None, mint_enabled=True)
     assert n == 0 and pool.procedures == []
     assert pool.rows[("m", "bias", "repeats a dead-end")]["consolidated_procedure_id"] is None   # not stuck
+
+
+@pytest.mark.asyncio
+async def test_consolidate_mints_on_mint_flag_independent_of_belief_learning(monkeypatch):
+    # 2.5b DECOUPLE: consolidation mints when mint_enabled, EVEN WITH reflection_learning_enabled OFF (the
+    # competence axis — "learn what works" — runs without the identity-risk belief-strength axis).
+    monkeypatch.setattr(config.settings, "reflection_consolidate_enabled", True)
+    monkeypatch.setattr(config.settings, "procedures_enabled", True)
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", False)   # belief-learning stays guarded
+    pool = _Pool()
+    _seed_consolidation_ready(pool)
+    n = await refl.consolidate_validated_hunches(pool, "m", embedder=_Emb(), mint_enabled=True)
+    assert n == 1 and len(pool.procedures) == 1                                   # minted despite belief-learning OFF
+    # and mint_enabled=False → shadow (log only), no mint
+    pool2 = _Pool()
+    _seed_consolidation_ready(pool2)
+    assert await refl.consolidate_validated_hunches(pool2, "m", embedder=_Emb(), mint_enabled=False) == 0
+    assert pool2.procedures == []
+
+
+def _seed_graduated(pool, pid=42, action="use project_grep on the local mount, not repo_search_code"):
+    pool.rows[("m", "calibration", "repetitive thrashing")] = {
+        "status": "integrated", "strength": 0.8, "evidence_count": 6, "last_reinforced": time.time(),
+        "observation": "I keep thrashing on repo lookups", "reasoning": "r", "reasoning_embedding": "[0.0]",
+        "consolidated_procedure_id": pid, "corrective_strategy": action}
+    pool.procedures.append({"id": pid, "expected_outcome": action, "description": f"When thrashing — {action}"})
+    hit = {"kind": "calibration", "subject": "repetitive thrashing", "observation": "I keep thrashing on repo lookups",
+           "reasoning": "r", "status": "integrated", "strength": 0.8, "evidence_count": 6,
+           "last_reinforced": time.time(), "consolidated_procedure_id": pid, "similarity": 0.9}
+    return hit
+
+
+@pytest.mark.asyncio
+async def test_consolidated_steps_surface_the_graduated_procedure(monkeypatch):
+    # 2.5b: a graduated hunch surfaces its DURABLE procedure's action as the authoritative step.
+    monkeypatch.setattr(config.settings, "reflection_consolidate_enabled", True)
+    pool = _Pool()
+    hit = _seed_graduated(pool)
+
+    async def fake_similar(pool_, owner, qvec, **k):
+        return [hit]
+    monkeypatch.setattr(refl, "find_similar_self_observations", fake_similar)
+    out = await refl.consolidated_steps_for_decision(pool, "m", "exploring the DJ-AI repo", embedder=_Emb())
+    assert out and out[0]["procedure_id"] == 42
+    assert "project_grep" in out[0]["action"]
+    # inert when the flag is off
+    monkeypatch.setattr(config.settings, "reflection_consolidate_enabled", False)
+    assert await refl.consolidated_steps_for_decision(pool, "m", "ctx", embedder=_Emb()) == []
+
+
+@pytest.mark.asyncio
+async def test_consolidated_steps_skip_a_retired_procedure(monkeypatch):
+    # 2.5b (codex P2): a RETIRED/superseded procedure must NOT surface as authoritative guidance.
+    monkeypatch.setattr(config.settings, "reflection_consolidate_enabled", True)
+    pool = _Pool()
+    hit = _seed_graduated(pool, pid=99)
+    pool.procedures[-1]["status"] = "retired"             # the linked procedure was retired (abandon/supersede)
+
+    async def fake_similar(pool_, owner, qvec, **k):
+        return [hit]
+    monkeypatch.setattr(refl, "find_similar_self_observations", fake_similar)
+    assert await refl.consolidated_steps_for_decision(pool, "m", "ctx", embedder=_Emb()) == []
+
+
+@pytest.mark.asyncio
+async def test_c2_surface_skips_consolidated_hunch_only_when_consolidate_on(monkeypatch):
+    # 2.5b C2: Surface (and the other rungs) skip a GRADUATED hunch when consolidate is ON (its procedure
+    # speaks); but when consolidate is OFF the proposition still fires — no silent gap.
+    monkeypatch.setattr(config.settings, "reflection_surface_enabled", True)
+    pool = _Pool()
+    hit = _seed_graduated(pool)
+
+    async def fake_similar(pool_, owner, qvec, **k):
+        return [hit]
+    monkeypatch.setattr(refl, "find_similar_self_observations", fake_similar)
+
+    monkeypatch.setattr(config.settings, "reflection_consolidate_enabled", True)
+    assert await refl.surface_for_decision(pool, "m", "ctx", embedder=_Emb()) == []   # C2: retired
+
+    monkeypatch.setattr(config.settings, "reflection_consolidate_enabled", False)
+    out = await refl.surface_for_decision(pool, "m", "ctx", embedder=_Emb())
+    assert out and out[0]["subject"] == "repetitive thrashing"                        # not retired → fires

@@ -21,7 +21,7 @@ pytestmark = [
 
 _MIG_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)),
                         "src", "nmem_sym", "migrations")
-_OWNER = "michelle"
+_OWNER = "agent_m"
 # Two orthogonal unit vectors → cosine(v1,v1)=1.0, cosine(v1,v2)=0.0.
 _V1 = [1.0] + [0.0] * 383
 _V2 = [0.0, 1.0] + [0.0] * 382
@@ -60,7 +60,7 @@ async def test_boundary_counter_increments_and_reads(conn):
 
 async def test_topic_suppression_matches_similar_only(conn):
     await giveup.record_giveup_topic(conn, owner=_OWNER, boundary_key="auth:github",
-                                     topic_emb=_V1, objective="find DJ-AI config", ttl_days=14)
+                                     topic_emb=_V1, objective="find AGENT_A config", ttl_days=14)
     up, bkey = await giveup.is_topic_given_up(conn, owner=_OWNER, topic_emb=_V1, threshold=0.9)
     assert up is True and bkey == "auth:github"
     # an orthogonal topic (cosine 0) is NOT suppressed

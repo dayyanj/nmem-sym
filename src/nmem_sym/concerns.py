@@ -559,7 +559,7 @@ class ConcernStore:
             # KNOWN EDGE (codex, event-wake hosts only): the FIRST decay_all AFTER expiry applies the
             # full elapsed interval (incl. suspended time) in one shot, so a long backoff + high
             # decay can still over-decay a once-seeded query before it retries. Does NOT affect a
-            # TIMER-wake host (e.g. michelle, 5s ticks → tiny per-tick dt); a full fix needs
+            # TIMER-wake host (e.g. 5s ticks → tiny per-tick dt); a full fix needs
             # suspended-interval accounting in settle_all. Safe direction (under-retry, never churn).
             if c.is_suspended(now):
                 continue

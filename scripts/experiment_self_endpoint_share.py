@@ -3,7 +3,7 @@
 
 THE MEASUREMENT THIS FOLLOWS
 ----------------------------
-On a restored copy of Michelle's brain (745 nodes, 19 Sep) the chain is:
+On a restored copy of a reference agent's graph (745 nodes, 19 Sep) the chain is:
 
     nodes in graph        5.4% self
     ANN candidate pool    4.5% self   (no advantage)

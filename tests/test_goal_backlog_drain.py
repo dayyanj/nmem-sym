@@ -22,7 +22,7 @@ pytestmark = [
     pytest.mark.skipif(not _DSN, reason="set NMEM_SYM_TEST_DSN to a throwaway Postgres"),
     pytest.mark.asyncio,
 ]
-_OWNER = "michelle"
+_OWNER = "agent_m"
 _V1 = [1.0] + [0.0] * 383
 # _V1B is ~cos 0.9997 to _V1 (a tiny perturbation → a re-phrasing that clears the 0.92 dedup bar).
 _V1B = [0.98, 0.02] + [0.0] * 382
@@ -178,9 +178,9 @@ async def test_abandon_stale_acquisitions_inert_when_flag_off(conn, monkeypatch)
 
 async def test_collapse_exact_duplicates(conn, _collapse_on):
     # three identical objectives; the highest-priority is the survivor
-    survivor = await _goal(conn, objective="grep DJ-AI", priority=2.0)
-    dup1 = await _goal(conn, objective="grep DJ-AI", priority=1.0)
-    dup2 = await _goal(conn, objective="grep DJ-AI", priority=0.5)
+    survivor = await _goal(conn, objective="grep AGENT_A", priority=2.0)
+    dup1 = await _goal(conn, objective="grep AGENT_A", priority=1.0)
+    dup2 = await _goal(conn, objective="grep AGENT_A", priority=0.5)
     child = await _goal(conn, objective="child of dup1", parent_id=dup1)
     n = await goals_mod.collapse_duplicate_goals(conn, owner_agent=_OWNER)
     assert n == 2
@@ -194,8 +194,8 @@ async def test_collapse_exact_duplicates(conn, _collapse_on):
 
 
 async def test_collapse_similarity_duplicates(conn, _collapse_on):
-    survivor = await _goal(conn, objective="Execute a recursive grep for DJ-AI", priority=2.0, emb=_V1)
-    rephrase = await _goal(conn, objective="Run a recursive grep across the tree for DJ-AI",
+    survivor = await _goal(conn, objective="Execute a recursive grep for AGENT_A", priority=2.0, emb=_V1)
+    rephrase = await _goal(conn, objective="Run a recursive grep across the tree for AGENT_A",
                            priority=1.0, emb=_V1B)                     # ~cos 0.9997 → merges
     unrelated = await _goal(conn, objective="write the quarterly report", priority=1.5, emb=_V2)
     n = await goals_mod.collapse_duplicate_goals(conn, owner_agent=_OWNER)

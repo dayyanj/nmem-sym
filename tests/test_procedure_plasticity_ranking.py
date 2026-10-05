@@ -15,7 +15,7 @@ Two coupled defects in procedural retrieval:
         balance `ltp_score - ltd_score` is now blended into the ranking key,
         bounded by `procedure_plasticity_rank_weight` and added as a MIDDLE tier
         (under `myelinated`, above similarity) so a bad run demotes but never
-        removes a procedure (Michelle's safety-floor — no paralysis).
+        removes a procedure (Agent_M's safety-floor — no paralysis).
 
 Recording/mock-pool house style (see test_utility_plasticity): assert the SQL
 and args without a live Postgres.

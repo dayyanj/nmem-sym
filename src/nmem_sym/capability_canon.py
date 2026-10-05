@@ -2,8 +2,8 @@
 capability names to ONE canonical string so Stage-D portfolio benefit can aggregate.
 
 Stage C's ``_acquire_llm`` names the missing capability in free text; over real traffic it emits
-synonyms / word-order / punctuation variants of the SAME underlying need (observed live on
-michelle: ``access-to-dj-ai-performance-metrics`` vs ``access-to-proprietary-dj-ai-performance-
+synonyms / word-order / punctuation variants of the SAME underlying need (observed live:
+``access-to-performance-metrics`` vs ``access-to-proprietary-performance-
 metrics`` vs ``…-performance-logs`` — 43 distinct strings for ~a handful of needs). The worth-it
 benefit is an EXACT-STRING count over ``source_ref.capability_needed``, so a recurring gap never
 *looks* recurring and the acquisition arm stays dormant for exactly the scenario it exists for.

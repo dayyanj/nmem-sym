@@ -32,14 +32,14 @@ def _bridge():
 @pytest.mark.asyncio
 async def test_ask_answer_writes_human_inferred():
     b = _bridge()
-    await b._ingest_ask_answer("what is X?", "X is Y, per the vendor", "Dayyan", 7)
+    await b._ingest_ask_answer("what is X?", "X is Y, per the vendor", "Operator", 7)
     assert len(b._memory.journal.adds) == 1
     kw = b._memory.journal.adds[0]
     assert kw["origin"] == "human"              # a PERSON asserted it
     assert kw["grounding"] == "inferred"        # unverified confidence
     assert kw["grounding"] != "source_material"  # the retired value is gone
     assert kw["record_type"] == "evidence"
-    assert "from:Dayyan" in kw["tags"]
+    assert "from:Operator" in kw["tags"]
 
 
 @pytest.mark.asyncio

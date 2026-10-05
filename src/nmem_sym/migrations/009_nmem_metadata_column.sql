@@ -14,7 +14,7 @@
 -- nullable and the migration is idempotent — when nmem 0.8.0 ships
 -- the column natively, this ALTER becomes a no-op.
 --
--- Reported by the emergent-gravity deployment after upgrading to
+-- Reported by a research deployment after upgrading to
 -- 0.5.4 and finding the auto-grounder failed on
 -- `column "metadata" does not exist`.
 --

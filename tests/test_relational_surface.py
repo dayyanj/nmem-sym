@@ -127,12 +127,12 @@ def _surf_on(monkeypatch):
 async def test_read_stance_maps_rows(_surf_on):
     rows = [{"counterpart_ref": "symbol_node:72", "counterpart_node_id": 72,
              "counterpart_type": "entity", "relation": "self_engages",
-             "evidence_mass": 4.0, "sum_weighted_valence": 3.0, "label": "dayyan james",
+             "evidence_mass": 4.0, "sum_weighted_valence": 3.0, "label": "operator james",
              "meta_name": None}]
-    stance = await read_stance(_StancePool(rows), owner_agent="michelle")
+    stance = await read_stance(_StancePool(rows), owner_agent="agent_m")
     assert len(stance) == 1
     it = stance[0]
-    assert it.node_id == 72 and it.label == "dayyan james"
+    assert it.node_id == 72 and it.label == "operator james"
     assert it.strength == 1.0                       # min(1, 4.0/2.0)
     assert it.valence == pytest.approx(0.75)        # 3.0/4.0
 
@@ -180,7 +180,7 @@ class _SituatedPool:
 _SIT_ROWS = [
     {"counterpart_ref": "symbol_node:72", "counterpart_node_id": 72,
      "counterpart_type": "entity", "relation": "self_engages",
-     "evidence_mass": 6.0, "sum_weighted_valence": 4.5, "label": "dayyan james",
+     "evidence_mass": 6.0, "sum_weighted_valence": 4.5, "label": "operator james",
      "meta_name": None},
     {"counterpart_ref": "symbol_node:99", "counterpart_node_id": 99,
      "counterpart_type": "concept", "relation": "self_relies_on",
@@ -192,7 +192,7 @@ _SIT_ROWS = [
 @pytest.mark.asyncio
 async def test_situated_stance_projects_onto_active_nodes(_surf_on):
     # Only relationships whose counterpart is present in the situation come back.
-    stance = await read_situated_stance(_SituatedPool(_SIT_ROWS), owner_agent="michelle",
+    stance = await read_situated_stance(_SituatedPool(_SIT_ROWS), owner_agent="agent_m",
                                         active_node_ids=[72, 1000])
     assert [it.node_id for it in stance] == [72]   # 99 not present → excluded
 
@@ -207,7 +207,7 @@ async def test_situated_stance_empty_situation_is_noop(_surf_on):
 
 @pytest.mark.asyncio
 async def test_situated_directive_carries_situation_size(_surf_on):
-    d = await situated_directive_for(_SituatedPool(_SIT_ROWS), owner_agent="michelle",
+    d = await situated_directive_for(_SituatedPool(_SIT_ROWS), owner_agent="agent_m",
                                      active_node_ids=[72, 99, 1000])
     assert d.input_state == "ok"
     assert set(d.attention_boost) == {72, 99}          # both live this situation
@@ -336,16 +336,16 @@ def _edge(rel, ref, label, mass, meta_name=None):
 async def test_self_role_rollup_composes_all_relations(_surf_on):
     rows = [
         _edge("self_engages", "symbol_node:1", "spwig", 6.0),
-        _edge("self_engages", "symbol_node:2", "dayyan james", 5.0),
+        _edge("self_engages", "symbol_node:2", "operator james", 5.0),
         _edge("self_conflicts_with", "symbol_node:3", "pricing", 3.0),
         # id-keyed relations read the carried display name (name-carry), NOT the raw id
         _edge("self_defers_to", "authority:7", None, 4.0, meta_name="the founder"),
-        _edge("self_collaborates_with", "peer:dj-ai", None, 4.5, meta_name="DJ-AI"),
+        _edge("self_collaborates_with", "peer:agent_a", None, 4.5, meta_name="AGENT_A"),
     ]
-    text = await relational_self_narrative(_RollupPool(rows), owner_agent="michelle")
+    text = await relational_self_narrative(_RollupPool(rows), owner_agent="agent_m")
     # reading order: engages, collaborates, defers, (relates), conflicts
-    assert text == ("You are oriented around spwig, dayyan james; "
-                    "collaborating with DJ-AI; deferring to the founder; "
+    assert text == ("You are oriented around spwig, operator james; "
+                    "collaborating with AGENT_A; deferring to the founder; "
                     "in unresolved tension with pricing.")
 
 
@@ -401,14 +401,14 @@ def _table_ready(monkeypatch):
 @pytest.mark.asyncio
 async def test_deference_grounded_warm(_table_ready):
     # A grounded, warm self_defers_to edge → strength/valence derived, grounded True.
-    rows = [{"counterpart_ref": "authority:dayyan", "evidence_mass": 4.0,
+    rows = [{"counterpart_ref": "authority:operator", "evidence_mass": 4.0,
              "sum_weighted_valence": 3.0}]
-    d = await rs.deference_for(_DeferPool(rows), owner_agent="michelle",
-                               counterpart_refs=["authority:dayyan"])
+    d = await rs.deference_for(_DeferPool(rows), owner_agent="agent_m",
+                               counterpart_refs=["authority:operator"])
     assert d.grounded is True
     assert d.strength == 1.0                          # min(1, 4.0/k_mass) — k_mass<=4 here
     assert d.valence == pytest.approx(0.75)           # 3.0/4.0
-    assert d.counterpart_ref == "authority:dayyan"
+    assert d.counterpart_ref == "authority:operator"
 
 
 @pytest.mark.asyncio
@@ -492,14 +492,14 @@ async def test_deference_with_aliases_converges(monkeypatch):
     from nmem_sym import person_alias as pa
     monkeypatch.setattr(rc, "_table_ready", True)
     monkeypatch.setattr(pa, "_table_ready", True)
-    pool = _ConvergePool([{"counterpart_ref": "authority:Dayyan",
+    pool = _ConvergePool([{"counterpart_ref": "authority:Operator",
                            "evidence_mass": 4.0, "sum_weighted_valence": 3.0}])
     # deference lives under the declared name; the person is addressed by a voice-resolved id.
     d0 = await rs.deference_with_aliases(pool, owner_agent="m", ref="person:7")
     assert d0 is rs._NO_DEFERENCE                           # no alias yet → not found
-    await pa.record_alias(pool, owner_agent="m", ref_a="person:7", ref_b="Dayyan")
+    await pa.record_alias(pool, owner_agent="m", ref_a="person:7", ref_b="Operator")
     d1 = await rs.deference_with_aliases(pool, owner_agent="m", ref="person:7")
-    assert d1.grounded and d1.counterpart_ref == "authority:Dayyan"   # union converged
+    assert d1.grounded and d1.counterpart_ref == "authority:Operator"   # union converged
     assert d1.strength == 1.0 and d1.valence == pytest.approx(0.75)
 
 
@@ -508,10 +508,10 @@ async def test_deference_with_aliases_direct_hit_no_alias(monkeypatch):
     from nmem_sym import person_alias as pa
     monkeypatch.setattr(rc, "_table_ready", True)
     monkeypatch.setattr(pa, "_table_ready", True)
-    pool = _ConvergePool([{"counterpart_ref": "authority:dayyan",
+    pool = _ConvergePool([{"counterpart_ref": "authority:operator",
                            "evidence_mass": 4.0, "sum_weighted_valence": 3.0}])
-    d = await rs.deference_with_aliases(pool, owner_agent="m", ref="dayyan")
-    assert d.grounded and d.counterpart_ref == "authority:dayyan"     # literal ref, no alias needed
+    d = await rs.deference_with_aliases(pool, owner_agent="m", ref="operator")
+    assert d.grounded and d.counterpart_ref == "authority:operator"     # literal ref, no alias needed
 
 
 @pytest.mark.asyncio

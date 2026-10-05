@@ -23,7 +23,7 @@ SAFETY
 - --apply requires the PARTIAL unique index on (normalized_label, node_type)
   WHERE NOT archived (migration) — otherwise archived losers' stale keys can
   block a keeper's relabel. It refuses to run without it. Needs a write DSN and
-  a quiescent DB (dj-ai / refinery stopped). Runs in ONE transaction.
+  a quiescent DB (all agent processes stopped). Runs in ONE transaction.
 - merge_nodes ARCHIVES losers (recoverable); edges are rewired/deleted.
 
 Only case/separator/whitespace variants can share a v2 key (v2 preserves digits

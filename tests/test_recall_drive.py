@@ -212,7 +212,7 @@ def _receipt(outcome, *, result_count=0, corpus_revision=0):
 
 def _contract_bridge(monkeypatch, receipt):
     monkeypatch.setattr(sym_config.settings, "drives_contract_recall", True)
-    monkeypatch.setattr(sym_config.settings, "recall_agent_id", "michelle")
+    monkeypatch.setattr(sym_config.settings, "recall_agent_id", "agent_m")
     bridge = SymbolBridge(make_mock_graph())
     mem = AsyncMock()
     mem.request_surface_receipt = AsyncMock(return_value=receipt)

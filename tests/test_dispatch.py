@@ -129,7 +129,7 @@ async def test_delivers_to_present_recipient_when_worth_it():
 @pytest.mark.asyncio
 async def test_delivered_utterance_carries_substance():
     """The hydrated FACTS must reach the deliver callback so a host can THREAD them into a reply
-    instead of surfacing the prebaked text (the 'stacked Hey Dayyan' fix)."""
+    instead of surfacing the prebaked text (the 'stacked Hey Operator' fix)."""
     recipients.register_recipient(Recipient(id="dj", interests=["verify"], interrupt_cost=0.5))
     recipients.set_present("dj", True)
     subs = {"status": "done", "lessons": "PCI is the gate"}

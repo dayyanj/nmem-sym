@@ -155,7 +155,7 @@ async def test_no_grounded_evidence_reports_none():
     assert (await self_confirmation_stats(pool))["self_confirmed_rate"] is None
 
 
-# ── self_model_endpoint_rate: agent-agnostic by construction ──
+# ── self_model_endpoint_rate: agent_agnostic by construction ──
 
 @pytest.mark.asyncio
 async def test_deployment_without_a_self_model_scores_zero():

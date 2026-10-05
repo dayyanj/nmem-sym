@@ -399,7 +399,7 @@ async def test_changing_the_yield_basis_discards_the_stale_average():
     """Otherwise the fix is inert for days on the deployment that motivated it.
 
     gain_ewma is an EWMA, and ON CONFLICT deliberately blends rather than
-    replaces. Michelle's stored 24.26 was denominated in STORED ROWS per cycle;
+    replaces. Agent_M's stored 24.26 was denominated in STORED ROWS per cycle;
     under verdict-yield a healthy value is ~1. Blending meant ~11 measured
     zero-yield runs — about 12 nights at one dreamstate session per day — before
     the average fell below the 0.5 floor. The throttle fix would not have bitten
@@ -428,7 +428,7 @@ async def test_changing_the_yield_basis_discards_the_stale_average():
 
         pool = _P()
 
-        # Michelle's actual state: a big average in the OLD units.
+        # Agent_M's actual state: a big average in the OLD units.
         for _ in range(6):
             await record_op_outcome(pool, "hypothesis_generation", ran=True,
                                     yield_count=24.26,
@@ -533,7 +533,7 @@ async def test_learning_yield_executes_and_filters_as_documented():
 async def test_enrichment_deepens_one_assessment_instead_of_orphaning_it():
     """The orphaning bug, against a real database.
 
-    Live on Michelle: one canonical `self_limitation` at groundedness 11 beside
+    Live on Agent_M: one canonical `self_limitation` at groundedness 11 beside
     ELEVEN abandoned rows each stuck at 1, because enrichment rewrote
     `normalized_label` — half the upsert key — so the next cycle inserted a
     replacement rather than matching. Source-level tests cannot show this; only
@@ -764,7 +764,7 @@ async def _seed_cluster_graph(conn):
 async def test_goal_keyed_nodes_never_become_a_cluster_label():
     """A cluster label becomes a self-assessment's DOMAIN.
 
-    Live on Michelle, `event`/`concept` nodes labelled `failure of Goal #515` —
+    Live on Agent_M, `event`/`concept` nodes labelled `failure of Goal #515` —
     one per goal id — clustered together, and that label was reused as a domain,
     minting `I'm good at predicting Goal #334 failure outcomes` AND `I have sparse
     coverage of Goal #334 failure`, per goal. SELF_NODE_TYPES cannot catch them:
@@ -1239,7 +1239,7 @@ async def test_analogy_echo_confirms_only_used_on_positive_turn():
             await conn.execute(
                 "INSERT INTO symbol_surfacing_ledger "
                 "(turn_id, agent_id, surface_kind, analogy_ids, outcome, produced_answer) "
-                "VALUES ($1,'michelle','analogy',$2::jsonb,$3,'the produced answer')",
+                "VALUES ($1,'agent_m','analogy',$2::jsonb,$3,'the produced answer')",
                 turn, json.dumps(analogy_ids), outcome)
 
         await ledger("pos", 1.0, [a_used, a_unused])   # positive → eligible
@@ -1318,7 +1318,7 @@ async def test_credit_surfacing_ignores_analogy_row_used_ids():
 async def test_backfill_merges_the_rows_that_were_always_one_assessment():
     """The cutover step. Merging is the point, not a side effect.
 
-    Live on Michelle: one canonical `self_limitation` at groundedness 11 beside
+    Live on Agent_M: one canonical `self_limitation` at groundedness 11 beside
     ELEVEN orphans stuck at 1, because the enrichment rewrote the label and so the
     key. All twelve are the same assessment — a claim that could not be made from
     prose in three review rounds, and is trivially true once the key is
@@ -1895,7 +1895,7 @@ async def test_silence_past_the_horizon_refutes_a_falsifiable_hypothesis():
 
 
 async def test_circuit_breaker_neutralizes_held_edge_on_contradiction():
-    """Michelle's circuit breaker: a HELD edge (myelinated / high-weight) with >= min_contradictions
+    """Agent_M's circuit breaker: a HELD edge (myelinated / high-weight) with >= min_contradictions
     confident contradicting memories is NEUTRALISED for re-test — myelinated=FALSE, ltp/ltd=0,
     weight=confidence. A non-held edge is never swept; below-threshold contradictions don't trip it."""
     import json
@@ -2492,23 +2492,23 @@ async def test_schema_gaps_mint_bounded_deduped_exploration_goals():
         config.settings.schema_gap_goals_max_per_cycle = 2
         config.settings.schema_gap_goals_max_open = 20
 
-        minted = await SI.mint_gap_goals(conn, emb, gaps, owner="michelle")
+        minted = await SI.mint_gap_goals(conn, emb, gaps, owner="agent_m")
         assert minted == 2, "must be bounded to the per-cycle cap (2 of 3 gaps)"
         rows = await conn.fetch(
             "SELECT objective, source_type, owner_agent FROM symbol_goals WHERE source_type='schema_gap'")
         assert len(rows) == 2
-        assert all(r["owner_agent"] == "michelle" for r in rows)
+        assert all(r["owner_agent"] == "agent_m" for r in rows)
         assert any("causes" in r["objective"] and "'c'" in r["objective"] for r in rows)
 
         # Window ADVANCES: the still-unexplored 3rd gap is minted next cycle (the 2 already-minted
         # gaps are structurally skipped rather than re-offered).
-        assert await SI.mint_gap_goals(conn, emb, gaps, owner="michelle") == 1
+        assert await SI.mint_gap_goals(conn, emb, gaps, owner="agent_m") == 1
         # Now all three have open goals → structural dedup → no new goals.
-        assert await SI.mint_gap_goals(conn, emb, gaps, owner="michelle") == 0
+        assert await SI.mint_gap_goals(conn, emb, gaps, owner="agent_m") == 0
         # RELABELED gaps (same partial_nodes, different labels) — structural dedup keys on node ids,
         # NOT label text, so the same structural gaps must still not re-mint.
         relabelled = [dict(g, partial_labels=[x.upper() for x in g["partial_labels"]]) for g in gaps]
-        assert await SI.mint_gap_goals(conn, emb, relabelled, owner="michelle") == 0
+        assert await SI.mint_gap_goals(conn, emb, relabelled, owner="agent_m") == 0
         n_after = await conn.fetchval(
             "SELECT count(*) FROM symbol_goals WHERE source_type='schema_gap'")
         assert n_after == 3, "a re-found or relabeled gap must not mint a duplicate goal"
@@ -2517,7 +2517,7 @@ async def test_schema_gaps_mint_bounded_deduped_exploration_goals():
         config.settings.schema_gap_goals_max_open = 3
         fresh_gap = [{"schema_id": 9, "schema_name": "s9", "partial_nodes": [90, 91],
                       "partial_labels": ["y", "z"], "missing_edge_type": "blocks"}]
-        assert await SI.mint_gap_goals(conn, emb, fresh_gap, owner="michelle") == 0
+        assert await SI.mint_gap_goals(conn, emb, fresh_gap, owner="agent_m") == 0
         assert await conn.fetchval(
             "SELECT count(*) FROM symbol_goals WHERE source_type='schema_gap'") == 3
     finally:

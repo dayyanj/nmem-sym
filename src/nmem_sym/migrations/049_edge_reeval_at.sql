@@ -1,4 +1,4 @@
--- 049: fair-rotation marker for the edge circuit breaker (Michelle's ask).
+-- 049: fair-rotation marker for the edge circuit breaker.
 --
 -- The circuit breaker (plasticity.revalidate_held_edges) proactively re-checks HELD edges
 -- (myelinated / high-weight) for high-similarity SEMANTIC contradictions in LTM and, on a confident

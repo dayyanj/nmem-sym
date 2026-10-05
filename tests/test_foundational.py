@@ -149,8 +149,9 @@ async def test_merge_nodes_dry_run_is_noop():
 
 # ── flag gating + Phase 2 disuse decay ────────────────────────────────────────────
 
-async def test_foundational_guard_flag_default_off():
-    assert foundational.foundational_guard_enabled() is False
+async def test_foundational_guard_flag_default_on():
+    # foundational_guard GRADUATED default-on 2026-10-03 (safety guard); disuse decay stays default-off.
+    assert foundational.foundational_guard_enabled() is True
     assert sym_config.settings.disuse_decay_enabled is False
 
 

@@ -22,7 +22,7 @@ pytestmark = [
 
 _MIG = os.path.join(os.path.dirname(os.path.dirname(__file__)),
                     "src", "nmem_sym", "migrations", "023_drive_backoff.sql")
-_K = dict(owner="michelle", drive="recall", action="recall", target_kind="query")
+_K = dict(owner="agent_m", drive="recall", action="recall", target_kind="query")
 _FP = "fp:test-query-1"
 _T0 = datetime(2026, 9, 11, 12, 0, 0, tzinfo=timezone.utc)
 _BASE, _CAP = 100, 1000
@@ -93,7 +93,7 @@ async def test_non_attempt_never_increments_and_is_noop_on_unknown(conn):
 async def test_projection_and_clear(conn):
     await bo.record_no_match(conn, **_K, target_fingerprint=_FP, corpus_revision=0,
                              base_seconds=_BASE, cap_seconds=_CAP, now=_T0)
-    fps = await bo.load_suspensions(conn, owner="michelle", drive="recall",
+    fps = await bo.load_suspensions(conn, owner="agent_m", drive="recall",
                                     now=_T0 + timedelta(seconds=10))
     assert _FP in fps
     assert abs((fps[_FP] - (_T0 + timedelta(seconds=_BASE))).total_seconds()) < 1   # value = next_retry_at
@@ -107,9 +107,9 @@ async def test_projection_applies_corpus_reopen(conn):
     await bo.record_no_match(conn, **_K, target_fingerprint=_FP, corpus_revision=0,
                              base_seconds=_BASE, cap_seconds=_CAP, now=_T0)
     t = _T0 + timedelta(seconds=10)
-    assert _FP in await bo.load_suspensions(conn, owner="michelle", drive="recall",
+    assert _FP in await bo.load_suspensions(conn, owner="agent_m", drive="recall",
                                                        corpus_revision=0, now=t)
-    assert _FP not in await bo.load_suspensions(conn, owner="michelle", drive="recall",
+    assert _FP not in await bo.load_suspensions(conn, owner="agent_m", drive="recall",
                                                            corpus_revision=1, now=t)
 
 

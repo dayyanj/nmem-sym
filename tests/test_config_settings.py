@@ -86,7 +86,7 @@ def test_canonical_env_name_roundtrips(monkeypatch, name):
 # ── default parity ───────────────────────────────────────────
 
 _DEFAULT_ON = {
-    "goal_dedup_enabled",   # graduated 2026-09-21 (§16): validated on michelle's corpus first
+    "goal_dedup_enabled",   # graduated 2026-09-21 (§16): validated on agent_m's corpus first
     "analogy_reject_alias_pairs", "cluster_on_full_cycle", "dreamstate_on_nightly",
     "emit_curiosity_for_hypotheses", "emotion_regulation_learning", "extract_on_ltm_saved",
     "extraction_bias_causal", "extraction_require_mechanism", "hypotheses_enabled",
@@ -99,14 +99,14 @@ _DEFAULT_ON = {
     "self_model_concept_clusters", "trace_persist_enabled",
     # §6.0 drive-homeostasis: pure-observability rich signals, intentionally default ON.
     "interoception_rich_signals",
-    # Relational/ecological self — GRADUATED default-on 2026-09-12 (validated on michelle;
+    # Relational/ecological self — GRADUATED default-on 2026-09-12 (validated on agent_m;
     # the novelty-quota actuator makes 'active' safe by construction, and a new agent is
     # inert until it accrues grounded relationships). relational_surfacing_mode='active' is
     # a str, not a bool, so it isn't in this set.
     "relational_self_enabled", "relational_surfacing_enabled",
     # Relational decay/expiry — default-on maintenance so beliefs reflect the current world.
     "relational_decay_enabled",
-    # Drive-homeostasis — GRADUATED default-on 2026-09-12 (both validated live on michelle):
+    # Drive-homeostasis — GRADUATED default-on 2026-09-12 (both validated live on agent_m):
     #  novelty_concern_cap: the setpoint temper's concern-channel half — stops novelty pinning at
     #    max and starving the winner-take-all arbiter (inert unless threshold < setpoint < max).
     #  prediction_deadline_resolution: overdue predictions resolve on their deadline so the bound
@@ -124,7 +124,7 @@ _DEFAULT_ON = {
     "drives_aging_enabled",
     # Drive-homeostasis §6.4 competence contract — GRADUATED default-on 2026-09-13: proven via
     # tests/test_competence_contract_e2e.py (full lifecycle through the real arbiter/dispatch) + a
-    # live forced-weak-capability trial on michelle. DORMANT unless self_capability_enabled feeds
+    # live forced-weak-capability trial on agent_m. DORMANT unless self_capability_enabled feeds
     # self_capability_stats AND a capability is weak; the remedy action arm additionally needs
     # postmortem_remedy_goals (else improve_capability → 'disabled', backoff-bounded). Safe default.
     "drives_contract_competence",
@@ -144,7 +144,7 @@ _DEFAULT_ON = {
 
     # ── v1.0.0 wild-test release — BATCH founder-graduation 2026-09-15 (not per-flag
     # evidence): the proven-in-testbed capability set turned on by default for wild
-    # testing. Prod agents (DJ-AI/refinery) migrate to the new system FRESH, so no
+    # testing. Prod agents (AGENT_A/a reference deployment) migrate to the new system FRESH, so no
     # in-situ blast radius. Proactive-speech + goal_lifecycle_external + outcome_surprise
     # + the eval/falsified/safety flags stay OFF. hypothesis_grounding_llm_enabled is
     # coerced on with the prediction-grounding flip. See config.py for per-flag docs.
@@ -195,7 +195,7 @@ _DEFAULT_ON = {
     # queue — a protect promise minted as a pursuit goal turns into a locate/expose hunt (#1039 canary).
     # Default-ON (protective); a false skip costs one un-minted goal the human can re-ask for.
     "undertaking_hold_directive_skip",
-    # "Feels mechanical" arc — GRADUATED default-on 2026-09-24 (validated live on michelle; founder call).
+    # "Feels mechanical" arc — GRADUATED default-on 2026-09-24 (validated live on agent_m; founder call).
     # Conversant proactive VOICE (general, not companion-gated): phrase pending utterances naturally from
     # substance instead of a raw telemetry template; both inert unless a pending-utterance producer mints,
     # fail-open.
@@ -203,6 +203,28 @@ _DEFAULT_ON = {
     # Living interlocutor thread (companion): READ a grounded per-person block into the reply + WRITE what
     # the person shares into their Relationship. Inert unless companion_mode is on; detached + fail-open.
     "companion_live_threads_enabled", "companion_relationship_in_prompt_enabled",
+    # ── Flag-graduation batch 2026-10-03 (.dev_docs/flag-graduation-map.md) ──
+    # 12 flags graduated default-on after the audit: armed + healthy on all 3 reference agents,
+    # deps on, tests cover the on-path, off is not the correct permanent default. Each flag's
+    # config.py description carries its own "GRADUATED default-on 2026-10-03" note.
+    "online_action_prediction", "action_specialized_models", "temporal_edge_writing",
+    "outcome_surprise_enabled", "drives_comms_intent_no_goal", "foundational_guard_enabled",
+    "goal_retention_enabled", "goal_collapse_enabled", "goal_reap_orphaned_enabled",
+    "goal_admission_gate", "goal_lineage_enabled", "goal_frame_regrounding_enabled",
+    # The 4 T13x surfacing flags graduated once on-path smoke tests landed
+    # (tests/test_prediction_surfacing_flags.py): armed on all 3 reference agents, fail-open.
+    "prediction_injection", "trajectory_seeded_activation", "path_context_enabled", "wake_subgraph_diff",
+    # Chronos (endogenous temporal sense) graduated default-on 2026-10-03: sensing + bounded,
+    # fail-open/additive; verified no downstream assumes it off. absence_notice stays OFF (dead +
+    # proactive-message). consolidation/behaviour require drives (default-on).
+    "chronos_enabled", "chronos_consolidation_enabled", "chronos_expectations_enabled",
+    "chronos_behaviour_enabled",
+    # Reflection PROPOSITIONAL tier graduated default-on 2026-10-03: the tick reflects + surfaces +
+    # advises, but self-beliefs do NOT move — the belief-mover reflection_learning_enabled (and
+    # consolidate / probe_execute / autonomous_injection / efficacy_gate) stay OFF by design.
+    "reflection_enabled", "reflection_corroboration_enabled", "reflection_surface_enabled",
+    "reflection_modulate_enabled", "reflection_guard_enabled", "reflection_guard_thrash_enabled",
+    "reflection_probe_enabled",
 }
 
 

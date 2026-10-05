@@ -1,7 +1,7 @@
 -- 057: Modulate (Integrated Agency, Phase 2.3) — the pre-derived corrective strategy.
 --
 -- Modulate injects, at decision time, a CONCRETE corrective step for a validated approach-bearing hunch
--- (not a hollow "think harder"). Per Michelle's D1: the strategy is derived OFF the hot path — in the calm
+-- (not a hollow "think harder"). Per the D1 requirement: the strategy is derived OFF the hot path — in the calm
 -- reflection tick — and STORED on the observation, so the hot path injects something bespoke-to-the-pattern
 -- without a per-turn LLM call. `corrective_strategy` holds the one-line step (optionally prefixed with its
 -- primitive: verify | decompose | try-alternative | ask | constrain); `corrective_strategy_at` is when it

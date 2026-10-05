@@ -57,7 +57,7 @@ def memory_agent_id() -> str:
 
     The "this was machine-inferred" provenance those writes need is already carried three other
     ways — ``grounding="inferred"``, ``record_type="judgment"`` and the ``source:`` tag — so the
-    agent name does not need to carry it, and a compound identity (``michelle:sym``) would not help:
+    agent name does not need to carry it, and a compound identity (``agent:sym``) would not help:
     it would still be a second party to conflict detection and to trust.
 
     Falls back to the old literal ONLY for a truly anonymous agent — which is RARE in practice,
@@ -728,8 +728,8 @@ class SymbolGraph:
     # host doesn't provide a MemorySystem. nmem 0.7.0's
     # `nmem_long_term_memory` table has 11 NOT NULL columns with
     # Python-side SQLAlchemy defaults — raw INSERTs bypass those, so
-    # the helper must supply them explicitly. Reported by the
-    # emergent-gravity deployment after 0.5.4 upgrade.
+    # the helper must supply them explicitly. Reported by a
+    # research deployment after 0.5.4 upgrade.
     #
     # The metadata column is added by nmem-sym migration 009 since nmem
     # 0.7.0 doesn't ship it; migration 009 is idempotent so this code

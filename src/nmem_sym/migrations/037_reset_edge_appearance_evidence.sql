@@ -23,7 +23,7 @@
 --   evidence_ids untouched. Idempotent: re-running resets already-zeroed rows to
 --   the same zero state.
 --
--- Note: on Michelle this touches zero rows (her hypotheses are all path_bridge /
+-- Note: in a reference deployment this touches zero rows (its hypotheses are all path_bridge /
 -- abductive — no edge_appearance predicates), but the reset is required for
 -- correctness on any deployment that has minted edge_appearance hypotheses.
 

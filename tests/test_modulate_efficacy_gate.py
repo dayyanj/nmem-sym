@@ -63,3 +63,54 @@ async def test_gate_on_spares_thin_evidence(monkeypatch):
     # ON but too few trials (< min) → don't retire on thin evidence
     out = await _run(monkeypatch, gate_on=True, trials=2, score=-2.0)
     assert len(out) == 1
+
+
+# ── Guard-rung parity ─────────────────────────────────────────────────────────────────────────────
+# Guard fires on the TOP band and SUPERSEDES Modulate for the hunch, so a persistently-hurt step on a
+# well-established hunch would bypass the Modulate gate. Guard must drop the STEP but still gate STEPLESS.
+from test_reflection import _mod_hit, _seed_modulate_obs  # noqa: E402  (already imported _Emb/_Pool above)
+
+
+async def _run_guard(monkeypatch, *, gate_on, trials, score):
+    monkeypatch.setattr(config.settings, "reflection_guard_enabled", True)
+    monkeypatch.setattr(config.settings, "reflection_modulate_efficacy_gate_enabled", gate_on)
+    monkeypatch.setattr(config.settings, "reflection_modulate_efficacy_min_trials", 3)
+    monkeypatch.setattr(config.settings, "reflection_modulate_efficacy_floor", -2.0)
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="repeats a dead-end",
+                       corrective_strategy="[try-alternative] pivot on repeat")
+    row = pool.rows[("m", "bias", "repeats a dead-end")]
+    row["corrective_efficacy_trials"] = trials
+    row["corrective_efficacy_score"] = score
+
+    async def fake_similar(pool_, owner, query, **k):
+        return [_mod_hit("bias", "repeats a dead-end", 0.9, 5)]   # score 0.95 → well-established → Guard
+    monkeypatch.setattr(refl, "find_similar_self_observations", fake_similar)
+    return await refl.guard_for_decision(pool, "m", "about to retry the same call", embedder=_Emb(),
+                                         action_ref="tG")
+
+
+async def test_guard_gate_off_still_carries_persistently_hurt_step(monkeypatch):
+    # OFF → byte-identical: Guard still carries the persistently-hurt step (today's behaviour)
+    out = await _run_guard(monkeypatch, gate_on=False, trials=5, score=-5.0)
+    assert len(out) == 1 and out[0]["strategy"] == "[try-alternative] pivot on repeat"
+
+
+async def test_guard_gate_on_drops_step_but_still_gates_stepless(monkeypatch):
+    # ON + persistently hurt → the hunch STILL gates (pause & verify), but WITHOUT the hurt step
+    out = await _run_guard(monkeypatch, gate_on=True, trials=5, score=-5.0)
+    assert len(out) == 1                                          # Guard still fires (its value is the gate)
+    assert out[0]["confidence_label"] == "well-established"
+    assert out[0]["strategy"] is None                             # the persistently-hurt step is dropped
+
+
+async def test_guard_gate_on_keeps_an_effective_step(monkeypatch):
+    # ON but net-helped → the step rides along (only futile steps are dropped)
+    out = await _run_guard(monkeypatch, gate_on=True, trials=5, score=3.0)
+    assert len(out) == 1 and out[0]["strategy"] == "[try-alternative] pivot on repeat"
+
+
+async def test_guard_gate_on_spares_thin_evidence(monkeypatch):
+    # ON but too few trials (< min) → keep the step; don't retire on thin evidence
+    out = await _run_guard(monkeypatch, gate_on=True, trials=2, score=-5.0)
+    assert len(out) == 1 and out[0]["strategy"] == "[try-alternative] pivot on repeat"

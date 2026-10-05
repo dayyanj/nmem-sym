@@ -1,6 +1,6 @@
 """Introspection quality — a self-assessment must have a STABLE IDENTITY.
 
-Michelle's introspection is a capability, not contamination: 31.7% of her
+Agent_M's introspection is a capability, not contamination: 31.7% of her
 hypotheses are introspective-mechanistic, and that channel produced the most
 valuable insight this work has surfaced. But its output was being buried under
 its own near-duplicates, from one precise cause — EVIDENCE WAS WRITTEN INTO THE
@@ -14,7 +14,7 @@ changed that key on every snapshot, so:
     never matched, and each cycle minted a fresh node instead of deepening one;
   * `synthesize_causal_self_understanding` ORPHANED the assessment it enriched,
     and the next cycle inserted a replacement for it to orphan in turn. Observed
-    live on Michelle: ONE canonical row at groundedness 11 beside ELEVEN
+    live on Agent_M: ONE canonical row at groundedness 11 beside ELEVEN
     abandoned rows each stuck at 1;
   * the enrichment appended to labels that already carried a clause. The worst
     live label held TWENTY-FOUR "BECAUSE" clauses — and those labels are what

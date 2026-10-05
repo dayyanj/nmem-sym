@@ -232,7 +232,7 @@ async def test_record_reckoning_credit_scope(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "reckon_pride_min_interval_s", 0.0)
     fake = types.SimpleNamespace(_graph=types.SimpleNamespace(pool=None), _last_pride_at=0.0)
     fake._affective_journal = fake_journal
-    fake.effective_owner = lambda: "michelle"   # reckoning now keys on the canonical owner
+    fake.effective_owner = lambda: "agent_m"   # reckoning now keys on the canonical owner
     rec = SymbolBridge._record_reckoning.__get__(fake)
 
     await rec("resolved")

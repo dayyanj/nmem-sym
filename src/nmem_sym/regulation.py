@@ -110,7 +110,7 @@ class Regulator:
         # (then scored + freed) — NOT overwritten by each tick's new action. The old code reset
         # `_last_action`/`_last_action_tick` to the current tick on EVERY call, so the measured
         # age was always 1 (< LOOKBACK=5) and `_score_previous` never fired: 114k rows recorded,
-        # 0 ever scored on michelle. Single slot = we score one action per matured window (a
+        # 0 ever scored in a reference deployment. Single slot = we score one action per matured window (a
         # sampled, un-confounded measurement) rather than tracking overlapping windows.
         self._pending: RegulationAction | None = None
         self._pending_tick: int = 0

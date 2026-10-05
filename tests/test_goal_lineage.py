@@ -3,8 +3,8 @@ T128 slice 1 — goal lineage: an autonomously-minted drive_intent goal gets a P
 (the durable quest root for its topic) instead of spawning as yet another rootless
 top-level goal.
 
-Live root-cause (michelle 2026-09-27): 100% of drive_intent goals are parentless
-(1357/1357) and one helper action ('recursive grep for DJ-AI') was minted 200x as a
+Live root-cause (agent_m 2026-09-27): 100% of drive_intent goals are parentless
+(1357/1357) and one helper action ('recursive grep for AGENT_A') was minted 200x as a
 rootless drive_intent vs ONCE as a properly-parented workaround. The existing
 goal_reinforce_similarity gate only merges within ONE (drive,action); the lineage
 lookup is deliberately CROSS-drive so every drive re-pressurizing one topic groups
@@ -23,7 +23,7 @@ from nmem_sym.drives import Intent
 from tests.test_bridge import make_mock_graph
 
 
-def _topic_intent(activation="locate the DJ-AI persona config", drive="recall",
+def _topic_intent(activation="locate the AGENT_A persona config", drive="recall",
                   action="recall"):
     """A targeted intent whose target is a REINFORCE_TOPIC_KIND (carries a target_emb
     anchor) — the only kind eligible for lineage."""
@@ -89,7 +89,7 @@ async def test_resolve_quest_root_matches_topic_over_threshold(monkeypatch):
         {"id": 11, "te": [0.0, 1.0], "is_root": False},
     ])
     rid = await b._resolve_quest_root(
-        b._graph.pool, owner="michelle", desc="x", drive="recall", action="recall")
+        b._graph.pool, owner="agent_m", desc="x", drive="recall", action="recall")
     assert rid == 10
 
 
@@ -104,7 +104,7 @@ async def test_resolve_quest_root_prefers_marked_root(monkeypatch):
         {"id": 20, "te": [1.0, 0.0], "is_root": True},
     ])
     rid = await b._resolve_quest_root(
-        b._graph.pool, owner="michelle", desc="x", drive="novelty", action="explore")
+        b._graph.pool, owner="agent_m", desc="x", drive="novelty", action="explore")
     assert rid == 20
 
 
@@ -118,7 +118,7 @@ async def test_resolve_quest_root_prefers_oldest_when_unmarked(monkeypatch):
         {"id": 3, "te": [1.0, 0.0], "is_root": False},
     ])
     rid = await b._resolve_quest_root(
-        b._graph.pool, owner="michelle", desc="x", drive="recall", action="recall")
+        b._graph.pool, owner="agent_m", desc="x", drive="recall", action="recall")
     assert rid == 3
 
 
@@ -131,7 +131,7 @@ async def test_resolve_quest_root_none_below_threshold(monkeypatch):
         {"id": 5, "te": [0.0, 1.0], "is_root": False},  # orthogonal → sim 0
     ])
     rid = await b._resolve_quest_root(
-        b._graph.pool, owner="michelle", desc="x", drive="recall", action="recall")
+        b._graph.pool, owner="agent_m", desc="x", drive="recall", action="recall")
     assert rid is None
 
 
@@ -143,7 +143,7 @@ async def test_resolve_quest_root_disabled_at_threshold_one(monkeypatch):
         {"id": 5, "te": [1.0, 0.0], "is_root": True},
     ])
     rid = await b._resolve_quest_root(
-        b._graph.pool, owner="michelle", desc="x", drive="recall", action="recall")
+        b._graph.pool, owner="agent_m", desc="x", drive="recall", action="recall")
     assert rid is None  # >=1.0 disables root-matching; no fetch even needed
 
 

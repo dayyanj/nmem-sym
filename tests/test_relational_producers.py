@@ -24,19 +24,19 @@ from tests.test_interaction_events import FakePool
 def test_fulfilled_ontime_is_positive():
     kw = obligation_event_kwargs(
         obligation_id=7, requester_id=1, requestor_name="founder",
-        kind="fulfilled", late=False, owner_agent="michelle",
+        kind="fulfilled", late=False, owner_agent="agent_m",
         created_epoch=1000, deadline_epoch=2000)
-    assert kw["event_id"] == "obligation:michelle:7:1000:2000:fulfilled"
+    assert kw["event_id"] == "obligation:agent_m:7:1000:2000:fulfilled"
     assert kw["counterpart_ref"] == "requestor:1"        # keyed by STABLE id
     assert kw["metadata"] == {"name": "founder"}         # display name rides in metadata
     assert kw["counterpart_type"] in COUNTERPART_TYPES
     assert kw["role"] in ROLES and kw["role"] == "obligor"
     assert kw["outcome"] == "fulfilled"
-    assert kw["owner_agent"] == "michelle"
+    assert kw["owner_agent"] == "agent_m"
     assert kw["valence"] > 0
     assert kw["source_kind"] == "obligation"
     # instance turn_id DROPS kind so the whole lifecycle is ONE episode (§13.5):
-    assert kw["source_ref"] == {"turn_id": "obligation:michelle:7:1000:2000",
+    assert kw["source_ref"] == {"turn_id": "obligation:agent_m:7:1000:2000",
                                 "obligation_id": 7, "requester_id": 1, "late": False}
 
 
@@ -52,9 +52,9 @@ def test_late_fulfilment_is_muted_positive():
 
 def test_missed_and_breached_are_negative_and_ordered():
     missed = obligation_event_kwargs(
-        obligation_id=9, requester_id=2, requestor_name="dj-ai", kind="missed")
+        obligation_id=9, requester_id=2, requestor_name="agent_a", kind="missed")
     breached = obligation_event_kwargs(
-        obligation_id=9, requester_id=2, requestor_name="dj-ai", kind="breached")
+        obligation_id=9, requester_id=2, requestor_name="agent_a", kind="breached")
     assert missed["valence"] < 0 and breached["valence"] < 0
     assert breached["valence"] < missed["valence"]     # a breach cools more than a miss
 
@@ -107,10 +107,10 @@ def test_renegotiated_deadline_distinguishes_two_misses():
 def test_different_owners_do_not_collide():
     a = obligation_event_kwargs(obligation_id=1, requester_id=1,
                                 requestor_name="founder", kind="fulfilled",
-                                owner_agent="michelle")
+                                owner_agent="agent_m")
     b = obligation_event_kwargs(obligation_id=1, requester_id=1,
                                 requestor_name="founder", kind="fulfilled",
-                                owner_agent="dj-ai")
+                                owner_agent="agent_a")
     assert a["event_id"] != b["event_id"]
 
 
@@ -140,7 +140,7 @@ def test_unknown_kind_is_skipped():
 
 # ── the bridge adapter (duck-typed self; real ledger + mapper + record path) ──
 
-def _fake_self(ledger, pool, agent_id="michelle"):
+def _fake_self(ledger, pool, agent_id="agent_m"):
     return types.SimpleNamespace(
         _obligations=ledger, _graph=types.SimpleNamespace(pool=pool),
         _agent_id=agent_id, effective_owner=lambda: agent_id)   # obligation owner = effective_owner
@@ -169,8 +169,8 @@ async def test_bridge_adapter_records_fulfilment(monkeypatch):
     row = pool.rows[0]
     assert row["counterpart_ref"] == f"requestor:{obl.requester_id}"   # keyed by stable id
     assert row["outcome"] == "fulfilled"
-    assert row["owner_agent"] == "michelle"
-    assert row["event_id"].startswith(f"obligation:michelle:{obl.id}:")
+    assert row["owner_agent"] == "agent_m"
+    assert row["event_id"].startswith(f"obligation:agent_m:{obl.id}:")
 
 
 @pytest.mark.asyncio
@@ -189,9 +189,9 @@ async def test_bridge_adapter_is_noop_when_disabled(monkeypatch):
 
 def test_engagement_entity_engaged_positive():
     kw = surfacing_engagement_kwargs(
-        owner_agent="michelle", turn_id="t1", node_id=42, node_label="loyalty program",
+        owner_agent="agent_m", turn_id="t1", node_id=42, node_label="loyalty program",
         node_type="entity", outcome=0.8, weight=0.5, surface_kind="activation")
-    assert kw["event_id"] == "engage:michelle:t1:42"       # keyed by TURN, not ledger row
+    assert kw["event_id"] == "engage:agent_m:t1:42"       # keyed by TURN, not ledger row
     assert kw["counterpart_ref"] == "symbol_node:42"       # stable graph identity, not label
     assert kw["counterpart_type"] == "entity"
     assert kw["counterpart_node_id"] == 42
@@ -233,7 +233,7 @@ def test_engagement_skips_below_floor():
 
 # ── the batch reader (fake pool modelling the SELECTs, INSERT, and mark) ───
 
-def _ledger_row(rid, node_ids, outcome, turn=None, agent="michelle", kind="activation"):
+def _ledger_row(rid, node_ids, outcome, turn=None, agent="agent_m", kind="activation"):
     return {"id": rid, "agent_id": agent, "turn_id": turn or f"t{rid}",
             "surface_kind": kind, "node_ids": node_ids, "outcome": outcome,
             "surfaced_at": None, "relational_processed_at": None}
@@ -292,18 +292,18 @@ def _engage_on(monkeypatch):
 async def test_engagement_batch_records_eligible_nodes(_engage_on):
     ledger = [_ledger_row(1, [10, 11, 12], 0.7), _ledger_row(2, [11, 13], -0.5)]
     nodes = [_node(10, "loyalty", "entity"), _node(11, "pricing", "concept"),
-             _node(12, "dj-ai", "agent"), _node(13, "cov", "self_coverage")]  # 12,13 excluded
+             _node(12, "agent_a", "agent"), _node(13, "cov", "self_coverage")]  # 12,13 excluded
     pool = _EngagePool(ledger, nodes)
     stats = await record_engagement_from_ledger(pool)
     assert stats["events"] == 3
-    assert set(pool.inserted) == {"engage:michelle:t1:10",
-                                  "engage:michelle:t1:11",
-                                  "engage:michelle:t2:11"}
+    assert set(pool.inserted) == {"engage:agent_m:t1:10",
+                                  "engage:agent_m:t1:11",
+                                  "engage:agent_m:t2:11"}
     assert all(v["role"] == "engager" and v["outcome"] == "engaged"
                for v in pool.inserted.values())
     # diffuse weight: row1 has 2 eligible -> 0.5; row2 has 1 -> 1.0
-    assert pool.inserted["engage:michelle:t1:10"]["weight"] == 0.5
-    assert pool.inserted["engage:michelle:t2:11"]["weight"] == 1.0
+    assert pool.inserted["engage:agent_m:t1:10"]["weight"] == 0.5
+    assert pool.inserted["engage:agent_m:t2:11"]["weight"] == 1.0
     assert stats["marked"] == 2
 
 
@@ -352,10 +352,10 @@ async def test_engagement_batch_noop_when_disabled(monkeypatch):
 # A durable ecological counterpart is a THING/being in the world, not the agent's own
 # intention/task/self-reference. The task/goal nodes re-activate every turn a goal is
 # worked and would otherwise masquerade as relationships (a self-reinforcing task-lock
-# loop). Predicate is agent-agnostic: it self-calibrates from the agent's goal verbs.
+# loop). Predicate is agent_agnostic: it self-calibrates from the agent's goal verbs.
 
-_MICHELLE_GOALS = [
-    "compile a structured inventory of dayyan james's articulated decisions",
+_AGENT_M_GOALS = [
+    "compile a structured inventory of operator james's articulated decisions",
     "identify and map the specific technical intersection between spwig and cocos",
     "cross-reference the deployment ip addresses and ci/cd runner egress",
     "map the specific technical architecture and interaction patterns",
@@ -368,16 +368,16 @@ async def test_goal_lead_verbs_are_self_calibrated():
     class _P:
         async def fetch(self, sql, *a):
             assert "FROM symbol_goals" in sql
-            return [{"objective": o} for o in _MICHELLE_GOALS]
-    verbs = await goal_lead_verbs(_P(), "michelle")
+            return [{"objective": o} for o in _AGENT_M_GOALS]
+    verbs = await goal_lead_verbs(_P(), "agent_m")
     assert {"compile", "identify", "cross", "map"} <= verbs
 
 
 def test_ecological_keeps_durable_entities():
     verbs = frozenset({"compile", "identify", "cross", "map"})
-    for lbl, t in [("structured profile of dayyan james", "entity"),
+    for lbl, t in [("structured profile of operator james", "entity"),
                    ("spwig", "entity"),
-                   ("dayyan james's core philosophical tenets", "concept"),
+                   ("operator james's core philosophical tenets", "concept"),
                    ("spwig's agpl codebase", "entity"),
                    ("public writings", "concept"),
                    ("identification of address matches", "concept")]:  # nominalized RESULT — kept
@@ -437,12 +437,12 @@ async def test_batch_skips_task_nodes_and_reweights(_engage_on):
     nodes = [_node(10, "spwig", "entity"),
              _node(20, "map the spwig technical architecture", "concept"),
              _node(21, "mapping the overlap between cocos and spwig", "concept")]
-    pool = _EngagePool(ledger, nodes, goal_objectives=_MICHELLE_GOALS)
+    pool = _EngagePool(ledger, nodes, goal_objectives=_AGENT_M_GOALS)
     stats = await record_engagement_from_ledger(pool)
     assert stats["events"] == 1
-    assert set(pool.inserted) == {"engage:michelle:t1:10"}
+    assert set(pool.inserted) == {"engage:agent_m:t1:10"}
     assert stats["task_skipped"] == 2
-    assert pool.inserted["engage:michelle:t1:10"]["weight"] == 1.0   # 1 eligible, not 1/3
+    assert pool.inserted["engage:agent_m:t1:10"]["weight"] == 1.0   # 1 eligible, not 1/3
 
 
 # ── active actuator wiring: _apply_relational_attention (design §14.4) ─────────
@@ -574,8 +574,8 @@ async def test_bridge_records_approval(monkeypatch):
     assert ok is True and len(pool.rows) == 1
     row = pool.rows[0]
     assert row["counterpart_ref"] == "authority:7" and row["counterpart_type"] == "person"
-    assert row["outcome"] == "corrected" and row["owner_agent"] == "michelle"
-    assert row["event_id"].startswith("approval:michelle:7:draft-3:")
+    assert row["outcome"] == "corrected" and row["owner_agent"] == "agent_m"
+    assert row["event_id"].startswith("approval:agent_m:7:draft-3:")
 
 
 @pytest.mark.asyncio
@@ -595,13 +595,13 @@ from nmem_sym.relational_producers import social_event_kwargs  # noqa: E402
 
 def test_social_keys_by_recipient_id_with_name_metadata():
     kw = social_event_kwargs(recipient_id="u7", recipient_name="Ada", utterance_id=42,
-                             owner_agent="michelle")
+                             owner_agent="agent_m")
     assert kw["counterpart_ref"] == "recipient:u7"        # stable id, not name
     assert kw["metadata"]["name"] == "Ada"
     assert kw["counterpart_type"] == "person" and kw["role"] == "actor"
     assert kw["source_kind"] == "social" and kw["outcome"] == "reached"
     assert kw["valence"] > 0                              # contact is a warm act
-    assert kw["event_id"] == "social:michelle:u7:42"
+    assert kw["event_id"] == "social:agent_m:u7:42"
     assert kw["source_ref"]["turn_id"] == "social:u7:42"  # per-delivery episode key
 
 
@@ -623,7 +623,7 @@ async def test_bridge_records_social_from_delivered(monkeypatch):
     await SymbolBridge._record_social_interactions(_fake_self(None, pool), delivered)
     assert len(pool.rows) == 2
     assert {r["counterpart_ref"] for r in pool.rows} == {"recipient:u7"}
-    assert pool.rows[0]["owner_agent"] == "michelle" and pool.rows[0]["outcome"] == "reached"
+    assert pool.rows[0]["owner_agent"] == "agent_m" and pool.rows[0]["outcome"] == "reached"
 
 
 # ── moltbook social producer (T124 step c) → self_relates_to ──────────────────
@@ -634,14 +634,14 @@ from nmem_sym.relational_producers import moltbook_event_kwargs  # noqa: E402
 def test_moltbook_keys_by_handle_and_maps_to_relates_to():
     from nmem_sym.relational_consolidator import relation_for_source, SUPPORTED_SOURCE_KINDS
     kw = moltbook_event_kwargs(peer_name="scout42", kind="replied",
-                               interaction_ref="post_9", owner_agent="michelle")
+                               interaction_ref="post_9", owner_agent="agent_m")
     # the handle is moltbook's durable id → namespaced counterpart_ref (no id key)
     assert kw["counterpart_ref"] == "moltbook:scout42"
     assert kw["counterpart_type"] == "agent" and kw["role"] == "actor"
     assert kw["source_kind"] == "moltbook" and kw["outcome"] == "replied"
     assert kw["valence"] > 0                              # a reply is warm contact
     assert kw["metadata"] == {"name": "scout42", "platform": "moltbook"}
-    assert kw["event_id"] == "moltbook:michelle:scout42:post_9:replied"
+    assert kw["event_id"] == "moltbook:agent_m:scout42:post_9:replied"
     assert kw["source_ref"]["turn_id"] == "moltbook:scout42:post_9:replied"
     # the social axis: moltbook is a distinct transport for the SAME relation as 'social'
     assert relation_for_source("moltbook") == "self_relates_to"
@@ -718,7 +718,7 @@ async def test_bridge_records_moltbook_interaction(monkeypatch):
     row = pool.rows[0]
     assert row["counterpart_ref"] == "moltbook:scout42"   # case-folded handle key
     assert row["source_kind"] == "moltbook" and row["outcome"] == "replied"
-    assert row["owner_agent"] == "michelle"
+    assert row["owner_agent"] == "agent_m"
 
 
 @pytest.mark.asyncio
@@ -868,12 +868,12 @@ from nmem_sym.relational_producers import conflict_event_kwargs  # noqa: E402
 
 def test_conflict_is_fraught_and_node_keyed():
     kw = conflict_event_kwargs(node_id=88, node_label="spwig pricing", node_type="concept",
-                               owner_agent="michelle", contradiction_ref="e123")
+                               owner_agent="agent_m", contradiction_ref="e123")
     assert kw["valence"] < 0                              # FRAUGHT — the negative pole
     assert kw["counterpart_ref"] == "symbol_node:88" and kw["counterpart_node_id"] == 88
     assert kw["source_kind"] == "conflict" and kw["outcome"] == "unresolved"
     assert kw["metadata"]["label"] == "spwig pricing"
-    assert kw["event_id"] == "conflict:michelle:88:e123"
+    assert kw["event_id"] == "conflict:agent_m:88:e123"
     assert kw["source_ref"]["turn_id"] == "conflict:88:e123"   # per-contradiction episode
 
 
@@ -915,11 +915,11 @@ from nmem_sym.relational_producers import delegation_event_kwargs  # noqa: E402
 
 
 def test_delegation_kinds_valence_ordered_and_id_keyed():
-    done = delegation_event_kwargs(peer_id="dj-ai", peer_name="DJ-AI", kind="completed")
-    fail = delegation_event_kwargs(peer_id="dj-ai", peer_name="DJ-AI", kind="failed")
+    done = delegation_event_kwargs(peer_id="agent_a", peer_name="AGENT_A", kind="completed")
+    fail = delegation_event_kwargs(peer_id="agent_a", peer_name="AGENT_A", kind="failed")
     assert done["valence"] > 0 > fail["valence"]
-    assert done["counterpart_ref"] == "peer:dj-ai"        # stable id, not name
-    assert done["metadata"]["name"] == "DJ-AI"
+    assert done["counterpart_ref"] == "peer:agent_a"        # stable id, not name
+    assert done["metadata"]["name"] == "AGENT_A"
     assert done["source_kind"] == "delegation" and done["role"] == "actor"
     assert done["outcome"] == "completed"
 
@@ -935,12 +935,12 @@ def test_delegation_distinct_task_refs_are_distinct_episodes():
     the same peer accumulate toward grounding. Passing the task TYPE instead (or a constant) would
     collapse them via ON CONFLICT (event_id) / the episode turn_id PK — the exact bug the review
     caught. Same task_ref → same keys (an at-least-once redelivery of ONE hand-off dedups)."""
-    a = delegation_event_kwargs(peer_id="dj-ai", peer_name="DJ-AI", kind="completed",
-                                owner_agent="michelle", task_ref="task-1")
-    b = delegation_event_kwargs(peer_id="dj-ai", peer_name="DJ-AI", kind="completed",
-                                owner_agent="michelle", task_ref="task-2")
-    a_again = delegation_event_kwargs(peer_id="dj-ai", peer_name="DJ-AI", kind="completed",
-                                      owner_agent="michelle", task_ref="task-1")
+    a = delegation_event_kwargs(peer_id="agent_a", peer_name="AGENT_A", kind="completed",
+                                owner_agent="agent_m", task_ref="task-1")
+    b = delegation_event_kwargs(peer_id="agent_a", peer_name="AGENT_A", kind="completed",
+                                owner_agent="agent_m", task_ref="task-2")
+    a_again = delegation_event_kwargs(peer_id="agent_a", peer_name="AGENT_A", kind="completed",
+                                      owner_agent="agent_m", task_ref="task-1")
     # Distinct hand-offs → distinct dedup keys → distinct episodes.
     assert a["event_id"] != b["event_id"]
     assert a["source_ref"]["turn_id"] != b["source_ref"]["turn_id"]
@@ -962,10 +962,10 @@ async def test_bridge_records_delegation(monkeypatch):
     from nmem_sym.bridge import SymbolBridge
     pool = FakePool()
     ok = await SymbolBridge.record_delegation_outcome(
-        _fake_self(None, pool), peer_id="dj-ai", peer_name="DJ-AI",
+        _fake_self(None, pool), peer_id="agent_a", peer_name="AGENT_A",
         kind="completed", task_ref="job7")
     assert ok is True and len(pool.rows) == 1
     row = pool.rows[0]
-    assert row["counterpart_ref"] == "peer:dj-ai" and row["outcome"] == "completed"
-    assert row["owner_agent"] == "michelle"
-    assert row["event_id"].startswith("delegation:michelle:dj-ai:job7:")
+    assert row["counterpart_ref"] == "peer:agent_a" and row["outcome"] == "completed"
+    assert row["owner_agent"] == "agent_m"
+    assert row["event_id"].startswith("delegation:agent_m:agent_a:job7:")

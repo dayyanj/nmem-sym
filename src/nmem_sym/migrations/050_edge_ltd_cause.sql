@@ -6,5 +6,5 @@
 --
 -- NULL = suppressed before cause-tracking existed (unknown cause) → EXCLUDED from recovery by design:
 -- recovery only ever acts on go-forward contradictions, immunising it against the existing suppressed
--- backlog (e.g. the DJ-AI-config disuse cluster whose saturation misfired the first recovery build).
+-- backlog (e.g. the config disuse cluster whose saturation misfired the first recovery build).
 ALTER TABLE symbol_edges ADD COLUMN IF NOT EXISTS last_ltd_cause TEXT;

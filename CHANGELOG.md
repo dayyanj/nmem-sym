@@ -86,8 +86,8 @@ to reach grounding.
 The `activation_traces` DDL had been retrofitted into `001_initial_schema.sql`,
 but `migrate_bootstrap.bootstrap_existing()` marks 001 "applied" for any
 pre-runner database using a single sentinel (`symbol_nodes` exists) — it never
-checks `activation_traces`. So every database that predates the runner (e.g. the
-shared spwig_refinery DB) had 001 marked applied but was **missing
+checks `activation_traces`. So every database that predates the runner (e.g. a
+shared deployment DB) had 001 marked applied but was **missing
 `activation_traces`**, and the nightly dreamstate procedure-compile
 (`_scan_activation_traces`) failed with `UndefinedTableError` every cycle.
 
@@ -416,12 +416,12 @@ Every deployment currently doing programmatic
 SymbolGraph/SymbolBridge construction can migrate to the MCP path
 for zero-code integration:
 
-- **refinery** — Marketing Manager gets `memory_hypothesize` via MCP
-- **NUHS stroke** — Stroke Analyst can call
+- **a reference deployment** — a marketing agent gets `memory_hypothesize` via MCP
+- **a clinical deployment** — a clinical analyst can call
   `memory_hypothesis_explain(id)` for reasoning lineage
-- **DJ-AI** — founder-context questions map onto
+- **a general-assistant deployment** — founder-context questions map onto
   `memory_hypothesize`
-- **emergent-gravity** — physics-advisor agents get abductive
+- **a research deployment** — research agents get abductive
   cascade via MCP
 - **nmem-sym-sensor** — `memory_hypothesis_evaluate` for
   cross-modal ground truth
@@ -662,7 +662,7 @@ Idempotent. All new columns are NULL-able or have safe defaults.
 ## [0.5.5.1] — 2026-06-07
 
 **Theme: Real-deployment LTM schema fixes.** Three production bugs
-reported by the emergent-gravity deployment after upgrading to 0.5.4.
+reported by a research deployment after upgrading to 0.5.4.
 All three blocked the grounding contract on a real nmem 0.7.0
 database. None were caught by the unit suite because they only
 manifest against the actual LTM schema, not the test fixture.
@@ -759,7 +759,7 @@ python -m nmem_sym.status --db-dsn <yours>
 ```
 
 Deployments that worked around bug 1 inline with direct DDL (as
-emergent-gravity did) can leave the column in place — migration 009
+a research deployment did) can leave the column in place — migration 009
 is `IF NOT EXISTS` and won't conflict.
 
 ## [0.5.5] — 2026-06-07
@@ -768,7 +768,7 @@ is `IF NOT EXISTS` and won't conflict.
 shipments fused into one release: the planned unified-config work
 that lets drivers and tests control subsystem configuration through
 `BridgeConfig` instead of `os.environ`, plus three follow-up fixes
-driven by the emergent-gravity deployment artefact bundle.
+driven by a research deployment artefact bundle.
 
 ### Added
 

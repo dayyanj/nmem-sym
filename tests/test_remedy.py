@@ -43,7 +43,7 @@ class _Pool:
 
 def _call(pool, remedy_name, *, goal_id=1, failure_class="goal_ill_posed", lesson=None):
     return remedy.apply_remedy(
-        pool, _Emb(), backends=["http://x"], model="m", agent_id="michelle",
+        pool, _Emb(), backends=["http://x"], model="m", agent_id="agent_m",
         goal_id=goal_id, action_type="pursue_knowledge", failure_class=failure_class,
         remedy=remedy_name, lesson=lesson or {})
 
@@ -204,7 +204,7 @@ def _acq(monkeypatch):
 
 def _acq_call(pool, *, lesson=None):
     return remedy.apply_remedy(
-        pool, _Emb(), backends=["http://x"], model="m", agent_id="michelle",
+        pool, _Emb(), backends=["http://x"], model="m", agent_id="agent_m",
         goal_id=1, action_type="web_fetch", failure_class="external_precondition",
         remedy="capability_gap", lesson=lesson or {"reason_failed": "login wall"})
 
@@ -422,7 +422,7 @@ class _KPool:
 
 def _cap_call(pool, capability="web_research"):
     return remedy.apply_capability_remedy(
-        pool, _Emb(), backends=["http://x"], model="m", agent_id="michelle",
+        pool, _Emb(), backends=["http://x"], model="m", agent_id="agent_m",
         capability=capability, reason="competence")
 
 
@@ -488,7 +488,7 @@ async def test_policy_blocked_never_routes_to_acquisition():
     caller passes remedy='capability_gap' — failure_class='policy_blocked' short-circuits to
     surfaced (never acquire around a guardrail)."""
     out = await remedy.apply_remedy(
-        _Pool(), _Emb(), backends=["http://x"], model="m", agent_id="michelle",
+        _Pool(), _Emb(), backends=["http://x"], model="m", agent_id="agent_m",
         goal_id=1, action_type="send_email", failure_class="policy_blocked",
         remedy="capability_gap", lesson={})
     assert out == "surfaced"
@@ -627,7 +627,7 @@ def _fake_giveup(monkeypatch, *, start=0):
 
 def _capgap_call(pool, lesson=None):
     return remedy.apply_remedy(
-        pool, _Emb(), backends=["http://x"], model="m", agent_id="michelle",
+        pool, _Emb(), backends=["http://x"], model="m", agent_id="agent_m",
         goal_id=1, action_type="fetch_github", failure_class="capability_gap",
         remedy="capability_gap", lesson=lesson or {"reason_failed": "GitHub 403 Forbidden"})
 
@@ -685,7 +685,7 @@ async def test_boundary_key_uses_repo_target_not_action(monkeypatch, _giveup_on)
     st = _fake_giveup(monkeypatch, start=2)                        # one more failure hits the limit(3)
     pool = _GiveupPool()
     out = await remedy.apply_remedy(
-        pool, _Emb(), backends=["http://x"], model="m", agent_id="michelle",
+        pool, _Emb(), backends=["http://x"], model="m", agent_id="agent_m",
         goal_id=1, action_type="repo_find_files", failure_class="capability_gap",
         remedy="capability_gap",
         lesson={"reason_failed": "404 error for repo_find_files at Spwig/nmem"})
@@ -743,7 +743,7 @@ def _retry_struct_call(pool, lesson=None):
     """A failure the classifier bucketed retry_differently, but whose reason carries a structural
     boundary signal (403/token)."""
     return remedy.apply_remedy(
-        pool, _Emb(), backends=["http://x"], model="m", agent_id="michelle",
+        pool, _Emb(), backends=["http://x"], model="m", agent_id="agent_m",
         goal_id=1, action_type="fetch_github", failure_class="external_precondition",
         remedy="retry_differently",
         lesson=lesson or {"reason_failed": "GitHub API 403 Forbidden — no token available"})
@@ -807,7 +807,7 @@ def test_boundary_key_external_tool_still_auth():
 
 def _no_auth_call(pool, *, boundary_key=None, remedy_name="retry_differently", lesson=None):
     return remedy.apply_remedy(
-        pool, _Emb(), backends=["http://x"], model="m", agent_id="michelle",
+        pool, _Emb(), backends=["http://x"], model="m", agent_id="agent_m",
         goal_id=1, action_type="my_goals", failure_class="external_precondition",
         remedy=remedy_name, boundary_key=boundary_key,
         lesson=lesson or {"reason_failed": "goal #1 not found — insufficient credentials/permission"})
@@ -838,7 +838,7 @@ async def test_no_auth_tool_ignores_structural_lesson_markers(monkeypatch, _give
 
 def _retry_plain_call(pool):
     return remedy.apply_remedy(
-        pool, _Emb(), backends=["http://x"], model="m", agent_id="michelle",
+        pool, _Emb(), backends=["http://x"], model="m", agent_id="agent_m",
         goal_id=1, action_type="pursue", failure_class="wrong_strategy",
         remedy="retry_differently", lesson={"reason_failed": "the search returned nothing useful"})
 

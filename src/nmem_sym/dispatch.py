@@ -12,7 +12,7 @@ recipient, the **social-cost gate** decides whether it's worth the interruption:
 
 Utterances that clear the gate are handed to an **injected `deliver` callable** and marked
 `delivered`; the rest stay `pending` for a later moment. Delivery is injected so nmem-sym
-never depends on a channel — the host supplies the callable (dj-twin `/api/say`, Teams, …),
+never depends on a channel — the host supplies the callable (a companion `/api/say`, Teams, …),
 keeping this package agent-agnostic (same discipline as the recipient model and nmem-act).
 """
 from __future__ import annotations

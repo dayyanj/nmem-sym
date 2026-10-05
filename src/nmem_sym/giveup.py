@@ -4,7 +4,7 @@ The goal producer has no give-up path, so an objective blocked on a *capability 
 (GitHub 403 / outside readable roots / no token) churns forever and mutates. The per-goal
 reaper (`abandon_stale_goals`, needs `impasse_cycles >= threshold`) never fires because each
 goal fails ONCE then a fresh sibling is minted — the disease is a *cluster of single-failure
-goals*, not a single stuck goal. Diagnosed live via the `5-5-8-2` canary + the DJ-AI-config
+goals*, not a single stuck goal. Diagnosed live via the `5-5-8-2` canary + the config
 fixation (see `_design/lever-b-goal-giveup.md`). This is the GOAL-producer analogue of T063
 (`_retire_unfalsifiable`, the hypothesis-side give-up).
 

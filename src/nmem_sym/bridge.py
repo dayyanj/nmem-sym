@@ -448,7 +448,7 @@ class SymbolBridge:
         contracts require. Returns a list of human-readable warnings;
         empty list means no preconditions are missing.
 
-        Caught by emergent-gravity deployment after 0.5.4 upgrade — the
+        Caught by a research deployment after 0.5.4 upgrade — the
         auto-grounder failed on `column "metadata" does not exist`
         and the status CLI had no warning rule for it.
         """
@@ -980,7 +980,7 @@ class SymbolBridge:
                                     action_type: str, outcome_strength: float,
                                     answered: bool = True, answer_text: str | None = None) -> bool:
         """Phase 1 return-loop: close a delivered utterance with how the human's reply landed.
-        The host correlates a founder turn to a delivered utterance, scores it in [0,1], and
+        The host correlates a human turn to a delivered utterance, scores it in [0,1], and
         calls this. Effects, all best-effort:
           1. mark the pending row answered|ignored + store the score (pending.record_response);
           2. learn COMMS-VALUE — fold the score into a per-`(comms:source, action_type)` EWMA
@@ -1630,7 +1630,7 @@ class SymbolBridge:
 
     async def goal_map(self, *, limit: int = 20, match: str | None = None) -> dict:
         """T128: a real-time map of the agent's OWN active intentions — the read substrate for the
-        `my_goals` tool AND the goal-admission gate (so neither has to guess at goal state; Michelle:
+        `my_goals` tool AND the goal-admission gate (so neither has to guess at goal state —
         'else I'm navigating my own mind through a fog'). Owner-scoped, READ-ONLY, fail-open ({} on
         error / no graph).
 
@@ -1851,6 +1851,25 @@ class SymbolBridge:
                         int(goal_id), owner)
                     return {"ok": False, "message":
                             f"#{goal_id} was resolved concurrently ({now_status}) — nothing to {act}"}
+                # Bucket 5 Phase 1 — SHADOW ONLY: manage_goal abandons/gives-up DIRECTLY (its own
+                # atomic claim, not via resolve_goal), so record the close here too or this closure
+                # path is invisible to the shadow. Fire-and-forget, gated, fail-open — never affects
+                # the abandon. OFF (default) → never runs.
+                if config.settings.goal_completion_shadow:
+                    try:
+                        from nmem_sym import goal_completion_shadow as _gcs
+                        _gcs.schedule_resolution_shadow(
+                            pool, int(goal_id), "abandoned", closure_path=_gcs.DIRECT,
+                            owner_scope=owner)
+                    except Exception as e:  # noqa: BLE001 — the observer must NEVER affect the abandon
+                        log.debug("manage_goal: goal resolution shadow schedule failed (ignored): %s", e)
+                if config.settings.goal_contracts_shadow:
+                    try:
+                        from nmem_sym import goal_contract_shadow as _gct
+                        _gct.schedule_contract_shadow(
+                            pool, int(goal_id), "abandoned", closure_path="direct", owner_scope=owner)
+                    except Exception as e:  # noqa: BLE001 — the observer must NEVER affect the abandon
+                        log.debug("manage_goal: goal contract shadow schedule failed (ignored): %s", e)
                 # Propagate to a parent (update_goal_progress is guarded against auto-resolving a
                 # protected / quest-root ancestor).
                 if row["parent_id"] is not None:
@@ -1988,7 +2007,7 @@ class SymbolBridge:
         acquisition sub-goal (the goal mint dedups by target_key); never state corruption. Full mutual
         exclusion needs a shared claim inside ``distill_failures`` (deferred — not this default-off path).
 
-        (E) Active→Latent (Michelle's steer, now IMPLEMENTED): when the remedy SHELVES the goal (tag
+        (E) Active→Latent (now IMPLEMENTED): when the remedy SHELVES the goal (tag
         ``boundary_shelved:*``) and a ``drive_source`` is known, partially relax that drive's diffuse
         pressure via the NON-CREDIT ``relax_drive`` seam (NOT ``discharge_drive`` — a give-up did no
         genuine work, so it must not bump maturity/`genuine_discharges`). The shelve parks the goal
@@ -2018,7 +2037,7 @@ class SymbolBridge:
                 self._graph.pool, embedder, backends=backends, model=model, agent_id=owner,
                 goal_id=int(goal_id), blocker=blocker, action_type=action_type or "",
                 block_kind=block_kind, episode_id=episode_id)
-            # (E) Active→Latent (Michelle's steer): a give-up SHELVED the goal (tag 'boundary_shelved:*')
+            # (E) Active→Latent: a give-up SHELVED the goal (tag 'boundary_shelved:*')
             # → PARTIALLY relax the DIFFUSE (execute-impulse) pressure of the drive that minted it,
             # NON-CREDIT (relax_drive, not discharge_drive — a give-up earns no maturity), so the drive
             # stops re-screaming to pursue a walled goal. Deliberately DIFFUSE-only: the motivating
@@ -3858,7 +3877,7 @@ class SymbolBridge:
         (``_maybe_load_obligations``), so on a SHARED obligation DB a peer's
         transition could be recorded under this owner (codex step-1 review #4).
         Restrict this producer to one-obligation-owner-per-DB deployments until
-        obligation persistence is owner-scoped. michelle (isolated DB) qualifies."""
+        obligation persistence is owner-scoped. An isolated single-agent DB qualifies."""
         if not config.settings.relational_self_enabled:
             return
         ledger = self._obligations
@@ -4034,7 +4053,7 @@ class SymbolBridge:
         """WRITE seam (Phase 2 — the LIVE soft-thread writer): distil what the person cares about from
         what they JUST said and note it as low-salience ``matter:`` open_threads on their Relationship —
         the SAME extractor / namespace / prune as the periodic P2 producer (`_sync_soft_threads_for_person`),
-        but driven by the live turn so her sense of the person stays current instead of hours-laggy. Cue
+        but driven by the live turn so the agent's sense of the person stays current instead of hours-laggy. Cue
         pre-filter (skip trivially short) + per-person cooldown so not every message pays an LLM call.
         Returns the number of threads noted. Gated companion_mode + companion_live_threads_enabled;
         fail-open — never raises into a turn."""
@@ -4171,7 +4190,7 @@ class SymbolBridge:
         OUTCOME of a delegation/hand-off as collaboration evidence toward the PEER
         (self_collaborates_with — who I can count on). The host calls this when a hand-off
         resolves; nmem-sym has no organic delegation signal, so it stays dormant until wired
-        (hive-relevant — refinery/DJ-AI have real agent_delegations).
+        (hive-relevant — multi-agent deployments have real agent_delegations).
 
         ``kind`` ∈ {completed, partial, declined, failed}. ``peer_id`` is the peer's stable
         id; ``task_ref`` names the hand-off so distinct ones don't collide. Flag-gated,
@@ -4865,7 +4884,7 @@ class SymbolBridge:
         # Gated on prediction_injection → keys stay absent when off (byte-identical wake).
         # Resolved rows carry the OUTCOME + verdict, not just a confirm bit, so a refuted
         # expectation reads as "expected X → it did NOT hold" and can't feed an over-
-        # optimistic re-attempt (the michelle caveat). Each read fail-open.
+        # optimistic re-attempt (the caveat). Each read fail-open.
         if config.settings.prediction_injection:
             try:
                 rows = await self._graph.pool.fetch(
@@ -4894,13 +4913,13 @@ class SymbolBridge:
                 out["resolved_predictions"] = [
                     {"action": r["action_description"], "outcome": r["outcome_label"],
                      "verdict": r["status"],
-                     # The "why" (Michelle): render a refuted forecast WITH its reason so it's
+                     # The "why": render a refuted forecast WITH its reason so it's
                      # a map of constraints, not a bare miss. None → render without a reason.
                      "why": (r["resolved_outcome"] or "").strip() or None}
                     for r in rows]
             except Exception as e:  # noqa: BLE001
                 log.debug("continuity_inputs: resolved-predictions read failed: %s", e)
-            # The FRONTIER of self-knowledge (Michelle): priors that exist but haven't matured
+            # The FRONTIER of self-knowledge: priors that exist but haven't matured
             # into a confident forecast yet — "what I'm still learning to predict about myself".
             # Just as vital as the confident ones: it marks where the self-model is thin. Only
             # meaningful with the specialized predictors; fail-open.
@@ -4989,7 +5008,7 @@ class SymbolBridge:
         corrective strategy, returned as a concrete strategy PROPOSITION the host injects into deliberation
         (and recorded as a pending `modulate` influence for the learning spine). ``exclude``: (kind, subject)
         keys a stronger rung already spoke to this turn (Guard 2.4 supersedes Modulate + carries its step —
-        Michelle's G4). Owner-scoped, inert unless reflection_modulate_enabled, fail-open → []."""
+        G4). Owner-scoped, inert unless reflection_modulate_enabled, fail-open → []."""
         if not config.settings.reflection_modulate_enabled:
             return []
         try:
@@ -5005,7 +5024,7 @@ class SymbolBridge:
     async def guard_for_decision(self, context, *, action_ref=None) -> list[dict]:
         """Phase 2.4 Guard: the ONE most relevant WELL-ESTABLISHED failure-kind hunch, returned as a
         HIGH-FRICTION gate PROPOSITION the host injects ('you've failed this way before — pause & verify;
-        state a reason to proceed') CARRYING the hunch's corrective step (Michelle's G4). A gate, not a wall
+        state a reason to proceed') CARRYING the hunch's corrective step (G4). A gate, not a wall
         — never imperative. Recorded as a pending `guard` influence (the resolver scores accuracy incl. the
         G3 quiet-it + efficacy). Owner-scoped, inert unless reflection_guard_enabled, fail-open → []."""
         if not config.settings.reflection_guard_enabled:
@@ -5021,7 +5040,7 @@ class SymbolBridge:
             return []
 
     async def thrash_gate_for_decision(self, context, *, action_ref=None) -> list[dict]:
-        """Phase 2.4b Guard: the hunch-INDEPENDENT verification-availability gate (Michelle's G1). When recent
+        """Phase 2.4b Guard: the hunch-INDEPENDENT verification-availability gate (G1). When recent
         episodes show a run of THRASH (a 'dark room' — no progress, no clear reason; NOT an auth/capability
         'wall'), return ONE high-friction gate proposition + attribute a `guard` influence to the relevant
         failure hunch so the live thrash strengthens the belief (H3b). Owner-scoped, inert unless
@@ -5038,22 +5057,48 @@ class SymbolBridge:
             log.debug("thrash_gate_for_decision failed: %s", e)
             return []
 
+    async def consolidated_steps_for_decision(self, context, *, limit: int = 1) -> list[dict]:
+        """Phase 2.5b: the GRADUATED procedure(s) relevant to this turn — the authoritative 'you've learned
+        this works here: <action>' that SUPERSEDES the provisional rung propositions for that hunch (the C2
+        single voice; the rungs skip a consolidated hunch). Owner-scoped, inert unless
+        reflection_consolidate_enabled, fail-open → []."""
+        if not config.settings.reflection_consolidate_enabled:
+            return []
+        try:
+            from nmem_sym import reflection
+            embedder = getattr(self._graph, "_embedder", None) or getattr(self._graph, "embedder", None)
+            return await reflection.consolidated_steps_for_decision(
+                self._graph.pool, self.effective_owner(), context, embedder=embedder, limit=limit)
+        except Exception as e:  # noqa: BLE001
+            log.debug("consolidated_steps_for_decision failed: %s", e)
+            return []
+
     async def reflection_step_propositions(self, context, *, action_ref=None) -> str:
-        """Phase 2.6 (Michelle's steer): compose the STEP-CARRYING rungs into ONE compact guidance block for
-        the AUTONOMOUS pursuit path — so the ladder's corrective steps reach her where her real work (and
+        """Phase 2.6 (+ 2.5b): compose the STEP-CARRYING rungs into ONE compact guidance block for
+        the AUTONOMOUS pursuit path — so the ladder's corrective steps reach the agent where its real work (and
         thrashing) lives, and efficacy accrues there, not just on rare chat turns. Precedence (one voice):
-        Guard 2.4a (a well-established failure hunch) → else the thrash/dark-room gate 2.4b (genuine circling)
-        → then Modulate (a soft corrective step, excluding whatever a gate already spoke to). Step-carriers
-        ONLY — no bare Surface (keep the pursuit prompt lean, signal-carrying). Each rung records its own
-        influence under ``action_ref`` (so the resolver scores accuracy + efficacy against this pursuit's
-        episodes). Inert unless reflection_autonomous_injection_enabled; fail-open → '' (never blocks a
-        pursuit)."""
+        a GRADUATED procedure 2.5b (authoritative 'you've learned this works') → Guard 2.4a (a well-established
+        failure hunch) → else the thrash/dark-room gate 2.4b (genuine circling) → then Modulate (a soft
+        corrective step, excluding whatever a stronger voice already spoke to). Step-carriers ONLY — no bare
+        Surface (keep the pursuit prompt lean, signal-carrying). Each rung records its own influence under
+        ``action_ref`` (so the resolver scores accuracy + efficacy against this pursuit's episodes). Inert
+        unless reflection_autonomous_injection_enabled; fail-open → '' (never blocks a pursuit)."""
         if not config.settings.reflection_autonomous_injection_enabled:
             return ""
         if not context or not str(context).strip():
             return ""
         lines: list[str] = []
         guard_keys: set = set()
+        # 2.5b: a graduated procedure speaks FIRST + authoritatively, and its hunch is C2-retired from the
+        # rungs below (they skip a consolidated hunch internally; adding the key here also excludes Modulate).
+        try:
+            for c in await self.consolidated_steps_for_decision(context):
+                guard_keys.add((c.get("kind"), c.get("subject")))
+                act = (c.get("action") or "").strip().replace(chr(10), " ")
+                if act:
+                    lines.append(f"- you've learned this works here: {act}")
+        except Exception as e:  # noqa: BLE001
+            log.debug("consolidated steps compose failed: %s", e)
         try:
             grd = await self.guard_for_decision(context, action_ref=action_ref)
             if grd:
@@ -5605,8 +5650,11 @@ class SymbolBridge:
         if config.settings.failure_memory_enabled and status in ("failure", "error"):
             await self._record_failure_from_outcome(kwargs)
         # Conditional self-model (Slice D+): fold real attempts (success/failure/error, not
-        # gated 'blocked') into per-capability stats. Flag-gated + best-effort.
-        if config.settings.self_capability_enabled and status in ("success", "failure", "error"):
+        # gated 'blocked') into per-capability stats. Flag-gated + best-effort. Bucket 2 Phase 3:
+        # SUPPRESSED when competence_axis is on — the record_competence_evidence seam then owns the
+        # coarse write from the factual outcome sample (no split-brain). OFF = this runs unchanged.
+        if (config.settings.self_capability_enabled and status in ("success", "failure", "error")
+                and not config.settings.competence_axis):
             await self._record_capability_from_outcome(kwargs)
         # §12.x: when the caller didn't pass explicit scope, RESOLVE the LEARNED node from the goal
         # (the sink passes goal_id). Flag-gated (metacog_scope_source_enabled); explicit host scope
@@ -5622,7 +5670,8 @@ class SymbolBridge:
         # ran) / error (raised|unknown) are NOT incompetence. IDEMPOTENT per execution (proposal_id)
         # so duplicate DELIVERY ≠ double-count; a re-pursuit is a new proposal_id = a real new sample
         # (P2-5). Observable counters (§12.9 P2-8). Flag-gated + best-effort.
-        if config.settings.metacog_scoped_competence_enabled and scope_node_id:
+        if (config.settings.metacog_scoped_competence_enabled and scope_node_id
+                and not config.settings.competence_axis):   # Phase 3: seam owns scoped when axis on
             counters = getattr(self, "_scope_counters", None)
             if counters is None:
                 counters = self._scope_counters = {
@@ -5644,6 +5693,181 @@ class SymbolBridge:
         if config.settings.world_model_enabled and status:
             await self._record_transition_from_outcome(kwargs, status)
         return episode_id
+
+    async def record_outcome_axis(self, wires: "list[dict]") -> int:
+        """Bucket 2 SHADOW (increment 2b): persist already-assembled factual ``OutcomeEvidence`` wire
+        envelopes (the host builds them from the executor's ``observations['outcome_axis']`` via
+        ``nmem_act.outcome_axis``). Sym stays decoupled from nmem_act — it only persists wire dicts,
+        idempotently by ``event_id``. ZERO consumer effect: the sole write is ``outcome_evidence``
+        rows; no competence / drive / give-up / memory change. Fail-open at the bridge boundary — a
+        malformed/partial axis must never propagate out, and the episode/discharge path above already
+        ran. Returns the number of rows newly inserted (0 on any failure)."""
+        if self._graph is None or not wires:
+            return 0
+        from .outcome_store import ensure_schema, record_evidence
+        try:
+            if not getattr(self, "_outcome_evidence_ready", False):
+                await ensure_schema(self._graph.pool)
+                self._outcome_evidence_ready = True
+            inserted = 0
+            for w in wires:
+                try:
+                    if await record_evidence(self._graph.pool, w):
+                        inserted += 1
+                except Exception as e:  # noqa: BLE001 — one bad envelope must not drop the rest
+                    log.warning("record_outcome_axis: envelope rejected (shadow, non-fatal): %s", e)
+            return inserted
+        except Exception as e:  # noqa: BLE001 — shadow axis must never break the outcome path
+            log.warning("record_outcome_axis failed (shadow, non-fatal): %s", e)
+            return 0
+
+    async def record_competence_evidence(
+        self, run_wire: dict, *, capability: str | None = None, goal_id: int | None = None,
+        scope_node_id: int | None = None, now=None,
+    ) -> "dict | None":
+        """Bucket 2 Phase 3 (T006 fix): the EXPLICIT competence seam. Computes ONE sym-side
+        competence sample from a RUN outcome-evidence envelope and folds it into the coarse
+        (``self_capability_stats``) + scoped (``self_capability_scoped``) EWMA with spine-backed
+        at-most-once idempotency. A SEPARATE seam, not a ``record_action_outcome`` kwarg — the
+        episode signature is explicit and an unknown kwarg would TypeError the whole outcome path.
+
+        The host sink calls this from ``obs['outcome_axis']['run']`` WHEN ``competence_axis`` is on;
+        when on, the two legacy branches inside ``record_action_outcome`` are suppressed so the new
+        seam owns coarse+scoped from the SAME sample (no split-brain). Returns a per-call disposition
+        dict (or None when inert/empty) and bumps observable coverage counters. Fail-open — a
+        malformed envelope must never propagate out of the outcome path."""
+        if not getattr(config.settings, "competence_axis", False):
+            return None                                   # flag OFF → inert (host may call unconditionally)
+        if self._graph is None or not isinstance(run_wire, dict):
+            return None
+        counters = getattr(self, "_competence_counters", None)
+        if counters is None:
+            counters = self._competence_counters = {}
+        try:
+            import asyncio
+            from .competence_axis import apply_competence_evidence, ensure_competence_schema
+            # ensure the schema exactly ONCE even under concurrent first calls (CREATE IF NOT EXISTS
+            # can race into a DDL error) — serialize + recheck inside a lazily-created lock.
+            if not getattr(self, "_competence_axis_ready", False):
+                lock = getattr(self, "_competence_axis_lock", None)
+                if lock is None:
+                    lock = self._competence_axis_lock = asyncio.Lock()  # no await before set → atomic in-loop
+                async with lock:
+                    if not getattr(self, "_competence_axis_ready", False):
+                        await ensure_competence_schema(self._graph.pool)
+                        self._competence_axis_ready = True
+            # scope: explicit host scope wins; else resolve the goal's learned node. EITHER way, follow
+            # node merges so credit lands on the SURVIVOR (the consumer's precondition) — a replay with
+            # the survivor id must not mint a second sample.
+            if (scope_node_id is None and goal_id is not None
+                    and getattr(config.settings, "metacog_scope_source_enabled", False)):
+                scope_node_id = await self._resolve_goal_scope(goal_id)      # already merge-followed
+            elif scope_node_id is not None:
+                scope_node_id = await self._follow_merged_node(scope_node_id)
+            # Only credit a LIVE survivor. _follow_merged_node / _resolve_goal_scope fail-open to the
+            # ORIGINAL (possibly archived) id on a lookup timeout or hop-limit; crediting an archived
+            # node strands the scoped sample (a merge already folded that node, so nothing re-folds it)
+            # and the receipt then suppresses the replay that could fix it. If we can't CONFIRM a live
+            # node, skip scoped (coarse still applies; the event replays scoped cleanly later). A node
+            # that is live now but merged AFTER this check is self-healing — the merge folds the row.
+            if scope_node_id is not None:
+                try:
+                    live = await self._graph.pool.fetchval(
+                        "SELECT NOT archived FROM symbol_nodes WHERE id = $1", scope_node_id)
+                except Exception:  # noqa: BLE001
+                    live = None
+                if not live:
+                    scope_node_id = None
+            owner = self.effective_owner()
+            # the host stamps the wire owner_scope as `effective_owner() or agent_id` (actuation.py),
+            # so for a SCOPED/hive agent (non-empty owner) it equals `owner` → guard a foreign envelope
+            # out (wrong_owner, no receipt, no mis-credit). For a truly anonymous isolated agent
+            # (owner == '') the DB is single-tenant and the wire carries the host's fallback id, so
+            # DON'T guard (it would false-mismatch and go inert).
+            res = await apply_competence_evidence(
+                self._graph.pool, run_wire,
+                capability=(capability or run_wire.get("tool_name") or run_wire.get("action_key") or ""),
+                agent_id=owner, scope_node_id=scope_node_id,
+                expected_owner=(owner or None), now=now)
+            counters[f"reason:{res.reason}"] = counters.get(f"reason:{res.reason}", 0) + 1
+            if res.coarse:
+                counters[f"coarse:{res.coarse}"] = counters.get(f"coarse:{res.coarse}", 0) + 1
+            if res.scoped:
+                counters[f"scoped:{res.scoped}"] = counters.get(f"scoped:{res.scoped}", 0) + 1
+            return {"sample": res.sample, "reason": res.reason, "coverage_gap": res.coverage_gap,
+                    "coarse": res.coarse, "scoped": res.scoped}
+        except Exception as e:  # noqa: BLE001 — competence projection must never break the outcome path
+            counters["error"] = counters.get("error", 0) + 1
+            log.warning("record_competence_evidence failed (non-fatal): %s", e)
+            return None
+
+    async def record_constraint_leases(self, wires: "list[dict]", *, now=None) -> "dict | None":
+        """Bucket 2 Phase 4 (T132 fix): mint a reversible, bounded, SCOPED ``constraint_lease`` from
+        every trusted ``constraint_blocked`` OutcomeEvidence envelope the 2b producer emitted — the
+        replacement for the durable ``auth:<tool>`` wall. A ``403`` / empty / text-"token" is NOT
+        ``constraint_blocked`` → no lease. Idempotent + evidence-fenced by the lease's own spine
+        ``AtomicApply`` (per ``source_event_id``). Self-gates on ``constraint_leases`` (host may call
+        unconditionally); fail-open — a bad envelope never breaks the outcome path. This phase drives
+        only the LEASE lifecycle; goal suspension / give-up / steering read the lease separately."""
+        if not getattr(config.settings, "constraint_leases", False):
+            return None                                   # flag OFF → inert (byte-identical)
+        if self._graph is None or not isinstance(wires, list):
+            return None
+        counters = getattr(self, "_constraint_lease_counters", None)
+        if counters is None:
+            counters = self._constraint_lease_counters = {}
+        try:
+            owner = self.effective_owner()                    # inside try → unconditionally fail-open
+            if not owner:
+                counters["no_owner"] = counters.get("no_owner", 0) + 1   # a lease REQUIRES an owner
+                return counters
+            import asyncio
+            from datetime import datetime
+            from .constraint_lease import ensure_schema as ensure_lease_schema, mint_lease
+            if not getattr(self, "_constraint_leases_ready", False):
+                lock = getattr(self, "_constraint_leases_lock", None)
+                if lock is None:
+                    lock = self._constraint_leases_lock = asyncio.Lock()  # atomic in-loop (no await before set)
+                async with lock:
+                    if not getattr(self, "_constraint_leases_ready", False):
+                        await ensure_lease_schema(self._graph.pool)
+                        self._constraint_leases_ready = True
+            ttl = int(getattr(config.settings, "constraint_lease_ttl_seconds", 3600))
+            recheck = getattr(config.settings, "constraint_lease_recheck_seconds", None)
+            for w in wires:
+                if not isinstance(w, dict) or w.get("outcome_class") != "constraint_blocked":
+                    counters["skip_non_blocked"] = counters.get("skip_non_blocked", 0) + 1
+                    continue
+                if w.get("owner_scope") != owner:                    # guard a foreign envelope out
+                    counters["wrong_owner"] = counters.get("wrong_owner", 0) + 1
+                    continue
+                kind = w.get("constraint_kind"); issuer = w.get("constraint_issuer")
+                op = w.get("constraint_operation"); scope = w.get("constraint_scope")
+                eid = w.get("event_id"); raw_at = w.get("created_at")
+                if not all(isinstance(v, str) and v.strip() for v in (kind, issuer, op, scope, eid)):
+                    counters["incomplete_denial"] = counters.get("incomplete_denial", 0) + 1
+                    continue
+                try:
+                    at = datetime.fromisoformat(raw_at) if isinstance(raw_at, str) else None
+                    if at is None or at.tzinfo is None:
+                        raise ValueError("created_at must be tz-aware ISO")
+                except ValueError:
+                    counters["bad_created_at"] = counters.get("bad_created_at", 0) + 1
+                    continue
+                try:
+                    await mint_lease(self._graph.pool, owner=owner, kind=kind, issuer=issuer,
+                                     operation=op, resource_scope=scope, source_event_id=eid, now=at,
+                                     ttl_seconds=ttl, recheck_seconds=recheck,
+                                     reason_code=w.get("constraint_reason"))
+                    counters["minted"] = counters.get("minted", 0) + 1
+                except Exception as e:  # noqa: BLE001 — one bad denial must not drop the rest
+                    counters["mint_error"] = counters.get("mint_error", 0) + 1
+                    log.warning("mint_lease failed for event %s (non-fatal): %s", eid, e)
+            return counters
+        except Exception as e:  # noqa: BLE001 — the lease projection must never break the outcome path
+            counters["error"] = counters.get("error", 0) + 1
+            log.warning("record_constraint_leases failed (non-fatal): %s", e)
+            return None
 
     async def record_surfacing_outcome(
         self,
@@ -6029,7 +6253,7 @@ class SymbolBridge:
 
         Decisions: 'mint' (genuinely new — INCLUDING a PIVOT to the obstacle) | 'reinforce' (the
         SAME quest re-detected → bump reinforce_goal_id, don't spawn) | 'suppress' (given up /
-        unreachable) | 'defer'. Michelle's steer: distinguish REPETITION of action from EVOLUTION
+        unreachable) | 'defer'. Distinguish REPETITION of action from EVOLUTION
         of strategy; bias toward MINT, never over-smooth a pivot into a re-mint. A hallucinated
         reinforce_goal_id (not among the quests shown) falls back to mint. FAIL-OPEN →
         {'decision':'mint','objective':None} (mint with the template, today's behaviour)."""
@@ -6253,9 +6477,34 @@ class SymbolBridge:
         if not key:
             return
         pool = self._graph.pool
+        # Quest commitment kernel K0a (SHADOW observatory, quest_observatory.py): capture this
+        # drive-intent PROPOSAL here — UPSTREAM of the legacy dedup/reinforce/suppress/admission
+        # decisions — then record the actual legacy OUTCOME at each terminal below, correlated by
+        # _pid. OFF (default) → new_proposal_id() returns None → every _qobs call no-ops → this path
+        # is byte-identical. Fail-open: schedule_* never raises or blocks.
+        from . import quest_observatory as _qobs
+        from . import quest_would_decide as _qwd
+        _pid = _qobs.new_proposal_id()   # None when the observatory is off (a single bool check)
+        _wd_rec = 0                       # K0b recurrence for this identity (ring noted ONCE, below)
+        if _pid is not None:
+            # Build + schedule the candidate ONLY when armed, and contain any failure — observer-only
+            # work must never alter or break the producer (payload is frozen inside schedule_candidate).
+            try:
+                _qobs.schedule_candidate(
+                    pool, _pid, producer="drive_intent", owner_scope=self.effective_owner(),
+                    raw_payload={"drive": intent.drive_name, "action": intent.action,
+                                 "target_key": key, "target": (target or {}),
+                                 "pressure": intent.pressure},
+                    input_snapshot={"target_key": key})
+                # K0b (quest_would_decide.py, SHADOW): note the identity ONCE per proposal into the
+                # recurrence ring here (owner-scoped, so a shared-graph peer's re-fires don't inflate this
+                # owner's count), thread the count to every terminal below. No-op/0 when K0b off.
+                _wd_rec = _qwd.note_proposal(key, owner=self.effective_owner())
+            except Exception:  # noqa: BLE001 — never let capture affect goal creation
+                _pid = None
         existing = await pool.fetchval(
             """
-            SELECT 1 FROM symbol_goals
+            SELECT id FROM symbol_goals
             WHERE source_type = 'drive_intent'
               AND status NOT IN ('achieved', 'failed', 'abandoned')
               AND source_ref->>'target_key' = $1
@@ -6264,7 +6513,11 @@ class SymbolBridge:
             """,
             key, self.effective_owner(),   # dedup under the SAME owner goals are written (P2)
         )
-        if existing:
+        if existing is not None:
+            _qobs.schedule_decision(pool, _pid, legacy_outcome="deduped",
+                                    legacy_detail={"deduped_to": int(existing), "stage": "exact_key"})
+            _qwd.schedule_would_decide(pool, _pid, producer="drive_intent", recurrence=_wd_rec,
+                                       legacy_outcome="deduped", dedup_hit=True)
             return
         # Semantic reinforce (fix for per-signal-id goal churn): the target_key above embeds the
         # EPHEMERAL signal id (e.g. 'novelty:curiosity_signal:curiosity_signal_id=586'), so a
@@ -6316,6 +6569,10 @@ class SymbolBridge:
                              "(boundary=%s): '%s'", _bkey, desc[:60])
                     await viz_emit("goal.suppressed_giveup",
                                    {"boundary": _bkey, "drive": intent.drive_name})
+                    _qobs.schedule_decision(pool, _pid, legacy_outcome="suppressed",
+                                            legacy_detail={"stage": "giveup", "boundary": _bkey})
+                    _qwd.schedule_would_decide(pool, _pid, producer="drive_intent", recurrence=_wd_rec,
+                                               legacy_outcome="suppressed", boundary=_bkey)
                     return
             except Exception as e:  # noqa: BLE001 — suppression is best-effort; never block creation
                 log.debug("give-up topic check failed (→ create): %s", e)
@@ -6367,6 +6624,12 @@ class SymbolBridge:
                              "skipped create+enrich", best_id, best_sim, desc[:60])
                     await viz_emit("goal.reinforced",
                                    {"goal_id": best_id, "similarity": round(best_sim, 3)})
+                    _qobs.schedule_decision(
+                        pool, _pid, legacy_outcome="reinforced",
+                        legacy_detail={"reinforce_goal_id": int(best_id), "stage": "pre_enrich",
+                                       "similarity": round(best_sim, 3)})
+                    _qwd.schedule_would_decide(pool, _pid, producer="drive_intent", recurrence=_wd_rec,
+                                               legacy_outcome="reinforced", dedup_hit=True)
                     return
             except Exception as e:  # noqa: BLE001 — dedup is best-effort; never block creation
                 log.warning("goal reinforce check failed (→ create): %s", e)
@@ -6401,6 +6664,12 @@ class SymbolBridge:
                 except Exception as e:  # noqa: BLE001 — if the bump fails, fall through to mint
                     log.debug("goal admission: reinforce bump failed (→ mint): %s", e)
                 else:
+                    _qobs.schedule_decision(
+                        pool, _pid, legacy_outcome="reinforced",
+                        legacy_detail={"reinforce_goal_id": verdict.get("reinforce_goal_id"),
+                                       "stage": "admission"})
+                    _qwd.schedule_would_decide(pool, _pid, producer="drive_intent", recurrence=_wd_rec,
+                                               legacy_outcome="reinforced", dedup_hit=True)
                     return
             elif _dec == "suppress":
                 # Don't mint — but give the drive pressure a HOME so it doesn't just re-fire next tick:
@@ -6419,6 +6688,13 @@ class SymbolBridge:
                             _root, float(intent.pressure), self.effective_owner())
                 except Exception as e:  # noqa: BLE001 — pressure-home is best-effort
                     log.debug("goal admission: pressure-home reinforce failed: %s", e)
+                _qobs.schedule_decision(pool, _pid, legacy_outcome="suppressed",
+                                        legacy_detail={"stage": "admission"})
+                # No structural boundary key here (the admission gate's reason is model-derived, not a
+                # give-up boundary K0b can read) → K0b sees only recurrence/default. An honest divergence
+                # cell (would=PURSUE/DEFER × legacy=suppressed) the contingency table is meant to surface.
+                _qwd.schedule_would_decide(pool, _pid, producer="drive_intent", recurrence=_wd_rec,
+                                           legacy_outcome="suppressed")
                 return
             # mint → use the objective the gate produced (folded enrichment); fall through to create.
             # The gate already reasoned reinforce-vs-mint (incl. pivots), so its MINT SUPERSEDES the
@@ -6432,7 +6708,7 @@ class SymbolBridge:
                 log.warning("goal enrichment failed (→ templated objective): %s", e)
         # SECOND dedup gate — on the ENRICHED objective. The pre-check above compares the raw
         # per-signal target_emb, but DRIVES_GOAL_LLM_ENRICH collapses diverse raw signals about ONE
-        # topic into near-identical objectives (michelle: target_emb sim 0.37-0.71 → no reinforce, yet
+        # topic into near-identical objectives (target_emb sim 0.37-0.71 → no reinforce, yet
         # enriched objectives 0.87-0.97 → near-dup goals accumulate). So re-check the enriched objective
         # against existing OPEN same-(drive,action) goals' objective_embedding; reinforce+skip if
         # >= goal_reinforce_objective_similarity. Same owner + REINFORCE_TOPIC_KINDS scope as the
@@ -6481,6 +6757,12 @@ class SymbolBridge:
                     await viz_emit("goal.reinforced",
                                    {"goal_id": best_id, "similarity": round(best_sim, 3),
                                     "stage": "post_enrich"})
+                    _qobs.schedule_decision(
+                        pool, _pid, legacy_outcome="reinforced",
+                        legacy_detail={"reinforce_goal_id": int(best_id), "stage": "post_enrich",
+                                       "similarity": round(best_sim, 3)})
+                    _qwd.schedule_would_decide(pool, _pid, producer="drive_intent", recurrence=_wd_rec,
+                                               legacy_outcome="reinforced", dedup_hit=True)
                     return
             except Exception as e:  # noqa: BLE001 — dedup is best-effort; never block creation
                 log.warning("post-enrich goal dedup failed (→ create): %s", e)
@@ -6536,9 +6818,17 @@ class SymbolBridge:
                 # genuine no-match: this mint becomes the new durable quest root for the topic.
                 quest_root = True
             # else (resolve error): parent_id/quest_root stay defaults → rootless, unmarked mint.
+        # K0a: thread _pid so create_goal records the ACCURATE terminal outcome (minted vs its own
+        # internal dedup) against this proposal — more correct than labelling every create 'minted'
+        # here. The bridge already captured the candidate + the pre-create decisions above.
+        # K0b: we do NOT emit the would-decide here — create_goal emits it at its REAL terminal (mint vs
+        # its own internal cosine-dedup), so the recorded decision reflects what legacy actually did
+        # instead of pre-judging PURSUE (codex P2). We thread the already-noted (owner-scoped) recurrence
+        # so create_goal classifies on THIS proposal's identity count without re-noting the ring.
         await create_goal_from_intent(pool, self._graph._embedder, intent, objective=objective,
                                       owner_agent=self.effective_owner(),
-                                      parent_id=parent_id, quest_root=quest_root)
+                                      parent_id=parent_id, quest_root=quest_root, proposal_id=_pid,
+                                      wd_recurrence=_wd_rec)
 
     async def _handle_drive_intent(self, intent) -> float | None:
         """Execute an intent emitted by the drive system.
@@ -6834,7 +7124,7 @@ class SymbolBridge:
             query, config.settings.recall_agent_id, reason="recall_drive")
         outcome = getattr(receipt, "outcome", None)
         result_count = getattr(receipt, "result_count", 0) or 0
-        # HOLLOW SURFACE (measured on michelle 2026-09-12): request_surface reports 'surfaced' when it
+        # HOLLOW SURFACE (measured in a reference deployment 2026-09-12): request_surface reports 'surfaced' when it
         # offered ANYTHING — including incidental SKILL matches that hit almost any query — so a recall
         # returning 0 MEMORY results but a few skills reads as success, never backs off, and the pump
         # re-seeds it every pursuit (the observed churn). The recall drive's job is to surface relevant
@@ -8011,7 +8301,7 @@ class SymbolBridge:
         # "should I stop?", so a claim that cannot be checked at all was retried forever. An
         # UNFALSIFIABLE hypothesis can never produce a grounding verdict, so its concern can never
         # discharge and its pressure never releases — the loop is infinite by construction, not by
-        # bad luck. Measured on michelle: six such speculations pinned uncertainty at max pressure
+        # bad luck. Measured in a reference deployment: six such speculations pinned uncertainty at max pressure
         # and minted one dead goal 225 times.
         #
         # The terminal state was already SPECIFIED and never built: `unfalsified` is in the ledger's
@@ -8769,7 +9059,7 @@ class SymbolBridge:
                 embedder = getattr(self._graph, "_embedder", None) or getattr(self._graph, "embedder", None)
                 c = await reflection.consolidate_validated_hunches(
                     self._graph.pool, self.effective_owner(), embedder=embedder,
-                    learning_enabled=bool(config.settings.reflection_learning_enabled))
+                    mint_enabled=bool(config.settings.reflection_consolidate_mint_enabled))
                 if c:
                     log.info("[reflection] consolidated %d hunch(es) into procedures for %s", c,
                              self.effective_owner())

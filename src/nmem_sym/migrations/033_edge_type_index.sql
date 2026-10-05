@@ -3,7 +3,7 @@
 -- Phase 0's unfalsifiable_predicate_rate() asks "could the watcher EVER see
 -- this edge type on this deployment?" and answers it from the live graph rather
 -- than a hardcoded list (a hardcoded DEFAULT_EDGE_TYPES list overcounted
--- Michelle by 73 predicates, because edge-type auto-promotion had widened her
+-- a reference deployment by 73 predicates, because edge-type auto-promotion had widened its
 -- vocabulary). That question is deliberately UNWINDOWED — restricting it to
 -- recent edges would brand a predicate for a long-established edge type as
 -- unfalsifiable.
@@ -18,7 +18,7 @@
 --     between distinct keys. The best case is an index-only scan over the whole
 --     index, which beats a wide heap scan by a constant factor — it does not
 --     change the O(edges) complexity.
---   * Measured on michelle_ai (8,381 edges / 56 distinct types) the planner
+--   * Measured in a reference deployment (8,381 edges / 56 distinct types) the planner
 --     still chooses Seq Scan + HashAggregate at 0.99ms WITH this index present,
 --     and that is the correct choice at that size.
 --

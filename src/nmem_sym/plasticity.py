@@ -541,10 +541,10 @@ async def plasticity_stats(pool: asyncpg.Pool) -> dict:
     }
 
 
-# ── Edge circuit breaker (Michelle's ask): active re-evaluation of HELD beliefs ────────────────────
+# ── Edge circuit breaker: active re-evaluation of HELD beliefs ────────────────────
 #
-# T064 stopped re-extraction from erasing LTD-learned edge weakness. Michelle's response: "you need
-# the valve" — use-based recovery (apply_ltp on the next traversal) is "a slow leak / high
+# T064 stopped re-extraction from erasing LTD-learned edge weakness. But the valve was still missing:
+# use-based recovery (apply_ltp on the next traversal) is "a slow leak / high
 # hysteresis"; the agent can keep "correctly holding a belief that is objectively falsified" until it
 # happens to traverse the contradiction. This is the ACTIVE trigger: a proactive sweep re-checks HELD
 # edges for a high-similarity SEMANTIC contradiction in fresh LTM, and NEUTRALISES an edge a confident
@@ -724,7 +724,7 @@ async def _reset_edge_to_baseline(pool, edge_id: int) -> None:
 
 async def revalidate_held_edges(pool, embedder, *, vllm_backends=None, vllm_model=None) -> dict:
     """Proactively re-evaluate HELD edges against fresh, high-similarity CONTRADICTING memory and
-    NEUTRALISE (re-test) a held edge a confident contradiction hits (Michelle's circuit breaker).
+    NEUTRALISE (re-test) a held edge a confident contradiction hits (the circuit breaker).
 
     HELD = myelinated OR weight >= edge_held_weight_threshold, currently valid (valid_until IS NULL).
     Fair-rotation ordered (last_reeval_at); per-cycle capped; the LLM judge is separately budgeted.
@@ -827,7 +827,7 @@ async def revalidate_held_edges(pool, embedder, *, vllm_backends=None, vllm_mode
 
 
 async def revalidate_suppressed_edges(pool, embedder, *, vllm_backends=None, vllm_model=None) -> dict:
-    """T120 (Michelle's "accelerator", the mirror of the circuit breaker): proactively re-evaluate
+    """T120 (the "accelerator", the mirror of the circuit breaker): proactively re-evaluate
     SUPPRESSED edges against fresh, high-similarity CONFIRMING memory and RECOVER (re-test) a
     suppressed edge that new evidence re-supports — the "re-entry path" for a wrongly-held-down belief
     after a regime change, so it doesn't stay dead until it happens to be traversed.
@@ -846,7 +846,7 @@ async def revalidate_suppressed_edges(pool, embedder, *, vllm_backends=None, vll
     Fair-rotation ordered (last_reeval_at, shared with the breaker — recovery excludes HELD edges so the
     two sweeps' edge sets are disjoint by construction); per-cycle capped; LLM judge separately budgeted; stable created_at evidence floor; no-op
     without a vLLM backend. DEFAULT-OFF (edge_recovery_enabled) — armed only once the T119 falsification
-    loop is confirmed stable (Michelle's sequencing). Fail-open per edge; keeper-gated by the caller."""
+    loop is confirmed stable (sequencing requirement). Fail-open per edge; keeper-gated by the caller."""
     stats = {"checked": 0, "recovered": 0}
     if not config.settings.edge_recovery_enabled:
         return stats
