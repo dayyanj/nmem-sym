@@ -63,11 +63,18 @@ async def _drain():
         await asyncio.gather(*list(obs._inflight), return_exceptions=True)
 
 
+async def _passthrough_observer_pool(producer_pool):
+    """Test shim: writes go to whatever pool the producer passed (the mock/real test pool), so these units
+    keep asserting on that pool's sink. The real dedicated-pool resolution is covered in test_quest_obs_pool."""
+    return producer_pool
+
+
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch):
     obs._reset_counters_for_test()
     obs._schema_ready.clear()
     obs._inflight.clear()
+    monkeypatch.setattr(obs._obspool, "get_observer_pool", _passthrough_observer_pool)
     yield
     obs._inflight.clear()
 

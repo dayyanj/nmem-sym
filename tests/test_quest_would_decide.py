@@ -62,12 +62,18 @@ async def _drain():
         await asyncio.gather(*list(qwd._inflight), return_exceptions=True)
 
 
+async def _passthrough_observer_pool(producer_pool):
+    """Test shim: route writes to the injected pool (see test_quest_observatory for the rationale)."""
+    return producer_pool
+
+
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch):
     qwd._reset_counters_for_test()
     qwd._reset_ring_for_test()
     qwd._schema_ready.clear()
     qwd._inflight.clear()
+    monkeypatch.setattr(qwd._obspool, "get_observer_pool", _passthrough_observer_pool)
     # default: both flags ON (the common armed state); individual tests override as needed
     monkeypatch.setattr(sym_config.settings, "quest_kernel_shadow", True)
     monkeypatch.setattr(sym_config.settings, "quest_would_decide_shadow", True)
