@@ -416,6 +416,7 @@ async def create_goal(
     owner_agent: str | None = None,
     plan_state: str = "none",
     proposal_id: str | None = None,
+    wd_recurrence: int | None = None,
 ) -> int:
     """Create a new goal.
 
@@ -433,7 +434,15 @@ async def create_goal(
     Returns the goal ID.
     """
     from . import quest_observatory as _qobs
+    from . import quest_would_decide as _qwd
     embedding = embedder.embed(objective)
+    # K0b (quest_would_decide.py): create_goal owns the would-decide emission at its REAL terminal for
+    # EVERY proposal that reaches it — a producer handoff (threaded proposal_id, recurrence pre-noted by the
+    # producer on its own identity and passed as wd_recurrence) OR a self-capture (proposal_id None → we
+    # note the ring on the objective below). Emitting at the real terminal (skip/dedup/mint) means internal
+    # cosine-dedup is reflected, not pre-judged (codex P2). schedule_would_decide no-ops on a None pid /
+    # disabled, so these calls are safe to make unconditionally.
+    _wd_rec = wd_recurrence or 0
 
     # Determine depth from parent
     depth = 0
@@ -451,6 +460,8 @@ async def create_goal(
         if proposal_id is not None:   # a producer that captured upstream gets its skip recorded
             _qobs.schedule_decision(pool, proposal_id, legacy_outcome="skipped",
                                     legacy_detail={"stage": "max_depth"})
+            _qwd.schedule_would_decide(pool, proposal_id, producer=source_type, recurrence=_wd_rec,
+                                       legacy_outcome="skipped")
         return -1
 
     # §12.x — ORGANIC graph-anchored scope for scoped-competence accrual. Flag-gated + fail-open;
@@ -500,6 +511,10 @@ async def create_goal(
                 pool, _obs_pid, producer=source_type, owner_scope=owner_agent,
                 raw_payload={"objective": objective[:500], "parent_id": parent_id, "source_ref": _src},
                 coverage="create_goal")
+            # K0b: a SELF-captured proposal notes its OWN identity (the objective) into the ring, ONCE,
+            # owner-scoped (a threaded proposal already carries wd_recurrence from its producer and must
+            # NOT be re-noted — that's why this is gated on the self-capture branch).
+            _wd_rec = _qwd.note_proposal(objective, owner=owner_agent)
         except Exception as e:  # noqa: BLE001 — observer must never affect goal creation
             _obs_pid = proposal_id
             log.debug("quest observatory: central candidate capture failed (ignored): %s", e)
@@ -523,6 +538,8 @@ async def create_goal(
             await viz_emit("goal.deduped", {"objective": objective[:120], "existing_id": existing})
             _qobs.schedule_decision(pool, _obs_pid, legacy_outcome="deduped",
                                     legacy_detail={"deduped_to": int(existing), "stage": "create_goal"})
+            _qwd.schedule_would_decide(pool, _obs_pid, producer=source_type, recurrence=_wd_rec,
+                                       legacy_outcome="deduped", dedup_hit=True)
             return existing
 
     row = await pool.fetchrow("""
@@ -546,6 +563,8 @@ async def create_goal(
 
     goal_id = row["id"]
     _qobs.schedule_decision(pool, _obs_pid, legacy_outcome="minted", legacy_detail={"goal_id": goal_id})
+    _qwd.schedule_would_decide(pool, _obs_pid, producer=source_type, recurrence=_wd_rec,
+                               legacy_outcome="minted")
 
     await viz_emit("goal.created", {
         "goal_id": goal_id,
@@ -574,6 +593,7 @@ async def create_goal_from_intent(
     pool, embedder, intent: "Intent", *, objective: str | None = None,
     owner_agent: str | None = None, parent_id: int | None = None,
     quest_root: bool = False, proposal_id: str | None = None,
+    wd_recurrence: int | None = None,
 ) -> int:
     """Create a goal from a drive intent (A5 — reconnects the drives->goals edge).
 
@@ -633,6 +653,7 @@ async def create_goal_from_intent(
         parent_id=parent_id,
         owner_agent=owner_agent,
         proposal_id=proposal_id,
+        wd_recurrence=wd_recurrence,
     )
 
 

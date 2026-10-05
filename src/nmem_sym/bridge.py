@@ -6483,7 +6483,9 @@ class SymbolBridge:
         # _pid. OFF (default) → new_proposal_id() returns None → every _qobs call no-ops → this path
         # is byte-identical. Fail-open: schedule_* never raises or blocks.
         from . import quest_observatory as _qobs
+        from . import quest_would_decide as _qwd
         _pid = _qobs.new_proposal_id()   # None when the observatory is off (a single bool check)
+        _wd_rec = 0                       # K0b recurrence for this identity (ring noted ONCE, below)
         if _pid is not None:
             # Build + schedule the candidate ONLY when armed, and contain any failure — observer-only
             # work must never alter or break the producer (payload is frozen inside schedule_candidate).
@@ -6494,6 +6496,10 @@ class SymbolBridge:
                                  "target_key": key, "target": (target or {}),
                                  "pressure": intent.pressure},
                     input_snapshot={"target_key": key})
+                # K0b (quest_would_decide.py, SHADOW): note the identity ONCE per proposal into the
+                # recurrence ring here (owner-scoped, so a shared-graph peer's re-fires don't inflate this
+                # owner's count), thread the count to every terminal below. No-op/0 when K0b off.
+                _wd_rec = _qwd.note_proposal(key, owner=self.effective_owner())
             except Exception:  # noqa: BLE001 — never let capture affect goal creation
                 _pid = None
         existing = await pool.fetchval(
@@ -6510,6 +6516,8 @@ class SymbolBridge:
         if existing is not None:
             _qobs.schedule_decision(pool, _pid, legacy_outcome="deduped",
                                     legacy_detail={"deduped_to": int(existing), "stage": "exact_key"})
+            _qwd.schedule_would_decide(pool, _pid, producer="drive_intent", recurrence=_wd_rec,
+                                       legacy_outcome="deduped", dedup_hit=True)
             return
         # Semantic reinforce (fix for per-signal-id goal churn): the target_key above embeds the
         # EPHEMERAL signal id (e.g. 'novelty:curiosity_signal:curiosity_signal_id=586'), so a
@@ -6563,6 +6571,8 @@ class SymbolBridge:
                                    {"boundary": _bkey, "drive": intent.drive_name})
                     _qobs.schedule_decision(pool, _pid, legacy_outcome="suppressed",
                                             legacy_detail={"stage": "giveup", "boundary": _bkey})
+                    _qwd.schedule_would_decide(pool, _pid, producer="drive_intent", recurrence=_wd_rec,
+                                               legacy_outcome="suppressed", boundary=_bkey)
                     return
             except Exception as e:  # noqa: BLE001 — suppression is best-effort; never block creation
                 log.debug("give-up topic check failed (→ create): %s", e)
@@ -6618,6 +6628,8 @@ class SymbolBridge:
                         pool, _pid, legacy_outcome="reinforced",
                         legacy_detail={"reinforce_goal_id": int(best_id), "stage": "pre_enrich",
                                        "similarity": round(best_sim, 3)})
+                    _qwd.schedule_would_decide(pool, _pid, producer="drive_intent", recurrence=_wd_rec,
+                                               legacy_outcome="reinforced", dedup_hit=True)
                     return
             except Exception as e:  # noqa: BLE001 — dedup is best-effort; never block creation
                 log.warning("goal reinforce check failed (→ create): %s", e)
@@ -6656,6 +6668,8 @@ class SymbolBridge:
                         pool, _pid, legacy_outcome="reinforced",
                         legacy_detail={"reinforce_goal_id": verdict.get("reinforce_goal_id"),
                                        "stage": "admission"})
+                    _qwd.schedule_would_decide(pool, _pid, producer="drive_intent", recurrence=_wd_rec,
+                                               legacy_outcome="reinforced", dedup_hit=True)
                     return
             elif _dec == "suppress":
                 # Don't mint — but give the drive pressure a HOME so it doesn't just re-fire next tick:
@@ -6676,6 +6690,11 @@ class SymbolBridge:
                     log.debug("goal admission: pressure-home reinforce failed: %s", e)
                 _qobs.schedule_decision(pool, _pid, legacy_outcome="suppressed",
                                         legacy_detail={"stage": "admission"})
+                # No structural boundary key here (the admission gate's reason is model-derived, not a
+                # give-up boundary K0b can read) → K0b sees only recurrence/default. An honest divergence
+                # cell (would=PURSUE/DEFER × legacy=suppressed) the contingency table is meant to surface.
+                _qwd.schedule_would_decide(pool, _pid, producer="drive_intent", recurrence=_wd_rec,
+                                           legacy_outcome="suppressed")
                 return
             # mint → use the objective the gate produced (folded enrichment); fall through to create.
             # The gate already reasoned reinforce-vs-mint (incl. pivots), so its MINT SUPERSEDES the
@@ -6742,6 +6761,8 @@ class SymbolBridge:
                         pool, _pid, legacy_outcome="reinforced",
                         legacy_detail={"reinforce_goal_id": int(best_id), "stage": "post_enrich",
                                        "similarity": round(best_sim, 3)})
+                    _qwd.schedule_would_decide(pool, _pid, producer="drive_intent", recurrence=_wd_rec,
+                                               legacy_outcome="reinforced", dedup_hit=True)
                     return
             except Exception as e:  # noqa: BLE001 — dedup is best-effort; never block creation
                 log.warning("post-enrich goal dedup failed (→ create): %s", e)
@@ -6800,9 +6821,14 @@ class SymbolBridge:
         # K0a: thread _pid so create_goal records the ACCURATE terminal outcome (minted vs its own
         # internal dedup) against this proposal — more correct than labelling every create 'minted'
         # here. The bridge already captured the candidate + the pre-create decisions above.
+        # K0b: we do NOT emit the would-decide here — create_goal emits it at its REAL terminal (mint vs
+        # its own internal cosine-dedup), so the recorded decision reflects what legacy actually did
+        # instead of pre-judging PURSUE (codex P2). We thread the already-noted (owner-scoped) recurrence
+        # so create_goal classifies on THIS proposal's identity count without re-noting the ring.
         await create_goal_from_intent(pool, self._graph._embedder, intent, objective=objective,
                                       owner_agent=self.effective_owner(),
-                                      parent_id=parent_id, quest_root=quest_root, proposal_id=_pid)
+                                      parent_id=parent_id, quest_root=quest_root, proposal_id=_pid,
+                                      wd_recurrence=_wd_rec)
 
     async def _handle_drive_intent(self, intent) -> float | None:
         """Execute an intent emitted by the drive system.

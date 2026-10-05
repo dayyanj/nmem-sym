@@ -192,7 +192,10 @@ async def record_candidate(
     identity_status: str = "unresolved", proposed_stakes: str | None = None,
     coverage: str = "upstream", input_snapshot: dict | None = None,
 ) -> None:
-    """Awaitable writer (used by the integration test). SHADOW ONLY. ON CONFLICT DO NOTHING."""
+    """Awaitable writer (used by the integration test). SHADOW ONLY — a no-op when disabled, so EVERY
+    entry point honours flag-gating. ON CONFLICT DO NOTHING."""
+    if not enabled():
+        return
     row = build_candidate_row(
         proposal_id, producer=producer, owner_scope=owner_scope, raw_payload=raw_payload,
         derived_identity=derived_identity, identity_status=identity_status,
@@ -203,14 +206,19 @@ async def record_candidate(
 async def record_decision(
     pool, proposal_id: str, *, legacy_outcome: str, legacy_detail: dict | None = None,
 ) -> None:
-    """Awaitable writer (used by the integration test). SHADOW ONLY."""
+    """Awaitable writer (used by the integration test). SHADOW ONLY — a no-op when disabled."""
+    if not enabled():
+        return
     row = build_decision_row(proposal_id, legacy_outcome=legacy_outcome, legacy_detail=legacy_detail)
     await _apply(pool, _DECISION_INSERT, row, counter="decisions_recorded")
 
 
-async def _bounded(coro, *, kind: str, proposal_id: str) -> None:
+async def _bounded(make_coro, *, kind: str, proposal_id: str) -> None:
+    """Run the writer with a timeout. ``make_coro`` is a FACTORY: the inner writer coroutine is created
+    INSIDE this running wrapper, so a scheduling failure or a cancel-before-first-step can never leave an
+    un-awaited inner coroutine (if this wrapper never runs, make_coro() was never called)."""
     try:
-        await asyncio.wait_for(coro, timeout=_OBS_TIMEOUT)
+        await asyncio.wait_for(make_coro(), timeout=_OBS_TIMEOUT)
     except asyncio.TimeoutError:
         _counters["timeouts"] += 1
         log.debug("quest observatory %s for %s timed out (ignored)", kind, proposal_id)
@@ -220,9 +228,10 @@ async def _bounded(coro, *, kind: str, proposal_id: str) -> None:
 
 
 def _schedule(make_coro, *, kind: str, proposal_id: str, counter: str) -> None:
-    """Shared fire-and-forget launcher. ``make_coro`` is a FACTORY (no coroutine is created until we are
-    certain we will schedule it, so none can leak un-awaited on the no-loop / backpressure paths).
-    Returns immediately, NEVER raises/blocks, drops under backpressure (counted)."""
+    """Shared fire-and-forget launcher. ``make_coro`` is a FACTORY threaded all the way into ``_bounded``,
+    so the inner coroutine is only instantiated once the wrapper runs — nothing can leak un-awaited on the
+    no-loop / backpressure / scheduling-failure / early-cancel paths. Returns immediately, NEVER
+    raises/blocks, drops under backpressure (counted)."""
     try:
         try:
             asyncio.get_running_loop()
@@ -233,10 +242,10 @@ def _schedule(make_coro, *, kind: str, proposal_id: str, counter: str) -> None:
             log.debug("quest observatory: %d in flight — dropping %s for %s",
                       len(_inflight), kind, proposal_id)
             return
-        coro = _bounded(make_coro(), kind=kind, proposal_id=proposal_id)
+        coro = _bounded(make_coro, kind=kind, proposal_id=proposal_id)   # factory in — inner coro not yet made
         try:
             task = asyncio.ensure_future(coro)
-        except Exception:                # scheduling itself failed → close the coroutine we just made
+        except Exception:                # scheduling failed → close the wrapper (make_coro never ran)
             coro.close()
             raise
         _counters[counter] += 1
