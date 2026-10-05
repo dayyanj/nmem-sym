@@ -1164,10 +1164,23 @@ async def thrash_gate_for_decision(pool, owner_agent: str, context, *, embedder=
             conf, _label = _live_confidence(chosen)
             strat = None
             try:
-                strat = await pool.fetchval(
-                    "SELECT corrective_strategy FROM symbol_self_observations "
+                row = await pool.fetchrow(
+                    "SELECT corrective_strategy AS strategy, corrective_efficacy_trials AS trials, "
+                    "corrective_efficacy_score AS score FROM symbol_self_observations "
                     "WHERE owner_agent=$1 AND kind=$2 AND subject=$3",
                     owner_agent, chosen["kind"], chosen["subject"])
+                strat = row["strategy"] if row else None
+                # Curated plasticity — efficacy gate PARITY (see guard_for_decision / modulate_for_decision):
+                # the thrash gate (2.4b) carries the SAME corrective step as Guard, so a persistently-hurt step
+                # must be dropped here too — otherwise it bypasses the gate on the dark-room path (this is the
+                # THIRD strategy-carrying producer; Surface/Probe carry no step). Drop the STEP; the dark-room
+                # 'you're going in circles — pause' warning still fires STEPLESS. No rollup mutation; flag-gated.
+                if (strat and config.settings.reflection_modulate_efficacy_gate_enabled
+                        and (row["trials"] or 0) >= config.settings.reflection_modulate_efficacy_min_trials
+                        and (row["score"] or 0.0) <= config.settings.reflection_modulate_efficacy_floor):
+                    log.debug("thrash gate: drop persistently-hurt step (%s,%s) score=%s trials=%s; gate stays stepless",
+                              chosen["kind"], chosen["subject"], row["score"], row["trials"])
+                    strat = None
             except Exception as e:  # noqa: BLE001
                 log.debug("thrash gate strategy fetch failed: %s", e)
             if action_ref is None:

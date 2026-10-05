@@ -2089,6 +2089,61 @@ async def test_thrash_gate_global_fires_without_attribution(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_thrash_gate_efficacy_gate_drops_step_but_still_fires(monkeypatch):
+    # Efficacy-gate PARITY on the 2.4b thrash path: a persistently-hurt step must be dropped here too (this
+    # path carries the SAME corrective step as Guard and would otherwise bypass the gate). The dark-room
+    # warning STILL fires + STILL attributes a `guard` influence — only the hurt step is omitted.
+    monkeypatch.setattr(config.settings, "reflection_guard_thrash_enabled", True)
+    monkeypatch.setattr(config.settings, "reflection_guard_thrash_min", 2)
+    monkeypatch.setattr(config.settings, "reflection_guard_thrash_global_ratio", 0.5)
+    monkeypatch.setattr(config.settings, "reflection_modulate_efficacy_gate_enabled", True)
+    monkeypatch.setattr(config.settings, "reflection_modulate_efficacy_min_trials", 3)
+    monkeypatch.setattr(config.settings, "reflection_modulate_efficacy_floor", -2.0)
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="repetitive failure loops", strength=0.5,
+                       corrective_strategy="[try-alternative] pivot")
+    row = pool.rows[("m", "bias", "repetitive failure loops")]
+    row["corrective_efficacy_trials"] = 5        # persistently hurt
+    row["corrective_efficacy_score"] = -5.0
+    _seed_episodes(pool, "m", [_thrash("repo map"), _thrash("repo map")] + [_WALL] * 8)   # density 0.2
+
+    async def fake_similar(pool_, owner, query, **k):
+        return [_mod_hit("bias", "repetitive failure loops", 0.5, 3)]
+
+    monkeypatch.setattr(refl, "find_similar_self_observations", fake_similar)
+    out = await refl.thrash_gate_for_decision(pool, "m", "trying the repo map again", embedder=_EmbTopic(),
+                                              action_ref="tG")
+    assert len(out) == 1 and out[0]["trigger"] == "scoped"           # the gate STILL fires
+    assert out[0]["kind"] == "bias" and out[0]["strategy"] is None    # but the persistently-hurt step is dropped
+    pend = await refl.pending_influences(pool, "m", "tG")
+    assert len(pend) == 1 and pend[0]["rung"] == "guard"             # attribution still recorded (stepless)
+
+
+@pytest.mark.asyncio
+async def test_thrash_gate_efficacy_gate_off_keeps_step(monkeypatch):
+    # Gate OFF → byte-identical: the persistently-hurt step is still carried on the thrash path.
+    monkeypatch.setattr(config.settings, "reflection_guard_thrash_enabled", True)
+    monkeypatch.setattr(config.settings, "reflection_guard_thrash_min", 2)
+    monkeypatch.setattr(config.settings, "reflection_guard_thrash_global_ratio", 0.5)
+    monkeypatch.setattr(config.settings, "reflection_modulate_efficacy_gate_enabled", False)
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="repetitive failure loops", strength=0.5,
+                       corrective_strategy="[try-alternative] pivot")
+    row = pool.rows[("m", "bias", "repetitive failure loops")]
+    row["corrective_efficacy_trials"] = 5
+    row["corrective_efficacy_score"] = -5.0
+    _seed_episodes(pool, "m", [_thrash("repo map"), _thrash("repo map")] + [_WALL] * 8)
+
+    async def fake_similar(pool_, owner, query, **k):
+        return [_mod_hit("bias", "repetitive failure loops", 0.5, 3)]
+
+    monkeypatch.setattr(refl, "find_similar_self_observations", fake_similar)
+    out = await refl.thrash_gate_for_decision(pool, "m", "trying the repo map again", embedder=_EmbTopic(),
+                                              action_ref="tG")
+    assert len(out) == 1 and out[0]["strategy"] == "[try-alternative] pivot"   # unchanged when gate off
+
+
+@pytest.mark.asyncio
 async def test_thrash_gate_armed_but_off_topic_and_not_dizzy_stays_silent(monkeypatch):
     # Enough thrash to arm, but THIS turn is off-topic AND density below global → neither trigger → silent.
     monkeypatch.setattr(config.settings, "reflection_guard_thrash_enabled", True)
