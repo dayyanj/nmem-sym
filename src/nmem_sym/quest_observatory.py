@@ -32,6 +32,7 @@ import logging
 import uuid
 
 from . import config
+from . import quest_obs_pool as _obspool
 
 log = logging.getLogger(__name__)
 
@@ -112,10 +113,11 @@ async def ensure_schema(pool) -> None:
         _schema_ready.add(key)
 
 
-# fire-and-forget scheduling. A producer must NEVER await observatory I/O. A shared in-flight budget
-# bounds the observer to at most _MAX_INFLIGHT concurrent tasks (hence ≤ _MAX_INFLIGHT pool connections),
-# each with an acquire timeout so it can't wait on a saturated pool (it drops instead). Counters keep
-# dropped/failed observations visible in the denominator.
+# fire-and-forget scheduling. A producer must NEVER await observatory I/O. The INSERT runs against a
+# DEDICATED observer pool (quest_obs_pool.py), NOT the producer's pool, so a slow/locked observation can
+# never hold a connection a producer needs (codex P1). A shared in-flight budget bounds the observer to at
+# most _MAX_INFLIGHT concurrent tasks; each acquire has a timeout so it can't wait on a saturated observer
+# pool (it drops instead). Counters keep dropped/failed/no-pool observations visible in the denominator.
 _inflight: set = set()
 _MAX_INFLIGHT = 2
 _OBS_TIMEOUT = 15.0
@@ -123,7 +125,7 @@ _ACQUIRE_TIMEOUT = 2.0
 _counters = {
     "candidates_scheduled": 0, "candidates_recorded": 0,
     "decisions_scheduled": 0, "decisions_recorded": 0,
-    "dropped": 0, "timeouts": 0, "errors": 0,
+    "dropped": 0, "timeouts": 0, "errors": 0, "no_pool": 0,
 }
 
 
@@ -177,9 +179,15 @@ _DECISION_INSERT = (
 )
 
 
-async def _apply(pool, sql: str, row: tuple, *, counter: str) -> None:
-    """The one DB writer: ensure the schema, then INSERT a PRE-BUILT (already json-encoded) row. Bounded
-    acquire so it can't wait on a saturated pool. May raise — always invoked inside ``_bounded``."""
+async def _apply(producer_pool, sql: str, row: tuple, *, counter: str) -> None:
+    """The one DB writer: resolve the DEDICATED observer pool (from producer_pool's DSN), ensure the schema,
+    then INSERT a PRE-BUILT (already json-encoded) row. Writes go to the observer pool, NEVER the producer's
+    — if no observer pool is available the observation is dropped (counted). Bounded acquire so it can't
+    wait on a saturated observer pool. May raise — always invoked inside ``_bounded``."""
+    pool = await _obspool.get_observer_pool(producer_pool)
+    if pool is None:
+        _counters["no_pool"] += 1
+        return
     await ensure_schema(pool)
     async with pool.acquire(timeout=_ACQUIRE_TIMEOUT) as conn:
         await conn.execute(sql, *row)

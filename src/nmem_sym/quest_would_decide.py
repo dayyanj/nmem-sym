@@ -36,6 +36,7 @@ import time
 from collections import deque
 
 from . import config
+from . import quest_obs_pool as _obspool
 
 log = logging.getLogger(__name__)
 
@@ -146,18 +147,16 @@ CREATE INDEX IF NOT EXISTS idx_quest_would_decide_state    ON quest_would_decide
 _schema_lock = asyncio.Lock()
 _schema_ready: set[int] = set()
 
-# NOTE (codex P1 — shared-pool contention): like K0a, K0b borrows the PRODUCER's pool for its INSERT and
-# holds a connection for the (tiny, single-row) write. _MAX_INFLIGHT caps K0b to ONE concurrent borrowed
-# slot (lower than K0a's 2 — K0b is strictly less load-bearing), and _ACQUIRE_TIMEOUT bounds how long the
-# observer waits for a slot before dropping. This bounds but does not eliminate contention with the
-# producer on a saturated pool; a DEDICATED, separately-provisioned observer pool is the graduation-time
-# fix (deferred: it needs a pool lifecycle the shadow modules don't have today). Documented so it's a
-# known, bounded limitation of the whole observatory family, not a silent risk.
+# The INSERT runs against the DEDICATED observer pool (quest_obs_pool.py), shared with K0a, NOT the
+# producer's pool — so an observation can never hold a connection a producer needs (codex P1, now fixed by
+# a real dedicated pool rather than just a bound). _MAX_INFLIGHT=1 (K0b is less load-bearing than K0a's 2);
+# the observer pool is sized to K0a's 2 + K0b's 1 = 3 so concurrent observers never wait on each other.
+# _ACQUIRE_TIMEOUT bounds a wait on the (bounded) observer pool; counters keep dropped/failed/no-pool visible.
 _inflight: set = set()
 _MAX_INFLIGHT = 1
 _OBS_TIMEOUT = 15.0
 _ACQUIRE_TIMEOUT = 2.0
-_counters = {"scheduled": 0, "recorded": 0, "dropped": 0, "timeouts": 0, "errors": 0}
+_counters = {"scheduled": 0, "recorded": 0, "dropped": 0, "timeouts": 0, "errors": 0, "no_pool": 0}
 
 
 def counters() -> dict:
@@ -202,9 +201,14 @@ _INSERT = (
 )
 
 
-async def _apply(pool, row: tuple) -> None:
-    """The one DB writer: ensure schema, then INSERT a PRE-BUILT (already json-encoded) row. Bounded acquire
-    so it can't wait on a saturated pool. May raise — always invoked inside ``_bounded``."""
+async def _apply(producer_pool, row: tuple) -> None:
+    """The one DB writer: resolve the DEDICATED observer pool (from producer_pool's DSN), ensure schema,
+    then INSERT a PRE-BUILT (already json-encoded) row. Writes go to the observer pool, NEVER the
+    producer's — no observer pool → drop (counted). Bounded acquire. May raise — always inside ``_bounded``."""
+    pool = await _obspool.get_observer_pool(producer_pool)
+    if pool is None:
+        _counters["no_pool"] += 1
+        return
     await ensure_schema(pool)
     async with pool.acquire(timeout=_ACQUIRE_TIMEOUT) as conn:
         await conn.execute(_INSERT, *row)
