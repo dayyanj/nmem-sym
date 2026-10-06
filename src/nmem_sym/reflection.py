@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import time
 
 from nmem_sym import config
@@ -580,6 +581,56 @@ async def _llm_reflect(backends: list, model: str, prompt: str, timeout_s: float
     return obs if isinstance(obs, list) else []
 
 
+async def _charter_frame(pool, owner_agent: str | None) -> str:
+    """The agent's anchored identity charter, as a stable frame prepended to the reflection prompt.
+
+    Reflection is the self-MODEL mutator — it revises what the agent believes about its competence. The
+    charter is the constitutive identity it reflects FROM, not something under review here: framing the
+    self-mutation against a fixed role/purpose/values is what lets a bad run revise capability beliefs
+    WITHOUT rewriting who the agent is (this loop already warns against a "trauma loop"). Reads the pinned
+    `identity_charter` nodes (owner-scoped in a hive). Flag-gated (`NMEM_IDENTITY_CHARTER_ENABLED`) +
+    fail-open → '' so a charterless agent's reflection prompt is byte-identical."""
+    if os.environ.get("NMEM_IDENTITY_CHARTER_ENABLED", "").strip().lower() not in ("1", "true", "yes", "on"):
+        return ""
+    try:
+        rows = []
+        if owner_agent:
+            rows = await pool.fetch(
+                "SELECT label FROM symbol_nodes WHERE node_type='identity_charter' AND is_identity_anchor "
+                "AND NOT archived AND source_ids @> $1::jsonb ORDER BY id",
+                json.dumps([{"agent": owner_agent}]))
+        # Solo-only unscoped fallback: if owner-scoped finds nothing (seed-owner vs reflection-owner
+        # resolved from different sources, or a pre-ownership charter), read ALL anchored charter nodes —
+        # a broader identity frame beats none — but ONLY when the DB has a single distinct charter owner
+        # (the per-agent-DB fleet default). In a real hive (>1 owners) honour the scoped miss rather than
+        # let this agent reflect FROM another agent's identity.
+        if not rows:
+            allrows = await pool.fetch(
+                "SELECT label, source_ids FROM symbol_nodes WHERE node_type='identity_charter' "
+                "AND is_identity_anchor AND NOT archived ORDER BY id")
+            owners: set = set()
+            for r in allrows:
+                raw = r.get("source_ids")   # asyncpg Record + dict both support .get
+                try:
+                    refs = json.loads(raw) if isinstance(raw, str) else (raw or [])
+                    for ref in refs:
+                        a = ref.get("agent") if isinstance(ref, dict) else None
+                        if a:
+                            owners.add(str(a))
+                except Exception:  # noqa: BLE001 — malformed provenance → treat as no owner
+                    continue
+            if len(owners) <= 1:
+                rows = allrows
+        st = [(r["label"] or "").strip() for r in rows if (r["label"] or "").strip()]
+        if not st:
+            return ""
+        return ("WHO I AM (my charter — my constitutive identity; the stable ground I reflect FROM, "
+                "NOT something under review here):\n" + "\n".join(f"- {s}" for s in st))
+    except Exception as e:  # noqa: BLE001 — the charter frame is additive; never break the tick
+        log.debug("reflection: charter frame read failed: %s", e)
+        return ""
+
+
 async def reflect(pool, owner_agent: str, backends: list, model: str,
                   *, affect: str | None = None, embedder=None, timeout_s: float = 30.0) -> int:
     """Run ONE reflection: read the agent's own reasoning record, draft grounded self-observations via
@@ -592,7 +643,11 @@ async def reflect(pool, owner_agent: str, backends: list, model: str,
     digest = await _gather_reasoning_digest(pool, owner_agent)
     if _digest_is_thin(digest):
         return 0
-    drafts = await _llm_reflect(backends, model, _build_reflect_prompt(digest, affect), timeout_s)
+    _prompt = _build_reflect_prompt(digest, affect)
+    _charter = await _charter_frame(pool, owner_agent)
+    if _charter:
+        _prompt = _charter + "\n\n" + _prompt
+    drafts = await _llm_reflect(backends, model, _prompt, timeout_s)
     corrob_on = bool(config.settings.reflection_corroboration_enabled)
     thr = float(config.settings.reflection_corroboration_sim_threshold)
     run_touched: set = set()             # (kind, subject) keys already written THIS cycle

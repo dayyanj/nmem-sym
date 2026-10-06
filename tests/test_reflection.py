@@ -2459,3 +2459,128 @@ async def test_c2_surface_skips_consolidated_hunch_only_when_consolidate_on(monk
     monkeypatch.setattr(config.settings, "reflection_consolidate_enabled", False)
     out = await refl.surface_for_decision(pool, "m", "ctx", embedder=_Emb())
     assert out and out[0]["subject"] == "repetitive thrashing"                        # not retired → fires
+
+
+# ── anchored identity charter in the reflection prompt (facet 1) ─────────────────
+# Reflection is the self-MODEL mutator; the charter frames the self-mutation against a FIXED identity
+# so a bad run revises competence beliefs without rewriting who the agent is. Off by default → the
+# reflect prompt is byte-identical.
+
+
+class _CharterPool:
+    """Minimal fake: fetch() returns preset charter rows and records the SQL + args it was called with."""
+
+    def __init__(self, rows):
+        self._rows = rows
+        self.calls: list = []
+
+    async def fetch(self, sql, *args):
+        self.calls.append((sql, args))
+        return self._rows
+
+
+@pytest.mark.asyncio
+async def test_charter_frame_off_by_default_does_not_touch_db(monkeypatch):
+    monkeypatch.delenv("NMEM_IDENTITY_CHARTER_ENABLED", raising=False)
+    pool = _CharterPool([{"label": "an autonomous agent"}])
+    assert await refl._charter_frame(pool, "agent_a") == ""
+    assert pool.calls == []
+
+
+@pytest.mark.asyncio
+async def test_charter_frame_renders_anchored_rows_and_owner_scopes(monkeypatch):
+    monkeypatch.setenv("NMEM_IDENTITY_CHARTER_ENABLED", "true")
+    pool = _CharterPool([{"label": "an autonomous agent"}, {"label": "I value honesty"}])
+    text = await refl._charter_frame(pool, "agent_a")
+    assert "WHO I AM" in text
+    assert "- an autonomous agent" in text and "- I value honesty" in text
+    sql, args = pool.calls[0]
+    assert "identity_charter" in sql and "is_identity_anchor" in sql
+    assert "source_ids @>" in sql and "agent_a" in args[0]        # owner-scoped containment
+
+
+@pytest.mark.asyncio
+async def test_charter_frame_empty_when_no_rows(monkeypatch):
+    monkeypatch.setenv("NMEM_IDENTITY_CHARTER_ENABLED", "1")
+    assert await refl._charter_frame(_CharterPool([]), None) == ""
+
+
+@pytest.mark.asyncio
+async def test_reflect_prepends_charter_frame_to_prompt(monkeypatch):
+    pool = _Pool()
+    captured: dict = {}
+
+    async def fake_digest(_pool, _owner, **kw):
+        return {"episodes": [{"id": 1}, {"id": 2}, {"id": 3}], "calibration": {}, "surprises": []}
+
+    async def fake_frame(_pool, _owner):
+        return "WHO I AM (my charter):\n- an autonomous agent"
+
+    async def fake_llm(_backends, _model, prompt, _timeout):
+        captured["prompt"] = prompt
+        return []
+
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", fake_digest)
+    monkeypatch.setattr(refl, "_charter_frame", fake_frame)
+    monkeypatch.setattr(refl, "_llm_reflect", fake_llm)
+    await refl.reflect(pool, "agent_m", ["http://x/v1"], "gemma")
+    assert captured["prompt"].startswith("WHO I AM (my charter):")
+    assert "MY RECENT REASONING EPISODES" in captured["prompt"]   # the charter is PREPENDED, not replacing
+
+
+@pytest.mark.asyncio
+async def test_reflect_prompt_unchanged_when_charter_frame_empty(monkeypatch):
+    pool = _Pool()
+    captured: dict = {}
+
+    async def fake_digest(_pool, _owner, **kw):
+        return {"episodes": [{"id": 1}, {"id": 2}, {"id": 3}], "calibration": {}, "surprises": []}
+
+    async def fake_frame(_pool, _owner):
+        return ""                                                 # flag off / no charter
+
+    async def fake_llm(_backends, _model, prompt, _timeout):
+        captured["prompt"] = prompt
+        return []
+
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", fake_digest)
+    monkeypatch.setattr(refl, "_charter_frame", fake_frame)
+    monkeypatch.setattr(refl, "_llm_reflect", fake_llm)
+    await refl.reflect(pool, "agent_m", ["http://x/v1"], "gemma")
+    assert captured["prompt"].startswith("MY RECENT REASONING EPISODES")   # byte-identical to pre-charter
+
+
+class _BranchCharterPool:
+    """Returns different rows for the owner-SCOPED charter query (has 'source_ids @>') vs UNSCOPED."""
+
+    def __init__(self, scoped, unscoped):
+        self._scoped, self._unscoped = scoped, unscoped
+        self.calls: list = []
+
+    async def fetch(self, sql, *args):
+        self.calls.append(sql)
+        return self._scoped if "source_ids @>" in sql else self._unscoped
+
+
+@pytest.mark.asyncio
+async def test_charter_frame_falls_back_to_unscoped_when_owner_scope_empty(monkeypatch):
+    # Codex P2: reflection's owner (effective_owner → recall_agent_id) can differ from the charter's
+    # seed-owner, blanking the scoped read. The frame must still render (broader beats none).
+    monkeypatch.setenv("NMEM_IDENTITY_CHARTER_ENABLED", "true")
+    pool = _BranchCharterPool(scoped=[], unscoped=[{"label": "an autonomous agent"}])
+    text = await refl._charter_frame(pool, "mismatched_owner")
+    assert "- an autonomous agent" in text
+    assert any("source_ids @>" in s for s in pool.calls)         # tried scoped first
+    assert any("source_ids @>" not in s for s in pool.calls)     # then fell back to unscoped
+
+
+@pytest.mark.asyncio
+async def test_charter_frame_hive_fallback_refuses_cross_agent_contamination(monkeypatch):
+    # Codex P2 (round 2): a hive (>1 distinct charter owners) scoped miss must NOT reflect FROM another
+    # agent's identity — the unscoped fallback is solo-only.
+    monkeypatch.setenv("NMEM_IDENTITY_CHARTER_ENABLED", "true")
+    pool = _BranchCharterPool(scoped=[], unscoped=[
+        {"label": "agent A charter", "source_ids": [{"agent": "a"}]},
+        {"label": "agent B charter", "source_ids": [{"agent": "b"}]},
+    ])
+    assert await refl._charter_frame(pool, "a") == ""             # two owners → no contamination
