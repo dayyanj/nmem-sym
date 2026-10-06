@@ -16,25 +16,32 @@ pytestmark = pytest.mark.asyncio
 class Pool:
     """Routes fetchrow/fetch/execute by SQL substring. ``nodes`` maps normalized-label → (id, foundational);
     ``foundational`` is the id-set that foundational_node_ids returns; ``edges`` is the edge SELECT result."""
-    def __init__(self, *, nodes=None, multi=None, foundational=None, edges=None, merge_guard=False):
+    def __init__(self, *, nodes=None, multi=None, foundational=None, edges=None, merge_guard=False,
+                 self_guard=False, self_nodes=None):
         self.nodes = nodes or {}
         self.multi = multi or {}     # normalized-label → [ids] (duplicate same-label nodes)
         self.foundational = set(foundational or [])
         self.edges = edges if edges is not None else []
         self.merge_guard = merge_guard
+        self.self_guard = self_guard  # merge_nodes self-model structural guard result (node_type LIKE 'self%')
+        self.self_nodes = set(self_nodes or [])  # ids self_model_node_ids returns (the consolidate precheck)
         self.execute_calls = []
 
     async def fetchrow(self, sql, *args):
+        # Checked first: the merge_nodes guard SELECTs bool_or(is_foundational) (+ a self node_type
+        # clause), so match it before the by-label lookup below.
+        if "bool_or(is_foundational)" in sql:           # merge_nodes guard (foundational + self-model)
+            return {"f": self.merge_guard, "s": self.self_guard}
         if "normalized_label" in sql:
             v = self.nodes.get(args[0])
             return {"id": v[0], "is_foundational": v[1]} if v else None
-        if "bool_or(is_foundational)" in sql:           # merge_nodes guard
-            return {"f": self.merge_guard}
         if "ORDER BY groundedness DESC, id ASC LIMIT 1" in sql:  # consolidate keeper pick
             return {"id": min(args[0])}
         return None
 
     async def fetch(self, sql, *args):
+        if "node_type LIKE 'self%'" in sql:             # self_model_node_ids (consolidate precheck)
+            return [{"id": i} for i in args[0] if i in self.self_nodes]
         if "AND is_foundational" in sql:                # foundational_node_ids
             return [{"id": i} for i in args[0] if i in self.foundational]
         if "SELECT id FROM symbol_nodes" in sql and "normalized_label" in sql:  # _resolve_all_nodes
@@ -128,6 +135,26 @@ async def test_consolidate_fail_closed_on_foundational():
 async def test_consolidate_needs_two():
     r = await pv.consolidate(Pool(nodes={_n("x1"): (1, False)}), ["x1", "ghost"])
     assert not r["ok"] and r["reason"] == "need_2_nodes"
+
+
+async def test_merge_nodes_refuses_self_model_node():
+    # Under foundational_self_requires_anchor a DERIVED self node is no longer foundational, but
+    # merge_nodes must still refuse it structurally (node_type LIKE 'self%') so entity resolution can
+    # never collapse two distinct self-assessments by prose similarity.
+    from nmem_sym import cluster
+    pool = Pool(self_guard=True)   # neither side foundational; one is a self-model node
+    await cluster.merge_nodes(pool, keep_id=1, remove_id=2, dry_run=False)
+    assert pool.execute_calls == []   # bailed before any rewire UPDATE
+
+
+async def test_consolidate_fail_closed_on_self_model():
+    # Companion to the merge_nodes guard: consolidate must REFUSE a self-model node up front (not
+    # silently no-op in merge_nodes and report a merge that didn't happen). Independent of the
+    # foundational flag — self nodes have their own dedup path.
+    pool = Pool(nodes={_n("c1"): (1, False), _n("c2"): (2, False)}, self_nodes={2})
+    with pytest.raises(FoundationalRefusal):
+        await pv.consolidate(pool, ["c1", "c2"])
+    assert pool.execute_calls == []
 
 
 # ── mark_foundational ──────────────────────────────────────────────────────────────

@@ -115,11 +115,20 @@ async def merge_nodes(pool: asyncpg.Pool, keep_id: int, remove_id: int, dry_run:
     # FOUNDATIONAL node (identity / self-model / pinned) — merging soft-archives one side, which is a
     # form of weakening. Single choke-point (also guards direct callers + the deliberate `consolidate`
     # verb). Inert until foundational.recompute_foundational marks nodes → byte-identical when off.
+    #
+    # Self-model nodes (node_type LIKE 'self%') have their OWN dedup path (self_model backfill /
+    # opposite-verdict retirement, a direct UPDATE — not this function); they must never be
+    # ENTITY-merged by prose-label similarity. The foundational guard covered them incidentally, but
+    # under `foundational_self_requires_anchor` a derived self node is no longer foundational, so guard
+    # the self node_type explicitly here. No-op when the flag is off (such nodes are already
+    # foundational → `f` is true), so OFF stays byte-identical. (node_type is authoritative for self
+    # nodes — all are self_* — so it needs no normalized_label belt-and-suspenders.)
     guard = await pool.fetchrow(
-        "SELECT bool_or(is_foundational) AS f FROM symbol_nodes WHERE id = ANY($1::bigint[])",
+        "SELECT bool_or(is_foundational) AS f, bool_or(node_type LIKE 'self%') AS s "
+        "FROM symbol_nodes WHERE id = ANY($1::bigint[])",
         [keep_id, remove_id])
-    if guard and guard["f"]:
-        log.info("[cluster] refusing merge touching a foundational node (keep=%s remove=%s)",
+    if guard and (guard["f"] or guard["s"]):
+        log.info("[cluster] refusing merge touching a foundational/self-model node (keep=%s remove=%s)",
                  keep_id, remove_id)
         return
 

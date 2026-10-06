@@ -42,10 +42,22 @@ async def test_recompute_foundational_sql():
     pool = RecordingPool()
     await foundational.recompute_foundational(pool)
     sql, args = pool.execute_calls[0]
-    assert "is_foundational = (is_identity_anchor OR node_type = ANY($1))" in sql
+    assert "is_foundational = (is_identity_anchor OR node_type = ANY($1::text[]))" in sql
     # the SELF_NODE_TYPES bind — the graph-native self-model pillar
     assert set(args[0]) == set(foundational._SELF_TYPES)
     assert "self_observation" in args[0] and "self_capability" in args[0]
+
+
+async def test_recompute_foundational_armed_drops_self_types(monkeypatch):
+    # foundational_self_requires_anchor ON → the by-type pillar is dropped: the bind is the EMPTY list,
+    # so the derivation collapses to `is_foundational = is_identity_anchor` and un-pinned self nodes
+    # become mortal. (The ::text[] cast makes the empty-array bind well-typed; verified against real PG.)
+    monkeypatch.setattr(sym_config.settings, "foundational_self_requires_anchor", True)
+    pool = RecordingPool()
+    await foundational.recompute_foundational(pool)
+    sql, args = pool.execute_calls[0]
+    assert "ANY($1::text[])" in sql
+    assert args[0] == []     # no node_type confers foundational → only is_identity_anchor does
 
 
 async def test_foundational_node_ids_filters_and_shortcuts():
@@ -62,12 +74,26 @@ async def test_foundational_node_ids_filters_and_shortcuts():
     assert args[0] == [7, 8, 9]
 
 
+async def test_self_model_node_ids_filters_and_shortcuts():
+    # mirrors foundational_node_ids — the self-model precheck the deliberate verbs use so they fail-closed
+    # on self nodes even when the mortality flag has made them non-foundational.
+    pool0 = RecordingPool()
+    assert await foundational.self_model_node_ids(pool0, []) == set()
+    assert pool0.fetch_calls == []
+    pool = RecordingPool(fetch_ret=[{"id": 3}])
+    got = await foundational.self_model_node_ids(pool, [3, 4])
+    assert got == {3}
+    sql, args = pool.fetch_calls[0]
+    assert "node_type LIKE 'self%'" in sql and "id = ANY($1)" in sql
+    assert args[0] == [3, 4]
+
+
 async def test_set_identity_anchor_pins_and_refreshes():
     pool = RecordingPool()
     ok = await foundational.set_identity_anchor(pool, 42, pinned=True)
     assert ok is True   # "UPDATE 1" → not "0"
     sql, args = pool.execute_calls[0]
-    assert "is_identity_anchor = $2" in sql and "is_foundational = ($2 OR node_type = ANY($3))" in sql
+    assert "is_identity_anchor = $2" in sql and "is_foundational = ($2 OR node_type = ANY($3::text[]))" in sql
     assert args == (42, True, foundational._SELF_TYPES)
 
     pool2 = RecordingPool()
@@ -130,19 +156,28 @@ async def test_decay_salience_sql_skips_foundational():
 
 async def test_merge_nodes_refuses_foundational():
     # guard fetchrow says one side IS foundational → early return, NO mutations
-    pool = RecordingPool(fetchrow_ret={"f": True})
+    pool = RecordingPool(fetchrow_ret={"f": True, "s": False})
     await merge_nodes(pool, keep_id=1, remove_id=2, dry_run=False)
     assert pool.execute_calls == []   # bailed before any rewire/archive
 
 
 async def test_merge_nodes_proceeds_when_not_foundational():
-    pool = RecordingPool(fetchrow_ret={"f": False})
+    pool = RecordingPool(fetchrow_ret={"f": False, "s": False})
     await merge_nodes(pool, keep_id=1, remove_id=2, dry_run=False)
     assert pool.execute_calls, "non-foundational merge should proceed to rewire/archive"
 
 
+async def test_merge_nodes_refuses_self_model_node():
+    # Structural guard: a self-model node (normalized_label LIKE 'self:%') is refused even when NOT
+    # foundational — the state under foundational_self_requires_anchor — so entity resolution can't
+    # collapse two distinct self-assessments by prose similarity.
+    pool = RecordingPool(fetchrow_ret={"f": False, "s": True})
+    await merge_nodes(pool, keep_id=1, remove_id=2, dry_run=False)
+    assert pool.execute_calls == []   # bailed before any rewire/archive
+
+
 async def test_merge_nodes_dry_run_is_noop():
-    pool = RecordingPool(fetchrow_ret={"f": True})
+    pool = RecordingPool(fetchrow_ret={"f": True, "s": False})
     await merge_nodes(pool, keep_id=1, remove_id=2, dry_run=True)
     assert pool.execute_calls == [] and pool.fetch_calls == []   # dry_run returns before the guard
 

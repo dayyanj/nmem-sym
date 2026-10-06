@@ -12,6 +12,11 @@ store and aren't on ``symbol_nodes``):
 
     is_foundational = is_identity_anchor  OR  node_type ∈ SELF_NODE_TYPES
 
+When ``NMEM_SYM_FOUNDATIONAL_SELF_REQUIRES_ANCHOR`` is armed the by-type pillar is dropped and the
+derivation collapses to ``is_foundational = is_identity_anchor`` — making DERIVED self-assessments MORTAL
+(decay/LTD/merge-eligible, self-correcting against fresh evidence) while genuine identity is kept by an
+explicit pin. See :func:`_derivation_self_types`.
+
 Only WEAKENING is exempted — a foundational edge still LTP-strengthens (apply_ltp is untouched); only
 apply_ltd / decay_salience / merge_nodes skip it. The derivation is flag-gated
 (``NMEM_SYM_FOUNDATIONAL_GUARD_ENABLED``, default OFF): the guards are always-applied but read a flag
@@ -37,19 +42,36 @@ def foundational_guard_enabled() -> bool:
     return bool(getattr(config.settings, "foundational_guard_enabled", False))
 
 
+def _derivation_self_types() -> list[str]:
+    """The self node_types that confer foundational status BY TYPE. Normally the whole self-model (the
+    graph-native 'who I am' pillar). When ``foundational_self_requires_anchor`` is armed, DERIVED
+    self-assessments are MORTAL — only an explicit identity anchor protects a node — so this collapses to
+    the empty list and the derivation becomes ``is_foundational = is_identity_anchor``. An auto-generated
+    assessment then decays / self-corrects against fresh evidence instead of outliving it; a genuinely
+    load-bearing self-belief is kept by pinning it (``set_identity_anchor`` / the ``mark_foundational``
+    verb)."""
+    if bool(getattr(config.settings, "foundational_self_requires_anchor", False)):
+        return []
+    return _SELF_TYPES
+
+
 async def recompute_foundational(pool) -> int:
     """Recompute the DERIVED ``is_foundational`` for every node: ``is_identity_anchor OR node_type ∈
     SELF_NODE_TYPES``. The single source of truth; idempotent (only writes rows whose derived value
     actually changed). Returns the number of rows changed. Run in the dreamstate maintenance tail when
     the guard flag is on — this is what MARKS nodes; the guards only PROTECT what's marked."""
+    self_types = _derivation_self_types()
+    # `::text[]` cast is load-bearing: when the mortality flag is armed `self_types` is [], and asyncpg
+    # cannot infer the element type of an empty array for a bare `ANY($1)` — the cast pins it to text[]
+    # so the empty-set case ("no node_type confers foundational") binds cleanly.
     result = await pool.execute(
         """
         UPDATE symbol_nodes
-           SET is_foundational = (is_identity_anchor OR node_type = ANY($1)),
+           SET is_foundational = (is_identity_anchor OR node_type = ANY($1::text[])),
                updated_at = NOW()
-         WHERE is_foundational IS DISTINCT FROM (is_identity_anchor OR node_type = ANY($1))
+         WHERE is_foundational IS DISTINCT FROM (is_identity_anchor OR node_type = ANY($1::text[]))
         """,
-        _SELF_TYPES,
+        self_types,
     )
     n = int(result.split()[-1]) if result else 0
     if n:
@@ -65,6 +87,20 @@ async def foundational_node_ids(pool, node_ids) -> set[int]:
         return set()
     rows = await pool.fetch(
         "SELECT id FROM symbol_nodes WHERE id = ANY($1) AND is_foundational", ids)
+    return {int(r["id"]) for r in rows}
+
+
+async def self_model_node_ids(pool, node_ids) -> set[int]:
+    """Which of ``node_ids`` are SELF-MODEL nodes (node_type LIKE 'self%'). Mirrors
+    :func:`foundational_node_ids` so a verb can fail-closed on the self-model independently of the
+    foundational flag: under ``foundational_self_requires_anchor`` a derived self node is no longer
+    foundational, but the deliberate verbs (e.g. ``consolidate``) must still refuse it — the self-model
+    has its OWN dedup path and must never be entity-merged by prose similarity. Empty set on empty input."""
+    ids = [int(n) for n in (node_ids or []) if n is not None]
+    if not ids:
+        return set()
+    rows = await pool.fetch(
+        "SELECT id FROM symbol_nodes WHERE id = ANY($1) AND node_type LIKE 'self%'", ids)
     return {int(r["id"]) for r in rows}
 
 
@@ -106,10 +142,10 @@ async def set_identity_anchor(pool, node_id: int, pinned: bool = True) -> bool:
         """
         UPDATE symbol_nodes
            SET is_identity_anchor = $2,
-               is_foundational = ($2 OR node_type = ANY($3)),
+               is_foundational = ($2 OR node_type = ANY($3::text[])),
                updated_at = NOW()
          WHERE id = $1
         """,
-        int(node_id), bool(pinned), _SELF_TYPES,
+        int(node_id), bool(pinned), _derivation_self_types(),
     )
     return bool(result and result.rsplit(" ", 1)[-1] != "0")

@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 import time
 
-from nmem_sym.foundational import foundational_node_ids, set_identity_anchor
+from nmem_sym.foundational import foundational_node_ids, self_model_node_ids, set_identity_anchor
 from nmem_sym.graph import normalize_label
 
 log = logging.getLogger(__name__)
@@ -126,7 +126,11 @@ async def consolidate(pool, labels: list[str], *, dry_run: bool = False) -> dict
         return {"ok": False, "reason": "need_2_nodes",
                 "resolved": [nid for _, nid in resolved], "missing": missing}
     ids = [nid for _, nid in resolved]
-    found = await foundational_node_ids(pool, ids)
+    # Fail-closed on foundational OR self-model nodes. The self-model check is independent of the
+    # foundational flag: under `foundational_self_requires_anchor` a derived self node is no longer
+    # foundational, but cluster.merge_nodes still refuses it structurally — so without this precheck
+    # consolidate would report a merge that silently no-op'd. The self-model has its own dedup path.
+    found = await foundational_node_ids(pool, ids) | await self_model_node_ids(pool, ids)
     if found:
         raise FoundationalRefusal(
             f"the set includes a foundational (identity/self-model/pinned) node (ids {sorted(found)}) — "
