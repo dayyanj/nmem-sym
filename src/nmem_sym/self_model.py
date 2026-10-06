@@ -1353,6 +1353,55 @@ async def promote_observations(pool: asyncpg.Pool) -> list[dict]:
 # ── Capability/limitation derivation ──────────────────────────
 
 
+# ── Valence-aware capability framing ────────────────────────────────────
+#
+# A cluster capability label interpolates the predicted-outcome concept ("I'm good at predicting {X}
+# outcomes"). When that outcome is NEGATIVE (a failure/inability), accurately foreseeing it is a real
+# foresight skill — but the positive "I'm good at predicting {failure to locate config}" frame renders it
+# as a capability ABOUT failure, a failure-identity that feeds a negative self-schema. We reframe the
+# DISPLAY label to calibration/foresight over the underlying task ("I'm well-calibrated about locating
+# config"); the identity KEY is `domain` (unchanged), so an existing row self-heals to the new label on
+# its next cycle. Validated against live labels. (The node_type path interpolates a world node_type —
+# entity/concept/event — which is never negative, so only the cluster path needs this.)
+_NEG_OUTCOME_RE = re.compile(
+    r'\b(?:fail(?:ure|ed|s|ing)?|unsuccessful|unable|inabilit\w*|cannot|struggl\w*|difficult\w*|error'
+    r'|noop|block(?:ed|age)?|stall(?:ed)?|stuck|miss(?:ed|ing)?|lost|broken|deficit|unresolved|incomplete)\b',
+    re.IGNORECASE)
+# Leading failure frame we strip to recover the task; group 1 == 'to' marks a verb phrase to nominalise.
+_FAIL_FRAME_RE = re.compile(
+    r'^(?:the\s+)?(?:repeated|persistent|continued|stalled)?\s*'
+    r'(?:failure|failed|inability|unable|unsuccessful|struggle|difficulty|trouble)\s+'
+    r'(to|of|with|in|at)?\s*', re.IGNORECASE)
+_TRAIL_FAIL_RE = re.compile(r'\s+(?:failure|failures|struggles?)$', re.IGNORECASE)
+_VERB_ING = {'locate': 'locating', 'identify': 'identifying', 'find': 'finding', 'search': 'searching',
+             'access': 'accessing', 'retrieve': 'retrieving', 'perform': 'performing', 'form': 'forming',
+             'recognize': 'recognizing', 'parse': 'parsing', 'read': 'reading', 'resolve': 'resolving',
+             'determine': 'determining', 'predict': 'predicting'}
+
+
+def _capability_label(label_text: str) -> str | None:
+    """Display label for a cluster `self_capability`. Positive/neutral outcome → the default
+    "I'm good at predicting {X} outcomes". Negative-valence outcome → a valence-decoupled foresight
+    label "I'm well-calibrated about {task}". None → skip minting (negative outcome with no clean task
+    domain — don't assert a vacuous capability)."""
+    if not _NEG_OUTCOME_RE.search(label_text):
+        return f"I'm good at predicting {label_text} outcomes"
+    m = _FAIL_FRAME_RE.match(label_text)
+    domain, to_frame = label_text, False
+    if m:
+        to_frame = (m.group(1) or '').lower() == 'to'
+        domain = label_text[m.end():].strip()
+    domain = _TRAIL_FAIL_RE.sub('', domain).strip().strip("'\" ")
+    if to_frame and domain:
+        first, _, rest = domain.partition(' ')
+        ing = _VERB_ING.get(first.lower())
+        if ing:
+            domain = f"{ing} {rest}".strip()
+    if len(domain) < 3 or _NEG_OUTCOME_RE.search(domain):
+        return None  # un-strippable pure-negative → skip minting
+    return f"I'm well-calibrated about {domain}"
+
+
 async def derive_assessments(
     pool: asyncpg.Pool,
     stats: dict,
@@ -1424,14 +1473,19 @@ async def derive_assessments(
         }
 
         if accuracy >= config.settings.self_model_capability_threshold:
-            capabilities.append(SelfAssessment(
-                label=f"I'm good at predicting {label_text} outcomes",
-                node_type='self_capability',
-                kind='prediction_skill', scope=SCOPE_CLUSTER,
-                domain=label_text,
-                confidence=accuracy,
-                evidence=evidence,
-            ))
+            # Valence-aware label: accurately predicting a NEGATIVE outcome is foresight, not a
+            # capability ABOUT failure — see _capability_label. `domain` (the identity key) is
+            # unchanged, so an existing failure-flavoured row self-heals to the reframed label.
+            cap_label = _capability_label(label_text)
+            if cap_label is not None:  # None → negative outcome with no clean task domain; skip minting
+                capabilities.append(SelfAssessment(
+                    label=cap_label,
+                    node_type='self_capability',
+                    kind='prediction_skill', scope=SCOPE_CLUSTER,
+                    domain=label_text,
+                    confidence=accuracy,
+                    evidence=evidence,
+                ))
         elif accuracy <= config.settings.self_model_limitation_threshold:
             limitations.append(SelfAssessment(
                 label=f"I struggle with {label_text} predictions",

@@ -243,6 +243,30 @@ class TestDeriveAssessmentsConceptPath:
         assert any("Q-ball cosmology" in lab for lab in lim_labels), lim_labels
 
     @pytest.mark.asyncio
+    async def test_negative_outcome_cluster_reframed_as_foresight(self, monkeypatch):
+        # A high-accuracy cluster whose OUTCOME is a failure must be reframed to foresight
+        # ("I'm well-calibrated about locating ...") — NOT "I'm good at predicting failure ..." — while
+        # keeping the identity key (domain) stable so an existing row self-heals to the new label.
+        monkeypatch.setattr(config.settings, "self_model_min_evidence", 5)
+        monkeypatch.setattr(config.settings, "self_model_capability_threshold", 0.7)
+        stats = {"domain_accuracy": {}, "node_types": {}, "concept_clusters": [{
+            "label": "failure to locate configuration files", "node_ids": [1, 2, 3, 4],
+            "size": 4, "avg_groundedness": 3.0, "confirmed": 8, "refuted": 1, "expired": 0,
+            "total": 9, "accuracy": 0.89}]}
+        pool = MagicMock()
+        pool.fetchrow = AsyncMock(return_value={"id": 1})
+        pool.execute = AsyncMock(return_value=None)
+        embedder = MagicMock()
+        embedder.embed = MagicMock(return_value=np.zeros(16, dtype=np.float32).tolist())
+        caps, _ = await self_model.derive_assessments(pool, stats, embedder)
+        cap_labels = [c.label for c in caps]
+        assert any("well-calibrated about locating configuration files" in lab for lab in cap_labels), cap_labels
+        assert not any("good at predicting failure" in lab for lab in cap_labels), cap_labels
+        # identity key unchanged → existing row self-heals
+        cap = next(c for c in caps if "well-calibrated" in c.label)
+        assert cap.domain == "failure to locate configuration files"
+
+    @pytest.mark.asyncio
     async def test_low_total_concept_clusters_dropped(self, monkeypatch):
         """Concept clusters whose total < SELF_MODEL_MIN_EVIDENCE must
         be skipped (not enough data to claim a capability)."""
@@ -459,3 +483,16 @@ class TestEnvGating:
 
         stats = await self_model.collect_stats(pool)
         assert stats["concept_clusters"] == []
+
+
+def test_capability_label_reframe_unit():
+    f = self_model._capability_label
+    # positive / neutral outcome → default template
+    assert f("black hole thermodynamics") == "I'm good at predicting black hole thermodynamics outcomes"
+    # negative-valence outcome → valence-decoupled foresight label
+    assert f("failure to locate configuration files") == "I'm well-calibrated about locating configuration files"
+    assert f("failure to identify execution flow") == "I'm well-calibrated about identifying execution flow"
+    assert f("unsuccessful search") == "I'm well-calibrated about search"
+    assert f("struggle with concept predictions") == "I'm well-calibrated about concept predictions"
+    # un-strippable pure-negative → skip minting (don't assert a vacuous capability)
+    assert f("failure") is None
