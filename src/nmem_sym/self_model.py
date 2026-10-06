@@ -2576,6 +2576,48 @@ async def synthesize_causal_self_understanding(
 # ── LLM context formatting ───────────────────────────────────
 
 
+async def emit_coverage_gap_curiosity(limitations: list, already_emitted: set | None = None) -> set:
+    """Facet 5b (anchored-identity Phase B): wire the dead self_coverage→curiosity feed.
+
+    Each SPARSE coverage region is a knowledge gap; emit `self_model.coverage_gap` carrying
+    `region=<domain>` so the existing (previously emitter-less) `_NOVELTY_FEEDS` entry mints a
+    region-keyed novelty concern → acquisition/exploration pressure on "I'm sparse about X". Sparse
+    coverage assessments are the `self_coverage` entries in `limitations` (dense coverage lands in
+    `capabilities`). The concern's ref_key is `region`, so `region=<domain>` is the active target for BOTH
+    scopes (`scope` rides along only for observability). A SCOPE_TYPE gap's domain is a world node_type, so
+    its novelty concern activates that label rather than re-selecting nodes of that type — valid curiosity
+    pressure, but coarser than the type-reactivation path; precise type routing would need a node_type-keyed
+    feed in drive_registry and is a deliberate follow-up, NOT part of wiring this feed.
+
+    Emit ONLY NEWLY-sparse regions — those not in `already_emitted` (the prior cycle's sparse set). The
+    novelty concern has no backoff and the explore actuator doesn't itself add nodes, so re-emitting a
+    STANDING gap every observe cycle would churn mint→explore→discharge→re-mint (the same
+    re-run-without-state-change pathology we avoid elsewhere). A region emits once when it first turns
+    sparse, and again only if it fills and later re-opens. Still capped at 5/cycle (flood guard).
+
+    Flag-gated: OFF → no emit, returns an EMPTY set (no tracking carried while off — so a later arming sees
+    the then-current gaps as fresh and emits them, and a region that resolves while off leaves no stale
+    membership behind). ON → returns the sparse-region set to carry to the next cycle."""
+    if not config.settings.self_coverage_curiosity_enabled:
+        return set()
+    current = {a.domain for a in (limitations or []) if getattr(a, "node_type", None) == 'self_coverage'}
+    prev = already_emitted or set()
+    fresh = [a for a in (limitations or [])
+             if getattr(a, "node_type", None) == 'self_coverage' and a.domain not in prev]
+    emitted = fresh[:5]
+    for gap in emitted:
+        await drive_emit('self_model.coverage_gap', {
+            'region': gap.domain, 'scope': gap.scope, 'confidence': round(gap.confidence, 3),
+        })
+    if fresh:
+        log.info("Self-model: %d newly-sparse coverage gap(s) → curiosity (%d emitted; %d still-standing)",
+                 len(fresh), len(emitted), len(current & prev))
+    # Carry forward only: standing gaps still sparse (keep them suppressed) + the ones we just emitted.
+    # Overflow beyond the cap is deliberately NOT retained, so it counts as fresh next cycle and rotates
+    # in — the cap throttles per-cycle volume without permanently dropping a gap.
+    return (prev & current) | {g.domain for g in emitted}
+
+
 async def format_self_context(
     pool: asyncpg.Pool,
     activated_node_ids: list[int],
@@ -2656,6 +2698,10 @@ class SelfModelPlugin:
         # interoception's cache on the dreamstate cadence. Read lazily (the
         # emotion facade may be absent, disabled, or built after this handle).
         self._bridge: Any = None
+        # Facet 5b: sparse-coverage regions emitted last observe cycle, so a STANDING gap isn't
+        # re-minted every cycle (only newly-sparse regions emit a coverage_gap). In-memory by design —
+        # a restart re-emits each still-sparse region once, which is harmless.
+        self._coverage_regions_emitted: set = set()
 
     async def setup(self):
         """Create tables if needed (idempotent)."""
@@ -2899,6 +2945,10 @@ class SelfModelPlugin:
                 'count': result.limitations_derived,
                 'capabilities': _cap_payload(limitations),
             })
+        # Facet 5b (anchored-identity Phase B): self_coverage → curiosity (flag-gated, fail-open).
+        # Carry the prior cycle's sparse-region set so only NEWLY-sparse gaps emit (no standing-gap churn).
+        self._coverage_regions_emitted = await emit_coverage_gap_curiosity(
+            limitations, self._coverage_regions_emitted)
 
         log.info(
             "Self-model: %d observations, %d promoted, %d capabilities, "
