@@ -66,7 +66,7 @@ import statistics
 import sys
 
 SELF_TYPES = (
-    'self_observation', 'self_capability', 'self_limitation', 'self_state',
+    'self_observation', 'self_capability', 'self_limitation',
     'self_trend', 'self_coverage',
 )
 

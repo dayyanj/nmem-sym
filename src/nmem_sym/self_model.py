@@ -59,7 +59,6 @@ SELF_NODE_TYPES = frozenset({
     'self_observation',   # freeform, unclassified introspection
     'self_capability',    # domain-level strength assessment
     'self_limitation',    # domain-level weakness assessment
-    'self_state',         # aggregate counter (e.g., "I've processed 1000+ cases")
     'self_trend',         # directional change over time
     'self_coverage',      # knowledge density assessment
 })
@@ -252,7 +251,6 @@ _GOAL_BOOKKEEPING_RE = re.compile(_GOAL_BOOKKEEPING_SQL, re.IGNORECASE)
 # The self-node types the introspection metric measures. `self_coverage` is in
 # scope because the goal-keyed fragmentation minted one coverage row per goal id
 # as well as one capability; measuring capability alone hid half of it.
-# `self_state` is excluded: it is an aggregate counter, not an assessment.
 ASSESSMENT_NODE_TYPES = (
     'self_capability', 'self_limitation', 'self_trend',
     'self_coverage', 'self_observation',

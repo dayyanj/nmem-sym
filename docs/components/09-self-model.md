@@ -41,7 +41,6 @@ The self-model creates and maintains nodes of these types:
 | `self_capability` | Domain-level strength (e.g., "strong at medication interaction reasoning") |
 | `self_limitation` | Domain-level weakness (e.g., "weak at temporal sequence reasoning") |
 | `self_observation` | Freeform introspection (e.g., "activation frequently dead-ends in 'equipment' subgraph") |
-| `self_state` | Aggregate counter (e.g., "total dead-ends this session: 47") |
 | `self_trend` | Directional change (e.g., "medication domain improving: dead-end rate dropped 30%") |
 | `self_coverage` | Knowledge density (e.g., "patient_data region: 94 nodes, 3.2 avg groundedness") |
 
