@@ -282,6 +282,33 @@ class ConcernStore:
         # codex P2). Honored ONLY by decay_rate_for.
         self._retain_decay_overrides: dict[str, float] = dict(retain_decay_overrides or {})
         self._concerns: dict[str, Concern] = {}
+        # #6 (LTP-coupled drive-decay cap): concern TARGET LABELS whose graph path shows RECENT
+        # success-gated potentiation (host-supplied, off the hot path), + the decay modifier ∈ (0,1]
+        # to apply to those concerns so a drive powering productive learning isn't decayed away
+        # mid-learning. Empty set / modifier 1.0 = no effect (byte-identical). Config-free by design:
+        # the host reads the flag/window and calls set_ltp_protection only when armed.
+        self._ltp_protected_labels: set[str] = set()
+        self._ltp_decay_modifier: float = 1.0
+
+    def set_ltp_protection(self, labels, modifier: float = 1.0) -> None:
+        """#6: the host supplies concern TARGET LABELS whose graph path shows RECENT success-gated
+        potentiation (e.g. nodes on recently-CONFIRMED prediction paths — rumination-safe: refuted/
+        failed paths are excluded, so this protects learning that is paying off, not a fixation loop),
+        plus a decay modifier ∈ (0,1] to slow those concerns' decay. Labels are lower-cased for
+        case-insensitive match; modifier is clamped to (0,1] and FLOORED above 0 so a protected drive
+        still decays (never a new non-decaying fixation source). Empty labels / modifier 1.0 = no
+        effect. Off the hot path: the host refreshes this periodically, decay reads it cheaply."""
+        self._ltp_protected_labels = {str(l).strip().lower() for l in (labels or []) if str(l).strip()}
+        self._ltp_decay_modifier = min(1.0, max(0.01, float(modifier)))
+
+    @staticmethod
+    def _concern_target_label(c: "Concern") -> str | None:
+        """The graph label a concern targets (region / node_label / label), lower-cased — the same refs
+        the targeted relief action resolves to a node. None for a concern with no label-bearing target
+        (e.g. a hypothesis-id or edge-pair concern → never LTP-protected)."""
+        ref = c.target_ref or {}
+        lbl = ref.get('region') or ref.get('node_label') or ref.get('label')
+        return str(lbl).strip().lower() if lbl else None
 
     def decay_rate_for(self, drive: str) -> float:
         """Decay rate for a drive's concerns — a durable (guilt) override, else a slow ('_damped')
@@ -576,7 +603,15 @@ class ConcernStore:
                 elif c.pressure < self._floor + 1e-6:
                     c.pressure = self._floor + 1e-6
                 continue
-            c.decay(dt, self.decay_rate_for(c.drive))   # normal concerns decay/evict as before
+            # #6: a concern whose target path shows recent success-gated potentiation decays SLOWER, so
+            # a drive powering productive learning isn't eroded away mid-learning. Empty protection set
+            # (default / flag-off) → modifier never applies → byte-identical.
+            rate = self.decay_rate_for(c.drive)
+            if self._ltp_protected_labels and self._ltp_decay_modifier < 1.0:
+                tl = self._concern_target_label(c)
+                if tl is not None and tl in self._ltp_protected_labels:
+                    rate *= self._ltp_decay_modifier
+            c.decay(dt, rate)                           # normal concerns decay/evict as before
             # §10/R5 (T038): a CONTRACT concern is not decay-evictable — only its contract's
             # authorized settlement/backoff may remove it (mirrors `resolve`/`_enforce_cap`). It
             # still decays in pressure, but the row persists until the contract settles it.

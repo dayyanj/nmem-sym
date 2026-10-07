@@ -48,6 +48,7 @@ _POSTMORTEM_MAX_OWNERS_PER_CYCLE = 16
 # many seconds ahead of now is still "fresh"; further into the future is treated as STALE (a wrong-unit
 # or badly-skewed stamp must not read as permanently fresh and brake forever).
 _PROSODY_FUTURE_SKEW_S = 120.0
+_LTP_REFRESH_THROTTLE_S = 120.0   # #6: min seconds between LTP decay-protection refreshes (off hot path)
 
 # LIVE A/B eval arm log (design §14.4 outcome proof; migration 028 + schema.sql). One row per
 # augment_search firing under eval: arm ∈ {active, off}, joined to symbol_surfacing_ledger.outcome
@@ -344,6 +345,8 @@ class SymbolBridge:
         self._post_dreamstate_hooks: list[tuple[str, Any, str | None]] = []
         self._prediction_plugin: Any = None  # set by PredictionPlugin.register_dreamstate
         self._drives: DriveAccumulator | None = None
+        self._last_ltp_refresh: float = 0.0        # #6: throttle for LTP decay-protection refresh
+        self._ltp_protection_active: bool = False  # #6: so a toggle-off clears the protection once
         self._obligations: Any = None  # ObligationLedger when OBLIGATIONS_ENABLED
         self._obligation_handlers: list = []      # host handlers for obligation intents
         self._winners: Any = None                 # deque of recent meta-arbiter winners
@@ -821,6 +824,66 @@ class SymbolBridge:
         return report
 
     # ── Plugin hooks ─────────────────────────────────────────
+
+    async def _maybe_refresh_ltp_protection(self) -> None:
+        """#6 (LTP-coupled drive-decay cap): refresh the ConcernStore's decay-protection set — concern
+        target-labels whose graph region is in recent PRODUCTIVE learning.
+
+        Signal = recently-SUCCEEDED episodes (symbol_episodes.status='success' within the window), mapped
+        to a graph node via the goal's source_ref->>'scope_node_id', so the labels live in the SAME
+        namespace the concern targets do. RUMINATION-RESISTANT (double-gated, not an absolute guarantee):
+        (1) only genuinely-SUCCESSFUL outcomes qualify — a failed/blocked/error episode (incl. a
+        CORRECTLY-PREDICTED failure, which is a 'failure' episode) is excluded; (2) failure-VALENCE topic
+        labels are filtered out (so 'succeeded at learning about authentication error' doesn't protect a
+        failure topic). Residual leak (acceptable for a monitored, default-off, single-agent canary):
+        protection is keyed by topic LABEL with no per-concern attribution, so a success under label X
+        could slow decay of a DIFFERENT, failing concern that also targets X — but the modifier only
+        SLOWS decay (backoff/giveup still apply), and Michelle is a solo graph. (We do NOT use
+        confirmed-prediction paths: a prediction is confirmed when ACCURATE, including when it correctly
+        forecasts a failure, so that signal would protect rumination.)
+
+        Throttled so the DB read stays off the per-tick hot path (decay reads the cached set each tick).
+        Flag-gated; fail-SAFE — on any error OR toggle-off it CLEARS the protection (plain decay) rather
+        than letting stale labels outlive their window."""
+        if self._drives is None or self._drives.concerns is None:
+            return
+        if not config.settings.drive_decay_ltp_coupling_enabled:
+            if self._ltp_protection_active:
+                self._drives.concerns.set_ltp_protection([], 1.0)
+                self._ltp_protection_active = False
+            return
+        import time as _time
+        now = _time.monotonic()
+        # Throttle every ATTEMPT (not just successes) so an unavailable DB isn't queried each tick.
+        if self._last_ltp_refresh and (now - self._last_ltp_refresh) < _LTP_REFRESH_THROTTLE_S:
+            return
+        self._last_ltp_refresh = now
+        try:
+            rows = await self._graph.pool.fetch("""
+                SELECT DISTINCT lower(n.label) AS label
+                FROM symbol_episodes e
+                JOIN symbol_goals g ON g.id = e.goal_id
+                JOIN symbol_nodes n ON n.id = (g.source_ref->>'scope_node_id')::bigint
+                WHERE e.status = 'success'
+                  AND e.created_at > NOW() - make_interval(secs => $1)
+                  AND g.source_ref ? 'scope_node_id'
+                  AND g.source_ref->>'scope_node_id' ~ '^[0-9]+$'   -- guard the ::bigint cast (no abort)
+                  AND NOT n.archived
+                  -- Second rumination guard: a SUCCESSFUL episode can still be ABOUT a failure topic
+                  -- (its goal's scope node = "authentication error", "inability to trace …"), which would
+                  -- protect a failure-flavoured concern (e.g. the T132 auth-confab topics). Exclude
+                  -- failure-valence scope labels, so only genuinely-productive TOPICS are protected.
+                  AND n.label !~* '(fail|error|unable|inabilit|cannot|can''t|malformed|blocked|stuck|stall|invalid|broken|missing|lost|deficit|unresolved|incomplete|noop|dead.?end)'
+                LIMIT 5000
+            """, float(config.settings.drive_decay_ltp_window_s))
+            labels = [r["label"] for r in rows if r["label"]]
+            self._drives.concerns.set_ltp_protection(labels, config.settings.drive_decay_ltp_modifier)
+            self._ltp_protection_active = True
+        except Exception:  # noqa: BLE001 — fail SAFE: drop protection (plain decay) rather than keep stale
+            if self._ltp_protection_active:
+                self._drives.concerns.set_ltp_protection([], 1.0)
+                self._ltp_protection_active = False
+            log.debug("ltp decay-protection refresh failed (non-fatal) — protection cleared", exc_info=True)
 
     def register_post_dreamstate(
         self, name: str, fn, *, depends_on: str | None = None,
@@ -3042,6 +3105,10 @@ class SymbolBridge:
                 and getattr(self._drives, "_omission_matured_pending", False)):
             self._drives._omission_matured_pending = False
             await self._safe("omission_shame", self._maybe_shame())
+
+        # #6: refresh LTP-coupled decay protection (throttled, off the hot path) BEFORE any tick path
+        # runs decay, so a drive powering recent productive learning decays slower this cycle.
+        await self._safe("ltp_decay_protection", self._maybe_refresh_ltp_protection())
 
         # ── Meta-arbiter (0.9.0): intrinsic drives vs extrinsic obligations ──
         # An obligation can win the single action slot this cycle; if it does,
