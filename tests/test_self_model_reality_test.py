@@ -140,3 +140,43 @@ async def test_still_wrong_belief_is_kept(monkeypatch):
     pool = _Pool([_belief(9, "My predictions about risk are often wrong")])
     out = await reality_test_prediction_beliefs(pool, _Emb(), {"risk": {"accuracy": 0.1}})  # still <0.3
     assert out == {"archived": 0, "flipped": 0}          # genuinely-still-wrong belief NOT erased
+
+
+# ── asymmetric mortality (b): sustained-evidence gate on the strong "reliable" assertion ──────────
+
+@pytest.mark.asyncio
+async def test_asym_off_asserts_reliable_regardless_of_sample(monkeypatch):
+    monkeypatch.setattr(config.settings, "self_model_reality_test_enabled", True)
+    monkeypatch.setattr(config.settings, "self_model_asymmetric_mortality", False)   # off → current behavior
+    monkeypatch.setattr(config.settings, "self_model_limitation_threshold", 0.3)
+    monkeypatch.setattr(config.settings, "self_model_capability_threshold", 0.7)
+    pool = _Pool([_belief(1, "My predictions about concept are often wrong")])
+    await reality_test_prediction_beliefs(pool, _Emb(), {"concept": {"accuracy": 0.9, "confirmed": 5, "refuted": 0}})
+    assert "reliable" in pool.upserts[0][0]              # thin evidence but asym off → still "reliable"
+
+
+@pytest.mark.asyncio
+async def test_asym_on_thin_evidence_hedges_to_mostly_sound(monkeypatch):
+    monkeypatch.setattr(config.settings, "self_model_reality_test_enabled", True)
+    monkeypatch.setattr(config.settings, "self_model_asymmetric_mortality", True)
+    monkeypatch.setattr(config.settings, "self_model_positive_sustained_evidence", 15)
+    monkeypatch.setattr(config.settings, "self_model_limitation_threshold", 0.3)
+    monkeypatch.setattr(config.settings, "self_model_capability_threshold", 0.7)
+    pool = _Pool([_belief(1, "My predictions about concept are often wrong")])
+    # acc 0.9 would be "reliable", but only 5 resolved (< 15 floor) → hedged (lucky-streak guard)
+    await reality_test_prediction_beliefs(pool, _Emb(), {"concept": {"accuracy": 0.9, "confirmed": 5, "refuted": 0}})
+    assert "mostly sound (90%)" in pool.upserts[0][0]
+    assert "reliable" not in pool.upserts[0][0]
+
+
+@pytest.mark.asyncio
+async def test_asym_on_sustained_evidence_asserts_reliable(monkeypatch):
+    monkeypatch.setattr(config.settings, "self_model_reality_test_enabled", True)
+    monkeypatch.setattr(config.settings, "self_model_asymmetric_mortality", True)
+    monkeypatch.setattr(config.settings, "self_model_positive_sustained_evidence", 15)
+    monkeypatch.setattr(config.settings, "self_model_limitation_threshold", 0.3)
+    monkeypatch.setattr(config.settings, "self_model_capability_threshold", 0.7)
+    pool = _Pool([_belief(1, "My predictions about concept are often wrong")])
+    # acc 0.9 with 20 resolved (>= 15) → sustained → strong "reliable"
+    await reality_test_prediction_beliefs(pool, _Emb(), {"concept": {"accuracy": 0.9, "confirmed": 18, "refuted": 2}})
+    assert "reliable" in pool.upserts[0][0]

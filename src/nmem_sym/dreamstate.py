@@ -252,6 +252,12 @@ async def decay_salience(pool: asyncpg.Pool) -> int:
     salience *= DECAY_FACTOR for nodes stale beyond STALE_DAYS.
     Floor at SALIENCE_FLOOR (never fully invisible, still reachable by dreamstate).
     """
+    # Asymmetric mortality (Michelle's refinement): when armed, a NEGATIVE self-assessment becomes
+    # decay-eligible after a SHORT grace ($5 — highly sensitive, stale negatives fade fast) and a POSITIVE
+    # one after a LONG grace ($6 — inertia, a genuine strength isn't erased by a quiet spell). Neutral self
+    # nodes + all world nodes keep the global grace ($3). When $4 is false the CASE always yields $3 →
+    # byte-identical. Valence: self_limitation=neg / self_capability=pos by type; self_observation/coverage/
+    # trend by label valence.
     result = await pool.execute(
         """
         UPDATE symbol_nodes
@@ -259,12 +265,30 @@ async def decay_salience(pool: asyncpg.Pool) -> int:
             updated_at = NOW()
         WHERE NOT archived
           AND NOT is_foundational   -- curated-plasticity guardrail: never decay identity/self-model/pinned (inert until marked)
-          AND (last_activated IS NULL OR last_activated < NOW() - make_interval(days => $3))
           AND salience > $2
+          AND (last_activated IS NULL OR last_activated < NOW() - make_interval(days =>
+              CASE
+                WHEN NOT $4 THEN $3::int                                 -- flag off → global grace (byte-identical)
+                WHEN node_type = 'self_limitation' THEN $5::int          -- type takes precedence: negative
+                WHEN node_type = 'self_capability' THEN $6::int          --                        positive
+                -- self_observation / self_coverage / self_trend: classify by the ASSESSMENT TEMPLATE
+                -- (anchored phrases, NOT bare valence words — so domain text like 'sparse matrix' or
+                -- 'failure recovery' in the label can't flip the class).
+                WHEN node_type LIKE 'self%'
+                     AND label ~* '(are often wrong|are unreliable|struggle with|sparse coverage of|very few nodes|is degrading|degrades at)'
+                     THEN $5::int
+                WHEN node_type LIKE 'self%'
+                     AND label ~* '(are reliable|good at|dense knowledge about|well.?calibrat|mostly sound|is improving|improves at)'
+                     THEN $6::int
+                ELSE $3::int
+              END))
         """,
         config.DREAMSTATE_SALIENCE_DECAY_FACTOR,
         config.DREAMSTATE_SALIENCE_FLOOR,
         config.DREAMSTATE_SALIENCE_STALE_DAYS,
+        bool(config.settings.self_model_asymmetric_mortality),
+        int(config.settings.self_model_negative_stale_days),
+        int(config.settings.self_model_positive_stale_days),
     )
     count = int(result.split()[-1]) if result else 0
     if count:

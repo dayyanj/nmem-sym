@@ -878,8 +878,16 @@ async def record_observations(
                 data={'domain': domain, 'accuracy': accuracy, **acc_data},
             ))
         elif accuracy >= config.settings.self_model_capability_threshold:
+            # Asymmetric mortality (b): assert the STRONG "reliable" only on SUSTAINED evidence; a thin
+            # sample (lucky streak) gets the hedged "mostly sound (N%)". Same gate + same structural
+            # identity as the Phase-E backstop, so the two never duel (one would otherwise overwrite the
+            # other's wording each cycle). Off → always "reliable" (byte-identical).
+            _resolved = int(acc_data.get('confirmed') or 0) + int(acc_data.get('refuted') or 0)
+            _sustained = (not config.settings.self_model_asymmetric_mortality) \
+                or _resolved >= int(config.settings.self_model_positive_sustained_evidence)
             observations.append(SelfObservation(
-                label=f"My predictions about {domain} are reliable",
+                label=(f"My predictions about {domain} are reliable" if _sustained
+                       else f"My predictions about {domain} are mostly sound ({round(accuracy * 100)}%)"),
                 kind='prediction_accuracy', subject=domain, scope=SCOPE_TYPE,
                 trigger='prediction_success',
                 data={'domain': domain, 'accuracy': accuracy, **acc_data},
@@ -2657,11 +2665,19 @@ async def reality_test_prediction_beliefs(pool, embedder, domain_accuracy: dict)
             d["acc"] = max(d["acc"], float(acc))
             d["nodes"].append((int(r["id"]), r["normalized_label"] or ""))
     archived = flipped = 0
+    # Asymmetric mortality (b): the STRONG "reliable" assertion requires SUSTAINED evidence when armed —
+    # a recovered domain with few resolved predictions flips only to the hedged "mostly sound (N%)", so a
+    # lucky streak can't inflate the self-model. Off → current wording (reliable at acc >= cap_thr).
+    _asym = config.settings.self_model_asymmetric_mortality
+    _sustain_floor = int(config.settings.self_model_positive_sustained_evidence)
     for domain, info in by_domain.items():
         acc = info["acc"]
         pos_ident = self_identity('prediction_accuracy', domain, SCOPE_TYPE)
+        _dom = domain_accuracy.get(domain) or {}
+        _resolved = int(_dom.get("confirmed") or 0) + int(_dom.get("refuted") or 0)
+        _sustained = (not _asym) or _resolved >= _sustain_floor
         label = (f"My predictions about {domain} are reliable"
-                 if acc >= cap_thr else
+                 if (acc >= cap_thr and _sustained) else
                  f"My predictions about {domain} are mostly sound ({round(acc * 100)}%)")
         # Build the positive FIRST (embed can fail) and UPSERT it BEFORE archiving, so a failure never
         # leaves a domain with its negative archived and no positive. The upsert FLIPS the canonical
