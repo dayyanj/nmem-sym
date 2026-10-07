@@ -250,7 +250,9 @@ async def test_ask_answer_integrated_as_attributed_claim(ask_on, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_ask_integration_off_is_byte_identical(monkeypatch):
-    # Flag off (default) → no fetch, no claim, no discharge — the pre-3b return loop only.
+    # Flag off → no fetch, no claim, no discharge — the pre-3b return loop only. Explicit now that
+    # ask_answer_integration is default-on (graduated 2026-10-07).
+    monkeypatch.setattr(sym_config.settings, "ask_answer_integration", False)
     pool = _AskPool()
     b, _ = _bridge_with(pool, monkeypatch)
     mem = _FakeMem()

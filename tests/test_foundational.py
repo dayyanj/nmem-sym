@@ -38,7 +38,10 @@ class RecordingPool:
 
 # ── the derivation: recompute_foundational ────────────────────────────────────────
 
-async def test_recompute_foundational_sql():
+async def test_recompute_foundational_sql(monkeypatch):
+    # legacy (flag-off) path — the by-type pillar is present. Explicit now that the flag is default-on
+    # (the armed path is covered by test_recompute_foundational_armed_drops_self_types).
+    monkeypatch.setattr(sym_config.settings, "foundational_self_requires_anchor", False)
     pool = RecordingPool()
     await foundational.recompute_foundational(pool)
     sql, args = pool.execute_calls[0]
@@ -88,13 +91,25 @@ async def test_self_model_node_ids_filters_and_shortcuts():
     assert args[0] == [3, 4]
 
 
-async def test_set_identity_anchor_pins_and_refreshes():
+async def test_set_identity_anchor_pins_and_refreshes(monkeypatch):
+    # legacy (flag-off) path: the refresh binds the SELF_TYPES pillar. Explicit now the flag is default-on
+    # (armed, _derivation_self_types() collapses to [] — asserted in test_set_identity_anchor_armed below).
+    monkeypatch.setattr(sym_config.settings, "foundational_self_requires_anchor", False)
     pool = RecordingPool()
     ok = await foundational.set_identity_anchor(pool, 42, pinned=True)
     assert ok is True   # "UPDATE 1" → not "0"
     sql, args = pool.execute_calls[0]
     assert "is_identity_anchor = $2" in sql and "is_foundational = ($2 OR node_type = ANY($3::text[]))" in sql
     assert args == (42, True, foundational._SELF_TYPES)
+
+
+async def test_set_identity_anchor_armed_binds_empty_types(monkeypatch):
+    # armed (flag-on, the new default): the refresh collapses to is_identity_anchor only → empty type bind.
+    monkeypatch.setattr(sym_config.settings, "foundational_self_requires_anchor", True)
+    pool = RecordingPool()
+    await foundational.set_identity_anchor(pool, 42, pinned=True)
+    _sql, args = pool.execute_calls[0]
+    assert args == (42, True, [])
 
     pool2 = RecordingPool()
     pool2.execute = _const_result(pool2, "UPDATE 0")     # node not found

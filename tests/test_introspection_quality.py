@@ -522,6 +522,11 @@ def test_the_kind_is_the_question_not_the_answer():
     for _ in range(3):
         persisting |= {k for k, v in allb.items()
                        if any(f"{w}(" in v for w in persisting)}
+    # reality_test_prediction_beliefs (Phase E) is a CORRECTOR, not a snapshot producer: it READS the
+    # "are often wrong"/"struggle" phrases in a SQL ILIKE scan and writes the POSITIVE via
+    # self_identity('prediction_accuracy', ...) (the shared kind, just not the literal kind='...' this
+    # text-guard looks for). It respects the one-question-one-kind rule; exclude it from the phrase scan.
+    persisting.discard("reality_test_prediction_beliefs")
     bodies = {k: allb[k] for k in persisting}
     assert bodies, "found no persisting producers to check"
     joined = "\n".join(bodies.values())
@@ -551,8 +556,10 @@ def test_the_label_is_refreshed_because_it_is_no_longer_the_identity():
     src = _src("self_model.py")
     upserts = src.count("INSERT INTO symbol_nodes")
     refreshes = src.count("label = $1,")
-    assert upserts == 3, f"expected 3 self-node upserts, found {upserts}"
-    assert refreshes == 3, (
+    # 4 since Phase E: the 3 snapshot upserts + reality_test_prediction_beliefs' calibrated-positive
+    # upsert (also refreshes label/embedding/provenance on conflict).
+    assert upserts == 4, f"expected 4 self-node upserts, found {upserts}"
+    assert refreshes == 4, (
         f"{refreshes} of {upserts} upserts refresh the label; a stale rendering "
         f"is what the agent reads in its own prompt")
 
