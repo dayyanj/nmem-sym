@@ -717,16 +717,28 @@ async def collect_stats(pool: asyncpg.Pool, bridge_stats: Any = None) -> dict:
             GROUP BY n.node_type
             HAVING COUNT(*) >= $1
         """, config.settings.self_model_min_evidence)
-        stats['domain_accuracy'] = {
-            r['domain']: {
-                'confirmed': r['confirmed'],
-                'refuted': r['refuted'],
-                'expired': r['expired'],
-                'total': r['total'],
-                'accuracy': round(r['confirmed'] / max(r['total'], 1), 3),
+        # Phase E (reality-test): accuracy over RESOLVED predictions (confirmed+refuted), excluding
+        # `expired` (a prediction never verified is NO signal, not a failure) — matching the overall
+        # predictions.accuracy above, which already excludes expired. The legacy denominator
+        # confirmed/total (incl. expired) understated accuracy and manufactured false "often wrong"
+        # beliefs from unverified predictions. Flag-gated: OFF keeps the legacy denominator (byte-
+        # identical); a domain with no RESOLVED evidence omits `accuracy` (consumers fall back to
+        # neutral) rather than reading 0%, same discipline as the overall block.
+        _honest = config.settings.self_model_reality_test_enabled
+        _dom: dict = {}
+        for r in domain_rows:
+            resolved = r['confirmed'] + r['refuted']
+            if _honest and resolved == 0:
+                # no RESOLVED evidence → accuracy is unknown, not 0%; omit the domain entirely so no
+                # consumer reads a false 0% (same discipline as the overall predictions.accuracy block).
+                continue
+            entry = {
+                'confirmed': r['confirmed'], 'refuted': r['refuted'],
+                'expired': r['expired'], 'total': r['total'],
+                'accuracy': round(r['confirmed'] / (resolved if _honest else max(r['total'], 1)), 3),
             }
-            for r in domain_rows
-        }
+            _dom[r['domain']] = entry
+        stats['domain_accuracy'] = _dom
     except Exception:
         # A metrics OUTAGE must not masquerade as measured prediction failure:
         # omit 'accuracy' (interoception falls back to its neutral 0.5) and flag
@@ -2576,6 +2588,134 @@ async def synthesize_causal_self_understanding(
 # ── LLM context formatting ───────────────────────────────────
 
 
+# Hysteresis band above limitation_threshold: a negative prediction belief is only flipped once accuracy
+# has clearly recovered past lim_thr + this margin, so a domain hovering at the boundary (where derive
+# re-creates the negative just below lim_thr) doesn't churn flip↔recreate every observe cycle.
+_REALITY_TEST_FLIP_MARGIN = 0.1
+
+_PRED_OFTEN_WRONG_RE = re.compile(r"predictions about (.+?) are often wrong", re.IGNORECASE)
+_PRED_STRUGGLE_RE = re.compile(r"struggle with (.+?) prediction", re.IGNORECASE)
+
+
+def _extract_pred_domain(label: str) -> str | None:
+    """The domain a negative prediction-accuracy self-belief is about, from its label. Returns the raw
+    domain text ("concept", "property") or None if the label isn't a negative prediction belief."""
+    m = _PRED_OFTEN_WRONG_RE.search(label or "") or _PRED_STRUGGLE_RE.search(label or "")
+    return m.group(1).strip() if m else None
+
+
+async def reality_test_prediction_beliefs(pool, embedder, domain_accuracy: dict) -> dict:
+    """Phase E backstop: reality-test negative prediction self-beliefs against the live outcome ledger and
+    FLIP the contradicted ones to a calibrated positive.
+
+    The producer only writes prediction-accuracy beliefs at the extremes (<limitation_threshold → "often
+    wrong"; >=capability_threshold → "reliable"), keyed by structural identity. So three classes of stale
+    NEGATIVE belief never get corrected: (1) a belief that recovered into the neutral 0.3–0.7 band (no emit
+    at all); (2) pre-identity-fix LEGACY ORPHANS whose normalized_label baked in an accuracy value, so the
+    producer's upsert never matches them; (3) PROMOTED self_limitations ("I struggle with X predictions").
+    This sweep finds every non-archived negative prediction belief, reads the domain's CURRENT resolved
+    accuracy, and if the belief is contradicted (accuracy >= limitation_threshold) archives it and asserts
+    one calibrated-positive canonical in its place ("reliable" at >=capability_threshold, else "mostly
+    sound (N%)"). Run AFTER derive_assessments, which already self-heals the canonical row for a
+    >=capability_threshold domain (same structural identity → idempotent here).
+
+    Conservative: a domain with NO current resolved evidence (absent from domain_accuracy) is left alone —
+    we never erase a belief we can't currently test. Flag-gated; returns {archived, flipped}."""
+    if not config.settings.self_model_reality_test_enabled:
+        return {"archived": 0, "flipped": 0}
+    lim_thr = float(config.settings.self_model_limitation_threshold)
+    cap_thr = float(config.settings.self_model_capability_threshold)
+    # Hysteresis: derive_assessments creates "often wrong" strictly BELOW lim_thr, so flip only once
+    # accuracy has CLEARED lim_thr by a margin — otherwise a domain hovering at the boundary would churn
+    # (derive re-creates the negative at <lim_thr, the backstop archives it just above, every cycle).
+    flip_floor = lim_thr + _REALITY_TEST_FLIP_MARGIN
+    try:
+        rows = await pool.fetch("""
+            SELECT id, label, normalized_label FROM symbol_nodes
+            WHERE node_type IN ('self_observation', 'self_limitation') AND NOT archived
+              AND (label ILIKE 'My predictions about%are often wrong%'
+                   OR label ILIKE '%struggle with%prediction%')
+        """)
+    except Exception as e:  # noqa: BLE001 — a backstop must never break the observe cycle
+        log.debug("reality_test: belief scan failed: %s", e)
+        return {"archived": 0, "flipped": 0}
+    # Group contradicted negatives per domain. Prediction-accuracy beliefs are TYPE-scoped (the producer
+    # only derives them from node-type domain_accuracy), but exclude any cluster-scoped identity defensively
+    # so a concept-cluster that happens to share a node_type's name can't be flipped against type accuracy.
+    by_domain: dict[str, dict] = {}
+    for r in rows:
+        if ':cluster:' in (r["normalized_label"] or ""):
+            continue
+        domain = _extract_pred_domain(r["label"])
+        if not domain:
+            continue
+        acc = (domain_accuracy.get(domain) or {}).get("accuracy")
+        if acc is None:               # no current resolved evidence → leave the belief untested
+            continue
+        if acc >= flip_floor:         # clearly recovered → it is no longer "often wrong"
+            d = by_domain.setdefault(domain, {"acc": 0.0, "nodes": []})
+            d["acc"] = max(d["acc"], float(acc))
+            d["nodes"].append((int(r["id"]), r["normalized_label"] or ""))
+    archived = flipped = 0
+    for domain, info in by_domain.items():
+        acc = info["acc"]
+        pos_ident = self_identity('prediction_accuracy', domain, SCOPE_TYPE)
+        label = (f"My predictions about {domain} are reliable"
+                 if acc >= cap_thr else
+                 f"My predictions about {domain} are mostly sound ({round(acc * 100)}%)")
+        # Build the positive FIRST (embed can fail) and UPSERT it BEFORE archiving, so a failure never
+        # leaves a domain with its negative archived and no positive. The upsert FLIPS the canonical
+        # accuracy row in place when one with pos_ident exists (so we must NOT also archive that row).
+        try:
+            embedding = embedder.embed(label)
+        except Exception as e:  # noqa: BLE001 — can't build the positive → leave the negatives intact
+            log.debug("reality_test: embed for %s failed, leaving beliefs as-is: %s", domain, e)
+            continue
+        try:
+            await pool.execute("""
+                INSERT INTO symbol_nodes (label, node_type, normalized_label, embedding,
+                                          groundedness, source_ids, salience)
+                VALUES ($1, 'self_observation', $2, $3::vector, 1, $4::jsonb, $5)
+                ON CONFLICT (normalized_label, node_type) WHERE NOT archived DO UPDATE SET
+                    label = $1, embedding = $3::vector,
+                    -- Refresh provenance + clear stale evidence: an in-place flip of the canonical row
+                    -- must drop its old source_ids (trigger='prediction_failure' would otherwise get it
+                    -- re-promoted to a limitation) and its metadata 'because' (a failure rationale must
+                    -- not render on a positive). $4 carries the reality-tested provenance (no failure trigger).
+                    source_ids = $4::jsonb, metadata = '{}'::jsonb,
+                    salience = GREATEST(symbol_nodes.salience, $5),
+                    archived = false, updated_at = NOW()
+            """, label, pos_ident, json.dumps(embedding),
+                json.dumps([{"tier": "self_model", "domain": domain, "scope": SCOPE_TYPE,
+                             "reality_tested": True, "accuracy": round(acc, 3)}]),
+                float(min(1.0, acc)))
+        except Exception as e:  # noqa: BLE001 — upsert failed → leave negatives for a retry next cycle
+            log.debug("reality_test: positive assert for %s failed: %s", domain, e)
+            continue
+        flipped += 1
+        # Archive the OTHER negatives (legacy orphans + the 'struggle' skill limitation) — but NOT the
+        # canonical accuracy row the upsert just flipped in place (same normalized_label as pos_ident).
+        stale_ids = [nid for nid, nlab in info["nodes"] if nlab != pos_ident]
+        if stale_ids:
+            try:
+                # Re-check identity in the UPDATE (not just the stale SELECT snapshot): if a concurrent
+                # identity backfill rekeyed one of these rows to pos_ident after our scan, the upsert
+                # above flipped it in place — so NEVER archive a row that now carries pos_ident.
+                res = await pool.execute(
+                    "UPDATE symbol_nodes SET archived = true, salience = 0, updated_at = NOW() "
+                    "WHERE id = ANY($1::bigint[]) AND normalized_label <> $2::text", stale_ids, pos_ident)
+                try:
+                    archived += int((res or "UPDATE 0").split()[-1])
+                except (ValueError, IndexError):
+                    archived += len(stale_ids)
+            except Exception as e:  # noqa: BLE001 — positive is in place; orphans retried next cycle
+                log.debug("reality_test: archive for %s failed: %s", domain, e)
+    if archived or flipped:
+        log.info("Self-model reality-test: flipped %d domain(s) to a calibrated positive, archived %d "
+                 "stale negative belief(s)", flipped, archived)
+    return {"archived": archived, "flipped": flipped}
+
+
 async def emit_coverage_gap_curiosity(limitations: list, already_emitted: set | None = None) -> set:
     """Facet 5b (anchored-identity Phase B): wire the dead self_coverage→curiosity feed.
 
@@ -2809,6 +2949,12 @@ class SelfModelPlugin:
         capabilities, limitations = await derive_assessments(pool, stats, self._graph.embedder)
         result.capabilities_derived = len(capabilities)
         result.limitations_derived = len(limitations)
+
+        # Step 5b (Phase E): reality-test negative prediction beliefs against the live ledger and flip the
+        # contradicted ones to a calibrated positive. AFTER derive (which self-heals the canonical row for
+        # a now-reliable domain); this catches orphans, promoted limitations, and neutral-zone-stranded
+        # beliefs derive can't reach. Flag-gated + fail-open.
+        await reality_test_prediction_beliefs(pool, self._graph.embedder, stats.get('domain_accuracy', {}))
 
         # Step 6: Detect trends
         trends = await detect_trends(pool, self._graph.embedder)
