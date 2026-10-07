@@ -38,7 +38,7 @@ from datetime import datetime
 
 log = logging.getLogger(__name__)
 
-CLASSIFIER_VERSION = 2   # v2 = word-boundary matching + tightened negation + composite needs_spec
+CLASSIFIER_VERSION = 3   # v3 = v2 + meta-frame guard (failure/prediction objectives are NOT lookups)
 
 # task types
 LOOKUP = "lookup"
@@ -81,6 +81,21 @@ _ARTIFACT_MARKERS = ("create a", "create the", "implement", "write a", "write th
                      "build a", "generate a", "produce a", "commit", "refactor", "modify the")
 
 _POS_MARKERS = ((LOOKUP, _LOOKUP_MARKERS), (INQUIRY, _INQUIRY_MARKERS), (ARTIFACT, _ARTIFACT_MARKERS))
+
+# META-FRAME: objectives that RECORD / ESTABLISH a failure to act — reflective meta-cognition, NOT an
+# actionable acquisition — even when they embed a lookup verb ("failure to LOCATE X", "Establish: failure
+# to identify Y"). The Stage-A audit found these mis-typed as `lookup` and then FALSE-BLOCKED (a meta goal
+# legitimately closes with no deliverable). An explicit frame marker anywhere in the body demotes the
+# objective out of the gated lookup/negative-search population (→ INQUIRY, uncontracted). Checked AFTER a
+# genuine negation (a real "confirm there are no X" absence-check wins).
+# ONLY the unambiguous ACTION-NEGATING "<incapacity> TO <verb>" frames — these cannot be a noun target.
+# Deliberately NOT prediction/anticipation stems ("predicting", "anticipat*"): those routinely appear as
+# participle/adjective MODIFIERS of a real lookup's target ("Identify the ANTICIPATED delivery date",
+# "retrieve the model PREDICTING churn") and would false-demote genuine lookups; and a true meta
+# prediction goal ("predicting tool-call failures") carries no lookup verb, so it already lands outside
+# the gated population without a guard.
+_META_FRAME_MARKERS = ("failure to ", "inability to ", "unable to ")
+_META_FRAME_RE = re.compile(r"\b(?:" + "|".join(re.escape(m) for m in _META_FRAME_MARKERS) + ")")
 
 
 def _compile(m: str) -> "re.Pattern":
@@ -141,6 +156,11 @@ def classify_goal(objective, source_type=None) -> Classification:
     if neg is not None:
         # an explicit absence-check is the governing requirement regardless of other verbs/position.
         return Classification(NEGATIVE_SEARCH, CONTRACTED, "negation-phrase", neg, tuple(candidates))
+    meta = _META_FRAME_RE.search(body)
+    if meta is not None:
+        # a failure/prediction frame governs: this is reflective meta-cognition, not a gated acquisition.
+        return Classification(INQUIRY, UNCONTRACTED, "meta-failure-or-prediction-frame", meta.group(0),
+                              tuple(candidates))
     if pos:
         _, ttype, marker = min(pos)            # earliest (primary) verb wins
         return Classification(ttype, CONTRACTED, "primary-verb", marker, tuple(candidates))

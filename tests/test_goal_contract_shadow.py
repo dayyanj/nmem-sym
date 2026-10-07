@@ -67,6 +67,36 @@ def test_classify_word_boundaries_no_false_positives(objective, expect_type):
     assert gct.classify_goal(objective).task_type == expect_type
 
 
+@pytest.mark.parametrize("objective", [
+    "Establish: failure to locate the GitHub username",   # the Stage-A false-block example
+    "failure to identify the specific commit hash",
+    "inability to retrieve the contributor list",
+    "unable to determine the service port",
+    "unable to locate the deployment config",
+])
+def test_meta_failure_frame_not_gated_as_lookup(objective):
+    # Bucket-5 prereq-2 (c): "<incapacity> TO <verb>" META goals embed a lookup verb ("failure to
+    # LOCATE") but are reflective meta-cognition, not acquisitions → must NOT be a gated lookup
+    # (they'd false-block, since a meta goal legitimately closes with no deliverable).
+    c = gct.classify_goal(objective)
+    assert c.task_type == gct.INQUIRY and c.contract_status == gct.UNCONTRACTED
+    assert c.reason == "meta-failure-or-prediction-frame"
+
+
+@pytest.mark.parametrize("objective,expect_type", [
+    ("Identify the failure mode of the parser", gct.LOOKUP),       # 'failure' as a NOUN, not 'failure to'
+    ("Confirm there are no open PRs", gct.NEGATIVE_SEARCH),         # explicit negation still wins over meta
+    ("Retrieve the list of past failures", gct.LOOKUP),            # 'failures' noun, no meta frame
+    # the meta guard must NOT catch prediction/anticipation words used as noun/adjective TARGET modifiers
+    # (reviewer-found false-demotion): these stay genuine, gateable lookups.
+    ("Identify the anticipated delivery date", gct.LOOKUP),
+    ("Locate the anticipated budget shortfall", gct.LOOKUP),
+    ("Retrieve the model predicting churn", gct.LOOKUP),
+])
+def test_meta_frame_does_not_over_exclude(objective, expect_type):
+    assert gct.classify_goal(objective).task_type == expect_type
+
+
 def test_classify_tightened_negation():
     # a quoted/descriptive 'no' is NOT a negative-search; an explicit absence-check IS.
     assert gct.classify_goal("Retrieve the no such file error log").task_type == gct.LOOKUP

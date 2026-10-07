@@ -9,11 +9,16 @@ redirect is armed (Stage C) — see ``docs/bucket5-phase3-evidence-closure-desig
 
 The gate is deliberately NARROW (design Codex-critique, folded): redirect fires ONLY when a close is
 ``contract_status == contracted`` AND ``task_type == lookup`` AND a LEAF (no children) AND
-``status == achieved`` AND the goal's **latest terminal RUN** (``outcome_evidence`` ``subject_kind='run'``,
-owner-matched, as-of the resolution) shows an absent deliverable (``empty_result`` /
-``success_no_deliverable``). Everything else — any other task_type, non-leaf, non-contracted,
-non-achieved, a CALL-level or missing or inconclusive or conflicting run — is ``allow`` (``unknown``).
-**The rule: block ONLY on authoritative positive absence; allow whenever unsure.**
+``status == achieved`` AND the goal's **latest terminal run** authoritatively found NOTHING — an
+``empty_result`` (a tool that genuinely searched with complete coverage and returned zero), with no
+deliverable. The evidence for that run is the run-summary row AND its CALL rows (both carry the run's
+timestamp — they are batch-written at run finalization — so they are gathered together by that timestamp;
+this is what lets the gate see the CALL-level ``empty_result`` the run summary collapses into the
+ambiguous ``success_no_deliverable``). ``success_no_deliverable`` is the producer's catch-all (real
+announcement / unmeasured exploration / misrecorded negative) and is treated as INCONCLUSIVE — it NEVER
+blocks (the Stage-A over-block fix, v3 classifier). Everything else — any other task_type, non-leaf,
+non-contracted, non-achieved, a missing / inconclusive / conflicting run — is ``allow`` (``unknown``).
+**The rule: block ONLY on authoritative positive absence (empty_result); allow whenever unsure.**
 
 Why the *latest terminal RUN* (not the Phase-2 count-based ``assess``): an empty intermediate CALL is not
 proof the goal produced nothing, and stale/older evidence bound only by goal_id is not evidence about THIS
@@ -71,11 +76,20 @@ C_NOT_CONTRACTED = "not_contracted"
 C_TYPE_NOT_GATED = "type_not_gated"
 C_MISSING = "missing"        # no bound terminal run → unknown
 C_SATISFIED = "satisfied"    # latest run established a deliverable
-C_ABSENT = "absent"          # latest run shows absent deliverable → the ONLY block
-C_INCONCLUSIVE = "other_run" # latest run error/budget/blocked/interrupted/indeterminate/malformed → unknown
-C_CONFLICT = "conflict"      # deliverable AND absent both present at the latest timestamp → unknown
+C_ABSENT = "absent"          # latest run authoritatively found nothing (empty_result) → the ONLY block
+C_INCONCLUSIVE = "other_run" # swd (catch-all) / error / budget / blocked / interrupted / indeterminate → unknown
+C_CONFLICT = "conflict"      # deliverable AND empty_result both present at the latest run → unknown
 
+# Benign "produced nothing" classes, used by _resolve_latest to collapse the latest run's classes:
+# empty_result (authoritative complete-coverage zero result) and success_no_deliverable (the producer's
+# catch-all). They group together ONLY to pick a single representative when the latest run is
+# uncontradicted-absent (empty wins over swd when both are present).
 _ABSENT_CLASSES = frozenset({_EMPTY, _NO_DELIVERABLE})
+# ...but the ACTUAL BLOCK TRIGGER is empty_result ONLY. success_no_deliverable is the ambiguous catch-all
+# (real announcement / unmeasured exploration / misrecorded negative) and no longer blocks (the Stage-A
+# over-block fix): a swd-only latest run resolves to swd and evaluate_close_gate lands it on
+# C_INCONCLUSIVE → allow. empty_result still blocks; {empty,swd} resolves to empty → blocks.
+_BLOCK_CLASS = _EMPTY
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,30 +130,34 @@ def evaluate_close_gate(resolved_status, task_type, contract_status, is_leaf,
         return CloseDecision(ALLOW, False, "malformed run class → unknown", C_INCONCLUSIVE)
     if latest_run_class == _DELIVERABLE:
         return CloseDecision(ALLOW, False, "latest terminal run established a deliverable", C_SATISFIED)
-    if latest_run_class in _ABSENT_CLASSES:
+    if latest_run_class == _BLOCK_CLASS:
         return CloseDecision(REDIRECT, True,
-                             "contracted lookup achieved — latest terminal run has no deliverable",
-                             C_ABSENT)
-    # error / budget_exhausted / constraint_blocked / interrupted / indeterminate → unknown → allow.
+                             "contracted lookup achieved — latest run authoritatively found nothing "
+                             "(empty_result)", C_ABSENT)
+    # success_no_deliverable (producer catch-all) / error / budget_exhausted / constraint_blocked /
+    # interrupted / indeterminate → inconclusive → allow (NEVER block on the ambiguous swd — Stage-A fix).
     return CloseDecision(ALLOW, False, f"latest run inconclusive:{latest_run_class[:40]}", C_INCONCLUSIVE)
 
 
 def _resolve_latest(classes: set) -> tuple[str | None, bool]:
-    """From the distinct run outcome-classes at the latest timestamp → (latest_run_class, conflict).
-    CONSERVATIVE (Codex #7 + #2): equal timestamps must not let arbitrary ordering pick a verdict, and
-    absence may redirect ONLY when it is UNAMBIGUOUS — every class at the latest timestamp agrees it is
-    absent. Any mix of absent with a non-absent (deliverable or inconclusive) class at the same instant
-    is doubt → return a non-redirecting signal (→ allow/unknown)."""
+    """From the distinct outcome-classes at the latest terminal run — the run-summary row AND its CALL
+    rows, which share the run's timestamp — → (representative_class, conflict). CONSERVATIVE (Codex #7 +
+    #2): equal timestamps must not let arbitrary ordering pick a verdict, and absence may be
+    representative ONLY when UNAMBIGUOUS — every class agrees it is a benign "produced nothing"
+    (empty_result / success_no_deliverable). Any mix of an absent class with a non-absent one (a
+    deliverable, or a genuine doubt class like error/interrupted) is doubt → return a non-redirecting
+    signal. empty_result wins over success_no_deliverable when both are present (authoritative over
+    catch-all); whether that representative actually BLOCKS is evaluate_close_gate's call (empty only)."""
     if not classes:
         return None, False
-    if classes <= _ABSENT_CLASSES:                       # ALL latest-ts runs agree: absent
+    if classes <= _ABSENT_CLASSES:                       # ALL classes agree: benign absent
         return (_EMPTY if _EMPTY in classes else _NO_DELIVERABLE), False
     if _DELIVERABLE in classes and (classes & _ABSENT_CLASSES):
         return None, True                                # explicit deliverable+absent contradiction
     if _DELIVERABLE in classes:
         return _DELIVERABLE, False                        # deliverable (+ inconclusive) → allow/satisfied
-    # no deliverable, not all-absent → absent-mixed-with-inconclusive OR inconclusive-only. Return a
-    # NON-absent class so evaluate_close_gate lands on C_INCONCLUSIVE (allow), never a block.
+    # no deliverable, not all-absent → absent-mixed-with-doubt OR doubt-only. Return a NON-absent class so
+    # evaluate_close_gate lands on C_INCONCLUSIVE (allow), never a block (empty muddied by error = doubt).
     non_absent = sorted(classes - _ABSENT_CLASSES)
     return (non_absent[0] if non_absent else None), False
 
@@ -300,21 +318,28 @@ async def record_close_gate_shadow(
                 n_run_rows = 0
                 conflict = False
                 if owner is not None:   # Codex #6: a NULL owner can't isolate evidence → don't consult it.
-                    # The distinct run classes AT THE LATEST timestamp (+ total run count for coverage),
-                    # owner-matched, bounded to the as-of time. Deadline-bounded (a hung read must not
-                    # even occupy the budget silently). Equal-ts conflicts are resolved by _resolve_latest.
+                    # The distinct outcome classes at the LATEST TERMINAL RUN — anchored on the latest
+                    # run-summary timestamp, then gathering BOTH the run row AND its CALL rows (they are
+                    # batch-written at run finalization and share that exact timestamp), so the gate can
+                    # see the CALL-level empty_result the run summary collapses into success_no_deliverable.
+                    # n_total = run-row count (coverage, unchanged). owner-matched, bounded to the as-of
+                    # time, deadline-bounded. The combined class set is resolved by _resolve_latest.
                     rows = await asyncio.wait_for(conn.fetch(
                         """
-                        WITH bounded AS (
-                            SELECT outcome_class, created_at FROM outcome_evidence
+                        WITH latest_run AS (
+                            SELECT max(created_at) AS ts FROM outcome_evidence
                             WHERE goal_id = $1 AND subject_kind = 'run'
                               AND owner_scope = $2 AND created_at <= $3
                         )
                         SELECT outcome_class,
-                               (SELECT count(*) FROM bounded) AS n_total,
-                               (SELECT max(created_at) FROM bounded) AS latest_at
-                        FROM bounded
-                        WHERE created_at = (SELECT max(created_at) FROM bounded)
+                               (SELECT count(*) FROM outcome_evidence
+                                  WHERE goal_id = $1 AND subject_kind = 'run'
+                                    AND owner_scope = $2 AND created_at <= $3) AS n_total,
+                               (SELECT ts FROM latest_run) AS latest_at
+                        FROM outcome_evidence
+                        WHERE goal_id = $1 AND owner_scope = $2
+                          AND subject_kind IN ('run', 'call')
+                          AND created_at = (SELECT ts FROM latest_run)
                         GROUP BY outcome_class
                         """, goal_id, owner, asof),
                         timeout=_EVIDENCE_TIMEOUT)

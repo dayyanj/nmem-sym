@@ -25,12 +25,20 @@ def _d(resolved_status="achieved", task_type=gct.LOOKUP, contract_status=gct.CON
     return gcg.evaluate_close_gate(resolved_status, task_type, contract_status, is_leaf, latest_run_class)
 
 
-def test_redirect_only_on_contracted_lookup_leaf_achieved_absent():
-    # THE block: a contracted lookup leaf marked achieved whose latest run has no deliverable.
-    for cls in ("empty_result", "success_no_deliverable"):
-        dec = _d(latest_run_class=cls)
-        assert dec.action == gcg.REDIRECT and dec.would_block is True
-        assert dec.evidence_cause == gcg.C_ABSENT
+def test_redirect_only_on_empty_result():
+    # THE block: a contracted lookup leaf marked achieved whose latest run AUTHORITATIVELY found nothing
+    # (empty_result — a complete-coverage zero-result search). This is now the ONLY block trigger.
+    dec = _d(latest_run_class="empty_result")
+    assert dec.action == gcg.REDIRECT and dec.would_block is True
+    assert dec.evidence_cause == gcg.C_ABSENT
+
+
+def test_success_no_deliverable_no_longer_blocks():
+    # Stage-A over-block fix: success_no_deliverable is the producer's ambiguous catch-all (real
+    # announcement / unmeasured exploration / misrecorded negative) and must NOT block — it allows.
+    dec = _d(latest_run_class="success_no_deliverable")
+    assert dec.action == gcg.ALLOW and dec.would_block is False
+    assert dec.evidence_cause == gcg.C_INCONCLUSIVE
 
 
 def test_deliverable_allows():
@@ -344,13 +352,48 @@ class TestDbRecorder:
         assert out["would_block"] is False and out["evidence_cause"] == gcg.C_MISSING
         assert (await _row(pool, g))["n_run_rows"] == 0
 
-    async def test_call_level_empty_is_not_positive_absence(self, pool):
-        # an intermediate CALL empty_result (no RUN row) must NOT block → unknown/missing (Codex #1).
+    async def test_call_level_empty_with_no_run_does_not_block(self, pool):
+        # a DANGLING call empty_result with NO run summary has no run to anchor to → unknown/missing.
+        # (prereq-2: a call empty counts only when it belongs to a run, i.e. shares the run's timestamp.)
         g = await _goal(pool, "Identify the config path")
         await _call(pool, g, "empty_result", eid="cg-call-1")
         out = await gcg.record_close_gate_shadow(pool, g, "achieved", closure_path="direct",
                                                  owner_scope=_OWN, now=_ASOF)
         assert out["would_block"] is False and out["evidence_cause"] == gcg.C_MISSING
+
+    async def test_prereq2_run_swd_with_call_empty_blocks(self, pool):
+        # prereq-2 (A): the run SUMMARY is the ambiguous success_no_deliverable, but a CALL in that run
+        # (same timestamp) authoritatively found nothing (empty_result) → the gate consumes the call-level
+        # signal and blocks. This is the case the old run-only query could never see.
+        g = await _goal(pool, "Identify the repository URL")
+        await _run(pool, g, "success_no_deliverable", eid="cg-run-swd")
+        await _call(pool, g, "empty_result", eid="cg-call-empty")      # same _T0 timestamp as the run
+        await _call(pool, g, "success_no_deliverable", eid="cg-call-swd")
+        out = await gcg.record_close_gate_shadow(pool, g, "achieved", closure_path="direct",
+                                                 owner_scope=_OWN, now=_ASOF)
+        assert out["would_block"] is True and out["evidence_cause"] == gcg.C_ABSENT
+        assert out["latest_run_class"] == "empty_result"
+
+    async def test_prereq2_run_swd_only_now_allows(self, pool):
+        # prereq-2 (B): THE over-block fix — a run whose summary AND all calls are success_no_deliverable
+        # (no authoritative empty) no longer blocks. Previously swd blocked; now it allows (inconclusive).
+        g = await _goal(pool, "Identify the owner of the repo")
+        await _run(pool, g, "success_no_deliverable", eid="cg-run-swd2")
+        await _call(pool, g, "success_no_deliverable", eid="cg-call-swd2")
+        out = await gcg.record_close_gate_shadow(pool, g, "achieved", closure_path="direct",
+                                                 owner_scope=_OWN, now=_ASOF)
+        assert out["would_block"] is False and out["evidence_cause"] == gcg.C_INCONCLUSIVE
+
+    async def test_prereq2_call_empty_muddied_by_error_allows(self, pool):
+        # a call empty_result AND a call error in the same run = doubt (the search may be incomplete) →
+        # allow, never block (Codex #2 conservatism preserved through the call-level consumption).
+        g = await _goal(pool, "Determine the deploy target")
+        await _run(pool, g, "success_no_deliverable", eid="cg-run-mix")
+        await _call(pool, g, "empty_result", eid="cg-call-empty2")
+        await _call(pool, g, "error", eid="cg-call-err")
+        out = await gcg.record_close_gate_shadow(pool, g, "achieved", closure_path="direct",
+                                                 owner_scope=_OWN, now=_ASOF)
+        assert out["would_block"] is False and out["evidence_cause"] == gcg.C_INCONCLUSIVE
 
     async def test_latest_terminal_run_wins(self, pool):
         # an older empty followed by a newer deliverable → latest is deliverable → allow.
