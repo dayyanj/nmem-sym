@@ -1,0 +1,195 @@
+"""K0c Slice 2a substrate — quest_premise_critic. Pure/flag tests (no DB) + DSN-gated integration for the
+embedding-clustering, the proposal→premise map idempotency, the fair-rotation/ttl/backoff queue, and the
+write-only verdict recorder. Set NMEM_SYM_TEST_DSN to a throwaway pgvector Postgres for the integration."""
+from __future__ import annotations
+
+import os
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from nmem_sym import config as sym_config
+from nmem_sym import quest_premise_critic as qpc
+
+
+class _Emb:
+    """Deterministic fake embedder: orthogonal unit vectors per topic bucket → cosine 1.0 within a bucket
+    (same cluster), 0.0 across buckets (new cluster), regardless of the goal_reinforce_similarity default."""
+    def __init__(self):
+        self.calls = 0
+
+    def embed(self, text):
+        self.calls += 1
+        t = (text or "").lower()
+        idx = 0 if "spwig" in t else 1 if "weather" in t else 2
+        v = [0.0] * 384
+        v[idx] = 1.0
+        return v
+
+
+class _BoomEmb:
+    def embed(self, text):
+        raise RuntimeError("embed down")
+
+
+@pytest.fixture
+def _reset(monkeypatch):
+    for k in qpc._counters:
+        qpc._counters[k] = 0
+    qpc._schema_ready.clear()
+    yield
+
+
+# ── pure / flag-gated (no DB) ───────────────────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_off_is_noop(_reset, monkeypatch):
+    monkeypatch.setattr(sym_config.settings, "quest_premise_critic_shadow", False)
+    out = await qpc.assign_premise(None, _Emb(), proposal_id="p1", description="x", owner_scope="a")
+    assert out is None and qpc.counters()["disabled_skips"] == 1
+
+
+@pytest.mark.asyncio
+async def test_empty_description_is_not_a_premise(_reset, monkeypatch):
+    monkeypatch.setattr(sym_config.settings, "quest_premise_critic_shadow", True)
+    out = await qpc.assign_premise(None, _Emb(), proposal_id="p1", description="   ", owner_scope="a")
+    assert out is None and qpc.counters()["no_description"] == 1   # F6 denominator honesty
+
+
+@pytest.mark.asyncio
+async def test_embed_failure_fails_open(_reset, monkeypatch):
+    monkeypatch.setattr(sym_config.settings, "quest_premise_critic_shadow", True)
+    out = await qpc.assign_premise(None, _BoomEmb(), proposal_id="p1", description="real text", owner_scope="a")
+    assert out is None and qpc.counters()["no_embedding"] == 1
+
+
+@pytest.mark.asyncio
+async def test_invalid_verdict_refused(_reset, monkeypatch):
+    monkeypatch.setattr(sym_config.settings, "quest_premise_critic_shadow", True)
+    ok = await qpc.record_premise_verdict(None, premise_id=1, verdict="NONSENSE")
+    assert ok is False and qpc.counters()["errors"] == 1          # returns before touching the pool
+
+
+# ── DSN-gated integration ───────────────────────────────────────────────────────────────────────────
+_DSN = os.environ.get("NMEM_SYM_TEST_DSN")
+pytestmark_db = pytest.mark.skipif(not _DSN, reason="set NMEM_SYM_TEST_DSN to a throwaway Postgres")
+
+
+async def _fresh_pool():
+    import asyncpg
+    pool = await asyncpg.create_pool(_DSN, min_size=1, max_size=3)
+    async with pool.acquire() as c:
+        await c.execute("DROP TABLE IF EXISTS quest_premise, quest_premise_observation")
+    qpc._schema_ready.clear()
+    return pool
+
+
+@pytest.mark.asyncio
+@pytestmark_db
+async def test_clustering_new_existing_and_idempotency(_reset, monkeypatch):
+    monkeypatch.setattr(sym_config.settings, "quest_premise_critic_shadow", True)
+    pool = await _fresh_pool()
+    try:
+        emb = _Emb()
+        # two DIFFERENT premises (orthogonal buckets) → two clusters
+        p_spwig = await qpc.assign_premise(pool, emb, proposal_id="pr1",
+                                           description="access the Spwig/nmem repo", owner_scope="a",
+                                           boundary_class="auth")
+        p_weather = await qpc.assign_premise(pool, emb, proposal_id="pr2",
+                                             description="the weather tomorrow", owner_scope="a")
+        assert p_spwig != p_weather
+        # a SECOND Spwig proposal, differently phrased but same bucket + NO boundary (the minted case) →
+        # SAME cluster (key is the description embedding, NOT target_key, NOT boundary_class)
+        p_spwig2 = await qpc.assign_premise(pool, emb, proposal_id="pr3",
+                                            description="Spwig/nmem commit authors", owner_scope="a",
+                                            boundary_class=None)
+        assert p_spwig2 == p_spwig
+        # idempotent: re-mapping the same proposal_id does not double-count
+        await qpc.assign_premise(pool, emb, proposal_id="pr1",
+                                 description="access the Spwig/nmem repo", owner_scope="a")
+        async with pool.acquire() as c:
+            n_clusters = await c.fetchval("SELECT count(*) FROM quest_premise")
+            n_obs = await c.fetchval("SELECT count(*) FROM quest_premise_observation")
+            spwig = await c.fetchrow("SELECT n_proposals, boundary_classes FROM quest_premise WHERE id=$1",
+                                     p_spwig)
+        assert n_clusters == 2                      # spwig + weather
+        assert n_obs == 3                           # pr1, pr2, pr3 (the re-map of pr1 was a no-op)
+        assert spwig["n_proposals"] == 2            # pr1 + pr3 only — the idempotent pr1 re-map never re-bumped
+        assert "auth" in spwig["boundary_classes"]  # merged from pr1 (diagnostic only)
+    finally:
+        async with pool.acquire() as c:
+            await c.execute("DROP TABLE IF EXISTS quest_premise, quest_premise_observation")
+        await pool.close()
+
+
+@pytest.mark.asyncio
+@pytestmark_db
+async def test_pending_grounding_rotation_ttl_backoff(_reset, monkeypatch):
+    monkeypatch.setattr(sym_config.settings, "quest_premise_critic_shadow", True)
+    pool = await _fresh_pool()
+    try:
+        emb = _Emb()
+        now = datetime(2026, 10, 8, 12, 0, tzinfo=timezone.utc)
+        # three clusters via distinct buckets
+        a = await qpc.assign_premise(pool, emb, proposal_id="a1", description="Spwig thing", owner_scope="o")
+        b = await qpc.assign_premise(pool, emb, proposal_id="b1", description="weather thing", owner_scope="o")
+        c_id = await qpc.assign_premise(pool, emb, proposal_id="c1", description="other thing", owner_scope="o")
+        async with pool.acquire() as cx:
+            # a: never grounded (eligible, NULLS FIRST → first)
+            # b: grounded fresh (verdict recent → NOT eligible)
+            await cx.execute("UPDATE quest_premise SET verdict='SELF_GENERATED_ONLY', verdict_at=$2, "
+                             "last_premise_check_at=$2 WHERE id=$1", b, now - timedelta(hours=1))
+            # c: grounded UNKNOWN long ago but inside backoff (streak=3 → base1h*2^3=8h; checked 2h ago → NOT eligible)
+            await cx.execute("UPDATE quest_premise SET verdict='UNKNOWN', verdict_at=$2, "
+                             "last_premise_check_at=$2, consecutive_unknown=3 WHERE id=$1",
+                             c_id, now - timedelta(hours=2))
+        pend = await qpc.premises_pending_grounding(pool, owner_scope="o", limit=10,
+                                                    ttl_hours=168, backoff_base_hours=1, now=now)
+        ids = [r["id"] for r in pend]
+        assert a in ids                 # never grounded → eligible
+        assert b not in ids             # fresh verdict → not stale, excluded
+        assert c_id not in ids          # inside exponential backoff, excluded
+        # now advance past c's backoff (8h) and past b's ttl → both become eligible
+        later = now + timedelta(hours=200)
+        pend2 = await qpc.premises_pending_grounding(pool, owner_scope="o", limit=10,
+                                                     ttl_hours=168, backoff_base_hours=1, now=later)
+        ids2 = [r["id"] for r in pend2]
+        assert b in ids2 and c_id in ids2 and a in ids2
+        assert ids2[0] == a             # NULLS FIRST: a (never checked) rotates ahead of the others
+    finally:
+        async with pool.acquire() as c:
+            await c.execute("DROP TABLE IF EXISTS quest_premise, quest_premise_observation")
+        await pool.close()
+
+
+@pytest.mark.asyncio
+@pytestmark_db
+async def test_record_verdict_streak_and_reset(_reset, monkeypatch):
+    monkeypatch.setattr(sym_config.settings, "quest_premise_critic_shadow", True)
+    pool = await _fresh_pool()
+    try:
+        emb = _Emb()
+        pid = await qpc.assign_premise(pool, emb, proposal_id="x1", description="Spwig", owner_scope="o")
+        now = datetime(2026, 10, 8, 12, 0, tzinfo=timezone.utc)
+        assert await qpc.record_premise_verdict(pool, premise_id=pid, verdict="UNKNOWN", now=now)
+        assert await qpc.record_premise_verdict(pool, premise_id=pid, verdict="UNKNOWN",
+                                                now=now + timedelta(hours=1))
+        async with pool.acquire() as c:
+            row = await c.fetchrow("SELECT verdict, consecutive_unknown, verdict_at, last_premise_check_at "
+                                   "FROM quest_premise WHERE id=$1", pid)
+        assert row["verdict"] == "UNKNOWN" and row["consecutive_unknown"] == 2   # streak accrues
+        assert row["verdict_at"] is not None and row["last_premise_check_at"] is not None
+        # a decisive verdict RESETS the streak
+        assert await qpc.record_premise_verdict(pool, premise_id=pid, verdict="SELF_GENERATED_ONLY",
+                                                confidence=0.9, evidence={"cited": ["node:1"]},
+                                                now=now + timedelta(hours=2))
+        async with pool.acquire() as c:
+            row2 = await c.fetchrow("SELECT verdict, consecutive_unknown, verdict_confidence "
+                                    "FROM quest_premise WHERE id=$1", pid)
+        assert row2["verdict"] == "SELF_GENERATED_ONLY" and row2["consecutive_unknown"] == 0
+        assert abs(row2["verdict_confidence"] - 0.9) < 1e-6
+        assert qpc.counters()["verdicts_recorded"] == 3
+    finally:
+        async with pool.acquire() as c:
+            await c.execute("DROP TABLE IF EXISTS quest_premise, quest_premise_observation")
+        await pool.close()
