@@ -242,6 +242,12 @@ _DEFAULT_ON = {
     # agent for a week (777+691 samples off the axis, no split-brain). The lockstep guarantees a fresh
     # agent never gets this consumer without the producer (else suppressed legacy writers get no replacement).
     "competence_axis",
+    # Reflection BELIEF-MOVING pair — GRADUATED default-on 2026-10-08 (see flag-graduation-map.md +
+    # reflection-learning-arm memory): learning spine + its efficacy-gate safety complement, validated
+    # end-to-end on 2 independent reference agents (Gemma + Qwen) — belief-moves bounded/mixed/diverse
+    # (no echo-chamber), gate demonstrably drops repeat-offender steps while keeping the stepless warning.
+    # HELD OFF still: consolidate/_mint (0 procedures minted = inert), probe_execute, autonomous_injection.
+    "reflection_learning_enabled", "reflection_modulate_efficacy_gate_enabled",
 }
 
 
