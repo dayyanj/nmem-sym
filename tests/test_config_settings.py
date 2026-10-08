@@ -233,6 +233,10 @@ _DEFAULT_ON = {
     #    means any agent may proactively ASK the operator (accepted).
     "foundational_self_requires_anchor", "emotion_concern_affect",
     "ask_human_enabled", "ask_answer_integration",
+    # T123 lever B anti-fixation — GRADUATED default-on 2026-10-08: armed on 2 reference agents for
+    # weeks; the T132 phantom-auth-wall harm is resolved (no auth: give-up topics since the 09-29 fix;
+    # dead-ends now route to cap:*/missing:). Off is the 1187-goal/5-5-8-2 fixation. Deps on.
+    "capability_giveup_enabled",
 }
 
 
