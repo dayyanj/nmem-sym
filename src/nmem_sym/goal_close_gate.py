@@ -185,12 +185,16 @@ CREATE TABLE IF NOT EXISTS goal_close_gate_shadow (
     objective_snapshot TEXT,
     source_type        TEXT,
     evidence_asof      TIMESTAMPTZ NOT NULL,          -- the created_at<= bound (≈ resolve time)
+    enforced           BOOLEAN     NOT NULL DEFAULT false,  -- Stage C: row WRITTEN BY the enforce path (vs the Stage-A shadow observer). NOT "the close changed" — an ACTUAL redirect is `enforced AND would_block`; enforce also records its allow decisions here for continuous measurement.
     created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_goal_close_gate_shadow_block
     ON goal_close_gate_shadow (owner_scope, would_block, created_at);
 CREATE INDEX IF NOT EXISTS idx_goal_close_gate_shadow_goal
     ON goal_close_gate_shadow (goal_id);
+-- Stage C lazy upgrade (mirrors migration 075): add `enforced` on an existing table when the migration
+-- runner is unavailable. IF NOT EXISTS → no-op once 075 (or this) has run.
+ALTER TABLE goal_close_gate_shadow ADD COLUMN IF NOT EXISTS enforced BOOLEAN NOT NULL DEFAULT false;
 """
 
 _schema_lock = asyncio.Lock()
@@ -288,6 +292,75 @@ def schedule_close_gate_shadow(pool, goal_id: int, resolved_status: str, *, clos
         log.debug("goal close-gate shadow scheduling for #%s failed (ignored): %s", goal_id, e)
 
 
+_INSERT_SQL = """
+    INSERT INTO goal_close_gate_shadow
+        (goal_id, owner_scope, resolved_status, closure_path, task_type, contract_status,
+         is_leaf, latest_run_class, latest_run_at, n_run_rows, decision, would_block,
+         reason, evidence_cause, classifier_version, objective_snapshot, source_type,
+         evidence_asof, enforced)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+"""
+
+
+async def _read_and_decide(conn, goal_id, resolved_status, closure_path, owner_scope, asof):
+    """Shared read+classify+evaluate for BOTH the shadow observer and Stage-C enforcement, so the two
+    can never drift. Reads goal meta (→ None if the goal vanished), the latest OWNER-MATCHED terminal
+    run as-of ``asof`` (run-summary + its CALL rows, same timestamp — exposes the call-level
+    empty_result the run summary collapses into swd), classifies the objective, and runs the pure
+    ``evaluate_close_gate``. Returns ``(CloseDecision, fields)`` where ``fields`` is the ordered INSERT
+    argument list MINUS the trailing ``enforced`` flag — or ``None`` when the goal row is gone."""
+    meta = await conn.fetchrow(
+        "SELECT objective, source_type, owner_agent, "
+        "       NOT EXISTS(SELECT 1 FROM symbol_goals c WHERE c.parent_id = $1) AS is_leaf "
+        "FROM symbol_goals WHERE id = $1", goal_id)
+    if meta is None:
+        return None
+    is_leaf = bool(meta["is_leaf"])
+    # owner for the evidence match: the resolution's owner_scope, else the goal row's owner.
+    owner = owner_scope if owner_scope is not None else meta["owner_agent"]
+
+    latest_run_class: str | None = None
+    latest_run_at = None
+    n_run_rows = 0
+    conflict = False
+    if owner is not None:   # Codex #6: a NULL owner can't isolate evidence → don't consult it.
+        rows = await asyncio.wait_for(conn.fetch(
+            """
+            WITH latest_run AS (
+                SELECT max(created_at) AS ts FROM outcome_evidence
+                WHERE goal_id = $1 AND subject_kind = 'run'
+                  AND owner_scope = $2 AND created_at <= $3
+            )
+            SELECT outcome_class,
+                   (SELECT count(*) FROM outcome_evidence
+                      WHERE goal_id = $1 AND subject_kind = 'run'
+                        AND owner_scope = $2 AND created_at <= $3) AS n_total,
+                   (SELECT ts FROM latest_run) AS latest_at
+            FROM outcome_evidence
+            WHERE goal_id = $1 AND owner_scope = $2
+              AND subject_kind IN ('run', 'call')
+              AND created_at = (SELECT ts FROM latest_run)
+            GROUP BY outcome_class
+            """, goal_id, owner, asof),
+            timeout=_EVIDENCE_TIMEOUT)
+        if rows:
+            n_run_rows = int(rows[0]["n_total"])
+            latest_run_at = rows[0]["latest_at"]
+            latest_run_class, conflict = _resolve_latest({r["outcome_class"] for r in rows})
+
+    cls = classify_goal(meta["objective"], meta["source_type"])
+    decision = evaluate_close_gate(
+        resolved_status, cls.task_type, cls.contract_status, is_leaf, latest_run_class,
+        conflict=conflict)
+    fields = [
+        goal_id, owner, resolved_status, closure_path, cls.task_type, cls.contract_status,
+        is_leaf, latest_run_class, latest_run_at, n_run_rows, decision.action,
+        decision.would_block, decision.reason, decision.evidence_cause, CLASSIFIER_VERSION,
+        meta["objective"], meta["source_type"], asof,
+    ]
+    return decision, fields
+
+
 async def record_close_gate_shadow(
     pool, goal_id: int, resolved_status: str, *, closure_path: str,
     owner_scope: str | None = None, now: datetime | None = None,
@@ -302,74 +375,15 @@ async def record_close_gate_shadow(
         asof = now or datetime.now(timezone.utc)
         await ensure_schema(pool)
         async with pool.acquire(timeout=_ACQUIRE_TIMEOUT) as conn:
-            meta = await conn.fetchrow(
-                "SELECT objective, source_type, owner_agent, "
-                "       NOT EXISTS(SELECT 1 FROM symbol_goals c WHERE c.parent_id = $1) AS is_leaf "
-                "FROM symbol_goals WHERE id = $1", goal_id)
-            if meta is None:
+            res = await _read_and_decide(conn, goal_id, resolved_status, closure_path, owner_scope, asof)
+            if res is None:
                 no_goal = True                  # book it AFTER the block exits cleanly (no double-count)
             else:
-                is_leaf = bool(meta["is_leaf"])
-                # owner for the evidence match: the resolution's owner_scope, else the goal row's owner.
-                owner = owner_scope if owner_scope is not None else meta["owner_agent"]
-
-                latest_run_class: str | None = None
-                latest_run_at = None
-                n_run_rows = 0
-                conflict = False
-                if owner is not None:   # Codex #6: a NULL owner can't isolate evidence → don't consult it.
-                    # The distinct outcome classes at the LATEST TERMINAL RUN — anchored on the latest
-                    # run-summary timestamp, then gathering BOTH the run row AND its CALL rows (they are
-                    # batch-written at run finalization and share that exact timestamp), so the gate can
-                    # see the CALL-level empty_result the run summary collapses into success_no_deliverable.
-                    # n_total = run-row count (coverage, unchanged). owner-matched, bounded to the as-of
-                    # time, deadline-bounded. The combined class set is resolved by _resolve_latest.
-                    rows = await asyncio.wait_for(conn.fetch(
-                        """
-                        WITH latest_run AS (
-                            SELECT max(created_at) AS ts FROM outcome_evidence
-                            WHERE goal_id = $1 AND subject_kind = 'run'
-                              AND owner_scope = $2 AND created_at <= $3
-                        )
-                        SELECT outcome_class,
-                               (SELECT count(*) FROM outcome_evidence
-                                  WHERE goal_id = $1 AND subject_kind = 'run'
-                                    AND owner_scope = $2 AND created_at <= $3) AS n_total,
-                               (SELECT ts FROM latest_run) AS latest_at
-                        FROM outcome_evidence
-                        WHERE goal_id = $1 AND owner_scope = $2
-                          AND subject_kind IN ('run', 'call')
-                          AND created_at = (SELECT ts FROM latest_run)
-                        GROUP BY outcome_class
-                        """, goal_id, owner, asof),
-                        timeout=_EVIDENCE_TIMEOUT)
-                    if rows:
-                        n_run_rows = int(rows[0]["n_total"])
-                        latest_run_at = rows[0]["latest_at"]
-                        latest_run_class, conflict = _resolve_latest({r["outcome_class"] for r in rows})
-
-                cls = classify_goal(meta["objective"], meta["source_type"])
-                decision = evaluate_close_gate(
-                    resolved_status, cls.task_type, cls.contract_status, is_leaf, latest_run_class,
-                    conflict=conflict)
-
-                await conn.execute(
-                    """
-                    INSERT INTO goal_close_gate_shadow
-                        (goal_id, owner_scope, resolved_status, closure_path, task_type, contract_status,
-                         is_leaf, latest_run_class, latest_run_at, n_run_rows, decision, would_block,
-                         reason, evidence_cause, classifier_version, objective_snapshot, source_type,
-                         evidence_asof)
-                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
-                    """,
-                    goal_id, owner, resolved_status, closure_path, cls.task_type, cls.contract_status,
-                    is_leaf, latest_run_class, latest_run_at, n_run_rows, decision.action,
-                    decision.would_block, decision.reason, decision.evidence_cause, CLASSIFIER_VERSION,
-                    meta["objective"], meta["source_type"], asof,
-                )
+                decision, fields = res
+                await conn.execute(_INSERT_SQL, *fields, False)   # enforced=False (observer row)
                 result = {"decision": decision.action, "would_block": decision.would_block,
-                          "task_type": cls.task_type, "contract_status": cls.contract_status,
-                          "latest_run_class": latest_run_class, "evidence_cause": decision.evidence_cause}
+                          "task_type": fields[4], "contract_status": fields[5],
+                          "latest_run_class": fields[7], "evidence_cause": decision.evidence_cause}
         # terminal accounting AFTER the acquire block exits cleanly (exactly one bucket, no double-count).
         if no_goal:
             _counters["no_goal"] += 1       # goal vanished before the observer ran — counted, not lost
@@ -382,6 +396,62 @@ async def record_close_gate_shadow(
         _counters["errors"] += 1
         log.debug("goal close-gate shadow for #%s failed (ignored): %s", goal_id, e)
         return None
+
+
+# ── Stage C: ENFORCE (NMEM_SYM_GOAL_CLOSE_GATE_ENFORCE) ─────────────────────────────────────────────
+# The first behaviour-changing step. decide_close_gate() runs SYNCHRONOUSLY in resolve_goal BEFORE the
+# status UPDATE (so a redirect can substitute the written status); it is bounded + fail-open (any error /
+# timeout → the caller keeps the original 'achieved', NEVER blocks a close on a verifier hiccup). The
+# audited row is written POST-commit by record_enforced_row() only when the close actually matched.
+_enforce_counters = {"decided": 0, "redirected": 0, "allowed": 0, "errors": 0, "timeouts": 0,
+                     "no_goal": 0, "recorded": 0}
+
+
+def enforce_counters() -> dict:
+    return dict(_enforce_counters)
+
+
+async def decide_close_gate(
+    pool, goal_id: int, resolved_status: str, *, closure_path: str,
+    owner_scope: str | None = None, now: datetime | None = None,
+) -> tuple[CloseDecision, list] | None:
+    """SYNCHRONOUS pre-UPDATE enforcement decision. Returns ``(decision, fields)`` for the caller to act
+    on (and later record), or ``None`` when the gate can't decide (no goal / read failure / timeout) —
+    in which case the caller MUST fail open (leave the close as the agent asserted). Never raises."""
+    try:
+        asof = now or datetime.now(timezone.utc)
+        await ensure_schema(pool)
+        async with pool.acquire(timeout=_ACQUIRE_TIMEOUT) as conn:
+            res = await asyncio.wait_for(
+                _read_and_decide(conn, goal_id, resolved_status, closure_path, owner_scope, asof),
+                timeout=_EVIDENCE_TIMEOUT)
+        if res is None:
+            _enforce_counters["no_goal"] += 1
+            return None
+        _enforce_counters["decided"] += 1
+        decision, _fields = res
+        _enforce_counters["redirected" if decision.would_block else "allowed"] += 1
+        return res
+    except asyncio.TimeoutError:
+        _enforce_counters["timeouts"] += 1
+        log.debug("close-gate enforce decision for #%s timed out — failing open (allow)", goal_id)
+        return None
+    except Exception as e:  # noqa: BLE001 — enforcement must NEVER break a goal transition
+        _enforce_counters["errors"] += 1
+        log.debug("close-gate enforce decision for #%s failed — failing open (allow): %s", goal_id, e)
+        return None
+
+
+async def record_enforced_row(pool, fields: list) -> None:
+    """Append ONE audited enforcement row (``enforced=True``) from the fields decide_close_gate already
+    computed — called POST-commit so it only records closes that actually matched. Self-guarded."""
+    try:
+        async with pool.acquire(timeout=_ACQUIRE_TIMEOUT) as conn:
+            await conn.execute(_INSERT_SQL, *fields, True)
+        _enforce_counters["recorded"] += 1
+    except Exception as e:  # noqa: BLE001 — audit write must never affect the (already committed) close
+        _enforce_counters["errors"] += 1
+        log.debug("close-gate enforce row for #%s failed (ignored): %s", fields[0] if fields else "?", e)
 
 
 async def gate_stats(pool, *, owner_scope: str | None = None,

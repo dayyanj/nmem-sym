@@ -256,3 +256,50 @@ retirement. Phase 3 ships ONE gate (contracted lookup leaf, authoritative-absenc
   the outcome axis matures) — Stage A quantifies; acceptable-but-state-it.
 - The review-queue consumer: reuse an existing surface/notification path or a new scanner tick? (ties to
   the dormant `spine_outbox_worker` — register a `goal.close_blocked` handler.)
+
+## Stage C — SHIPPED 2026-10-08 (enforce, behind `NMEM_SYM_GOAL_CLOSE_GATE_ENFORCE`, default-off)
+
+Stage B validated the gate on live data (Michelle): the over-block fix holds — under the v3 classifier the
+gate blocks **0** closes on `success_no_deliverable` (was 139 under v2), and the rare `empty_result`
+lookup-leaf case is the only remaining block trigger, with no false-allows inside the gated class. Stage C
+arms that validated gate.
+
+**Redirect semantics (decided — the lowest-churn option).** When the gate fires (contracted · lookup ·
+leaf · achieved · latest terminal run authoritatively empty), the close is written as **`abandoned`** (not
+the asserted `achieved`) with reason `close_gate:empty_result`, rather than the elaborate "`surfaced`
+landing + review-queue consumer" Piece-2 originally sketched. Rationale: an authoritative-empty lookup did
+not achieve its deliverable, so (a) it must not teach a false success — the `abandoned` path records a
+failed A2 trial, gives no competence credit, emits `goal.abandoned`; (b) it must not churn — `abandoned` is
+terminal AND, unlike `failed`, does **not** trip remedy's wrong-strategy re-plan, so no sibling re-mint; (c)
+it needs no new nonterminal state or consumer (avoids the "every nonterminal state needs a consumer"
+hazard). This is strictly simpler than the surfaced-landing design and carries less risk for a first live
+enforcement; the richer landing/authority model remains available for 3b if a reversible, requester-visible
+redirect is later wanted.
+
+**Mechanism.** `resolve_goal` calls `goal_close_gate.decide_close_gate()` **synchronously, BEFORE** the
+status UPDATE (so a redirect can substitute the written status). It is **bounded + fail-open**: any read
+error / timeout / absent-goal returns `None` → the asserted `achieved` is left untouched (a verifier hiccup
+never changes a close). One audited row (`enforced=true`, migration 075 adds the column) is written
+**POST-commit**, and only when the UPDATE actually matched — so a no-match close (already-terminal / owner
+mismatch) records nothing. When enforcement makes a decision it **supersedes** the Stage-A fire-and-forget
+observer for that close (no double/contradictory row), keeping exactly one row per close and continuous
+measurement. `decide_close_gate` and the shadow observer share one `_read_and_decide` helper so they can
+never drift. Requires the `NMEM_SYM_OUTCOME_AXIS` producer for evidence. Tests: 8 added (5 seam + 3
+end-to-end through `resolve_goal` on real Postgres); full suite green (only pre-existing `nmem_act`-import /
+reflection-WIP failures remain, proven independent of this change).
+
+**DELIBERATE SCOPE LIMIT (the honest residual).** Stage C enforces ONLY the unambiguous `empty_result`
+block — it does **NOT** widen to the mass of the leak (`success_no_deliverable` / `insufficient_for_achieved`,
+~590 direct + ~255 parent-rollup closes on Michelle). `swd` is genuinely ambiguous at the outcome-class
+level — a lookup's answer can *be* the deliverable as text, with no file artifact, which is indistinguishable
+from an announcement-not-receipt without reading the run's CONTENT. Blocking `swd` was exactly the Stage-A
+over-block that Stage B fixed. Closing that larger leak needs run-CONTENT discrimination (e.g. the structured
+`pursue_knowledge` `{sought, found, gaps}` result — if `found` is empty it's announcement-not-receipt; if
+populated it's a legitimate text-answer close). That is a **separate future slice**, gated on the structured
+result signal maturing fleet-wide — NOT part of Stage C. Stage C's value is completing the enforcement
+mechanism on the signal we can trust; the swd slice is tracked, not silently punted.
+
+**Arming plan.** Default-off. Arm on Michelle first (she has the producer + the richest evidence), watch the
+`enforced=true` rows + `enforce_counters()` (redirected / allowed / errors / timeouts) for a day, confirm the
+redirects are genuine authoritative-empty lookups (not misclassified), then fleet. The stranded-parents
+sub-thread is already closed (self-drained 15→2).

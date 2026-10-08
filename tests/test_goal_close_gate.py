@@ -210,6 +210,95 @@ async def test_seam_no_op_not_recorded(seam, monkeypatch):
     assert seam == []
 
 
+# ── (3b) Stage C ENFORCE seam (mock decide/record; verifies status substitution + supersession) ─────────
+
+class _CapturePool(_ResolvePool):
+    """Captures the status actually WRITTEN by the resolve_goal UPDATE (a[1] of the RETURNING UPDATE)."""
+    def __init__(self, transitioned=True):
+        super().__init__(transitioned)
+        self.written_status = None
+
+    async def fetchrow(self, sql, *a):
+        if "RETURNING id, source_ref" in sql:
+            self.written_status = a[1]
+            return {"id": a[0], "source_ref": None} if self.transitioned else None
+        if "parent_owner" in sql:
+            return {"parent_id": None, "parent_owner": None}
+        return None
+
+
+def _arm_enforce(monkeypatch, *, decision, fields=("f",)):
+    """Arm Stage-C enforce with a canned decide_close_gate result; capture record_enforced_row calls."""
+    recorded: list = []
+
+    async def fake_decide(pool, goal_id, resolved_status, *, closure_path, owner_scope=None, now=None):
+        return None if decision is None else (decision, list(fields))
+
+    async def fake_record(pool, f):
+        recorded.append(f)
+
+    monkeypatch.setattr(gcg, "decide_close_gate", fake_decide)
+    monkeypatch.setattr(gcg, "record_enforced_row", fake_record)
+    monkeypatch.setattr(sym_config.settings, "goal_close_gate_enforce", True)
+    return recorded
+
+
+@pytest.mark.asyncio
+async def test_enforce_off_never_decides(seam, monkeypatch):
+    monkeypatch.setattr(sym_config.settings, "goal_close_gate_enforce", False)
+    monkeypatch.setattr(sym_config.settings, "goal_close_gate_shadow", False)
+    called: list = []
+
+    async def boom(*a, **k):
+        called.append(1)
+        return None
+
+    monkeypatch.setattr(gcg, "decide_close_gate", boom)
+    p = _CapturePool()
+    await goals_mod.resolve_goal(p, 42, "achieved", owner_agent="agent_m")
+    assert called == [] and p.written_status == "achieved"
+
+
+@pytest.mark.asyncio
+async def test_enforce_redirect_writes_abandoned_and_supersedes(seam, monkeypatch):
+    rec = _arm_enforce(monkeypatch, decision=gcg.CloseDecision(gcg.REDIRECT, True, "r", gcg.C_ABSENT))
+    monkeypatch.setattr(sym_config.settings, "goal_close_gate_shadow", True)  # proves enforce SUPERSEDES it
+    p = _CapturePool()
+    await goals_mod.resolve_goal(p, 42, "achieved", owner_agent="agent_m")
+    assert p.written_status == "abandoned"   # achieved substituted
+    assert rec == [["f"]]                      # one audited enforced row recorded
+    assert seam == []                          # the Stage-A observer is suppressed (no double row)
+
+
+@pytest.mark.asyncio
+async def test_enforce_allow_keeps_achieved_still_records(seam, monkeypatch):
+    rec = _arm_enforce(monkeypatch, decision=gcg.CloseDecision(gcg.ALLOW, False, "a", gcg.C_INCONCLUSIVE))
+    monkeypatch.setattr(sym_config.settings, "goal_close_gate_shadow", True)
+    p = _CapturePool()
+    await goals_mod.resolve_goal(p, 42, "achieved", owner_agent="agent_m")
+    assert p.written_status == "achieved"    # allow → unchanged
+    assert rec == [["f"]]                      # still records (continuous measurement under enforce)
+    assert seam == []                          # observer superseded
+
+
+@pytest.mark.asyncio
+async def test_enforce_decide_none_fails_open_to_shadow(seam, monkeypatch):
+    _arm_enforce(monkeypatch, decision=None)   # decide → None (read failed / timeout / no goal)
+    monkeypatch.setattr(sym_config.settings, "goal_close_gate_shadow", True)
+    p = _CapturePool()
+    await goals_mod.resolve_goal(p, 42, "achieved", owner_agent="agent_m")
+    assert p.written_status == "achieved"    # FAIL-OPEN: close unchanged
+    assert seam == [(42, "achieved", "direct", "agent_m")]   # falls back to the Stage-A observer
+
+
+@pytest.mark.asyncio
+async def test_enforce_no_match_does_not_record(seam, monkeypatch):
+    rec = _arm_enforce(monkeypatch, decision=gcg.CloseDecision(gcg.REDIRECT, True, "r", gcg.C_ABSENT))
+    p = _CapturePool(transitioned=False)       # UPDATE no-matches (already terminal / not ours)
+    await goals_mod.resolve_goal(p, 9, "achieved", owner_agent="agent_m")
+    assert rec == []                           # the close didn't happen → no enforced row
+
+
 # ── (4) fire-and-forget ───────────────────────────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
@@ -480,3 +569,50 @@ class TestDbRecorder:
         rows = {(r["task_type"], r["decision"], r["evidence_cause"]): r["n"] for r in stats}
         assert rows[(gct.LOOKUP, gcg.REDIRECT, gcg.C_ABSENT)] == 1
         assert rows[(gct.LOOKUP, gcg.ALLOW, gcg.C_SATISFIED)] == 1
+
+    # ── Stage C ENFORCE — end-to-end through resolve_goal (real pool) ───────────────────────────────────
+    def _arm_e2e(self, monkeypatch):
+        for f in ("utility_plasticity_enabled", "giveup_v2_enabled", "goal_completion_shadow",
+                  "goal_contracts_shadow", "goal_close_gate_shadow"):
+            monkeypatch.setattr(sym_config.settings, f, False)
+        monkeypatch.setattr(sym_config.settings, "goal_close_gate_enforce", True)
+
+        async def _noviz(*a, **k):
+            return None
+
+        monkeypatch.setattr(goals_mod, "viz_emit", _noviz)
+
+    async def test_enforce_e2e_empty_lookup_redirects_to_abandoned(self, pool, monkeypatch):
+        self._arm_e2e(monkeypatch)
+        g = await _goal(pool, "Identify the repository URL")
+        await _run(pool, g, "empty_result", eid="enf-e2e-1")
+        await goals_mod.resolve_goal(pool, g, "achieved", owner_agent=_OWN)
+        async with pool.acquire() as c:
+            st = await c.fetchval("SELECT status FROM symbol_goals WHERE id=$1", g)
+        assert st == "abandoned"                      # achieved was redirected
+        row = await _row(pool, g)
+        assert row["enforced"] is True and row["would_block"] is True
+        assert row["resolved_status"] == "achieved" and row["decision"] == gcg.REDIRECT
+        assert row["evidence_cause"] == gcg.C_ABSENT
+
+    async def test_enforce_e2e_swd_lookup_allows_achieved(self, pool, monkeypatch):
+        self._arm_e2e(monkeypatch)
+        g = await _goal(pool, "Identify the owner of the repo")
+        await _run(pool, g, "success_no_deliverable", eid="enf-e2e-2")
+        await goals_mod.resolve_goal(pool, g, "achieved", owner_agent=_OWN)
+        async with pool.acquire() as c:
+            st = await c.fetchval("SELECT status FROM symbol_goals WHERE id=$1", g)
+        assert st == "achieved"                       # swd stays inconclusive → allow → achieved stands
+        row = await _row(pool, g)
+        assert row["enforced"] is True and row["would_block"] is False
+
+    async def test_enforce_e2e_non_lookup_untouched(self, pool, monkeypatch):
+        self._arm_e2e(monkeypatch)
+        g = await _goal(pool, "Build a dashboard for the metrics")   # artifact, not a lookup
+        await _run(pool, g, "empty_result", eid="enf-e2e-3")
+        await goals_mod.resolve_goal(pool, g, "achieved", owner_agent=_OWN)
+        async with pool.acquire() as c:
+            st = await c.fetchval("SELECT status FROM symbol_goals WHERE id=$1", g)
+        assert st == "achieved"                       # not gated → never redirected
+        row = await _row(pool, g)
+        assert row["enforced"] is True and row["would_block"] is False

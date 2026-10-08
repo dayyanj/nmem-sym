@@ -21,6 +21,7 @@ import json
 import logging
 import re
 import time
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -920,6 +921,32 @@ async def resolve_goal(
     # agent may resolve its goal; if the row isn't ours the UPDATE matches nothing and we
     # emit/reward/propagate NOTHING. `owner_agent=None` = legacy unscoped (byte-identical:
     # the UPDATE runs the same and we always proceed).
+    # Bucket 5 Phase 3 STAGE C — ENFORCE (NMEM_SYM_GOAL_CLOSE_GATE_ENFORCE). Evaluate the validated narrow
+    # gate SYNCHRONOUSLY and BEFORE the status UPDATE, so a redirect substitutes the written status. Bounded
+    # + FAIL-OPEN: any error/timeout/absent-goal (decide → None) leaves the asserted status untouched — a
+    # verifier hiccup must never change a close. `_gate_fields` carries the already-computed row (recorded
+    # POST-commit, only if the UPDATE matched); it also SUPPRESSES the Stage-A fire-and-forget observer for
+    # this close (no double/contradictory row). OFF (default) → skipped → byte-identical.
+    _gate_fields = None
+    _gate_redirect_reason = None   # set only when the gate actually redirected this close (for the viz event)
+    if status == "achieved" and config.settings.goal_close_gate_enforce:
+        try:
+            from . import goal_close_gate as _gcg
+            _res = await _gcg.decide_close_gate(
+                pool, goal_id, status,
+                closure_path=("rollup" if _via_rollup else "direct"),
+                owner_scope=owner_agent, now=datetime.now(timezone.utc))
+            if _res is not None:
+                _decision, _gate_fields = _res
+                if _decision.would_block:
+                    status = "abandoned"   # redirect: an authoritative-empty lookup did not achieve
+                    _gate_redirect_reason = f"close_gate:{_decision.evidence_cause}"
+                    log.info("close-gate ENFORCE: goal #%s achieved→abandoned (%s)",
+                             goal_id, _decision.evidence_cause)
+        except Exception as e:  # noqa: BLE001 — enforcement must NEVER break a goal transition
+            log.debug("close-gate enforce for #%s failed (ignored, close proceeds): %s", goal_id, e)
+            _gate_fields = None
+
     # §30.1: a goal whose plan was EXECUTING gets its plan_state terminalized alongside status
     # (done on achieved, failed otherwise). CONDITIONAL on plan_state='executing' so legacy goals
     # (plan_state='none') are byte-identical. `planned`/`deferred` goals resolved by other paths
@@ -993,7 +1020,16 @@ async def resolve_goal(
     # what it WOULD do (would_block) — this close STILL PROCEEDS unchanged (no enforcement yet). The
     # observational would-block population to audit before any redirect is armed (a separate later
     # flag). Fire-and-forget, fail-open. OFF (default) → never runs → byte-identical.
-    if config.settings.goal_close_gate_shadow:
+    if _gate_fields is not None:
+        # Stage C enforced this close → record the audited row (enforced=true) POST-commit; supersedes the
+        # Stage-A observer so there is no contradictory shadow row for the same close. record_enforced_row
+        # is bounded + self-guarded (never raises, never affects the already-committed transition).
+        try:
+            from . import goal_close_gate as _gcg
+            await _gcg.record_enforced_row(pool, _gate_fields)
+        except Exception as e:  # noqa: BLE001 — audit write must never affect the committed close
+            log.debug("goal close-gate enforce row for #%s failed (ignored): %s", goal_id, e)
+    elif config.settings.goal_close_gate_shadow:
         try:
             from . import goal_close_gate as _gcg
             _gcg.schedule_close_gate_shadow(
@@ -1040,7 +1076,9 @@ async def resolve_goal(
         # not silently store procedure_ids). Emit the matching viz event either way.
         if status == "abandoned":
             await viz_emit("goal.abandoned", {
-                "goal_id": goal_id, "reason": "priority_below_threshold",
+                # a close-gate redirect is an abandonment for a DIFFERENT reason than priority decay —
+                # surface it so the event stream (and self-model) can tell them apart (Stage-C audit).
+                "goal_id": goal_id, "reason": _gate_redirect_reason or "priority_below_threshold",
             })
         else:
             await viz_emit("goal.failed", {
