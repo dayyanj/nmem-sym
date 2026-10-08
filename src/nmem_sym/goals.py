@@ -520,6 +520,31 @@ async def create_goal(
             _obs_pid = proposal_id
             log.debug("quest observatory: central candidate capture failed (ignored): %s", e)
 
+    # ── Quest kernel K1.1a — premise-rejection admission gate (SHADOW → enforce) ─────────
+    # CONSUMES K0c's grounded quest_premise verdicts: if this objective falls within a premise cluster
+    # the critic grounded PREMISE_FALSE, the gate records a would-suppress row (shadow) and — when
+    # enforcing — SUPPRESSES the mint. This is the K0c payoff (the ~N goals minted/reinforced on a
+    # refuted confab premise). BEFORE dedup, so a false-premise proposal can't even reinforce an existing
+    # goal. Read-only on the critic's tables; only a decisive PREMISE_FALSE within threshold suppresses;
+    # fail-open (never blocks a mint on a gate hiccup); flag-off → no query, no write → byte-identical.
+    from . import quest_premise_gate as _qpg
+    if _qpg.active():
+        _gate = await _qpg.evaluate(pool, embedding, objective=objective, owner_scope=owner_agent,
+                                    source_type=source_type, proposal_id=_obs_pid)
+        if _gate is not None and _gate.get("would_suppress") and _gate.get("enforced"):
+            log.info("premise gate: SUPPRESSING mint of %r — premise grounded PREMISE_FALSE "
+                     "(premise #%s, sim=%.3f)", objective[:70], _gate.get("premise_id"),
+                     float(_gate.get("similarity") or 0.0))
+            await viz_emit("goal.premise_rejected", {
+                "objective": objective[:120], "premise_id": _gate.get("premise_id"),
+                "similarity": round(float(_gate.get("similarity") or 0.0), 3)})
+            _qobs.schedule_decision(pool, _obs_pid, legacy_outcome="suppressed",
+                                    legacy_detail={"stage": "premise_gate",
+                                                   "premise_id": _gate.get("premise_id")})
+            _qwd.schedule_would_decide(pool, _obs_pid, producer=source_type, recurrence=_wd_rec,
+                                       legacy_outcome="suppressed")
+            return -1
+
     # ── Dedup on mint (§16) ─────────────────────────────────────────────────────────────
     # `create_goal` had no dedup: the persona path deduped externally before calling it, and every
     # other producer (drive intents, decomposition, remedy acquisition) minted unconditionally.
