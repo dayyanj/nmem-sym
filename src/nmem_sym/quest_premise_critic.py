@@ -28,6 +28,7 @@ Verdict vocabulary — Slice 2a (read-only grounding, Slice 2b outward adds the 
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import datetime, timezone
@@ -133,10 +134,15 @@ async def assign_premise(
         _counters["no_description"] += 1    # F6: a candidate with no readable premise text is NOT a premise
         return None
     try:
-        owner = (owner_scope or "").strip()
+        # Store the owner scope VERBATIM — the producer records candidates under effective_owner()
+        # un-normalized, and the grounding queue queries with the same raw value, so stripping here would
+        # store a cluster under a scope the queue can never match (codex R3 R2#6). Only None → ''.
+        owner = owner_scope if owner_scope is not None else ""
         asof = now or datetime.now(timezone.utc)
         try:
-            emb = embedder.embed(text)
+            # P1#2: the embed is a synchronous (CPU/torch) call — run it off the event loop so a
+            # ~100ms embed in the Slice-2b clustering pass can't delay the host's heartbeat tick.
+            emb = await asyncio.to_thread(embedder.embed, text)
         except Exception as e:  # noqa: BLE001 — an embed failure must not break the substrate
             _counters["no_embedding"] += 1
             log.debug("quest premise: embed failed for proposal %s (ignored): %s", proposal_id, e)
@@ -146,6 +152,13 @@ async def assign_premise(
         await ensure_schema(pool)
         async with pool.acquire(timeout=_ACQUIRE_TIMEOUT) as conn:
             async with conn.transaction():
+                # Serialize concurrent assigns of the SAME proposal (P2 #7): without this, two callers can
+                # both see "no mapping, no cluster" and each create a cluster — one wins the observation
+                # insert, the loser commits a zero-proposal orphan cluster. The xact-scoped advisory lock
+                # makes the second caller wait, then fall through the idempotency short-circuit below. (The
+                # grounding queue ALSO excludes zero-proposal clusters, so an orphan from any other path is
+                # never probed.)
+                await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", f"{owner}:{proposal_id}")
                 # IDEMPOTENCY short-circuit: a proposal maps to exactly one premise, first mapping wins. A
                 # re-scan of the same proposal is a pure no-op (no cluster work, no n_proposals bump).
                 prior = await conn.fetchval(
@@ -210,6 +223,9 @@ async def premises_pending_grounding(
     still inside their exponential UNKNOWN backoff (base ``backoff_base_hours`` × 2^min(streak, cap)).
     Ordered ``last_premise_check_at ASC NULLS FIRST`` so one stuck premise can't starve newcomers. READ
     ONLY. Returns dicts the Slice-2b probe consumes. Fail-open → []."""
+    if not enabled():                       # P2#8: substrate entrypoint is flag-gated (defense in depth)
+        _counters["disabled_skips"] += 1
+        return []
     try:
         asof = now or datetime.now(timezone.utc)
         await ensure_schema(pool)
@@ -220,14 +236,19 @@ async def premises_pending_grounding(
                        verdict, verdict_at, last_premise_check_at
                 FROM quest_premise
                 WHERE ($1::text IS NULL OR owner_scope = $1)
-                  AND (verdict IS NULL OR verdict_at < $2::timestamptz - make_interval(hours => $3::int))
+                  AND n_proposals > 0          -- P2 #7: never probe a zero-proposal orphan cluster
+                  -- P2#6: an UNKNOWN is NOT a decisive verdict — it must stay eligible under the
+                  -- exponential-backoff clause below, NOT be suppressed for ttl_hours (which would
+                  -- defeat the backoff). Only a DECISIVE verdict gates on the TTL re-probe window.
+                  AND (verdict IS NULL OR verdict = $7
+                       OR verdict_at < $2::timestamptz - make_interval(hours => $3::int))
                   AND (last_premise_check_at IS NULL
                        OR last_premise_check_at < $2::timestamptz - make_interval(
                             hours => ($4::int * power(2, LEAST(consecutive_unknown, $5::int))::int)))
                 ORDER BY last_premise_check_at ASC NULLS FIRST
                 LIMIT $6::int
                 """, owner_scope, asof, int(ttl_hours), int(backoff_base_hours),
-                _BACKOFF_CAP, int(limit))
+                _BACKOFF_CAP, int(limit), V_UNKNOWN)
         return [dict(r) for r in rows]
     except Exception as e:  # noqa: BLE001
         _counters["errors"] += 1
@@ -242,6 +263,9 @@ async def record_premise_verdict(
     """Write a grounding verdict onto the cluster + stamp the rotation cursor. UNKNOWN increments the
     backoff streak; any decisive verdict resets it. Writes ONLY quest_premise. Fail-open (→ False).
     (Slice 2a records the read-only corroboration verdicts; Slice 2b records the outward ones.)"""
+    if not enabled():                       # P2#8: substrate entrypoint is flag-gated (defense in depth)
+        _counters["disabled_skips"] += 1
+        return False
     if verdict not in _VALID_VERDICTS:
         _counters["errors"] += 1
         log.debug("quest premise: refusing unknown verdict %r for premise %s", verdict, premise_id)

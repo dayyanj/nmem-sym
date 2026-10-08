@@ -70,6 +70,22 @@ async def test_invalid_verdict_refused(_reset, monkeypatch):
     assert ok is False and qpc.counters()["errors"] == 1          # returns before touching the pool
 
 
+@pytest.mark.asyncio
+async def test_pending_grounding_off_is_noop(_reset, monkeypatch):
+    # P2#8: the queue entrypoint is flag-gated — returns [] before touching the pool (pool=None proves it).
+    monkeypatch.setattr(sym_config.settings, "quest_premise_critic_shadow", False)
+    out = await qpc.premises_pending_grounding(None, owner_scope="o")
+    assert out == [] and qpc.counters()["disabled_skips"] == 1
+
+
+@pytest.mark.asyncio
+async def test_record_verdict_off_is_noop(_reset, monkeypatch):
+    # P2#8: the recorder entrypoint is flag-gated — returns False before touching the pool.
+    monkeypatch.setattr(sym_config.settings, "quest_premise_critic_shadow", False)
+    ok = await qpc.record_premise_verdict(None, premise_id=1, verdict="UNKNOWN")
+    assert ok is False and qpc.counters()["disabled_skips"] == 1
+
+
 # ── DSN-gated integration ───────────────────────────────────────────────────────────────────────────
 _DSN = os.environ.get("NMEM_SYM_TEST_DSN")
 pytestmark_db = pytest.mark.skipif(not _DSN, reason="set NMEM_SYM_TEST_DSN to a throwaway Postgres")
@@ -156,6 +172,39 @@ async def test_pending_grounding_rotation_ttl_backoff(_reset, monkeypatch):
         ids2 = [r["id"] for r in pend2]
         assert b in ids2 and c_id in ids2 and a in ids2
         assert ids2[0] == a             # NULLS FIRST: a (never checked) rotates ahead of the others
+    finally:
+        async with pool.acquire() as c:
+            await c.execute("DROP TABLE IF EXISTS quest_premise, quest_premise_observation")
+        await pool.close()
+
+
+@pytest.mark.asyncio
+@pytestmark_db
+async def test_unknown_reprobes_on_backoff_not_ttl(_reset, monkeypatch):
+    # P2#6 regression: an UNKNOWN verdict must stay eligible under the exponential BACKOFF clause, NOT be
+    # suppressed for ttl_hours (which keys on a DECISIVE verdict). Before the fix, UNKNOWN stamped
+    # verdict_at and the 168h TTL clause excluded the premise even after its 2h backoff had expired.
+    monkeypatch.setattr(sym_config.settings, "quest_premise_critic_shadow", True)
+    pool = await _fresh_pool()
+    try:
+        emb = _Emb()
+        now = datetime(2026, 10, 8, 12, 0, tzinfo=timezone.utc)
+        u = await qpc.assign_premise(pool, emb, proposal_id="u1", description="Spwig unknown", owner_scope="o")
+        d = await qpc.assign_premise(pool, emb, proposal_id="d1", description="weather decisive", owner_scope="o")
+        async with pool.acquire() as cx:
+            # u: UNKNOWN, streak=1 (backoff 1h*2^1 = 2h), last checked 3h ago → backoff EXPIRED, TTL not
+            await cx.execute("UPDATE quest_premise SET verdict='UNKNOWN', verdict_at=$2, "
+                             "last_premise_check_at=$2, consecutive_unknown=1 WHERE id=$1",
+                             u, now - timedelta(hours=3))
+            # d: a DECISIVE verdict 3h ago, streak 0 → must stay suppressed until the TTL(168h) window
+            await cx.execute("UPDATE quest_premise SET verdict='PREMISE_FALSE', verdict_at=$2, "
+                             "last_premise_check_at=$2, consecutive_unknown=0 WHERE id=$1",
+                             d, now - timedelta(hours=3))
+        pend = await qpc.premises_pending_grounding(pool, owner_scope="o", limit=10,
+                                                    ttl_hours=168, backoff_base_hours=1, now=now)
+        ids = [r["id"] for r in pend]
+        assert u in ids       # UNKNOWN re-probes once its backoff expires (not held for the TTL)
+        assert d not in ids   # a decisive verdict stays suppressed until its TTL window
     finally:
         async with pool.acquire() as c:
             await c.execute("DROP TABLE IF EXISTS quest_premise, quest_premise_observation")
