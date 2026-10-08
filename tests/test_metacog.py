@@ -720,6 +720,9 @@ import nmem_sym.capability as _capability        # noqa: E402
 
 @pytest.fixture
 def _scoped_writer_on(monkeypatch):
+    # Legacy scoped-writer path: competence_axis graduated default-on 2026-10-08 and suppresses it,
+    # so pin it off to exercise the pre-axis writer these tests assert on.
+    monkeypatch.setattr(ccfg.settings, "competence_axis", False, raising=False)
     monkeypatch.setattr(ccfg.settings, "metacog_scoped_competence_enabled", True, raising=False)
     monkeypatch.setattr(ccfg.settings, "self_capability_enabled", True, raising=False)
 

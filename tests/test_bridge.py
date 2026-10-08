@@ -1557,6 +1557,7 @@ class TestScopeSource:
 
     @pytest.mark.asyncio
     async def test_scoped_eligibility_and_idempotency(self, monkeypatch):
+        monkeypatch.setattr(sym_config.settings, "competence_axis", False, raising=False)  # legacy scoped path (axis graduated on 2026-10-08)
         monkeypatch.setattr(sym_config.settings, "metacog_scoped_competence_enabled", True, raising=False)
         bridge = SymbolBridge(make_mock_graph())
         spy = AsyncMock(return_value=True)
@@ -1585,6 +1586,7 @@ class TestScopeSource:
         and must not drag mean_task_success — mirrors the scoped eligibility gate. Success
         CREDIT still tracks the verified coarse status, so a ran-but-unverified action is a
         real failure sample (not a skip, not a spurious success)."""
+        monkeypatch.setattr(sym_config.settings, "competence_axis", False, raising=False)  # legacy coarse path (axis graduated on 2026-10-08)
         monkeypatch.setattr(sym_config.settings, "self_capability_enabled", True, raising=False)
         bridge = SymbolBridge(make_mock_graph())
         rec = AsyncMock(return_value=True)
@@ -1608,6 +1610,7 @@ class TestScopeSource:
 
     @pytest.mark.asyncio
     async def test_scope_resolved_from_goal_id(self, monkeypatch):
+        monkeypatch.setattr(sym_config.settings, "competence_axis", False, raising=False)  # legacy scoped path (axis graduated on 2026-10-08)
         monkeypatch.setattr(sym_config.settings, "metacog_scoped_competence_enabled", True, raising=False)
         monkeypatch.setattr(sym_config.settings, "metacog_scope_source_enabled", True, raising=False)
         bridge = SymbolBridge(make_mock_graph())

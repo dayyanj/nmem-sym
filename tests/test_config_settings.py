@@ -237,6 +237,11 @@ _DEFAULT_ON = {
     # weeks; the T132 phantom-auth-wall harm is resolved (no auth: give-up topics since the 09-29 fix;
     # dead-ends now route to cap:*/missing:). Off is the 1187-goal/5-5-8-2 fixation. Deps on.
     "capability_giveup_enabled",
+    # Bucket 2 Phase 3 competence axis — GRADUATED default-on 2026-10-08 IN LOCKSTEP with the host
+    # OUTCOME_AXIS producer (nmem actuation.py/project_tools.py absent-env→on). Validated on a reference
+    # agent for a week (777+691 samples off the axis, no split-brain). The lockstep guarantees a fresh
+    # agent never gets this consumer without the producer (else suppressed legacy writers get no replacement).
+    "competence_axis",
 }
 
 
