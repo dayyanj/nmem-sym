@@ -4571,7 +4571,16 @@ class SymbolBridge:
             trigger_desc = what or ""
             trigger_embedding = None
             if trigger_desc:
-                trigger_embedding = self._graph._embedder.embed(trigger_desc)
+                # Offload the sync encoder to a worker thread — register_skill runs on the chat-turn /
+                # pursuit hot path (nmem skill mirroring calls it), so a blocking embed would stall the
+                # event loop and every concurrent request/background task (codex P2). Mirror
+                # _resolve_scope_from_text's idiom; fall back to a direct embed only if the graph has no
+                # aembed (older/mocked graph).
+                aembed = getattr(self._graph, "aembed", None)
+                if aembed is not None:
+                    trigger_embedding = await aembed(trigger_desc)
+                else:
+                    trigger_embedding = self._graph._embedder.embed(trigger_desc)
             avg_conf = (success_count / trial_count) if trial_count > 0 else 0.0
             ltp = 0.1 if worked else 0.0
             ltd = 0.0 if worked else 0.1
@@ -5154,16 +5163,22 @@ class SymbolBridge:
             return ""
         if not context or not str(context).strip():
             return ""
-        lines: list[str] = []
+        from nmem_sym import reflection as _refl
+        _rules_on = config.settings.reflection_operating_rule_enabled   # 2.7 Knowledge->Policy tier fix
+        rule_lines: list[str] = []       # 2.7: elevated, goal-scoped operating RULES (PROVEN / non-negative steps)
+        lines: list[str] = []            # provisional propositional patterns (unchanged tier)
         guard_keys: set = set()
-        # 2.5b: a graduated procedure speaks FIRST + authoritatively, and its hunch is C2-retired from the
-        # rungs below (they skip a consolidated hunch internally; adding the key here also excludes Modulate).
+        _ESC = " — follow this unless you can say why it doesn't apply here"   # the reasoned-deviation escape
+        # 2.5b/2.7: a graduated procedure is PROVEN → with the operating-rule tier on, speak it as a RULE; else
+        # the prior authoritative-but-soft framing. Its hunch is C2-retired from the rungs below either way.
         try:
             for c in await self.consolidated_steps_for_decision(context):
                 guard_keys.add((c.get("kind"), c.get("subject")))
                 act = (c.get("action") or "").strip().replace(chr(10), " ")
-                if act:
-                    lines.append(f"- you've learned this works here: {act}")
+                if not act:
+                    continue
+                (rule_lines.append(f"- {act}{_ESC}") if _rules_on
+                 else lines.append(f"- you've learned this works here: {act}"))
         except Exception as e:  # noqa: BLE001
             log.debug("consolidated steps compose failed: %s", e)
         try:
@@ -5173,10 +5188,17 @@ class SymbolBridge:
                 guard_keys.add((g.get("kind"), g.get("subject")))
                 obs = (g.get("observation") or "").strip().replace(chr(10), " ")
                 step = (g.get("strategy") or "").strip().replace(chr(10), " ")
-                ln = f"- you've repeatedly hit this before: {obs} — pause & verify before proceeding"
-                if step:
-                    ln += f"; a step that tends to help: {step}"
-                lines.append(ln)
+                # 2.7: a well-established step that is NOT proven-net-negative → ELEVATE to an operating rule
+                # (so goal-gravity can't skim past it); otherwise keep the propositional pause-&-verify gate
+                # (never mandate a step the data says hurts).
+                if (_rules_on and step
+                        and not _refl._step_net_negative(g.get("efficacy_trials"), g.get("efficacy_score"))):
+                    rule_lines.append(f"- {step}{_ESC}")
+                else:
+                    ln = f"- you've repeatedly hit this before: {obs} — pause & verify before proceeding"
+                    if step:
+                        ln += f"; a step that tends to help: {step}"
+                    lines.append(ln)
             else:                                        # 2.4a didn't fire → the dark-room gate (2.4b)
                 thr = await self.thrash_gate_for_decision(context, action_ref=action_ref)
                 if thr:
@@ -5190,7 +5212,7 @@ class SymbolBridge:
                         ln += f" a step that tends to help: {step}"
                     lines.append(ln)
             mod = await self.modulate_for_decision(context, action_ref=action_ref, exclude=guard_keys)
-            if mod:
+            if mod:                                      # Modulate stays PROPOSITIONAL (moderate confidence → advice)
                 m = mod[0]
                 obs = (m.get("observation") or "").strip().replace(chr(10), " ")
                 step = (m.get("strategy") or "").strip().replace(chr(10), " ")
@@ -5198,9 +5220,16 @@ class SymbolBridge:
                     lines.append(f"- when {obs}: {step}")
         except Exception as e:  # noqa: BLE001
             log.debug("reflection_step_propositions failed: %s", e)
-        if not lines:
+        if not rule_lines and not lines:
             return ""
-        return ("Your own patterns (provisional — weigh, don't assume):\n" + "\n".join(lines))
+        out = ""
+        if rule_lines:                                   # the elevated tier goes FIRST (highest salience)
+            out = ("Operating rules for this task (you derived these; apply them — deviate only with a stated "
+                   "reason):\n" + "\n".join(rule_lines))
+        if lines:
+            out += ("\n\n" if out else "") + ("Your own patterns (provisional — weigh, don't assume):\n"
+                                              + "\n".join(lines))
+        return out
 
     async def _recent_engaged_node_ids(self, *, rows: int = 20, cap: int = 60) -> list[int]:
         """Union of the nodes activated over the most recent turns (the surfacing ledger) —

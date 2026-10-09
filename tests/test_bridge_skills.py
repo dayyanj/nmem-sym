@@ -23,6 +23,9 @@ def _graph_with_embedder():
     emb = MagicMock()
     emb.embed = MagicMock(return_value=[0.1] * 384)
     graph._embedder = emb
+    # Real SymbolGraph exposes aembed (api.py) — the async offload register_skill now prefers so a
+    # blocking encode can't stall the event loop. Model it so the hot path is the one under test.
+    graph.aembed = AsyncMock(return_value=[0.1] * 384)
     graph.pool.fetchrow = AsyncMock(return_value={"id": 42})
     graph.pool.execute = AsyncMock()
     return graph
@@ -46,6 +49,34 @@ async def test_register_skill_maps_and_returns_id(monkeypatch):
     assert metadata["source"] == "nmem_skill"
     # counts + avg_confidence mapped through
     assert 3 in args and 4 in args
+
+
+@pytest.mark.asyncio
+async def test_register_skill_offloads_embed_via_aembed(monkeypatch):
+    # The encode must go through the async offload (to_thread), NOT the sync embedder on the event loop —
+    # register_skill is on the chat-turn / pursuit hot path, so a blocking embed would stall every
+    # concurrent request (codex P2).
+    monkeypatch.setattr(sym_config.settings, "procedures_enabled", True)
+    graph = _graph_with_embedder()
+    bridge = SymbolBridge(graph)
+
+    sid = await bridge.register_skill("s", "a reusable lesson", "ok", worked=True)
+    assert sid == 42
+    graph.aembed.assert_awaited_once_with("a reusable lesson")
+    graph._embedder.embed.assert_not_called()      # never the blocking path when aembed exists
+
+
+@pytest.mark.asyncio
+async def test_register_skill_falls_back_to_sync_embed_without_aembed(monkeypatch):
+    # Older/mocked graph with no aembed → still works via a direct embed (fail-open, never crashes).
+    monkeypatch.setattr(sym_config.settings, "procedures_enabled", True)
+    graph = _graph_with_embedder()
+    graph.aembed = None
+    bridge = SymbolBridge(graph)
+
+    sid = await bridge.register_skill("s", "lesson text", "ok", worked=True)
+    assert sid == 42
+    graph._embedder.embed.assert_called_once_with("lesson text")
 
 
 @pytest.mark.asyncio
