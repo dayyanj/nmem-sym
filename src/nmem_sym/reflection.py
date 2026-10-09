@@ -45,7 +45,7 @@ SELF_OBSERVATIONS_TABLE_SQL = (
     # Distinct from `strength` (the hunch's ACCURACY): efficacy never moves the belief. Durable rollup so it
     # survives the 30-day ledger prune — it is the graduation gate for 2.5 Consolidation (a hunch consolidates
     # only when BOTH accurate AND efficacious; an accurate-but-expensive strategy must not become a default).
-    " corrective_efficacy_trials integer NOT NULL DEFAULT 0,"   # helped+neutral+hurt trials (untested excluded)
+    " corrective_efficacy_trials integer NOT NULL DEFAULT 0,"   # helped+neutral+hurt (inconclusive/not_applied/untested excluded)
     " corrective_efficacy_score double precision NOT NULL DEFAULT 0,"  # Σ (+1 helped / 0 neutral / -1 hurt)
     # Consolidation 2.5a: once a validated hunch+strategy graduates into a durable symbol_procedure, this
     # links it (PROVENANCE). The C2 single-voice retirement (rungs skipping a consolidated hunch) rides 2.5b,
@@ -70,7 +70,7 @@ INFLUENCES_TABLE_SQL = (
     " cause text,"                                # NULL until resolved → confirmed | refuted | abstain
     " applied boolean NOT NULL DEFAULT false,"    # was the strength delta actually applied (vs shadow)
     " delta double precision,"                    # the strength change (computed even in shadow mode)
-    " efficacy text,"                             # 2.3c (modulate/guard): helped | neutral | hurt | untested
+    " efficacy text,"                             # 2.3c: helped|neutral|hurt|inconclusive|not_applied|untested
     " efficacy_reason text,"                      # the resolver's one-line why (observability)
     " efficacy_at double precision,"              # when efficacy was stamped
     " injected_strategy text,"                    # 2.4a: the corrective step ACTUALLY injected at this decision
@@ -99,11 +99,29 @@ PROBE_PROPOSALS_TABLE_SQL = (
 
 _VALID_RUNGS = ("surface", "probe", "modulate", "disclose", "guard")
 _VALID_CAUSES = ("confirmed", "refuted", "abstain")
-# Modulate 2.3c efficacy verdicts: helped/neutral/hurt are the operational-utility signal
-# (+1/0/-1 to the strategy's durable score); `untested` is the conservative default (the record doesn't show
-# whether the step was applied) — like accuracy's `abstain`, it is NOT counted as a trial.
-_VALID_EFFICACY = ("helped", "neutral", "hurt", "untested")
+# Modulate 2.3c efficacy verdicts. The taxonomy carries TWO orthogonal facts: (1) was the step APPLIED
+# (behavioural), and (2) if applied, did it help (utility). The split exists because a single `untested`
+# bucket was observed to collapse three very different cases — and different backends collapsed them in
+# DIFFERENT directions: a model that saw a succeeded-but-unattributable pursuit dumped it in `untested`,
+# while another that saw an IGNORED step recur as failure mis-scored it `hurt`. Six explicit labels force the
+# gate (taken? / attributable?) into the enum itself, where prose alone didn't hold across models:
+#   helped/neutral/hurt — step WAS taken AND its effect is attributable (+1/0/-1 to the durable score).
+#   inconclusive        — step WAS taken but the outcome can't be tied to it (applied ✓, utility unscored).
+#   not_applied         — step was NOT taken (ignored / same failing approach repeated) — applied ✗.
+#   untested            — the record is SILENT on whether it was taken (genuine unknown).
+# Only helped/neutral/hurt count as TRIALS (move the score / feed 2.5 Consolidation). The other three never
+# bump — like accuracy's `abstain` — but they are NOT interchangeable for observability: applied-fraction =
+# (helped+neutral+hurt+inconclusive) / (… + not_applied), with `untested` excluded as unknown.
+_VALID_EFFICACY = ("helped", "neutral", "hurt", "inconclusive", "not_applied", "untested")
 _EFFICACY_TRIAL = {"helped": 1.0, "neutral": 0.0, "hurt": -1.0}   # score contribution of a counted trial
+_EFFICACY_APPLIED = ("helped", "neutral", "hurt", "inconclusive")  # verdicts that confirm the step was taken
+
+
+def _step_net_negative(trials, score) -> bool:
+    """2.7: a corrective step is 'proven net-negative' — and must NOT be elevated to an operating RULE — only
+    once it has a real track record (>= the consolidation min-trials) AND that record is negative. Below the
+    floor an unproven-but-not-harmful step stays elevatable, so it can EARN its efficacy by being applied."""
+    return (trials or 0) >= int(config.settings.reflection_consolidate_min_trials) and (score or 0.0) < 0.0
 
 _VALID_KINDS = ("bias", "contradiction", "calibration", "drift", "strength", "value")
 # Failure-DERIVED kinds — observations born from a miss (miscalibration, a self-contradiction, a shifted
@@ -985,12 +1003,15 @@ async def guard_for_decision(pool, owner_agent: str, context, *, embedder=None,
         if label != "well-established":                  # Guard needs the TOP band (>= 0.7); weaker → Modulate
             continue
         strat = None                                     # a strategy is a BONUS (G4), not a requirement
+        eff_trials, eff_score = 0, 0.0                    # 2.7: efficacy sign gates elevation to an operating RULE
         try:
             row = await pool.fetchrow(
                 "SELECT corrective_strategy AS strategy, corrective_efficacy_trials AS trials, "
                 "corrective_efficacy_score AS score FROM symbol_self_observations "
                 "WHERE owner_agent=$1 AND kind=$2 AND subject=$3", owner_agent, h["kind"], h["subject"])
             strat = row["strategy"] if row else None
+            if row:
+                eff_trials, eff_score = int(row["trials"] or 0), float(row["score"] or 0.0)
             # Curated plasticity — efficacy gate PARITY with Modulate (see modulate_for_decision above).
             # Guard fires on the TOP band and SUPERSEDES Modulate for the hunch (the host passes Guard's key
             # to modulate's ``exclude``), so a persistently-hurt step attached to a well-established hunch would
@@ -1008,6 +1029,7 @@ async def guard_for_decision(pool, owner_agent: str, context, *, embedder=None,
             log.debug("guard strategy fetch failed: %s", e)     # non-fatal — gate still fires without a step
         chosen = {"kind": h["kind"], "subject": h["subject"], "observation": h["observation"],
                   "confidence": conf, "confidence_label": label, "strategy": strat,
+                  "efficacy_trials": eff_trials, "efficacy_score": eff_score,
                   "similarity": h.get("similarity")}
         break
     if chosen is None:
@@ -1424,9 +1446,10 @@ async def record_efficacy(pool, influence_id: int, efficacy: str, *, reason: str
     """Modulate 2.3c: stamp the OPERATIONAL-UTILITY verdict on a strategy-bearing influence
     (`modulate` or `guard` — Guard carries the Modulate step, G4) — did applying the corrective strategy
     actually help? This NEVER touches the hunch's strength (that is
-    ACCURACY, resolved separately). ``efficacy``: helped | neutral | hurt | untested. When ``count_trial``
-    and the verdict is a real trial (not `untested`), the strategy's durable rollup on the observation is
-    incremented (trials+1; score += +1/0/-1) — this survives the ledger prune and feeds 2.5 Consolidation.
+    ACCURACY, resolved separately). ``efficacy`` ∈ _VALID_EFFICACY (helped|neutral|hurt|inconclusive|
+    not_applied|untested). When ``count_trial`` and the verdict is a real trial (only helped/neutral/hurt —
+    inconclusive/not_applied/untested are non-counting, see _EFFICACY_TRIAL), the strategy's durable rollup on
+    the observation is incremented (trials+1; score += +1/0/-1) — survives the ledger prune, feeds 2.5 Consolidation.
     ``count_trial=False`` records the verdict for provenance on a SIBLING influence of an already-counted
     hunch (one strategy trial per hunch per resolver pass — mirrors accuracy's score-once dedup), so repeated
     injections of the same strategy in one window don't inflate the track record.
@@ -1820,29 +1843,34 @@ async def _strategy_application_evidence(pool, owner_agent: str, applications) -
 _EFFICACY_SYSTEM = (
     "You are judging whether a CORRECTIVE STEP you had given yourself actually HELPED — a question SEPARATE "
     "from whether the underlying pattern was real. For each item you have: the pattern you'd noticed about "
-    "yourself (`observation`), the concrete corrective step you offered yourself for it (`strategy`), where it "
-    "was actually applied and what came of it (`applied` — the pursuit(s) this step rode into and their "
-    "outcome; may be empty), and your recent reasoning record. When `applied` is present, weigh it FIRST — it "
-    "is the direct outcome of using this step. Judge the STEP's USEFULNESS, NOT the pattern's accuracy — a perfectly real "
-    "pattern can carry a useless or even counterproductive fix. Return one verdict per `i`:\n"
-    "- 'helped' — the record shows you took an action CONSISTENT with the strategy AND it improved the "
-    "outcome (a failure avoided, a loop broken, progress unblocked, uncertainty cut).\n"
-    "- 'neutral' — you applied the step but nothing meaningfully changed, OR the step added effort/cost with "
-    "no matching payoff (accurate but expensive counts here — a fix that works only by doing far more work).\n"
-    "- 'hurt' — you APPLIED it and it made things WORSE (a wasted detour, a new failure it introduced).\n"
-    "- 'untested' — the record doesn't show whether the step was applied or what came of it. This is the "
-    "DEFAULT: choose helped/neutral/hurt only on clear evidence in the record; otherwise 'untested'.\n"
-    "CRITICAL — do NOT confuse 'not applied' with 'hurt'. helped / neutral / hurt ALL require that you ACTUALLY "
-    "TOOK an action consistent with the strategy. If the record shows you did NOT take the step — you ignored "
-    "it and simply continued the same failing approach, or never switched methods — then the step is 'untested', "
-    "NOT 'hurt'. A step you never took cannot have hurt you; the failure recurring is evidence the PATTERN held "
-    "(that's the separate accuracy question), not that this UNUSED step was harmful. Reserve 'hurt' strictly for "
-    "a step you DID take that then backfired.\n"
-    "Judge the STEP's MOST RECENT application to the situation at hand. If the only sign of success is an "
-    "OLD episode that predates this situation — and there's no fresh evidence the step was applied again and "
-    "worked THIS time — return 'untested', not 'helped' (don't credit a stale win to a new attempt).\n"
-    "Optionally add a one-line `reason`. Be conservative and honest — this signal decides whether the step "
-    "becomes a durable default, so an unproven or costly fix must NOT be scored 'helped'."
+    "yourself (`observation`), the concrete corrective step you offered yourself (`strategy`), where it was "
+    "actually applied and what came of it (`applied` — the pursuit(s) this step rode into and their outcome; "
+    "may be empty), and your recent reasoning record. When `applied` is present, weigh it FIRST — it is the "
+    "direct outcome of using this step. Judge the STEP's USEFULNESS, NOT the pattern's accuracy — a perfectly "
+    "real pattern can carry a useless or even counterproductive fix.\n"
+    "FIRST decide ONE thing from the record: did you actually TAKE an action consistent with the strategy?\n"
+    "A) You DID take it — now score its effect:\n"
+    "   - 'helped': it improved the outcome (a failure avoided, a loop broken, progress unblocked, uncertainty cut).\n"
+    "   - 'neutral': nothing meaningfully changed, OR it added effort/cost with no matching payoff (a fix that "
+    "'works' only by doing far more work belongs here).\n"
+    "   - 'hurt': it made things WORSE — a NEW failure it introduced, or a wasted detour it caused.\n"
+    "   - 'inconclusive': you applied it, but the record does NOT let you tie the outcome to THIS step (the "
+    "pursuit succeeded or failed for reasons of its own difficulty or an external blocker, not clearly because "
+    "of this step). Application is CONFIRMED; the effect is simply unscorable. Use this rather than forcing "
+    "helped/hurt onto an outcome you cannot attribute — and rather than 'untested', since the step WAS taken.\n"
+    "B) You did NOT take it — 'not_applied': the record shows you ignored the step and continued the same "
+    "failing approach, never switched methods, or kept calling a blocked/failing tool. The step is UNUSED. A "
+    "step you never took CANNOT have hurt you: the failure simply recurring is evidence the PATTERN held (the "
+    "separate accuracy question), not that this unused step was harmful. NEVER score an ignored step 'hurt' — "
+    "'hurt' is strictly for a step you DID take that then backfired.\n"
+    "C) The record is SILENT on whether you took it at all — 'untested' (a genuine no-evidence case). Prefer "
+    "'not_applied' over 'untested' when there is positive sign the step was skipped; prefer 'inconclusive' over "
+    "'untested' when there is positive sign it was taken.\n"
+    "Judge the step's MOST RECENT application. If the only sign of success is an OLD episode that predates this "
+    "situation — with no fresh evidence the step was applied again and worked THIS time — do not score 'helped' "
+    "(use 'inconclusive' or 'untested' per above; don't credit a stale win to a new attempt).\n"
+    "Optionally add a one-line `reason`. Be conservative and honest — only 'helped'/'neutral'/'hurt' move the "
+    "step's track record, so reserve them for applications whose effect you can actually attribute."
 )
 _EFFICACY_SCHEMA = {
     "type": "object",

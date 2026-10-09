@@ -1522,6 +1522,34 @@ async def test_record_efficacy_untested_stamps_but_is_not_a_trial():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("label", ["inconclusive", "not_applied"])
+async def test_record_efficacy_applied_split_labels_stamp_but_dont_count(label):
+    # The judge-labelling fix: 'inconclusive' (applied, unattributable) and 'not_applied' (never taken) are
+    # BOTH valid verdicts and BOTH non-counting — they must stamp for observability yet never move the score.
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="drift", subject="x", corrective_strategy="[verify] y")
+    iid = await refl.record_influence(pool, "m", "drift", "x",
+                                      action_ref="t", rung="modulate", confidence=0.5)
+    assert await refl.record_efficacy(pool, iid, label) is True
+    assert pool.influences[iid]["efficacy"] == label                   # stamped
+    track = await refl.corrective_efficacy(pool, "m", "drift", "x")
+    assert track["trials"] == 0 and track["rate"] is None              # not a trial
+
+
+def test_efficacy_taxonomy_invariants():
+    # Guardrails the whole fix rests on: the two new labels are valid; only helped/neutral/hurt are TRIALS;
+    # 'inconclusive' counts as APPLIED (behavioural yes) while 'not_applied'/'untested' do not; and the
+    # prompt forces the taken-vs-not gate the old prose failed to carry across models.
+    assert "inconclusive" in refl._VALID_EFFICACY and "not_applied" in refl._VALID_EFFICACY
+    assert set(refl._EFFICACY_TRIAL) == {"helped", "neutral", "hurt"}   # unchanged — new labels never bump
+    assert "inconclusive" in refl._EFFICACY_APPLIED and "not_applied" not in refl._EFFICACY_APPLIED
+    assert "untested" not in refl._EFFICACY_APPLIED
+    assert set(refl._EFFICACY_SCHEMA["properties"]["verdicts"]["items"]
+               ["properties"]["efficacy"]["enum"]) == set(refl._VALID_EFFICACY)
+    assert "not_applied" in refl._EFFICACY_SYSTEM and "inconclusive" in refl._EFFICACY_SYSTEM
+
+
+@pytest.mark.asyncio
 async def test_record_efficacy_sibling_stamps_without_counting():
     # One strategy trial per hunch per pass — a sibling influence records the verdict but does NOT re-count.
     pool = _Pool()
