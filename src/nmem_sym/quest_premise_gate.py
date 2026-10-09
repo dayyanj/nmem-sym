@@ -180,7 +180,10 @@ async def _evaluate_inner(pool, embedding, *, objective, owner_scope, source_typ
         if not math.isfinite(sim) or sim < thr:    # non-finite sim must ADMIT, not slip past `<` (P2 #1)
             _counters["below_threshold"] += 1
             return None
-        if verdict != V_FALSE:                      # nearest premise is TRUE/UNKNOWN/unverdicted → admit
+        if verdict != V_FALSE:                      # nearest premise is TRUE/UNKNOWN/NOT_CHECKABLE/unverdicted
+            # INVARIANT: ONLY a decisive PREMISE_FALSE suppresses. Every other verdict admits — including the
+            # Slice-2c PREMISE_NOT_CHECKABLE (an aspirational/internal premise is not refutable, so a goal
+            # near one is never collateral-suppressed). This is why Slice 2c needed no gate code change.
             _counters["other_verdict"] += 1
             return None
         premise_id = int(row["id"])

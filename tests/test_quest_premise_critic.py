@@ -86,6 +86,13 @@ async def test_record_verdict_off_is_noop(_reset, monkeypatch):
     assert ok is False and qpc.counters()["disabled_skips"] == 1
 
 
+def test_not_checkable_is_a_valid_verdict():
+    # Slice 2c: the scope verdict must be accepted by the recorder — else a host that concludes
+    # NOT_CHECKABLE against an old sym module is rejected before stamping a cursor (the R1#6 skew).
+    assert qpc.V_NOT_CHECKABLE == "PREMISE_NOT_CHECKABLE"
+    assert qpc.V_NOT_CHECKABLE in qpc._VALID_VERDICTS
+
+
 # ── DSN-gated integration ───────────────────────────────────────────────────────────────────────────
 _DSN = os.environ.get("NMEM_SYM_TEST_DSN")
 pytestmark_db = pytest.mark.skipif(not _DSN, reason="set NMEM_SYM_TEST_DSN to a throwaway Postgres")
@@ -238,6 +245,44 @@ async def test_record_verdict_streak_and_reset(_reset, monkeypatch):
         assert row2["verdict"] == "SELF_GENERATED_ONLY" and row2["consecutive_unknown"] == 0
         assert abs(row2["verdict_confidence"] - 0.9) < 1e-6
         assert qpc.counters()["verdicts_recorded"] == 3
+    finally:
+        async with pool.acquire() as c:
+            await c.execute("DROP TABLE IF EXISTS quest_premise, quest_premise_observation")
+        await pool.close()
+
+
+@pytest.mark.asyncio
+@pytestmark_db
+async def test_not_checkable_persists_resets_streak_and_ttl_queued(_reset, monkeypatch):
+    # Slice 2c (R1#6 cross-package path + queue semantics): a PREMISE_NOT_CHECKABLE recorded via the sym
+    # recorder persists, stamps both cursors, RESETS the UNKNOWN streak, and is re-queued only after the TTL
+    # (NOT the short UNKNOWN backoff) — it is decisive for the queue while the gate treats it as
+    # non-suppressing (the gate side is covered in test_quest_premise_gate).
+    monkeypatch.setattr(sym_config.settings, "quest_premise_critic_shadow", True)
+    pool = await _fresh_pool()
+    try:
+        emb = _Emb()
+        now = datetime(2026, 10, 8, 12, 0, tzinfo=timezone.utc)
+        pid = await qpc.assign_premise(pool, emb, proposal_id="n1", description="Spwig skill", owner_scope="o")
+        assert await qpc.record_premise_verdict(pool, premise_id=pid, verdict="UNKNOWN", now=now)  # build a streak
+        assert await qpc.record_premise_verdict(pool, premise_id=pid, verdict=qpc.V_NOT_CHECKABLE,
+                                                now=now + timedelta(hours=1))
+        async with pool.acquire() as c:
+            row = await c.fetchrow("SELECT verdict, consecutive_unknown, verdict_at, last_premise_check_at "
+                                   "FROM quest_premise WHERE id=$1", pid)
+        assert row["verdict"] == "PREMISE_NOT_CHECKABLE"
+        assert row["consecutive_unknown"] == 0            # decisive → streak reset (not an UNKNOWN)
+        assert row["verdict_at"] is not None and row["last_premise_check_at"] is not None
+        # inside the TTL window → NOT re-queued (not force-requeued like an UNKNOWN on short backoff)
+        soon = now + timedelta(hours=2)
+        pend = await qpc.premises_pending_grounding(pool, owner_scope="o", ttl_hours=168,
+                                                    backoff_base_hours=1, now=soon)
+        assert pid not in [r["id"] for r in pend]
+        # after the TTL it becomes eligible again (self-heal re-classification)
+        later = now + timedelta(hours=200)
+        pend2 = await qpc.premises_pending_grounding(pool, owner_scope="o", ttl_hours=168,
+                                                     backoff_base_hours=1, now=later)
+        assert pid in [r["id"] for r in pend2]
     finally:
         async with pool.acquire() as c:
             await c.execute("DROP TABLE IF EXISTS quest_premise, quest_premise_observation")

@@ -25,6 +25,7 @@ caller. OFF (``quest_premise_critic_shadow`` false) → every entrypoint is a no
 Verdict vocabulary — Slice 2a (read-only grounding, Slice 2b outward adds the rest):
   EXTERNALLY_CORROBORATED · SELF_GENERATED_ONLY · UNKNOWN   (2a: corroboration status, NOT truth)
   PREMISE_FALSE · PREMISE_TRUE_WALLED · PREMISE_TRUE_OPEN   (2b outward: actual refutation)
+  PREMISE_NOT_CHECKABLE                                     (2c: not an externally-checkable claim)
 """
 from __future__ import annotations
 
@@ -44,8 +45,14 @@ V_UNKNOWN = "UNKNOWN"
 V_FALSE = "PREMISE_FALSE"            # Slice 2b (outward) only
 V_TRUE_WALLED = "PREMISE_TRUE_WALLED"
 V_TRUE_OPEN = "PREMISE_TRUE_OPEN"
+# Slice 2c: a premise that is NOT an externally-checkable factual claim (an internal cognitive state, an
+# aspirational skill goal, or a bare procedural step) — so the outward probe cannot refute it. NON-DECISIVE
+# for the K1.1a gate (only V_FALSE suppresses), but DECISIVE for the queue (re-probed only after the TTL,
+# not on the short UNKNOWN backoff). Distinct from UNKNOWN ("couldn't resolve") — this is "not the kind of
+# claim a lookup can settle."
+V_NOT_CHECKABLE = "PREMISE_NOT_CHECKABLE"
 _VALID_VERDICTS = frozenset({V_CORROBORATED, V_SELF_ONLY, V_UNKNOWN,
-                             V_FALSE, V_TRUE_WALLED, V_TRUE_OPEN})
+                             V_FALSE, V_TRUE_WALLED, V_TRUE_OPEN, V_NOT_CHECKABLE})
 
 _BACKOFF_CAP = 6   # exponential-backoff exponent cap (2^6 = 64× the base interval, then flat)
 
@@ -186,7 +193,10 @@ async def assign_premise(
                             (owner_scope, centroid_emb, representative_text, first_seen, updated_at)
                         VALUES ($1, $2::vector, $3, $4, $4)
                         RETURNING id
-                        """, owner, vec, text[:500], asof))
+                        """, owner, vec, text[:2000], asof))  # Slice 2c: store fuller text so the outward
+                        # probe sees any factual prerequisite past the old 500-char cap (clustering/embedding
+                        # already use the FULL text, so a larger stored representative changes neither). The
+                        # host probe additionally refuses NOT_CHECKABLE on a >=500-char (legacy) representative.
                     _counters["clustered_new"] += 1
                 # the immutable proposal→premise map. ON CONFLICT guards a concurrent-insert race; the bump
                 # fires ONLY when THIS call actually inserted the mapping (RETURNING id non-null).

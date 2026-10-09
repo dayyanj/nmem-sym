@@ -183,6 +183,27 @@ async def test_true_open_and_below_threshold_admit(_reset, monkeypatch):
 
 @pytest.mark.asyncio
 @pytestmark_db
+async def test_not_checkable_nearest_cluster_admits(_reset, monkeypatch):
+    # Slice 2c: a PREMISE_NOT_CHECKABLE nearest cluster must NEVER suppress — only PREMISE_FALSE does. An
+    # aspirational/internal premise the critic (correctly) could not refute must not block a goal near it.
+    monkeypatch.setattr(sym_config.settings, "quest_premise_critic_shadow", True)
+    monkeypatch.setattr(sym_config.settings, "quest_premise_gate_shadow", True)
+    monkeypatch.setattr(sym_config.settings, "quest_premise_gate_enforce", True)
+    pool = await _fresh_pool()
+    try:
+        await _seed_cluster(pool, proposal_id="p1", desc="spwig skill mastery", owner="michelle",
+                            verdict=qpc.V_NOT_CHECKABLE)
+        out = await qpg.evaluate(pool, _vec("spwig"), objective="spwig skill thing", owner_scope="michelle")
+        assert out is None and qpg.counters()["other_verdict"] == 1   # nearest is NOT_CHECKABLE → admit
+    finally:
+        async with pool.acquire() as c:
+            await c.execute("DROP TABLE IF EXISTS quest_premise, quest_premise_observation, "
+                            "quest_premise_gate_observation")
+        await pool.close()
+
+
+@pytest.mark.asyncio
+@pytestmark_db
 async def test_no_cluster_for_owner_admits(_reset, monkeypatch):
     monkeypatch.setattr(sym_config.settings, "quest_premise_critic_shadow", True)
     monkeypatch.setattr(sym_config.settings, "quest_premise_gate_shadow", True)
