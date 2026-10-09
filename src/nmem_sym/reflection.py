@@ -1812,9 +1812,12 @@ async def _strategy_application_evidence(pool, owner_agent: str, applications) -
             r = await pool.fetchrow(
                 "SELECT g.status AS gstatus, left(g.objective, 160) AS objective, "
                 "  e.outcome_status, e.status AS estatus, left(e.lessons, 240) AS lessons, "
-                "  left(e.error_text, 160) AS error_text, e.verification_reason "
+                "  left(e.error_text, 160) AS error_text, e.verification_reason, "
+                "  left(e.actual_outcome, 300) AS actual_outcome, "      # carries the Slice-A action trace
+                "  left(e.attempted_strategy, 240) AS attempted_strategy "  # carries the Slice-B pre-outcome intent
                 "FROM symbol_goals g "
-                "LEFT JOIN LATERAL (SELECT outcome_status, status, lessons, error_text, verification_reason "
+                "LEFT JOIN LATERAL (SELECT outcome_status, status, lessons, error_text, verification_reason, "
+                "                          actual_outcome, attempted_strategy "
                 "                   FROM symbol_episodes ep WHERE ep.goal_id = g.id "
                 "                     AND ep.created_at >= to_timestamp($2) "
                 "                   ORDER BY ep.created_at ASC LIMIT 1) e ON TRUE "
@@ -1835,6 +1838,19 @@ async def _strategy_application_evidence(pool, owner_agent: str, applications) -
         extra = (r["verification_reason"] or r["error_text"] or r["lessons"] or "").strip().replace(chr(10), " ")
         if extra:
             line += f"; {extra}"
+        # Slice A — ATTRIBUTION: the ordered actions actually taken (nmem-act now trails an
+        # '— actions: tool(arg), …' trace on actual_outcome). This is what lets the judge decide whether
+        # the corrective step was TAKEN (helped/neutral/hurt) vs merely co-present with a success it can't
+        # attribute ('inconclusive'). Appended verbatim; the judge matches the step against these actions.
+        did = (r["actual_outcome"] or "").strip().replace(chr(10), " ")
+        if did:
+            line += f" [did: {did}]"
+        # Slice B — the PRE-OUTCOME intent (only when the adherence probe actually ran; otherwise the field
+        # is just the action_type fallback, which is noise here). Surfaced so the judge can CROSS-CHECK the
+        # agent's prediction against the [did:] trace — a claim the trace contradicts must not score 'helped'.
+        said = (r["attempted_strategy"] or "").strip().replace(chr(10), " ")
+        if said.startswith("pre-outcome intent"):
+            line += f" [said: {said}]"
         out[(gid, after)] = line
     return out
 
@@ -1844,11 +1860,29 @@ _EFFICACY_SYSTEM = (
     "You are judging whether a CORRECTIVE STEP you had given yourself actually HELPED — a question SEPARATE "
     "from whether the underlying pattern was real. For each item you have: the pattern you'd noticed about "
     "yourself (`observation`), the concrete corrective step you offered yourself (`strategy`), where it was "
-    "actually applied and what came of it (`applied` — the pursuit(s) this step rode into and their outcome; "
-    "may be empty), and your recent reasoning record. When `applied` is present, weigh it FIRST — it is the "
-    "direct outcome of using this step. Judge the STEP's USEFULNESS, NOT the pattern's accuracy — a perfectly "
-    "real pattern can carry a useless or even counterproductive fix.\n"
-    "FIRST decide ONE thing from the record: did you actually TAKE an action consistent with the strategy?\n"
+    "actually applied and what came of it (`applied` — the pursuit(s) this step rode into, each with its "
+    "outcome AND a `[did: …]` trace of the ordered tool actions you actually took, e.g. "
+    "`[did: … — actions: read_file(path=project_map), grep(pattern=foo)]`; may be empty), and your recent "
+    "reasoning record. When `applied` is present, weigh it FIRST — it is the direct outcome of using this "
+    "step. Judge the STEP's USEFULNESS, NOT the pattern's accuracy — a perfectly real pattern can carry a "
+    "useless or even counterproductive fix.\n"
+    "FIRST decide ONE thing from the record: did you actually TAKE an action consistent with the strategy? "
+    "Use the `[did: …]` action trace as the primary evidence — match the strategy against those concrete "
+    "actions (a step 'cross-reference the path against project_map' is TAKEN if the trace shows a "
+    "read/lookup of that map; 'switch to a public-access tool' is TAKEN if the tool actually changed). If an "
+    "action consistent with the step appears in the trace, the step WAS taken — do not retreat to "
+    "'inconclusive' merely because the pursuit's success had other contributing causes; attribute what the "
+    "trace supports. If the trace shows you did something ELSE and never the step, it was NOT taken — UNLESS "
+    "the trace ends with a '…(+N)' marker, which means it is TRUNCATED and N further actions are not shown: "
+    "then do NOT infer the step was skipped from its absence (the step may be among the omitted actions) — "
+    "prefer 'inconclusive' over 'not_applied' in that case.\n"
+    "A `[said: pre-outcome intent …]` note (when present) is what you PREDICTED you'd prioritise, recorded "
+    "BEFORE you knew the outcome. Treat it as a hypothesis to VERIFY against the `[did: …]` trace, not as "
+    "proof: if the trace confirms the predicted step was taken, score its effect; if you claimed a step the "
+    "trace does NOT bear out (you may have followed your own looser reading of it) that is a mismatch — score "
+    "'not_applied' or 'inconclusive', NEVER 'helped'. The objective trace always wins over the stated intent. "
+    "For a REASONING-shaped step that leaves no tool footprint, the intent is your only signal: credit it "
+    "only if the outcome is consistent with it and nothing in the trace contradicts it.\n"
     "A) You DID take it — now score its effect:\n"
     "   - 'helped': it improved the outcome (a failure avoided, a loop broken, progress unblocked, uncertainty cut).\n"
     "   - 'neutral': nothing meaningfully changed, OR it added effort/cost with no matching payoff (a fix that "
@@ -1907,7 +1941,11 @@ async def _llm_judge_efficacy(backends: list, model: str, items: list[dict], dig
     for i, it in enumerate(items):
         entry = {"i": i, "observation": str(it.get("observation") or "")[:_FIELD_CAP],
                  "strategy": str(it.get("strategy") or "")[:_FIELD_CAP]}
-        applied = str(it.get("applied") or "")[:_FIELD_CAP * 2]   # outcome evidence earns a larger cap
+        # `applied` now carries the attribution evidence (objective + outcome + the Slice-A `[did:]` action
+        # trace + the Slice-B `[said:]` pre-outcome intent). It earns the LARGEST cap so the freshest
+        # application's trace AND intent both survive serialization — a 600-char cap dropped the trailing
+        # `[said:]` entirely, blinding the cross-check (codex P2). The whole-item budget still bounds the batch.
+        applied = str(it.get("applied") or "")[:_FIELD_CAP * 4]
         if applied:
             entry["applied"] = applied
         enc = len(_json.dumps(entry))

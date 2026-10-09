@@ -5231,6 +5231,71 @@ class SymbolBridge:
                                               + "\n".join(lines))
         return out
 
+    async def reflection_adherence_probe(self, objective: str, steps_block: str) -> str:
+        """Phase 2.8 Slice B — the PRE-OUTCOME, friction-first adherence probe (Michelle's co-design).
+        Given the corrective ``steps_block`` just injected into a pursuit (from reflection_step_propositions)
+        and the ``objective`` about to be pursued, make ONE small LLM call BEFORE dispatch — while the outcome
+        is still unknown — asking which step the agent will prioritise and which is hardest/least relevant here.
+        Framed friction-first precisely because a prediction/commitment is far harder to fake than a post-hoc
+        'yes I followed it' justification coloured by a known success (hindsight bias). The returned one-line
+        intent is stamped onto the pursuit and later surfaced to the efficacy judge, which CROSS-CHECKS it
+        against Slice A's objective tool trace (a claim the trace contradicts is never scored 'helped').
+        Inert unless reflection_adherence_probe_enabled; fail-open → '' (never blocks a pursuit)."""
+        import httpx
+        if not config.settings.reflection_adherence_probe_enabled:
+            return ""
+        if not (objective or "").strip() or not (steps_block or "").strip():
+            return ""
+        backends = self._graph.vllm_backends or config.settings.vllm_backends
+        model = self._graph.vllm_model or config.settings.vllm_model
+        if not backends:
+            return ""
+        system = (
+            "You are about to work on a task, and you've just been given some guidance for it (below). "
+            "You do NOT yet know how it will turn out — answer as a PREDICTION, not a justification. Be "
+            "honest about friction; naming what is hard or irrelevant is more useful than claiming you'll "
+            "follow everything. In one line each:\n"
+            "- prioritize: the SINGLE piece of guidance you will actually lead with here, named concretely.\n"
+            "- friction: the piece that is hardest to apply to THIS task, or that seems least relevant — or "
+            "'none' if genuinely none. Don't flatter the guidance.")
+        user = f"The task:\n{objective.strip()[:400]}\n\nThe guidance you were given:\n{steps_block.strip()[:900]}"
+        schema = {"type": "object", "properties": {
+            "prioritize": {"type": "string"}, "friction": {"type": "string"}},
+            "required": ["prioritize", "friction"]}
+        try:
+            timeout_s = getattr(self._config, "llm_reasoning_timeout_ms", 8000) / 1000
+        except Exception:  # noqa: BLE001
+            timeout_s = 8.0
+        try:
+            async with httpx.AsyncClient() as client:
+                async with viz_llm("adherence_probe", REGION_PREFRONTAL, model=model):
+                    resp = await client.post(
+                        f"{backends[0]}/chat/completions",
+                        json={"model": model,
+                              "messages": [{"role": "system", "content": system},
+                                           {"role": "user", "content": user}],
+                              "temperature": 0.2, "max_tokens": 160,
+                              "chat_template_kwargs": {"enable_thinking": False},
+                              "response_format": {"type": "json_schema", "json_schema": {
+                                  "name": "adherence_probe", "schema": schema}}},
+                        timeout=timeout_s)
+                    resp.raise_for_status()
+                    await viz_record_usage(resp.json().get("usage"), model=model)
+            import json as _json
+            content = (resp.json()["choices"][0]["message"].get("content") or "").strip()
+            if content.startswith("```"):
+                content = content.strip("`")
+                content = content[4:] if content.startswith("json") else content
+            data = _json.loads(content)
+            prio = str(data.get("prioritize") or "").strip().replace(chr(10), " ")[:200]
+            fric = str(data.get("friction") or "").strip().replace(chr(10), " ")[:200]
+            if not prio and not fric:
+                return ""
+            return f"pre-outcome intent — prioritise: {prio or '(unstated)'}; friction: {fric or '(none stated)'}"
+        except Exception as e:  # noqa: BLE001 — the probe is additive; absence just means no self-report evidence
+            log.debug("reflection_adherence_probe failed: %s", e)
+            return ""
+
     async def _recent_engaged_node_ids(self, *, rows: int = 20, cap: int = 60) -> list[int]:
         """Union of the nodes activated over the most recent turns (the surfacing ledger) —
         the agent's CURRENT situation for the situated wake narrative. Best-effort → []."""

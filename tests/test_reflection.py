@@ -198,7 +198,9 @@ class _Pool:
             return {"gstatus": g.get("status"), "objective": g.get("objective"),
                     "outcome_status": ep.get("outcome_status"), "estatus": ep.get("status"),
                     "lessons": ep.get("lessons"), "error_text": ep.get("error_text"),
-                    "verification_reason": ep.get("verification_reason")}
+                    "verification_reason": ep.get("verification_reason"),
+                    "actual_outcome": ep.get("actual_outcome"),              # Slice A trace
+                    "attempted_strategy": ep.get("attempted_strategy")}      # Slice B pre-outcome intent
         if "FOR UPDATE" in sql and "consolidated_procedure_id FROM symbol_self_observations" in sql:  # 2.5a mint lock
             r = self.rows.get((args[0], args[1], args[2]))
             if r is None:
@@ -1612,6 +1614,40 @@ async def test_efficacy_judge_prompt_never_truncates_an_item(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_efficacy_judge_applied_budget_preserves_did_and_said(monkeypatch):
+    # codex P2: the `applied` evidence carries BOTH the Slice-A [did:] trace AND the Slice-B [said:] intent;
+    # the (previously 600-char) field cap dropped the trailing [said:], blinding the cross-check. Assert the
+    # freshest application's trace AND intent both survive serialization into the judge request.
+    import json as _json
+    import httpx
+    captured = {}
+
+    class _Resp:
+        def raise_for_status(self): pass
+        def json(self):
+            return {"choices": [{"message": {"content": _json.dumps({"verdicts": []})}}]}
+
+    class _Client:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def post(self, url, **kw):
+            captured["prompt"] = kw["json"]["messages"][1]["content"]
+            return _Resp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: _Client())
+    applied = ("pursuit of '" + "obj " * 30 + "' → achieved"
+               + " [did: 3 tool call(s), 3 succeeded — actions: read_file(path=project_map), grep(pattern=x)]"
+               + " [said: pre-outcome intent — prioritise: cross-ref project_map; friction: none]")
+    await refl._llm_judge_efficacy(["http://x"], "model",
+                                   [{"observation": "o", "strategy": "[verify] s", "applied": applied}],
+                                   {"episodes": [{"id": 1}]}, 5.0)
+    blob = captured["prompt"].split("one verdict per `i`):\n", 1)[1]
+    parsed = _json.loads(blob)
+    assert "[did:" in parsed[0]["applied"] and "read_file(path=project_map)" in parsed[0]["applied"]
+    assert "[said:" in parsed[0]["applied"] and "cross-ref project_map" in parsed[0]["applied"]  # tail survives
+
+
+@pytest.mark.asyncio
 async def test_resolver_captures_efficacy_alongside_accuracy(monkeypatch):
     # End-to-end 2.3c: one resolver pass scores ACCURACY (moves belief when live) AND, separately, EFFICACY
     # (never moves belief). Accuracy 'confirmed' but efficacy 'neutral' — the two signals are independent.
@@ -1671,6 +1707,29 @@ async def test_strategy_application_evidence_builds_outcome_line():
     assert "Investigate the under-confidence pattern" in ev[(4013, 50.0)]
     assert "achieved" in ev[(4013, 50.0)] and "decompose clarified" in ev[(4013, 50.0)]
     assert await refl._strategy_application_evidence(pool, "m", []) == {}           # empty → no query
+
+
+@pytest.mark.asyncio
+async def test_strategy_evidence_surfaces_slice_a_trace_and_slice_b_intent():
+    # Slice A: the [did: …] action trace (from actual_outcome) is surfaced so the judge can ATTRIBUTE.
+    # Slice B: the [said: …] pre-outcome intent is surfaced ONLY when the probe actually ran (prefix guard) —
+    # a bare action_type fallback (probe off) is noise and must NOT be surfaced.
+    pool = _Pool()
+    pool.goals[1] = {"owner_agent": "m", "status": "achieved", "objective": "map the repo"}
+    pool.episodes.append({"goal_id": 1, "created_at": 100.0, "status": "success", "outcome_status": "success",
+                          "actual_outcome": "3 tool call(s), 3 succeeded — actions: read_file(path=project_map)",
+                          "attempted_strategy": "pre-outcome intent — prioritise: cross-ref project_map; friction: none"})
+    line = (await refl._strategy_application_evidence(pool, "m", [(1, 50.0)]))[(1, 50.0)]
+    assert "[did:" in line and "read_file(path=project_map)" in line        # A: trace surfaced
+    assert "[said:" in line and "cross-ref project_map" in line             # B: intent surfaced (probe ran)
+
+    pool2 = _Pool()
+    pool2.goals[2] = {"owner_agent": "m", "status": "achieved", "objective": "x"}
+    pool2.episodes.append({"goal_id": 2, "created_at": 100.0, "status": "success", "outcome_status": "success",
+                           "actual_outcome": "1 tool call(s), 1 succeeded",
+                           "attempted_strategy": "pursue_knowledge"})         # probe OFF → bare action_type
+    line2 = (await refl._strategy_application_evidence(pool2, "m", [(2, 50.0)]))[(2, 50.0)]
+    assert "[said:" not in line2                                            # action_type fallback NOT surfaced
 
 
 @pytest.mark.asyncio
