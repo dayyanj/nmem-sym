@@ -1,4 +1,4 @@
--- 059: Guard (Integrated Agency, Phase 2.4a) — record the corrective step ACTUALLY injected per influence.
+-- 078 (renumbered from a DUPLICATE 059 — collided with 059_demote_unreciprocated_moltbook_bonds on fresh bootstrap; ADD COLUMN IF NOT EXISTS is idempotent + order-independent, so moved to the free tail slot): Guard (Integrated Agency, Phase 2.4a) — record the corrective step ACTUALLY injected per influence.
 --
 -- The efficacy signal (2.3c) asks "did the corrective step help?" — so it must score the step that was
 -- actually SHOWN at the decision, not whatever strategy the observation happens to carry at resolution time.
