@@ -1,4 +1,4 @@
--- 053: Probe proposals (Integrated Agency, Phase 2.2 — the Probe rung).
+-- 079: Probe proposals (Integrated Agency, Phase 2.2 — the Probe rung).
 --
 -- The autonomous probe cycle picks UNSTABLE-MIDDLE self-observations (moderate confidence AND semantically
 -- near a failure cluster — the edges where the agent is most likely to be "fluently wrong") and designs a
