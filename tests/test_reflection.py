@@ -13,6 +13,14 @@ from nmem_sym import config
 import nmem_sym.reflection as refl
 
 
+@pytest.fixture(autouse=True)
+def _neutralize_resolve_grace(monkeypatch):
+    # The judging tests seed influences at "now" and resolve them immediately; the prod 30-min grace floor
+    # (reflection_resolve_grace_s) would exclude them. Zero it here so those tests exercise the JUDGING logic;
+    # the dedicated fresh-first test sets a positive grace explicitly to prove the floor.
+    monkeypatch.setattr(config.settings, "reflection_resolve_grace_s", 0.0)
+
+
 class _Pool:
     """Stateful fake for the self-observation store (keyed (owner, kind, subject)) + the Phase-2.0
     influence ledger (keyed by id). Branches on the SQL so both tables share one fake."""
@@ -94,6 +102,12 @@ class _Pool:
             r = self.rows.get((owner, kind, subject))
             if r is not None:
                 r.update(strength=new, evidence_count=count, status=status, last_reinforced=now)
+        elif "SET cause='abstain'" in sql and "created_at < $3" in sql:       # fresh-first expire sweep
+            owner, now, floor = args
+            for inf in self.influences.values():
+                if (inf["owner_agent"] == owner and inf["rung"] in ("surface", "modulate", "guard")
+                        and inf["cause"] is None and (inf.get("created_at") or 0) < floor):
+                    inf.update(cause="abstain", resolved_at=now)
         elif "UPDATE symbol_self_observation_influences SET cause" in sql:    # resolve_influence (ledger-only)
             iid, cause, delta, applied, now = args
             inf = self.influences.get(iid)
@@ -277,10 +291,14 @@ class _Pool:
             return [{c: e.get(c) for c in _cols} for e in rows]        # _gather_reasoning_digest: full episode
         if "JOIN symbol_self_observations" in sql:                            # resolve_surface_influences
             owner, limit = args[0], args[1]
+            fresh = "ORDER BY i.created_at DESC" in sql                       # fresh-first mode
+            floor = args[2] if (fresh and len(args) > 2) else None            # grace floor (now - grace)
             out = []
             for inf in self.influences.values():
                 if (inf["owner_agent"] == owner and inf["rung"] in ("surface", "modulate", "guard")
                         and inf["cause"] is None):
+                    if floor is not None and (inf.get("created_at") or 0) > floor:
+                        continue                                             # too fresh — pursuit may be in-flight
                     obs = self.rows.get((owner, inf["obs_kind"], inf["obs_subject"]))
                     if obs is None:                                          # JOIN drops a missing hunch
                         continue
@@ -289,7 +307,10 @@ class _Pool:
                                 "action_ref": inf.get("action_ref"), "created_at": inf.get("created_at"),
                                 "observation": obs.get("observation"), "reasoning": obs.get("reasoning"),
                                 "injected_strategy": inf.get("injected_strategy")})
-            return sorted(out, key=lambda r: r["id"])[:limit]
+            # fresh-first: newest created_at first; legacy: oldest id first.
+            out.sort(key=(lambda r: (r.get("created_at") or 0)) if fresh else (lambda r: r["id"]),
+                     reverse=fresh)
+            return out[:limit]
         if "FROM symbol_probe_proposals" in sql and "interference = 'low'" in sql:   # run_probe_execution
             owner, limit = args[0], args[1]
             props = [p for p in self.proposals.values()
@@ -1682,6 +1703,84 @@ async def test_resolver_captures_efficacy_alongside_accuracy(monkeypatch):
     assert track["trials"] == 1 and track["score"] == 0.0            # neutral → a trial worth 0
 
 
+@pytest.mark.asyncio
+async def test_resolver_fresh_first_judges_newest_skips_in_flight_and_expires_stale(monkeypatch):
+    # Phase 2.8 resolver-freshness: judge the NEWEST resolvable influence first (so warm, evidence-bearing
+    # pursuits get scored instead of a stale backlog), DON'T judge a too-fresh (maybe in-flight) one, and
+    # SWEEP the dead-old tail to 'abstain' so it stops clogging the queue.
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", False)
+    monkeypatch.setattr(config.settings, "reflection_resolve_fresh_first", True)
+    monkeypatch.setattr(config.settings, "reflection_resolve_grace_s", 1000.0)     # must age past this
+    monkeypatch.setattr(config.settings, "reflection_resolve_expire_s", 5000.0)    # older than this → abstain
+    now = time.time()
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="x", strength=0.6, corrective_strategy="[verify] v")
+    ids = {}
+    for tag, ref, age in [("stale", "pursuit:1:a", 6000), ("mid", "pursuit:2:b", 2000),
+                          ("fresh", "pursuit:3:c", 100)]:
+        iid = await refl.record_influence(pool, "m", "bias", "x", action_ref=ref,
+                                          rung="modulate", confidence=0.5, strategy="[verify] v")
+        pool.influences[iid]["created_at"] = now - age        # control age directly
+        ids[tag] = iid
+
+    judged = {"strategies": []}
+
+    async def fake_judge(backends, model, hunches, digest, timeout_s):
+        return {i: {"verdict": "confirmed", "reason": None} for i in range(len(hunches))}
+
+    async def fake_eff(backends, model, items, digest, timeout_s):
+        judged["strategies"].append(len(items))
+        return {i: {"efficacy": "helped", "reason": "r"} for i in range(len(items))}
+
+    async def fat_digest(pool_, owner, **k):
+        return {"episodes": [{"id": i} for i in range(5)], "calibration": {"confirmed": {"n": 3}}}
+
+    monkeypatch.setattr(refl, "_llm_judge_hunches", fake_judge)
+    monkeypatch.setattr(refl, "_llm_judge_efficacy", fake_eff)
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", fat_digest)
+    # max_items=1 → only the single NEWEST eligible (the 'mid' one; 'fresh' is within grace, 'stale' expired)
+    await refl.resolve_surface_influences(pool, "m", ["http://x"], "model", max_items=1)
+
+    assert pool.influences[ids["stale"]]["cause"] == "abstain"         # expired, not judged
+    assert pool.influences[ids["mid"]]["cause"] == "confirmed"         # the newest ELIGIBLE → judged
+    assert pool.influences[ids["fresh"]]["cause"] is None              # too fresh (within grace) → left pending
+
+
+@pytest.mark.asyncio
+async def test_resolver_legacy_oldest_first_when_flag_off(monkeypatch):
+    # Flag off → legacy oldest-first, no expiry (byte-identical to pre-2.8).
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", False)
+    monkeypatch.setattr(config.settings, "reflection_resolve_fresh_first", False)
+    now = time.time()
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="x", strength=0.6, corrective_strategy="[verify] v")
+    old = await refl.record_influence(pool, "m", "bias", "x", action_ref="pursuit:1:a",
+                                      rung="modulate", confidence=0.5, strategy="[verify] v")
+    new = await refl.record_influence(pool, "m", "bias", "x", action_ref="pursuit:2:b",
+                                      rung="modulate", confidence=0.5, strategy="[verify] v")
+    pool.influences[old]["created_at"] = now - 9999          # ancient — would be expired if fresh_first on
+    pool.influences[new]["created_at"] = now - 10
+
+    async def fake_judge(backends, model, hunches, digest, timeout_s):
+        return {i: {"verdict": "confirmed", "reason": None} for i in range(len(hunches))}
+
+    async def fat_digest(pool_, owner, **k):
+        return {"episodes": [{"id": i} for i in range(5)], "calibration": {"confirmed": {"n": 3}}}
+
+    monkeypatch.setattr(refl, "_llm_judge_hunches", fake_judge)
+    monkeypatch.setattr(refl, "_llm_judge_efficacy",
+                        lambda *a, **k: _async_none())
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", fat_digest)
+    await refl.resolve_surface_influences(pool, "m", ["http://x"], "model", max_items=1)
+    assert pool.influences[old]["cause"] == "confirmed"               # OLDEST judged first (legacy)
+    assert pool.influences[new]["cause"] is None                      # not reached
+    assert pool.influences[old]["cause"] != "abstain"                 # NOT expired when flag off
+
+
+async def _async_none():
+    return None
+
+
 def test_goal_id_from_action_ref():
     # 2.3c+: the host encodes the goal id so the resolver can trace a step to its pursuit's outcome.
     assert refl._goal_id_from_action_ref("pursuit:4013:deadbeef") == 4013
@@ -1790,6 +1889,45 @@ async def test_resolver_feeds_pursuit_outcome_to_efficacy_judge(monkeypatch):
     assert "achieved" in seen["applied"]
     track = await refl.corrective_efficacy(pool, "m", "calibration", "under-confidence")
     assert track["trials"] == 1 and track["score"] == 1.0                 # helped → +1 trial
+
+
+@pytest.mark.asyncio
+async def test_efficacy_evidence_is_newest_first_regardless_of_fetch_order(monkeypatch):
+    # codex P2 (freshness): with >3 applications of one hunch, the judge must see the NEWEST ones — the
+    # evidence selection sorts by injection time explicitly, not by fetch order. Fresh-first fetch would
+    # otherwise reversed()-flip to oldest-first and drop the newest past the [:3] cap.
+    monkeypatch.setattr(config.settings, "reflection_learning_enabled", False)
+    monkeypatch.setattr(config.settings, "reflection_resolve_fresh_first", True)
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="x", strength=0.6, corrective_strategy="[verify] v")
+    base = time.time() - 10000
+    for n in range(4):                                   # goals 10..13, oldest→newest
+        gid = 10 + n
+        pool.goals[gid] = {"owner_agent": "m", "status": "achieved", "objective": f"objective-{gid}"}
+        iid = await refl.record_influence(pool, "m", "bias", "x", action_ref=f"pursuit:{gid}:h{n}",
+                                          rung="modulate", confidence=0.5, strategy="[verify] v")
+        pool.influences[iid]["created_at"] = base + n * 100          # 13 newest
+        pool.episodes.append({"goal_id": gid, "created_at": base + n * 100 + 1, "status": "success",
+                              "outcome_status": "success", "lessons": "ok"})
+
+    seen = {}
+
+    async def fake_judge(backends, model, hunches, digest, timeout_s):
+        return {i: {"verdict": "confirmed", "reason": None} for i in range(len(hunches))}
+
+    async def capture_eff(backends, model, items, digest, timeout_s):
+        seen["applied"] = items[0].get("applied")
+        return {0: {"efficacy": "helped", "reason": "r"}}
+
+    async def fat_digest(pool_, owner, **k):
+        return {"episodes": [{"id": i} for i in range(5)], "calibration": {"confirmed": {"n": 3}}}
+
+    monkeypatch.setattr(refl, "_llm_judge_hunches", fake_judge)
+    monkeypatch.setattr(refl, "_llm_judge_efficacy", capture_eff)
+    monkeypatch.setattr(refl, "_gather_reasoning_digest", fat_digest)
+    await refl.resolve_surface_influences(pool, "m", ["http://x"], "model", max_items=12)
+    assert "objective-13" in seen["applied"]             # the NEWEST application IS judged
+    assert "objective-10" not in seen["applied"]         # the oldest of four is dropped past the [:3] cap
 
 
 @pytest.mark.asyncio

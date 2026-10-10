@@ -2008,16 +2008,46 @@ async def resolve_surface_influences(pool, owner_agent: str, backends: list, mod
     reflection_learning_enabled (else shadow). Bounded, fail-open → 0."""
     if not backends or not model:
         return 0
+    import time as _time
+    _fresh = config.settings.reflection_resolve_fresh_first
     try:
         await _ensure_table(pool)
-        rows = await pool.fetch(
-            "SELECT i.id, i.obs_kind, i.obs_subject, i.rung, i.injected_strategy, i.action_ref, i.created_at, "
-            "o.observation, o.reasoning "
-            "FROM symbol_self_observation_influences i "
-            "JOIN symbol_self_observations o ON o.owner_agent = i.owner_agent "
-            "  AND o.kind = i.obs_kind AND o.subject = i.obs_subject "
-            "WHERE i.owner_agent = $1 AND i.rung IN ('surface','modulate','guard') AND i.cause IS NULL "
-            "ORDER BY i.created_at ASC LIMIT $2", owner_agent, int(max_items))
+        # Freshness fix: a busy agent creates influences faster than this bounded pass drains them, so an
+        # OLDEST-first queue leaves the resolver permanently days behind — judging stale pursuits while the
+        # fresh, evidence-bearing ones (post-attribution traces/intents) never get scored while warm. Judge
+        # NEWEST-resolvable-first instead, and sweep the dead-old tail to 'abstain' so it stops clogging.
+        if _fresh:
+            _now = _time.time()
+            _expire = float(config.settings.reflection_resolve_expire_s)
+            if _expire > 0:
+                try:
+                    await pool.execute(
+                        "UPDATE symbol_self_observation_influences SET cause='abstain', resolved_at=$2 "
+                        "WHERE owner_agent=$1 AND rung IN ('surface','modulate','guard') AND cause IS NULL "
+                        "AND created_at < $3", owner_agent, _now, _now - _expire)
+                except Exception as e:  # noqa: BLE001 — expiry is housekeeping; never block the judge pass
+                    log.debug("resolve_surface_influences expire-sweep failed: %s", e)
+            # Grace floor: only judge influences old enough that their pursuit has had time to resolve — else
+            # newest-first would score an in-flight pursuit 'untested' and lock it (cause is set once).
+            rows = await pool.fetch(
+                "SELECT i.id, i.obs_kind, i.obs_subject, i.rung, i.injected_strategy, i.action_ref, i.created_at, "
+                "o.observation, o.reasoning "
+                "FROM symbol_self_observation_influences i "
+                "JOIN symbol_self_observations o ON o.owner_agent = i.owner_agent "
+                "  AND o.kind = i.obs_kind AND o.subject = i.obs_subject "
+                "WHERE i.owner_agent = $1 AND i.rung IN ('surface','modulate','guard') AND i.cause IS NULL "
+                "  AND i.created_at <= $3 "
+                "ORDER BY i.created_at DESC LIMIT $2",
+                owner_agent, int(max_items), _now - float(config.settings.reflection_resolve_grace_s))
+        else:                                            # legacy: oldest-first, no expiry (byte-identical)
+            rows = await pool.fetch(
+                "SELECT i.id, i.obs_kind, i.obs_subject, i.rung, i.injected_strategy, i.action_ref, i.created_at, "
+                "o.observation, o.reasoning "
+                "FROM symbol_self_observation_influences i "
+                "JOIN symbol_self_observations o ON o.owner_agent = i.owner_agent "
+                "  AND o.kind = i.obs_kind AND o.subject = i.obs_subject "
+                "WHERE i.owner_agent = $1 AND i.rung IN ('surface','modulate','guard') AND i.cause IS NULL "
+                "ORDER BY i.created_at ASC LIMIT $2", owner_agent, int(max_items))
     except Exception as e:  # noqa: BLE001
         log.debug("resolve_surface_influences fetch failed: %s", e)
         return 0
@@ -2064,7 +2094,13 @@ async def resolve_surface_influences(pool, owner_agent: str, backends: list, mod
         evidence = await _strategy_application_evidence(pool, owner_agent, all_pairs)
         eff_items = []
         for k in eff_keys:
-            apps = [evidence[p] for p in reversed(applied_goals.get(k, [])) if p in evidence][:3]  # recent first
+            # Newest application first, EXPLICITLY by injection time — not by fetch order. The fetch is
+            # oldest-first (legacy) or newest-first (fresh mode), so relying on reversed(fetch-order) would,
+            # under fresh-first, hand the judge the OLDEST applications and drop the newest past the [:3] cap
+            # (codex P2). Sort by the (gid, injected_at) pair's timestamp descending so the judge always sees
+            # the most recent application's evidence, in both modes.
+            _pairs = sorted(applied_goals.get(k, []), key=lambda gt: gt[1] or 0.0, reverse=True)
+            apps = [evidence[p] for p in _pairs if p in evidence][:3]      # recent first (explicit)
             eff_items.append({"observation": details[k]["observation"], "strategy": strategies[k],
                               "applied": " | ".join(apps)})
         eff_raw = await _llm_judge_efficacy(backends, model, eff_items, digest, timeout_s)

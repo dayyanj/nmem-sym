@@ -248,6 +248,9 @@ _DEFAULT_ON = {
     # (no echo-chamber), gate demonstrably drops repeat-offender steps while keeping the stepless warning.
     # HELD OFF still: consolidate/_mint (0 procedures minted = inert), probe_execute, autonomous_injection.
     "reflection_learning_enabled", "reflection_modulate_efficacy_gate_enabled",
+    # 2.8 resolver-freshness: judge newest-resolvable-first + expire the stale tail (default-on starvation
+    # fix — oldest-first left the resolver permanently days behind on a busy agent). Flag is for rollback.
+    "reflection_resolve_fresh_first",
 }
 
 
