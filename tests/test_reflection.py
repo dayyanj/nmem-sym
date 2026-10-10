@@ -2705,11 +2705,21 @@ class _CharterPool:
 
 
 @pytest.mark.asyncio
-async def test_charter_frame_off_by_default_does_not_touch_db(monkeypatch):
-    monkeypatch.delenv("NMEM_IDENTITY_CHARTER_ENABLED", raising=False)
+async def test_charter_frame_off_when_opted_out_does_not_touch_db(monkeypatch):
+    # graduated default-on 2026-10-10 → off is explicit opt-out (=0); it must still short-circuit the DB.
+    monkeypatch.setenv("NMEM_IDENTITY_CHARTER_ENABLED", "0")
     pool = _CharterPool([{"label": "an autonomous agent"}])
     assert await refl._charter_frame(pool, "agent_a") == ""
     assert pool.calls == []
+
+
+@pytest.mark.asyncio
+async def test_charter_frame_on_by_default_when_env_unset(monkeypatch):
+    # graduated default-on 2026-10-10: env UNSET → active (reads the DB and renders the frame).
+    monkeypatch.delenv("NMEM_IDENTITY_CHARTER_ENABLED", raising=False)
+    pool = _CharterPool([{"label": "an autonomous agent"}])
+    text = await refl._charter_frame(pool, "agent_a")
+    assert "- an autonomous agent" in text and pool.calls != []
 
 
 @pytest.mark.asyncio

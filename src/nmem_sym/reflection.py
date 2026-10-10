@@ -607,8 +607,9 @@ async def _charter_frame(pool, owner_agent: str | None) -> str:
     self-mutation against a fixed role/purpose/values is what lets a bad run revise capability beliefs
     WITHOUT rewriting who the agent is (this loop already warns against a "trauma loop"). Reads the pinned
     `identity_charter` nodes (owner-scoped in a hive). Flag-gated (`NMEM_IDENTITY_CHARTER_ENABLED`) +
-    fail-open → '' so a charterless agent's reflection prompt is byte-identical."""
-    if os.environ.get("NMEM_IDENTITY_CHARTER_ENABLED", "").strip().lower() not in ("1", "true", "yes", "on"):
+    fail-open → '' so a charterless agent's reflection prompt is byte-identical. GRADUATED default-on
+    2026-10-10 (lockstep with persona.charter_enabled); opt out with NMEM_IDENTITY_CHARTER_ENABLED=0."""
+    if os.environ.get("NMEM_IDENTITY_CHARTER_ENABLED", "1").strip().lower() not in ("1", "true", "yes", "on"):
         return ""
     try:
         rows = []
