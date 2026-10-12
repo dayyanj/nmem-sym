@@ -5782,11 +5782,12 @@ class SymbolBridge:
         # can't TypeError the episode write — crash-safe contract, byte-identical for new callers.
         kwargs.pop("venture", None)
         kwargs.pop("domain", None)
-        # Owner scoping: label the episode with the acting agent so a shared-graph post-mortem
-        # (Stage A) only distils its own failures. Populated ONLY when the post-mortem is on (its
-        # sole consumer) → row-content byte-identical when off (codex P2). Explicit caller wins.
-        if config.settings.postmortem_mode != "off":
-            kwargs.setdefault("owner_agent", self.effective_owner())
+        # Owner scoping: label EVERY episode with the acting agent. This was originally gated on
+        # post-mortem (its first consumer), but the agent-facing memory_episodes trajectory read is now
+        # a SECOND consumer that MUST owner-scope exactly to avoid cross-agent disclosure on a shared
+        # graph — so the label can no longer depend on post-mortem being on. Label unconditionally;
+        # additive (a column that was NULL now carries the acting-agent id). Explicit caller wins.
+        kwargs.setdefault("owner_agent", self.effective_owner())
         from .episodes import EPISODES_TABLE_SQL, record_action_outcome
         if not getattr(self, "_episodes_ready", False):
             try:

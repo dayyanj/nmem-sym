@@ -338,6 +338,48 @@ async def _memory_drive_state(state: Any) -> str:
     return _dumps(out)
 
 
+async def _memory_episodes(state: Any, limit: int = 10) -> str:
+    """Read-only: the agent's OWN recent action -> outcome episodes, newest first — its causal
+    trajectory ('what have I been doing and how did it go'). The symbol_episodes store was previously
+    write-only from the agent's view (consumed by post-mortem / plasticity); this is the introspection
+    read over it. Owner-scoped EXACTLY (``owner_agent = <me>``) and FAIL-CLOSED: a NULL-owner row is
+    never returned, and an unresolved owner returns nothing — so on a shared graph this can never
+    disclose a peer's episodes (a NULL-owner row a peer recorded with post-mortem off would otherwise
+    leak). Episodes are now owner-labelled unconditionally at write (bridge.record_action_outcome), so
+    an agent sees its own history whether or not post-mortem is on; only pre-change legacy NULL rows are
+    invisible here (safe). Empty + reason when the graph isn't wired, the owner can't be resolved, the
+    table doesn't exist yet, or on error."""
+    if not state or not state.enabled or state.graph is None:
+        return _dumps({"episodes": [], "reason": "nmem-sym not wired"})
+    limit = max(1, min(int(limit or 10), 50))
+    owner = ""
+    try:
+        owner = state.bridge.effective_owner() if state.bridge is not None else ""
+    except Exception:  # noqa: BLE001 — owner probe is best-effort
+        owner = ""
+    if not owner:
+        # Fail CLOSED: without a resolved owner we cannot scope, and an unscoped read could disclose a
+        # peer's episodes on a shared DB. Return nothing rather than risk it.
+        return _dumps({"episodes": [], "reason": "owner unresolved — cannot owner-scope"})
+    try:
+        rows = await state.graph.pool.fetch(
+            """
+            SELECT id, created_at, source, action_type, status, goal_id,
+                   predicted_outcome, actual_outcome, outcome_status, block_kind,
+                   error_text, attempted_strategy
+            FROM symbol_episodes
+            WHERE owner_agent = $1
+            ORDER BY created_at DESC
+            LIMIT $2
+            """,
+            owner, limit,
+        )
+    except Exception as e:
+        log.exception("memory_episodes failed")
+        return _dumps({"episodes": [], "error": str(e)})
+    return _dumps({"episodes": [dict(r) for r in rows]})
+
+
 async def _memory_symbol_stats(state: Any) -> str:
     """Graph shape health snapshot — nodes, edges, edge-type
     distribution, proposals count."""
@@ -575,5 +617,23 @@ def register(mcp_server: Any, state: Any) -> list[str]:
         """
         return await _memory_drive_state(state)
     registered.append("memory_drive_state")
+
+    @mcp_server.tool()
+    async def memory_episodes(limit: int = 10) -> str:
+        """Read-only: YOUR recent action→outcome episodes, newest first — your causal trajectory
+        ('what have I been doing lately, and how did it go'). The record only post-mortem/plasticity
+        read before; this lets you introspect it directly.
+
+        Args:
+            limit: max episodes to return (1–50, default 10).
+
+        Returns:
+            JSON {episodes: [{id, created_at, source (the drive/goal that triggered the action),
+            action_type, status (success|failure|blocked|error), goal_id, predicted_outcome,
+            actual_outcome, outcome_status, block_kind, error_text, attempted_strategy}]}, newest
+            first and scoped to you. {episodes: [], reason: 'nmem-sym not wired'} when unavailable.
+        """
+        return await _memory_episodes(state, limit)
+    registered.append("memory_episodes")
 
     return registered

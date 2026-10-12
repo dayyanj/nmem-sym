@@ -66,6 +66,11 @@ ALTER TABLE symbol_episodes ADD COLUMN IF NOT EXISTS postmortem_at       TIMESTA
 ALTER TABLE symbol_episodes ADD COLUMN IF NOT EXISTS owner_agent         TEXT;
 CREATE INDEX IF NOT EXISTS idx_episodes_postmortem
     ON symbol_episodes (owner_agent) WHERE postmortem_at IS NULL;
+-- Unrestricted owner+recency index for the agent-facing memory_episodes read (owner-scoped,
+-- newest-first) — the partial idx above only covers un-postmortem'd rows, so this one keeps the
+-- owner-scoped trajectory read off a full history scan.
+CREATE INDEX IF NOT EXISTS idx_episodes_owner_created
+    ON symbol_episodes (owner_agent, created_at DESC);
 """
 
 

@@ -479,6 +479,68 @@ class TestMemorySymbolStats:
 
 
 # ──────────────────────────────────────────────────────────────
+# Part C — memory_episodes (agent-facing read over symbol_episodes)
+
+
+class TestMemoryEpisodes:
+
+    @pytest.mark.asyncio
+    async def test_disabled_returns_reason(self):
+        result = json.loads(await mcp_tools._memory_episodes(_disabled_state()))
+        assert result == {"episodes": [], "reason": "nmem-sym not wired"}
+
+    @pytest.mark.asyncio
+    async def test_happy_path_owner_scoped_newest_first(self):
+        state = _wired_state()
+        state.bridge.effective_owner = MagicMock(return_value="agent-a")
+        state.graph.pool.fetch = AsyncMock(return_value=[
+            {"id": 2, "action_type": "search", "status": "success", "source": "drive:novelty"},
+            {"id": 1, "action_type": "pursue_knowledge", "status": "blocked", "source": "goal:7"},
+        ])
+        result = json.loads(await mcp_tools._memory_episodes(state, limit=5))
+        assert [e["id"] for e in result["episodes"]] == [2, 1]
+        # EXACT owner scope (no NULL clause — that would leak a peer's unlabelled rows on a shared DB).
+        sql = state.graph.pool.fetch.await_args.args[0]
+        args = state.graph.pool.fetch.await_args.args[1:]
+        assert "owner_agent = $1" in sql
+        assert "IS NULL" not in sql                       # the disclosure vector must be gone
+        assert "ORDER BY created_at DESC" in sql
+        assert args[0] == "agent-a" and args[1] == 5
+
+    @pytest.mark.asyncio
+    async def test_fails_closed_when_owner_unresolved(self):
+        """No resolved owner → return nothing WITHOUT querying: an unscoped read could disclose a
+        peer's episodes on a shared DB."""
+        state = _wired_state()
+        state.bridge.effective_owner = MagicMock(return_value="")   # unresolved
+        state.graph.pool.fetch = AsyncMock(return_value=[{"id": 99}])
+        result = json.loads(await mcp_tools._memory_episodes(state))
+        assert result["episodes"] == [] and "owner" in result["reason"]
+        state.graph.pool.fetch.assert_not_awaited()                 # fail-closed: never hit the DB
+
+    @pytest.mark.asyncio
+    async def test_limit_is_clamped(self):
+        state = _wired_state()
+        state.bridge.effective_owner = MagicMock(return_value="agent-a")
+        state.graph.pool.fetch = AsyncMock(return_value=[])
+        await mcp_tools._memory_episodes(state, limit=9999)       # over the cap
+        assert state.graph.pool.fetch.await_args.args[2] == 50     # clamped to 50
+        await mcp_tools._memory_episodes(state, limit=0)           # falsy → default
+        assert state.graph.pool.fetch.await_args.args[2] == 10
+        await mcp_tools._memory_episodes(state, limit=-5)          # negative → floor 1
+        assert state.graph.pool.fetch.await_args.args[2] == 1
+        await mcp_tools._memory_episodes(state)                    # omitted → default 10
+        assert state.graph.pool.fetch.await_args.args[2] == 10
+
+    @pytest.mark.asyncio
+    async def test_fetch_error_is_swallowed(self):
+        state = _wired_state()
+        state.bridge.effective_owner = MagicMock(return_value="agent-a")
+        state.graph.pool.fetch = AsyncMock(side_effect=RuntimeError("relation does not exist"))
+        result = json.loads(await mcp_tools._memory_episodes(state))
+        assert result["episodes"] == [] and "error" in result
+
+
 # Stage D.9 — register() FastMCP registration
 # ──────────────────────────────────────────────────────────────
 
@@ -507,8 +569,9 @@ class TestRegistration:
             "memory_hypothesis_evaluate",
             "memory_symbol_stats",
             "memory_drive_state",
+            "memory_episodes",
         }
-        assert len(names) == 8
+        assert len(names) == 9
 
     def test_registered_tool_names_use_memory_prefix(self):
         """User-locked Q3 — blended memory_* namespace, not
