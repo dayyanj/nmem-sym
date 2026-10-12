@@ -351,7 +351,8 @@ async def _memory_episodes(state: Any, limit: int = 10) -> str:
     table doesn't exist yet, or on error."""
     if not state or not state.enabled or state.graph is None:
         return _dumps({"episodes": [], "reason": "nmem-sym not wired"})
-    limit = max(1, min(int(limit or 10), 50))
+    limit = 10 if limit is None else int(limit)   # default only on None, THEN clamp (0 → floor, not default)
+    limit = max(1, min(limit, 50))
     owner = ""
     try:
         owner = state.bridge.effective_owner() if state.bridge is not None else ""
@@ -378,6 +379,109 @@ async def _memory_episodes(state: Any, limit: int = 10) -> str:
         log.exception("memory_episodes failed")
         return _dumps({"episodes": [], "error": str(e)})
     return _dumps({"episodes": [dict(r) for r in rows]})
+
+
+def _flatten_numeric(d: Any, _prefix: str = "", _depth: int = 0) -> dict:
+    """Flatten a snapshot_data dict to its numeric leaves (bool excluded), up to 2 levels deep, keyed
+    dotted (e.g. 'domain_accuracy.code'). Bounded + shape-agnostic so the evolution diff works across
+    whatever metric shape a snapshot carries without hard-coding field names."""
+    out: dict = {}
+    if not isinstance(d, dict) or _depth > 2:
+        return out
+    for k, v in d.items():
+        key = f"{_prefix}{k}"
+        if isinstance(v, bool):
+            continue
+        if isinstance(v, (int, float)):
+            out[key] = float(v)
+        elif isinstance(v, dict):
+            out.update(_flatten_numeric(v, key + ".", _depth + 1))
+    return out
+
+
+def _snapshot_numeric_diff(prev: dict, cur: dict, *, cap: int = 40) -> dict:
+    """What changed between two snapshots' numeric metrics: {key: {before, after, delta}} for metrics
+    that moved, appeared (before=None), or disappeared (after=None). Capped to `cap` keys so the read
+    is bounded."""
+    pf, cf = _flatten_numeric(prev), _flatten_numeric(cur)
+    changed: dict = {}
+    rank: dict = {}   # key -> UNROUNDED |delta| for capping; appeared/removed rank highest (inf)
+    for k, cv in cf.items():
+        pv = pf.get(k)
+        if pv is None:
+            changed[k] = {"before": None, "after": round(cv, 6), "delta": None}
+            rank[k] = float("inf")
+        elif abs(cv - pv) > 1e-9:
+            # Round display to 6 places (not 4) so a small-but-real move keeps its direction rather
+            # than collapsing to before==after/delta=0; rank on the UNROUNDED delta so the cap keeps
+            # the genuinely largest moves.
+            changed[k] = {"before": round(pv, 6), "after": round(cv, 6), "delta": round(cv - pv, 6)}
+            rank[k] = abs(cv - pv)
+    for k, pv in pf.items():
+        if k not in cf:
+            changed[k] = {"before": round(pv, 6), "after": None, "delta": None}
+            rank[k] = float("inf")
+    if len(changed) > cap:
+        ordered = sorted(changed.items(), key=lambda kv: rank[kv[0]], reverse=True)
+        changed = dict(ordered[:cap])
+    return changed
+
+
+async def _memory_self_model_evolution(state: Any, limit: int = 5) -> str:
+    """Read-only: HOW the agent's self-model has changed over its recent snapshots — the explicit
+    historical-comparison view (self-model *current* state is already surfaced elsewhere; this is the
+    missing 'how it evolved'). Returns the last `limit` of the agent's OWN snapshots (newest first) and
+    a numeric diff of the latest vs the previous one (which self-metrics strengthened / weakened /
+    appeared / disappeared).
+
+    Owner-scoped EXACTLY (``owner_agent = <me>``) and FAIL-CLOSED, like memory_episodes: a NULL-owner
+    snapshot is never returned and an unresolved owner returns nothing — so on a shared graph this can
+    never disclose a peer's self-model. Snapshots are owner-labelled from this change onward; pre-change
+    legacy rows (owner NULL) are invisible here until re-labelled (safe). With exactly ONE owned snapshot
+    it returns that snapshot and an empty diff; Empty + reason when unwired, owner unresolvable, NO owned
+    snapshots yet, or on error."""
+    if not state or not state.enabled or state.graph is None:
+        return _dumps({"snapshots": [], "reason": "nmem-sym not wired"})
+    limit = 5 if limit is None else int(limit)   # default only on None, THEN clamp (0 → floor 2, not 5)
+    limit = max(2, min(limit, 20))               # >= 2 so a diff is possible
+    owner = ""
+    try:
+        owner = state.bridge.effective_owner() if state.bridge is not None else ""
+    except Exception:  # noqa: BLE001
+        owner = ""
+    if not owner:
+        return _dumps({"snapshots": [], "reason": "owner unresolved — cannot owner-scope"})
+    try:
+        rows = await state.graph.pool.fetch(
+            """
+            SELECT id, created_at, snapshot_data
+            FROM self_model_snapshots
+            WHERE owner_agent = $1
+            ORDER BY created_at DESC
+            LIMIT $2
+            """,
+            owner, limit,
+        )
+    except Exception as e:
+        log.exception("memory_self_model_evolution failed")
+        return _dumps({"snapshots": [], "error": str(e)})
+    if not rows:
+        return _dumps({"snapshots": [], "reason": "no owner-labelled snapshots yet"})
+
+    def _data(r: Any) -> dict:
+        d = r["snapshot_data"]
+        if isinstance(d, dict):
+            return d
+        try:
+            return json.loads(d)
+        except Exception:  # noqa: BLE001
+            return {}
+
+    snapshots = [{"id": r["id"], "created_at": r["created_at"]} for r in rows]
+    latest_vs_previous = (_snapshot_numeric_diff(_data(rows[1]), _data(rows[0]))
+                          if len(rows) >= 2 else {})
+    return _dumps({"owner": owner, "snapshots": snapshots,
+                   "latest_vs_previous": latest_vs_previous})
 
 
 async def _memory_symbol_stats(state: Any) -> str:
@@ -635,5 +739,23 @@ def register(mcp_server: Any, state: Any) -> list[str]:
         """
         return await _memory_episodes(state, limit)
     registered.append("memory_episodes")
+
+    @mcp_server.tool()
+    async def memory_self_model_evolution(limit: int = 5) -> str:
+        """Read-only: HOW your self-model has changed lately — the explicit historical comparison across
+        your recent self-model snapshots (your *current* self-model is surfaced elsewhere; this is the
+        'how it evolved' view you otherwise can't see).
+
+        Args:
+            limit: how many recent snapshots to list (2–20, default 5).
+
+        Returns:
+            JSON {owner, snapshots: [{id, created_at}] newest-first, latest_vs_previous: {metric:
+            {before, after, delta}}} — which self-metrics strengthened (delta>0), weakened (delta<0),
+            appeared (before=null), or disappeared (after=null) between your two most recent snapshots.
+            Owner-scoped to you; {snapshots: [], reason: ...} when unavailable or fewer than 2 yet.
+        """
+        return await _memory_self_model_evolution(state, limit)
+    registered.append("memory_self_model_evolution")
 
     return registered

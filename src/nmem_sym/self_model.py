@@ -52,6 +52,14 @@ CREATE TABLE IF NOT EXISTS self_model_snapshots (
 );
 CREATE INDEX IF NOT EXISTS idx_self_snapshots_created
     ON self_model_snapshots (created_at DESC);
+-- Owner scoping (parallels symbol_episodes.owner_agent): which agent this self-model snapshot belongs
+-- to, so the agent-facing memory_self_model_evolution read can scope EXACTLY to its own history and
+-- never disclose a peer's self-model on a shared graph. Nullable + additive; populated at write
+-- (SelfModelPlugin._observe). Legacy pre-column rows stay NULL and are invisible to the owner-scoped
+-- read (safe) — a single-agent DB may backfill them by hand since all its snapshots are its own.
+ALTER TABLE self_model_snapshots ADD COLUMN IF NOT EXISTS owner_agent TEXT;
+CREATE INDEX IF NOT EXISTS idx_self_snapshots_owner_created
+    ON self_model_snapshots (owner_agent, created_at DESC);
 """
 
 # Self-model node type prefixes (all live in symbol_nodes)
@@ -2944,11 +2952,23 @@ class SelfModelPlugin:
         if previous:
             previous_data = previous['snapshot_data'] if isinstance(previous['snapshot_data'], dict) else json.loads(previous['snapshot_data'])
 
+        # Owner-label the snapshot so the agent-facing evolution read can scope to its own history on a
+        # shared graph (parallels symbol_episodes.owner_agent). Best-effort via the bridge; "" (→ NULL)
+        # when no bridge/owner, which the read treats as not-own and skips. The observe pipeline above
+        # (previous-snapshot diff, detect_trends) is unchanged — correct on a single-agent DB; its
+        # shared-DB owner-scoping is a separate concern, not this read's.
+        _owner = ""
+        try:
+            _bridge = getattr(self, "_bridge", None)
+            if _bridge is not None and hasattr(_bridge, "effective_owner"):
+                _owner = _bridge.effective_owner() or ""
+        except Exception:  # noqa: BLE001 — owner probe is best-effort; never break observation
+            _owner = ""
         snapshot_row = await pool.fetchrow("""
-            INSERT INTO self_model_snapshots (snapshot_data)
-            VALUES ($1::jsonb)
+            INSERT INTO self_model_snapshots (snapshot_data, owner_agent)
+            VALUES ($1::jsonb, $2)
             RETURNING id
-        """, json.dumps(stats))
+        """, json.dumps(stats), _owner or None)
         result.snapshot_id = snapshot_row['id']
 
         # Step 3: Record freeform observations

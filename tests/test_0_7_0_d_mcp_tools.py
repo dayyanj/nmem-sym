@@ -525,8 +525,8 @@ class TestMemoryEpisodes:
         state.graph.pool.fetch = AsyncMock(return_value=[])
         await mcp_tools._memory_episodes(state, limit=9999)       # over the cap
         assert state.graph.pool.fetch.await_args.args[2] == 50     # clamped to 50
-        await mcp_tools._memory_episodes(state, limit=0)           # falsy → default
-        assert state.graph.pool.fetch.await_args.args[2] == 10
+        await mcp_tools._memory_episodes(state, limit=0)           # 0 → floor (NOT default)
+        assert state.graph.pool.fetch.await_args.args[2] == 1
         await mcp_tools._memory_episodes(state, limit=-5)          # negative → floor 1
         assert state.graph.pool.fetch.await_args.args[2] == 1
         await mcp_tools._memory_episodes(state)                    # omitted → default 10
@@ -539,6 +539,114 @@ class TestMemoryEpisodes:
         state.graph.pool.fetch = AsyncMock(side_effect=RuntimeError("relation does not exist"))
         result = json.loads(await mcp_tools._memory_episodes(state))
         assert result["episodes"] == [] and "error" in result
+
+
+# Part C / C1 — memory_self_model_evolution (how the self-model has changed)
+
+
+class TestSelfModelEvolutionDiff:
+    def test_flatten_numeric_nested_excludes_bool_and_str(self):
+        flat = mcp_tools._flatten_numeric({"a": 1, "b": {"c": 2.0, "d": True}, "e": "x"})
+        assert flat == {"a": 1.0, "b.c": 2.0}   # bool + str dropped, nested dotted
+
+    def test_numeric_diff_directions(self):
+        diff = mcp_tools._snapshot_numeric_diff(
+            {"up": 0.5, "down": 0.9, "gone": 1.0, "same": 0.3},
+            {"up": 0.7, "down": 0.4, "same": 0.3, "new": 0.2})
+        assert diff["up"] == {"before": 0.5, "after": 0.7, "delta": 0.2}       # strengthened
+        assert diff["down"] == {"before": 0.9, "after": 0.4, "delta": -0.5}    # weakened
+        assert "same" not in diff                                              # unchanged omitted
+        assert diff["new"] == {"before": None, "after": 0.2, "delta": None}    # appeared
+        assert diff["gone"] == {"before": 1.0, "after": None, "delta": None}   # disappeared
+
+    def test_numeric_diff_capped(self):
+        prev = {f"k{i}": 0.0 for i in range(100)}
+        cur = {f"k{i}": float(i) for i in range(100)}   # all moved, by increasing magnitude
+        diff = mcp_tools._snapshot_numeric_diff(prev, cur, cap=5)
+        assert len(diff) == 5
+        assert "k99" in diff and "k95" in diff          # kept the largest-|delta| moves
+
+    def test_small_real_move_keeps_direction(self):
+        """A small-but-real change must NOT collapse to before==after/delta=0 (codex): round to 6."""
+        diff = mcp_tools._snapshot_numeric_diff({"x": 1.0}, {"x": 1.00001})
+        assert diff["x"]["before"] == 1.0 and diff["x"]["after"] == 1.00001
+        assert diff["x"]["delta"] == 1e-05
+
+    def test_cap_ranks_on_unrounded_delta(self):
+        """Two near-equal rounded deltas must be capped by their UNROUNDED magnitude, not by which
+        rounds larger (codex)."""
+        diff = mcp_tools._snapshot_numeric_diff(
+            {"a": 0.0, "b": 0.0}, {"a": 0.100010, "b": 0.100040}, cap=1)
+        assert list(diff.keys()) == ["b"]              # b's raw delta is larger → kept
+
+
+class TestMemorySelfModelEvolution:
+    @pytest.mark.asyncio
+    async def test_disabled_returns_reason(self):
+        result = json.loads(await mcp_tools._memory_self_model_evolution(_disabled_state()))
+        assert result == {"snapshots": [], "reason": "nmem-sym not wired"}
+
+    @pytest.mark.asyncio
+    async def test_fails_closed_when_owner_unresolved(self):
+        state = _wired_state()
+        state.bridge.effective_owner = MagicMock(return_value="")
+        state.graph.pool.fetch = AsyncMock(return_value=[{"id": 1}])
+        result = json.loads(await mcp_tools._memory_self_model_evolution(state))
+        assert result["snapshots"] == [] and "owner" in result["reason"]
+        state.graph.pool.fetch.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_happy_path_owner_scoped_diff(self):
+        state = _wired_state()
+        state.bridge.effective_owner = MagicMock(return_value="agent-a")
+        state.graph.pool.fetch = AsyncMock(return_value=[
+            {"id": 2, "created_at": "t2",
+             "snapshot_data": {"prediction_accuracy": 0.8, "hit_rate": 0.3, "new_metric": 0.5}},
+            {"id": 1, "created_at": "t1",
+             "snapshot_data": {"prediction_accuracy": 0.6, "hit_rate": 0.3, "old_metric": 0.9}},
+        ])
+        result = json.loads(await mcp_tools._memory_self_model_evolution(state, limit=5))
+        assert [s["id"] for s in result["snapshots"]] == [2, 1]     # newest first
+        d = result["latest_vs_previous"]
+        assert d["prediction_accuracy"] == {"before": 0.6, "after": 0.8, "delta": 0.2}
+        assert "hit_rate" not in d                                  # unchanged omitted
+        assert d["new_metric"]["before"] is None                    # appeared
+        assert d["old_metric"]["after"] is None                     # disappeared
+        sql = state.graph.pool.fetch.await_args.args[0]
+        assert "owner_agent = $1" in sql and "IS NULL" not in sql   # exact scope, no leak clause
+        assert state.graph.pool.fetch.await_args.args[1:] == ("agent-a", 5)
+
+    @pytest.mark.asyncio
+    async def test_empty_returns_reason(self):
+        state = _wired_state()
+        state.bridge.effective_owner = MagicMock(return_value="agent-a")
+        state.graph.pool.fetch = AsyncMock(return_value=[])          # only legacy NULL rows exist
+        result = json.loads(await mcp_tools._memory_self_model_evolution(state))
+        assert result["snapshots"] == [] and "snapshot" in result["reason"]
+
+    @pytest.mark.asyncio
+    async def test_single_snapshot_returns_it_with_empty_diff(self):
+        """Exactly one owned snapshot → return it with an empty diff (safe/useful), per the docstring."""
+        state = _wired_state()
+        state.bridge.effective_owner = MagicMock(return_value="agent-a")
+        state.graph.pool.fetch = AsyncMock(return_value=[
+            {"id": 1, "created_at": "t1", "snapshot_data": {"prediction_accuracy": 0.6}},
+        ])
+        result = json.loads(await mcp_tools._memory_self_model_evolution(state))
+        assert [s["id"] for s in result["snapshots"]] == [1]
+        assert result["latest_vs_previous"] == {}
+
+    @pytest.mark.asyncio
+    async def test_limit_clamped_min_two(self):
+        state = _wired_state()
+        state.bridge.effective_owner = MagicMock(return_value="agent-a")
+        state.graph.pool.fetch = AsyncMock(return_value=[])
+        await mcp_tools._memory_self_model_evolution(state, limit=1)   # below the 2-snapshot floor
+        assert state.graph.pool.fetch.await_args.args[2] == 2
+        await mcp_tools._memory_self_model_evolution(state, limit=0)   # 0 → floor 2 (NOT default 5)
+        assert state.graph.pool.fetch.await_args.args[2] == 2
+        await mcp_tools._memory_self_model_evolution(state, limit=999)
+        assert state.graph.pool.fetch.await_args.args[2] == 20
 
 
 # Stage D.9 — register() FastMCP registration
@@ -570,8 +678,9 @@ class TestRegistration:
             "memory_symbol_stats",
             "memory_drive_state",
             "memory_episodes",
+            "memory_self_model_evolution",
         }
-        assert len(names) == 9
+        assert len(names) == 10
 
     def test_registered_tool_names_use_memory_prefix(self):
         """User-locked Q3 — blended memory_* namespace, not

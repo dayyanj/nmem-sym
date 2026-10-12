@@ -412,9 +412,15 @@ CREATE TABLE IF NOT EXISTS self_model_snapshots (
     observations    JSONB NOT NULL DEFAULT '[]',
     created_at      TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
 );
+-- owner_agent: which agent this snapshot belongs to, so the agent-facing
+-- memory_self_model_evolution read can owner-scope exactly (never disclose a peer's
+-- self-model on a shared graph). Mirrors self_model.SNAPSHOTS_TABLE_SQL.
+ALTER TABLE self_model_snapshots ADD COLUMN IF NOT EXISTS owner_agent TEXT;
 
 CREATE INDEX IF NOT EXISTS idx_self_snapshots_created
     ON self_model_snapshots (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_self_snapshots_owner_created
+    ON self_model_snapshots (owner_agent, created_at DESC);
 
 
 -- ============================================================
