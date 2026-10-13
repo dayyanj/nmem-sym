@@ -140,6 +140,9 @@ class SymSettings(BaseSettings):
         case_sensitive=False,
     )
 
+    # ── Source-monitoring (nuanced recall) ───────────────────
+    source_monitoring: str = Field(default="off", description="Source-monitoring / nuanced recall (nuanced-recall-S0-build-spec.md). off | shadow | on. S0 is EVIDENCE-COLLECTION ONLY: it answers whether an owned record overlaps a claim (candidate_only / no_match / unavailable) and NEVER asserts an occasion — `supported` is unreachable in S0. `shadow` drives the offline recorder only (no live host hook); `on` is inert/reserved until the S2 `supported` contract exists. Read by EXPLICIT mode equality via source_monitor.mode(), never string truthiness. OFF → byte-identical.")
+
     # ── Database ─────────────────────────────────────────────
     db_dsn: str | None = Field(default=None, description="Postgres DSN for the symbol graph; must be set by caller or env.")
 

@@ -1031,3 +1031,22 @@ CREATE INDEX IF NOT EXISTS idx_goal_close_gate_shadow_block
     ON goal_close_gate_shadow (owner_scope, would_block, created_at);
 CREATE INDEX IF NOT EXISTS idx_goal_close_gate_shadow_goal
     ON goal_close_gate_shadow (goal_id);
+
+-- Source-monitoring shadow (nuanced recall, Stage S0 — EVIDENCE-COLLECTION ONLY). Records, per
+-- observed claim, which owned occasion rows lexically overlap it and the honest verdict
+-- (candidate_only | no_match | unavailable). NEVER asserts an occasion: `supported` is unreachable in
+-- S0 (deferred to the S2 predicate+polarity contract). Observational; offline/harness-driven; content
+-- hashed. Mirrors nmem_sym.source_monitor.SOURCE_MONITOR_SHADOW_SCHEMA (migration 080).
+CREATE TABLE IF NOT EXISTS symbol_source_monitor_shadow (
+    id              BIGSERIAL PRIMARY KEY,
+    owner_agent     TEXT NOT NULL DEFAULT '',
+    claim_hash      TEXT NOT NULL DEFAULT '',
+    evidence_status TEXT NOT NULL
+        CHECK (evidence_status IN ('candidate_only','no_match','unavailable')),
+    candidates      JSONB NOT NULL DEFAULT '[]'::jsonb,
+    coverage        JSONB NOT NULL DEFAULT '{}'::jsonb,
+    reason          TEXT NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_source_monitor_owner_created
+    ON symbol_source_monitor_shadow (owner_agent, created_at DESC);
