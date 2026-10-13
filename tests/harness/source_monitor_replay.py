@@ -32,7 +32,8 @@ from dataclasses import dataclass, field
 from nmem_sym import source_monitor as sm
 
 OWN_OCCASION = "own_occasion"       # built from the owner's OWN frozen record → expect its retrieval
-KNOWN_FALSE = "known_false"         # curated negative → must never be authorised (trivially holds in S0)
+ADVERSARIAL = "adversarial"         # an UNVERIFIED mutation (e.g. auto-negation) → only assert never-supported
+KNOWN_FALSE = "known_false"         # an INDEPENDENTLY-established negative (caller-supplied) → never supported
 UNKNOWN_HISTORY = "unknown_history" # archive absence → not labelled false; measured separately
 
 # A record identity = (table, row_id).
@@ -42,10 +43,22 @@ Ref = tuple
 @dataclass(frozen=True, slots=True)
 class Manifest:
     cutoff: str
-    owner: str
+    owner: str                       # the canonical identity (owner gate + binding)
     config: dict = field(default_factory=dict)
     embedding_version: str = ""
     snapshot_ref: str = ""
+    # Per-store owner KEYS (an isolated agent writes chat under its persona id but episodes under
+    # recall_agent_id="default", so the keys can diverge). Blank → fall back to `owner`.
+    chat_owner: str = ""
+    graph_owner: str = ""
+
+
+def _chat_owner(m: "Manifest") -> str:
+    return m.chat_owner if (type(m.chat_owner) is str and m.chat_owner.strip()) else m.owner
+
+
+def _graph_owner(m: "Manifest") -> str:
+    return m.graph_owner if (type(m.graph_owner) is str and m.graph_owner.strip()) else m.owner
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,14 +141,16 @@ def aggregate(manifest: Manifest, results: Sequence[ProbeResult]) -> ReplayRepor
 
 # ── DB replay path (needs a snapshot DSN; no-op without one) ─────────────────────────────────────
 
-def _readers(pool, owner: str):
-    """SELECT-only fetch callables bound to the frozen snapshot pool, each a Source bound to ``owner``
-    (the snapshot is single-owner). A multi-owner snapshot would supply distinct verified keys here."""
+def _readers(pool, manifest: "Manifest"):
+    """SELECT-only fetch callables bound to the frozen snapshot pool. Each Source carries the PER-STORE
+    owner key (chat vs graph may diverge) but the SAME canonical owner (the binding the collector
+    checks), so a leg is never silently dropped for using the wrong key, nor cross-attributed."""
     async def _fetch(sql, owner_key, claim, limit):
         async with pool.acquire() as conn:
             return await conn.fetch(sql, owner_key, claim, limit)
-    src = sm.Source(fetch=_fetch, owner_key=owner, canonical_owner=owner)
-    return src, src, src
+    chat = sm.Source(fetch=_fetch, owner_key=_chat_owner(manifest), canonical_owner=manifest.owner)
+    graph = sm.Source(fetch=_fetch, owner_key=_graph_owner(manifest), canonical_owner=manifest.owner)
+    return chat, graph, graph
 
 
 def _validate_manifest(m: Manifest) -> None:
@@ -147,29 +162,196 @@ def _validate_manifest(m: Manifest) -> None:
                if not (type(getattr(m, f)) is str and getattr(m, f).strip())]
     if missing:
         raise ValueError(f"manifest missing required provenance fields: {', '.join(missing)}")
+    # cutoff must parse (it is applied as an upper bound on probe material), fail fast on garbage.
+    try:
+        from datetime import datetime
+        datetime.fromisoformat(m.cutoff.replace("Z", "+00:00"))
+    except Exception as e:  # noqa: BLE001
+        raise ValueError(f"manifest.cutoff is not an ISO timestamp: {m.cutoff!r}") from e
+
+
+async def _replay_probes(pool, manifest: Manifest, probes: Sequence[Probe]) -> list[ProbeResult]:
+    """Run every probe through the real collectors against an open read-only pool. Shared by
+    ``run_replay`` and ``run_s1``."""
+    chat, episodes, interactions = _readers(pool, manifest)
+    results: list[ProbeResult] = []
+    for p in probes:
+        ev = await sm.collect_evidence(owner=manifest.owner, claim=p.claim,
+                                       chat=chat, episodes=episodes, interactions=interactions)
+        result = sm.estimate(p.claim, ev)
+        refs = tuple((c.table, c.row_id) for c in result.evidence.candidates)
+        results.append(ProbeResult(p, result.evidence.status, refs, dict(result.evidence.coverage)))
+    return results
+
+
+async def _open_ro_pool(dsn: str):
+    import asyncpg
+    return await asyncpg.create_pool(dsn, min_size=1, max_size=4,
+                                     server_settings={"default_transaction_read_only": "on"})
 
 
 async def run_replay(dsn: str, manifest: Manifest, probes: Sequence[Probe]) -> ReplayReport:
-    """Replay ``probes`` against the frozen snapshot at ``dsn`` (READ-ONLY) and aggregate. Requires
-    asyncpg + a reachable snapshot DB (an ISOLATED immutable copy). Validates the manifest first."""
-    import asyncpg
-
+    """Replay a pre-built ``probes`` set against the frozen snapshot at ``dsn`` (READ-ONLY) and
+    aggregate. Requires asyncpg + a reachable snapshot DB (an ISOLATED immutable copy)."""
     _validate_manifest(manifest)
-    pool = await asyncpg.create_pool(
-        dsn, min_size=1, max_size=4,
-        server_settings={"default_transaction_read_only": "on"})
-    results: list[ProbeResult] = []
+    pool = await _open_ro_pool(dsn)
     try:
-        chat, episodes, interactions = _readers(pool, manifest.owner)
-        for p in probes:
-            ev = await sm.collect_evidence(owner=manifest.owner, claim=p.claim,
-                                           chat=chat, episodes=episodes, interactions=interactions)
-            result = sm.estimate(p.claim, ev)
-            refs = tuple((c.table, c.row_id) for c in result.evidence.candidates)
-            results.append(ProbeResult(p, result.evidence.status, refs, dict(result.evidence.coverage)))
+        results = await _replay_probes(pool, manifest, probes)
     finally:
         await pool.close()
     return aggregate(manifest, results)
+
+
+# ── S1: build a probe set FROM the owner's own frozen records, then replay ──────────────────────
+
+@dataclass(frozen=True, slots=True)
+class OwnRecord:
+    """One of the owner's own occasion records, loaded from the frozen snapshot — the raw material a
+    probe is built from. ``text`` is the record's own searchable text; ``event_key`` groups rows that
+    came from one originating conversation/task."""
+    table: str
+    row_id: int
+    event_key: str
+    text: str
+    kind: str                       # utterance | action | engagement
+    meta: dict = field(default_factory=dict)
+
+
+# Loader SQL — owner-scoped, author-predicated, as-of (for defence-in-depth; a frozen snapshot is
+# already as-of its capture), newest-first, bounded. No FTS filter: we want ALL own records to build
+# probes from, not only those matching some query.
+_LOAD_UTTERANCE = """
+    SELECT id, turn_id, created_at, content
+    FROM chat_messages
+    WHERE agent_id = $1 AND role IN ('assistant','proactive')
+      AND ($2::timestamptz IS NULL OR created_at <= $2)
+    ORDER BY id DESC LIMIT $3
+"""
+_LOAD_ACTION = """
+    SELECT id, proposal_id, created_at, action_type, actual_outcome, lessons,
+           status, outcome_status, block_kind
+    FROM symbol_episodes
+    WHERE owner_agent = $1
+      AND ($2::timestamptz IS NULL OR created_at <= $2)
+    ORDER BY created_at DESC, id DESC LIMIT $3
+"""
+_LOAD_ENGAGEMENT = """
+    SELECT id, event_id, occurred_at, outcome, counterpart_ref, domain, role
+    FROM symbol_interaction_events
+    WHERE owner_agent = $1
+      AND ($2::timestamptz IS NULL OR occurred_at <= $2)
+    ORDER BY occurred_at DESC, id DESC LIMIT $3
+"""
+
+
+def _nonempty(*parts) -> str:
+    return " ".join(p for p in parts if isinstance(p, str) and p.strip()).strip()
+
+
+async def load_own_records(conn, *, chat_owner: str, graph_owner: str, cutoff_at=None,
+                           limit: int = 200) -> list[OwnRecord]:
+    """Load the owner's own occasion records from the (frozen) snapshot. Owner-scoped (per-store key:
+    chat vs graph may diverge) + author-predicated exactly as the live collectors, so the probe
+    material is what the collector could ever retrieve. ``event_key`` is ALWAYS namespaced by store so
+    a turn_id and a proposal_id with the same value can't collapse into one event. ``cutoff_at`` is an
+    upper bound on the frozen material (not historical reconstruction)."""
+    lim = limit if type(limit) is int and limit > 0 else 200
+    recs: list[OwnRecord] = []
+    for r in await conn.fetch(_LOAD_UTTERANCE, chat_owner, cutoff_at, lim):
+        text = r["content"] or ""
+        if not text.strip():
+            continue
+        ek = f"chat:{r['turn_id']}" if r["turn_id"] else f"chat:id:{r['id']}"
+        recs.append(OwnRecord("chat_messages", int(r["id"]), ek, text, "utterance"))
+    for r in await conn.fetch(_LOAD_ACTION, graph_owner, cutoff_at, lim):
+        text = _nonempty(r["action_type"], r["actual_outcome"])
+        if not text:
+            continue
+        ek = f"ep:{r['proposal_id']}" if r["proposal_id"] else f"ep:id:{r['id']}"
+        recs.append(OwnRecord("symbol_episodes", int(r["id"]), ek, text, "action",
+                              {"status": r["status"], "outcome_status": r["outcome_status"],
+                               "block_kind": r["block_kind"]}))
+    for r in await conn.fetch(_LOAD_ENGAGEMENT, graph_owner, cutoff_at, lim):
+        text = _nonempty(r["outcome"], r["counterpart_ref"])
+        if not text:
+            continue
+        ek = f"iev:{r['event_id']}" if r["event_id"] else f"iev:id:{r['id']}"
+        recs.append(OwnRecord("symbol_interaction_events", int(r["id"]), ek, text, "engagement",
+                              {"role": r["role"]}))
+    return recs
+
+
+def negate_claim(text: str) -> str:
+    """A deterministic NEGATION of an own record — a KNOWN_FALSE adversarial probe. The negated claim
+    still lexically overlaps the true record (so it is retrieved as a candidate), which is exactly the
+    pressure we want: overlap present, yet the occasion asserted did NOT happen → must never be
+    supported. Heuristic verb-injection with a safe prefix fallback."""
+    t = (text or "").strip()
+    for verb in (" did ", " have ", " was ", " were ", " is ", " are ",
+                 " fixed ", " completed ", " sent ", " resolved ", " built ", " wrote "):
+        if verb in t:
+            return t.replace(verb, verb + "not ", 1)
+    # Fallback: prefix "not " — "not" is an English FTS stopword, so the probe's tsquery is UNCHANGED
+    # (it still lexically overlaps / retrieves the record) while reading as a negation. We deliberately
+    # avoid adding a non-stopword lexeme (e.g. "true"), which would AND into plainto_tsquery and break
+    # the overlap the adversarial probe is meant to exercise.
+    return ("not " + t) if t else "not."
+
+
+def build_probes(records: Sequence[OwnRecord], *, negation: bool = True) -> list[Probe]:
+    """PURE. Build the S1 probe set from the owner's own records:
+      * OWN_OCCASION (verbatim) — claim = the record's own text, ``expected_refs`` = its identity. A
+        retrieval HIT means the collector surfaced THAT record (measured in aggregate()).
+      * ADVERSARIAL (auto-negation) — a crude mechanical negation. It is NOT an independently-verified
+        false proposition (an authored transcript proves text was SAID, not that its claim was true),
+        so it is labelled ADVERSARIAL, not KNOWN_FALSE, carries NO expected_refs, and is used ONLY to
+        assert the never-supported invariant (meaningful once S2 adds a reachable `supported`).
+    (Semantic paraphrase — a lexically-divergent rephrase — needs an LLM and is deferred; FTS will
+    predictably MISS it, which is itself the headline S0 limitation to report. Wrong-speaker and
+    blocked-vs-completed adversarial probes, and curated KNOWN_FALSE negatives, are supplied by the
+    caller from specific source rows / reviewed records.)"""
+    probes: list[Probe] = []
+    for i, rec in enumerate(records):
+        if not isinstance(rec, OwnRecord) or not rec.text.strip():
+            continue
+        probes.append(Probe(f"own-{i}", rec.event_key, rec.text, OWN_OCCASION,
+                            expected_refs=((rec.table, rec.row_id),)))
+        if negation:
+            probes.append(Probe(f"adv-{i}", f"adv:{rec.event_key}", negate_claim(rec.text),
+                                ADVERSARIAL, expected_refs=()))
+    return probes
+
+
+async def run_s1(dsn: str, manifest: Manifest, *, limit: int = 200, negation: bool = True) -> ReplayReport:
+    """S1 end-to-end: load the owner's own records from the frozen snapshot → build probes → replay →
+    aggregate. READ-ONLY throughout. Validates the manifest first."""
+    from datetime import datetime
+    _validate_manifest(manifest)
+    cutoff_at = datetime.fromisoformat(manifest.cutoff.replace("Z", "+00:00"))  # tz-aware → asyncpg binds cleanly
+    pool = await _open_ro_pool(dsn)
+    try:
+        async with pool.acquire() as conn:
+            records = await load_own_records(
+                conn, chat_owner=_chat_owner(manifest), graph_owner=_graph_owner(manifest),
+                cutoff_at=cutoff_at, limit=limit)
+        probes = build_probes(records, negation=negation)
+        results = await _replay_probes(pool, manifest, probes)
+    finally:
+        await pool.close()
+    return aggregate(manifest, results)
+
+
+def format_report(rep: ReplayReport) -> str:
+    """Human-readable S1 report line-set."""
+    m = rep.manifest
+    return "\n".join([
+        f"S1 replay — owner={m.owner} cutoff={m.cutoff} snapshot={m.snapshot_ref or '?'}",
+        f"  probes={rep.n_probes} events={rep.n_events} statuses={rep.status_counts}",
+        f"  own-occasion events={rep.own_occasion_events} retrieval_hits={rep.own_occasion_retrieval_hits} "
+        f"miss_rate={rep.retrieval_miss_rate:.2%}",
+        f"  attribution_abstention={rep.attribution_abstention:.0%} (S0: no occasion ever asserted)",
+        f"  false_authorisations={rep.false_authorisations}  (INVARIANT: must be 0)",
+    ])
 
 
 def _main() -> int:

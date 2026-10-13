@@ -423,7 +423,11 @@ def test_p2_confirm_manifest_validation_required():
     spec.loader.exec_module(mod)
     with pytest.raises(ValueError):
         mod._validate_manifest(mod.Manifest(cutoff="", owner="agent-a"))  # blank cutoff/snapshot/embed
-    mod._validate_manifest(mod.Manifest(cutoff="t", owner="a", snapshot_ref="s", embedding_version="v"))
+    with pytest.raises(ValueError):   # non-ISO cutoff must fail fast
+        mod._validate_manifest(mod.Manifest(cutoff="not-a-date", owner="a", snapshot_ref="s",
+                                            embedding_version="v"))
+    mod._validate_manifest(mod.Manifest(cutoff="2026-01-01T00:00:00Z", owner="a",
+                                        snapshot_ref="s", embedding_version="v"))
 
 
 def test_migration_080_matches_schema_mirror():

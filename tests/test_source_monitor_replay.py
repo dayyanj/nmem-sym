@@ -90,3 +90,37 @@ def test_known_false_and_unknown_history_excluded_from_retrieval():
 def test_aggregate_empty():
     rep = R.aggregate(_m(), [])
     assert rep.n_probes == 0 and rep.retrieval_miss_rate == 0.0 and rep.false_authorisations == 0
+
+
+# ── S1 probe builder (pure) ───────────────────────────────────────────────────────────────────────
+
+def _rec(table, rid, text, kind="utterance", ek=None, meta=None):
+    return R.OwnRecord(table, rid, ek or f"{table}:{rid}", text, kind, meta or {})
+
+
+def test_negate_claim_overlaps_but_negates():
+    assert "not" in R.negate_claim("I fixed the bug")
+    assert R.negate_claim("I completed the upload") != "I completed the upload"
+    assert R.negate_claim("") == "not."
+    # fallback prefixes only the stopword "not" → overlap preserved (no non-stopword lexeme added)
+    assert R.negate_claim("random words here") == "not random words here"
+
+
+def test_build_probes_own_and_adversarial():
+    recs = [_rec("chat_messages", 7, "I fixed the auth bug"),
+            _rec("symbol_episodes", 9, "refactor billing module", "action")]
+    probes = R.build_probes(recs, negation=True)
+    own = [p for p in probes if p.label == R.OWN_OCCASION]
+    adv = [p for p in probes if p.label == R.ADVERSARIAL]       # auto-negation is ADVERSARIAL, not KNOWN_FALSE
+    assert len(own) == 2 and len(adv) == 2
+    assert own[0].expected_refs == (("chat_messages", 7),)       # its own identity
+    assert own[0].claim == "I fixed the auth bug"
+    assert adv[0].expected_refs == ()                            # no supporting record asserted
+
+
+def test_build_probes_negation_off_and_skips_junk():
+    recs = [_rec("chat_messages", 1, "hello"),
+            _rec("chat_messages", 2, "   "),        # empty text → skipped
+            "not-a-record"]                          # wrong type → skipped
+    probes = R.build_probes(recs, negation=False)
+    assert len(probes) == 1 and probes[0].label == R.OWN_OCCASION and probes[0].expected_refs == (("chat_messages", 1),)

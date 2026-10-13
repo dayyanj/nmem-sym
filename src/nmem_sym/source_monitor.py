@@ -338,12 +338,15 @@ def _episode_rejection(row: Mapping) -> str | None:
     """§2 exclusion discipline — a rejection is metadata, never a verdict. NULL outcome_status is
     UNKNOWN (abstain), not success; ANY non-null block_kind (incl. '') rejects (the writer preserves
     an empty string, so `is not None` is the honest test). Failure-first ordering is conservative.
-    A malformed (non-Mapping) row abstains as UNKNOWN rather than raising."""
-    if not isinstance(row, Mapping):
+    A malformed row (no mapping ``.get``) abstains as UNKNOWN rather than raising. Duck-typed on
+    ``.get`` rather than ``isinstance(Mapping)`` because asyncpg.Record is NOT a Mapping subclass yet
+    exposes ``.get`` — a strict Mapping check would wrongly treat every real DB row as unknown."""
+    g = getattr(row, "get", None)   # duck-typed: dict + asyncpg.Record have a callable .get; None/str/list don't
+    if not callable(g):
         return REJ_UNKNOWN_STATUS
-    status = row.get("status")
-    outcome_status = row.get("outcome_status")
-    block_kind = row.get("block_kind")
+    status = g("status")
+    outcome_status = g("outcome_status")
+    block_kind = g("block_kind")
     if status == "failure":
         return REJ_FAILED
     if outcome_status == "blocked" or block_kind is not None:
