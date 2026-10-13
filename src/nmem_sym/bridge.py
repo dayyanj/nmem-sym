@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 from datetime import datetime, timezone
 from nmem_sym import config
 from nmem_sym import drive_backoff
@@ -4871,6 +4872,37 @@ class SymbolBridge:
             out["active_goals"] = [g.objective[:100] for g in goals if g.objective]
         except Exception as e:
             log.debug("continuity_inputs: goals read failed: %s", e)
+
+        # Part D / D3 (opportunity-cost): the recurring-stuck PATTERN — goals this agent keeps RETURNING
+        # TO that keep STALLING (would_switch on a terminal-blocker progress proxy) in the recent window.
+        # Folded by the host into its `### Worth reconsidering` lane. Gathered ONLY under
+        # NMEM_RECURSIVE_MONITOR=advise (the graduated surfacing level — mirrors
+        # nmem.agent_core.reassess_shadow.recursive_monitor_level, kept as a bare env read so nmem-sym
+        # stays decoupled from nmem) → no query + empty list under off/shadow, so the wake is
+        # byte-identical until graduated. Owner-scoped on BOTH tables + fail-open; a not-yet-created
+        # reassess_shadow table degrades to []. Read-only — never DDL/writes.
+        # Only set the key under advise, so off/shadow leave the returned dict EXACTLY as before
+        # (byte-identical boundary; the host's `.get("reconsider")` yields () either way). Bounded by a
+        # hard timeout so a blocked pool can't stall the wake read (the pool has no command timeout).
+        if (os.environ.get("NMEM_RECURSIVE_MONITOR", "") or "").strip().lower() == "advise":
+            out["reconsider"] = []
+            try:
+                import asyncio
+                owner = self.effective_owner()
+                rows = await asyncio.wait_for(self._graph.pool.fetch(
+                    "SELECT r.goal_id, count(*) AS n, g.objective "
+                    "FROM reassess_shadow r "
+                    "JOIN symbol_goals g ON g.id = r.goal_id AND g.owner_agent = $1 "
+                    "WHERE r.owner_agent = $1 AND r.would_switch AND r.progress_proxy = 0 "
+                    "  AND r.created_at > now() - interval '48 hours' "
+                    "GROUP BY r.goal_id, g.objective HAVING count(*) >= 2 "
+                    "ORDER BY n DESC LIMIT 3", owner), timeout=5.0)
+                out["reconsider"] = [
+                    {"goal_id": int(r["goal_id"]), "objective": (r["objective"] or "")[:120],
+                     "times_stalled": int(r["n"])}
+                    for r in rows]
+            except Exception as e:  # noqa: BLE001 — incl. timeout; a wake read must never raise
+                log.debug("continuity_inputs: reconsider read failed/timed out: %s", e)
 
         # Durable self-knowledge — capability summary (returns "" when the
         # self-capability subsystem is disabled). Read UNSCOPED (agent_id="") to
