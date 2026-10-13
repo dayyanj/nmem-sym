@@ -64,6 +64,11 @@ CREATE INDEX IF NOT EXISTS ix_interaction_events_unconsumed
     ON symbol_interaction_events (owner_agent, occurred_at) WHERE consumed_at IS NULL;
 CREATE INDEX IF NOT EXISTS ix_interaction_events_pair
     ON symbol_interaction_events (owner_agent, counterpart_ref, domain);
+-- Source-monitoring (S2-pre): FTS GIN over the engagement text, matching the exact tsvector expression the
+-- source_monitor engagement leg filters + ranks on, so `@@` is index-accelerated instead of a seq scan.
+CREATE INDEX IF NOT EXISTS ix_interaction_events_fts ON symbol_interaction_events
+    USING GIN (to_tsvector('english',
+        coalesce(outcome,'') || ' ' || coalesce(counterpart_ref,'') || ' ' || coalesce(domain,'')));
 """
 
 # Documented (open) vocabularies. Kept as plain TEXT in the schema — like

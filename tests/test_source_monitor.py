@@ -445,6 +445,23 @@ def test_migration_080_matches_schema_mirror():
     assert "CHECK (evidence_status IN ('candidate_only','no_match','unavailable'))" in sm.SOURCE_MONITOR_SHADOW_SCHEMA
 
 
+def test_s2pre_fts_index_parity_and_ranking():
+    # S2-pre: migration 081, schema.sql, and the collector's ranked SQL must all agree on the FTS
+    # tsvector expressions; and the action/engagement legs must rank by ts_rank_cd (not recency).
+    import os
+    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    mig = open(os.path.join(base, "src", "nmem_sym", "migrations", "081_source_monitor_fts_indexes.sql")).read()
+    schema = open(os.path.join(base, "src", "nmem_sym", "schema.sql")).read()
+    ep_expr = "coalesce(action_type,'') || ' ' || coalesce(actual_outcome,'') || ' ' || coalesce(lessons,'')"
+    iev_expr = "coalesce(outcome,'') || ' ' || coalesce(counterpart_ref,'') || ' ' || coalesce(domain,'')"
+    for text in (mig, schema):
+        assert "idx_episodes_fts" in text and ep_expr in text
+        assert "ix_interaction_events_fts" in text and iev_expr in text
+    # the collector ranks both legs by relevance now
+    assert "ts_rank_cd" in sm._SQL_ACTION and "ts_rank_cd" in sm._SQL_ENGAGEMENT
+    assert ep_expr in sm._SQL_ACTION and iev_expr in sm._SQL_ENGAGEMENT
+
+
 # ── (10) never-raises + shadow helper shape ───────────────────────────────────────────────────────
 
 def test_classify_never_raises_on_garbage():

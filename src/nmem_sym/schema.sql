@@ -1050,3 +1050,13 @@ CREATE TABLE IF NOT EXISTS symbol_source_monitor_shadow (
 );
 CREATE INDEX IF NOT EXISTS idx_source_monitor_owner_created
     ON symbol_source_monitor_shadow (owner_agent, created_at DESC);
+
+-- Source-monitoring S2-pre — FTS GIN indexes for the action + engagement evidence legs (relevance-ranked
+-- retrieval). tsvector expressions are byte-identical to source_monitor._SQL_ACTION / _SQL_ENGAGEMENT and
+-- to the inline indexes in episodes / interaction_events table SQL. Mirrors migration 081.
+CREATE INDEX IF NOT EXISTS idx_episodes_fts ON symbol_episodes
+    USING GIN (to_tsvector('english',
+        coalesce(action_type,'') || ' ' || coalesce(actual_outcome,'') || ' ' || coalesce(lessons,'')));
+CREATE INDEX IF NOT EXISTS ix_interaction_events_fts ON symbol_interaction_events
+    USING GIN (to_tsvector('english',
+        coalesce(outcome,'') || ' ' || coalesce(counterpart_ref,'') || ' ' || coalesce(domain,'')));

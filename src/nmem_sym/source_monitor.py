@@ -262,6 +262,10 @@ _SQL_UTTERANCE = """
     LIMIT $3
 """
 
+# S2-pre: rank by RELEVANCE (ts_rank_cd) first, then recency, then id — matching the utterance leg.
+# S1 measured the recency-first ordering dropping the target record outside LIMIT on a large, repetitive
+# store (interaction verbatim retrieval 76% vs chat/episode 100%). The tsvector expr matches the WHERE and
+# the migration-081 GIN index exactly so the @@ filter is index-accelerated.
 _SQL_ACTION = """
     SELECT id, created_at, status, outcome_status, block_kind,
            action_type, left(actual_outcome, 500) AS actual_outcome, left(lessons, 300) AS lessons
@@ -270,7 +274,10 @@ _SQL_ACTION = """
       AND to_tsvector('english',
             coalesce(action_type,'') || ' ' || coalesce(actual_outcome,'') || ' ' || coalesce(lessons,''))
           @@ plainto_tsquery('english', $2)
-    ORDER BY created_at DESC, id DESC
+    ORDER BY ts_rank_cd(to_tsvector('english',
+               coalesce(action_type,'') || ' ' || coalesce(actual_outcome,'') || ' ' || coalesce(lessons,'')),
+               plainto_tsquery('english', $2)) DESC,
+             created_at DESC, id DESC
     LIMIT $3
 """
 
@@ -282,7 +289,10 @@ _SQL_ENGAGEMENT = """
       AND to_tsvector('english',
             coalesce(outcome,'') || ' ' || coalesce(counterpart_ref,'') || ' ' || coalesce(domain,''))
           @@ plainto_tsquery('english', $2)
-    ORDER BY occurred_at DESC, id DESC
+    ORDER BY ts_rank_cd(to_tsvector('english',
+               coalesce(outcome,'') || ' ' || coalesce(counterpart_ref,'') || ' ' || coalesce(domain,'')),
+               plainto_tsquery('english', $2)) DESC,
+             occurred_at DESC, id DESC
     LIMIT $3
 """
 

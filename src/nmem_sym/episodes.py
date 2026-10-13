@@ -71,6 +71,11 @@ CREATE INDEX IF NOT EXISTS idx_episodes_postmortem
 -- owner-scoped trajectory read off a full history scan.
 CREATE INDEX IF NOT EXISTS idx_episodes_owner_created
     ON symbol_episodes (owner_agent, created_at DESC);
+-- Source-monitoring (S2-pre): FTS GIN over the action text, matching the exact tsvector expression the
+-- source_monitor action leg filters + ranks on, so `@@` is index-accelerated instead of a seq scan.
+CREATE INDEX IF NOT EXISTS idx_episodes_fts ON symbol_episodes
+    USING GIN (to_tsvector('english',
+        coalesce(action_type,'') || ' ' || coalesce(actual_outcome,'') || ' ' || coalesce(lessons,'')));
 """
 
 
