@@ -1060,3 +1060,63 @@ CREATE INDEX IF NOT EXISTS idx_episodes_fts ON symbol_episodes
 CREATE INDEX IF NOT EXISTS ix_interaction_events_fts ON symbol_interaction_events
     USING GIN (to_tsvector('english',
         coalesce(outcome,'') || ' ' || coalesce(counterpart_ref,'') || ' ' || coalesce(domain,'')));
+
+-- Source-monitoring S2a — SEPARATE shadow evaluator. OBSERVATIONAL ONLY; authorises nothing. Per (claim,
+-- evaluated_mode, hydrated record) records the structural-eligibility floor + an adversarial judge panel
+-- for MEASUREMENT. No recall path reads it; the CHECKs EXCLUDE 'supported' AND 'attested_text'. The S0
+-- table is untouched. Mirrors nmem_sym.source_monitor_eval.SOURCE_MONITOR_EVAL_SCHEMA (migration 082).
+-- The delimited block is byte-identical to migration 082; a parity test compares the whole block.
+-- >>> S2A_EVAL_DDL
+CREATE TABLE IF NOT EXISTS symbol_source_monitor_eval (
+    id                BIGSERIAL PRIMARY KEY,
+    run_id            TEXT NOT NULL DEFAULT '',
+    case_id           TEXT NOT NULL DEFAULT '',
+    event_family      TEXT NOT NULL DEFAULT '',
+    snapshot_ref      TEXT NOT NULL DEFAULT '',
+    owner_agent       TEXT NOT NULL DEFAULT '',
+    claim_hash        TEXT NOT NULL DEFAULT '',
+    predicted_mode    TEXT NOT NULL DEFAULT 'unknown',
+    evaluated_mode    TEXT NOT NULL DEFAULT 'unknown',
+    record_table      TEXT NOT NULL DEFAULT '',
+    record_row_id     BIGINT NOT NULL DEFAULT 0,
+    record_hash       TEXT NOT NULL DEFAULT '',
+    source_complete   BOOLEAN NOT NULL DEFAULT TRUE,
+    eligible          BOOLEAN NOT NULL DEFAULT FALSE,
+    rejection_reasons JSONB NOT NULL DEFAULT '[]'::jsonb,
+    panel_outcome     TEXT NOT NULL DEFAULT 'not_run'
+        CHECK (panel_outcome IN ('not_run','unanimous_support','refuted','abstained')),
+    judge_votes       JSONB NOT NULL DEFAULT '[]'::jsonb,
+    decided_label     TEXT NOT NULL
+        CHECK (decided_label IN ('unavailable','ineligible','eligible','judge_refuted','judge_abstained')),
+    error_class       TEXT NOT NULL DEFAULT '',
+    policy_version    TEXT NOT NULL DEFAULT '',
+    model_version     TEXT NOT NULL DEFAULT '',
+    prompt_tokens     INTEGER,
+    completion_tokens INTEGER,
+    latency_ms        INTEGER NOT NULL DEFAULT 0,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_source_monitor_eval_run
+    ON symbol_source_monitor_eval (run_id, owner_agent, created_at DESC);
+-- Idempotent constraint install/validate: CREATE TABLE IF NOT EXISTS will NOT add the CHECKs to a
+-- pre-existing compatible-but-constraint-less table, so this installs them if missing. Postgres names a
+-- single column CHECK `<table>_<column>_check`, so these names match the inline CHECKs above (no dup on a
+-- fresh create). A column-shape mismatch surfaces as a clear ALTER error rather than silent acceptance.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                 WHERE conname = 'symbol_source_monitor_eval_decided_label_check'
+                   AND conrelid = 'symbol_source_monitor_eval'::regclass) THEN
+    ALTER TABLE symbol_source_monitor_eval
+      ADD CONSTRAINT symbol_source_monitor_eval_decided_label_check
+      CHECK (decided_label IN ('unavailable','ineligible','eligible','judge_refuted','judge_abstained'));
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                 WHERE conname = 'symbol_source_monitor_eval_panel_outcome_check'
+                   AND conrelid = 'symbol_source_monitor_eval'::regclass) THEN
+    ALTER TABLE symbol_source_monitor_eval
+      ADD CONSTRAINT symbol_source_monitor_eval_panel_outcome_check
+      CHECK (panel_outcome IN ('not_run','unanimous_support','refuted','abstained'));
+  END IF;
+END $$;
+-- <<< S2A_EVAL_DDL
