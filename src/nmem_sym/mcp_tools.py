@@ -527,6 +527,41 @@ async def _memory_symbol_stats(state: Any) -> str:
     })
 
 
+async def _memory_source_check(state: Any, text_span: str) -> str:
+    """S2b: DETERMINISTIC recorded-text attestation. Answers only whether YOUR OWN recorded assistant
+    message contains the exact character sequence ``text_span`` — recorded WORDS, occurrence NOT assessed.
+    Owner-scoped, fail-closed, gated by ``mode_attest()``; no model. Returns the attestation dict as JSON."""
+    try:
+        from nmem_sym import source_monitor_attest as A
+    except Exception:  # noqa: BLE001
+        return _dumps({"render": "Source-check could not be completed.", "status": "unavailable",
+                       "reason": "internal_error", "attestation_kind": "recorded_text_span",
+                       "occurrence": "not_assessed"})
+    try:
+        if not state or not state.enabled or state.graph is None:
+            return _dumps(A._neg(A.UNAVAILABLE, A.R_NOT_WIRED))
+        if A.mode_attest() != "on":                       # execution-inert when off (no owner/pool touch)
+            return _dumps(A._neg(A.UNAVAILABLE, A.R_DISABLED))
+        owner = ""
+        try:
+            owner = state.bridge.effective_owner() if state.bridge is not None else ""
+        except Exception:  # noqa: BLE001 — owner probe is best-effort
+            owner = ""
+        if not A.owner_ok(owner):   # exact-type check BEFORE touching the pool (Codex code-review P2)
+            return _dumps(A._neg(A.UNAVAILABLE, A.R_OWNER_UNRESOLVED))
+        pool = state.graph.pool
+
+        async def _fetch(sql, owner_key, span, limit):
+            return await pool.fetch(sql, owner_key, span, limit)
+
+        src = A.AttestSource(fetch=_fetch, owner_key=owner, canonical_owner=owner)
+        result = await A.attest_claim(owner=owner, text_span=text_span, source=src)
+        return _dumps(result)
+    except Exception:  # noqa: BLE001
+        log.exception("memory_source_check failed")
+        return _dumps(A._neg(A.UNAVAILABLE, A.R_INTERNAL))
+
+
 # ──────────────────────────────────────────────────────────────
 # FastMCP registration
 # ──────────────────────────────────────────────────────────────
@@ -757,5 +792,26 @@ def register(mcp_server: Any, state: Any) -> list[str]:
         """
         return await _memory_self_model_evolution(state, limit)
     registered.append("memory_self_model_evolution")
+
+    @mcp_server.tool()
+    async def memory_source_check(text_span: str) -> str:
+        """Recorded-text match only — attests that YOUR OWN recorded message contains an exact character
+        sequence. It does NOT establish that the statement is true, that you performed any action, that
+        anything was delivered, or to whom; it is NEVER proof that you did something. The sequence may
+        appear inside a denial, quotation, hypothetical, or question — so read the full recorded message.
+        Use it to check 'did I actually write these exact words?', not 'did this happen?'. Scope: your own
+        authored (assistant) messages only; agent-scoped (assumes one human per agent).
+
+        Args:
+            text_span: the exact character sequence to look for in your own recorded messages.
+
+        Returns:
+            JSON. On a hit: {status: 'attested_text', occurrence: 'not_assessed', message_id,
+            recorded_date, content_hash, match_offsets, recorded_message (the full stored text),
+            render (the ceiling-first narration)}. Otherwise {status: 'candidate_only' | 'no_match' |
+            'unavailable', reason, render}. `attested_text` attests recorded WORDS only — never occurrence.
+        """
+        return await _memory_source_check(state, text_span)
+    registered.append("memory_source_check")
 
     return registered

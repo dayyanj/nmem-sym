@@ -679,8 +679,9 @@ class TestRegistration:
             "memory_drive_state",
             "memory_episodes",
             "memory_self_model_evolution",
+            "memory_source_check",
         }
-        assert len(names) == 10
+        assert len(names) == 11
 
     def test_registered_tool_names_use_memory_prefix(self):
         """User-locked Q3 — blended memory_* namespace, not
