@@ -26,6 +26,7 @@ Verdict vocabulary — Slice 2a (read-only grounding, Slice 2b outward adds the 
   EXTERNALLY_CORROBORATED · SELF_GENERATED_ONLY · UNKNOWN   (2a: corroboration status, NOT truth)
   PREMISE_FALSE · PREMISE_TRUE_WALLED · PREMISE_TRUE_OPEN   (2b outward: actual refutation)
   PREMISE_NOT_CHECKABLE                                     (2c: not an externally-checkable claim)
+  PREMISE_ABANDONED                        (K1.1a give-up: repeatedly ungroundable — retired, suppressing)
 """
 from __future__ import annotations
 
@@ -51,13 +52,34 @@ V_TRUE_OPEN = "PREMISE_TRUE_OPEN"
 # not on the short UNKNOWN backoff). Distinct from UNKNOWN ("couldn't resolve") — this is "not the kind of
 # claim a lookup can settle."
 V_NOT_CHECKABLE = "PREMISE_NOT_CHECKABLE"
+# K1.1a premise GIVE-UP terminal (premise_giveup_enabled): a premise the outward critic repeatedly failed
+# to ground — its UNKNOWN streak reached premise_giveup_attempts — is retired here. DECISIVE (so the queue
+# re-probes it only after the TTL, giving a recovery path) and SUPPRESSING for the gate (treated like
+# V_FALSE). The premise analogue of the hypothesis `unfalsified` terminal (T063). Distinct from
+# NOT_CHECKABLE ("not the kind of claim a lookup settles", decided in one shot) — ABANDONED is "we tried
+# to settle it N times and never could". Produced ONLY by record_premise_verdict when the give-up is armed.
+V_ABANDONED = "PREMISE_ABANDONED"
 _VALID_VERDICTS = frozenset({V_CORROBORATED, V_SELF_ONLY, V_UNKNOWN,
-                             V_FALSE, V_TRUE_WALLED, V_TRUE_OPEN, V_NOT_CHECKABLE})
+                             V_FALSE, V_TRUE_WALLED, V_TRUE_OPEN, V_NOT_CHECKABLE, V_ABANDONED})
 
 _BACKOFF_CAP = 6   # exponential-backoff exponent cap (2^6 = 64× the base interval, then flat)
 
 _counters = {"clustered_new": 0, "clustered_existing": 0, "verdicts_recorded": 0,
-             "no_description": 0, "errors": 0, "disabled_skips": 0, "no_embedding": 0}
+             "no_description": 0, "errors": 0, "disabled_skips": 0, "no_embedding": 0,
+             "premises_abandoned": 0}
+
+
+def _giveup_threshold() -> int:
+    """Consecutive-UNKNOWN count at which a premise retires to PREMISE_ABANDONED, or 0 (never) when the
+    give-up is disabled. Reading both knobs here keeps record_premise_verdict byte-identical when off: a
+    0 threshold makes the terminal CASE a no-op (writes the probe verdict verbatim, as before)."""
+    if not bool(getattr(config.settings, "premise_giveup_enabled", False)):
+        return 0
+    try:
+        n = int(getattr(config.settings, "premise_giveup_attempts", 10))
+    except (TypeError, ValueError):
+        return 0
+    return n if n > 0 else 0
 
 
 def counters() -> dict:
@@ -272,7 +294,14 @@ async def record_premise_verdict(
 ) -> bool:
     """Write a grounding verdict onto the cluster + stamp the rotation cursor. UNKNOWN increments the
     backoff streak; any decisive verdict resets it. Writes ONLY quest_premise. Fail-open (→ False).
-    (Slice 2a records the read-only corroboration verdicts; Slice 2b records the outward ones.)"""
+    (Slice 2a records the read-only corroboration verdicts; Slice 2b records the outward ones.)
+
+    K1.1a PREMISE GIVE-UP (premise_giveup_enabled): when the incoming verdict is UNKNOWN and this makes the
+    consecutive-UNKNOWN streak reach ``premise_giveup_attempts``, the EFFECTIVE verdict written is the
+    decisive terminal PREMISE_ABANDONED instead of another UNKNOWN — the premise analogue of the hypothesis
+    `unfalsified` terminal. The streak column still increments (it records how resistant the premise was and
+    re-abandons immediately on any later UNKNOWN re-probe). When the give-up is off, the threshold is 0 and
+    the terminal CASE never fires → byte-identical."""
     if not enabled():                       # P2#8: substrate entrypoint is flag-gated (defense in depth)
         _counters["disabled_skips"] += 1
         return False
@@ -280,22 +309,37 @@ async def record_premise_verdict(
         _counters["errors"] += 1
         log.debug("quest premise: refusing unknown verdict %r for premise %s", verdict, premise_id)
         return False
+    giveup_at = _giveup_threshold()         # 0 when disabled → terminal CASE is inert (byte-identical)
     try:
         asof = now or datetime.now(timezone.utc)
         await ensure_schema(pool)
         async with pool.acquire(timeout=_ACQUIRE_TIMEOUT) as conn:
-            res = await conn.execute(
+            # The effective verdict is computed in SQL from the row's CURRENT streak so it is atomic with the
+            # increment: an UNKNOWN whose +1 streak reaches the (positive) give-up threshold is retired to
+            # PREMISE_ABANDONED; everything else writes the probe verdict verbatim. RETURNING lets us tell an
+            # abandonment from an ordinary UNKNOWN for the counter/log without a second read.
+            row = await conn.fetchrow(
                 """
                 UPDATE quest_premise
-                SET verdict = $2, verdict_confidence = $3, verdict_evidence = $4::jsonb,
+                SET verdict = CASE
+                        WHEN $2 = $6 AND $7::int > 0 AND consecutive_unknown + 1 >= $7::int THEN $8
+                        ELSE $2 END,
+                    verdict_confidence = $3, verdict_evidence = $4::jsonb,
                     verdict_at = $5, last_premise_check_at = $5, updated_at = $5,
                     consecutive_unknown = CASE WHEN $2 = $6 THEN consecutive_unknown + 1 ELSE 0 END
                 WHERE id = $1
+                RETURNING verdict, consecutive_unknown
                 """, premise_id, verdict, confidence,
-                json.dumps(evidence) if evidence is not None else None, asof, V_UNKNOWN)
-        ok = res is not None and res.endswith("1")
+                json.dumps(evidence) if evidence is not None else None, asof,
+                V_UNKNOWN, giveup_at, V_ABANDONED)
+        ok = row is not None
         if ok:
             _counters["verdicts_recorded"] += 1
+            if row["verdict"] == V_ABANDONED and verdict != V_ABANDONED:
+                _counters["premises_abandoned"] += 1
+                log.info("premise give-up: premise #%s retired to PREMISE_ABANDONED after %s consecutive "
+                         "no-verdict groundings (threshold %s)", premise_id,
+                         row["consecutive_unknown"], giveup_at)
         return ok
     except Exception as e:  # noqa: BLE001
         _counters["errors"] += 1

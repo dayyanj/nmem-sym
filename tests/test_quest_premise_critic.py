@@ -93,6 +93,28 @@ def test_not_checkable_is_a_valid_verdict():
     assert qpc.V_NOT_CHECKABLE in qpc._VALID_VERDICTS
 
 
+def test_abandoned_is_a_valid_verdict():
+    # K1.1a give-up terminal: the recorder must accept it (it writes it) and the gate must import it.
+    assert qpc.V_ABANDONED == "PREMISE_ABANDONED"
+    assert qpc.V_ABANDONED in qpc._VALID_VERDICTS
+
+
+def test_giveup_threshold_off_is_zero(_reset, monkeypatch):
+    # Give-up disabled → threshold 0 → the terminal CASE in record_premise_verdict is inert (byte-identical).
+    monkeypatch.setattr(sym_config.settings, "premise_giveup_enabled", False)
+    monkeypatch.setattr(sym_config.settings, "premise_giveup_attempts", 10)
+    assert qpc._giveup_threshold() == 0
+
+
+def test_giveup_threshold_on_reads_attempts(_reset, monkeypatch):
+    monkeypatch.setattr(sym_config.settings, "premise_giveup_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "premise_giveup_attempts", 4)
+    assert qpc._giveup_threshold() == 4
+    # attempts 0 means "never give up" even when the flag is on
+    monkeypatch.setattr(sym_config.settings, "premise_giveup_attempts", 0)
+    assert qpc._giveup_threshold() == 0
+
+
 # ── DSN-gated integration ───────────────────────────────────────────────────────────────────────────
 _DSN = os.environ.get("NMEM_SYM_TEST_DSN")
 pytestmark_db = pytest.mark.skipif(not _DSN, reason="set NMEM_SYM_TEST_DSN to a throwaway Postgres")
@@ -283,6 +305,73 @@ async def test_not_checkable_persists_resets_streak_and_ttl_queued(_reset, monke
         pend2 = await qpc.premises_pending_grounding(pool, owner_scope="o", ttl_hours=168,
                                                      backoff_base_hours=1, now=later)
         assert pid in [r["id"] for r in pend2]
+    finally:
+        async with pool.acquire() as c:
+            await c.execute("DROP TABLE IF EXISTS quest_premise, quest_premise_observation")
+        await pool.close()
+
+
+@pytest.mark.asyncio
+@pytestmark_db
+async def test_premise_giveup_retires_to_abandoned_on_unknown_streak(_reset, monkeypatch):
+    # K1.1a give-up: with the terminal armed (attempts=3), the 3rd consecutive UNKNOWN is written as the
+    # decisive PREMISE_ABANDONED instead of another UNKNOWN; earlier UNKNOWNs are untouched. The streak
+    # column keeps climbing (records resistance). Off → byte-identical (stays UNKNOWN past the threshold).
+    monkeypatch.setattr(sym_config.settings, "quest_premise_critic_shadow", True)
+    monkeypatch.setattr(sym_config.settings, "premise_giveup_enabled", True)
+    monkeypatch.setattr(sym_config.settings, "premise_giveup_attempts", 3)
+    pool = await _fresh_pool()
+    try:
+        emb = _Emb()
+        now = datetime(2026, 10, 14, 12, 0, tzinfo=timezone.utc)
+        pid = await qpc.assign_premise(pool, emb, proposal_id="g1",
+                                       description="Spwig signature", owner_scope="o")
+        # UNKNOWN #1, #2 — below threshold, still UNKNOWN
+        for i in range(2):
+            assert await qpc.record_premise_verdict(pool, premise_id=pid, verdict="UNKNOWN",
+                                                    now=now + timedelta(hours=i))
+        async with pool.acquire() as c:
+            r = await c.fetchrow("SELECT verdict, consecutive_unknown FROM quest_premise WHERE id=$1", pid)
+        assert r["verdict"] == "UNKNOWN" and r["consecutive_unknown"] == 2
+        # UNKNOWN #3 reaches the threshold → retired to PREMISE_ABANDONED (decisive), streak still records 3
+        assert await qpc.record_premise_verdict(pool, premise_id=pid, verdict="UNKNOWN",
+                                                now=now + timedelta(hours=3))
+        async with pool.acquire() as c:
+            r2 = await c.fetchrow("SELECT verdict, consecutive_unknown FROM quest_premise WHERE id=$1", pid)
+        assert r2["verdict"] == qpc.V_ABANDONED and r2["consecutive_unknown"] == 3
+        assert qpc.counters()["premises_abandoned"] == 1
+        # a decisive verdict is NOT UNKNOWN → never collateral-abandoned, and resets the streak
+        assert await qpc.record_premise_verdict(pool, premise_id=pid, verdict="SELF_GENERATED_ONLY",
+                                                now=now + timedelta(hours=4))
+        async with pool.acquire() as c:
+            r3 = await c.fetchrow("SELECT verdict, consecutive_unknown FROM quest_premise WHERE id=$1", pid)
+        assert r3["verdict"] == "SELF_GENERATED_ONLY" and r3["consecutive_unknown"] == 0
+    finally:
+        async with pool.acquire() as c:
+            await c.execute("DROP TABLE IF EXISTS quest_premise, quest_premise_observation")
+        await pool.close()
+
+
+@pytest.mark.asyncio
+@pytestmark_db
+async def test_premise_giveup_off_stays_unknown(_reset, monkeypatch):
+    # Give-up disabled → an UNKNOWN streak well past any threshold stays UNKNOWN (byte-identical).
+    monkeypatch.setattr(sym_config.settings, "quest_premise_critic_shadow", True)
+    monkeypatch.setattr(sym_config.settings, "premise_giveup_enabled", False)
+    monkeypatch.setattr(sym_config.settings, "premise_giveup_attempts", 3)
+    pool = await _fresh_pool()
+    try:
+        emb = _Emb()
+        now = datetime(2026, 10, 14, 12, 0, tzinfo=timezone.utc)
+        pid = await qpc.assign_premise(pool, emb, proposal_id="g2",
+                                       description="Spwig signature", owner_scope="o")
+        for i in range(5):
+            assert await qpc.record_premise_verdict(pool, premise_id=pid, verdict="UNKNOWN",
+                                                    now=now + timedelta(hours=i))
+        async with pool.acquire() as c:
+            r = await c.fetchrow("SELECT verdict, consecutive_unknown FROM quest_premise WHERE id=$1", pid)
+        assert r["verdict"] == "UNKNOWN" and r["consecutive_unknown"] == 5   # no terminal when off
+        assert qpc.counters()["premises_abandoned"] == 0
     finally:
         async with pool.acquire() as c:
             await c.execute("DROP TABLE IF EXISTS quest_premise, quest_premise_observation")

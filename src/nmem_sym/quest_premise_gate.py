@@ -3,9 +3,11 @@
 The first enforcement slice of the commitment kernel, and the direct payoff of K0c. It CONSUMES the
 grounded verdicts the premise critic (`quest_premise_critic`, K0c) wrote onto `quest_premise` clusters:
 at `create_goal` (the sole insert, BEFORE dedup), look up whether the new goal's objective falls within a
-premise cluster the critic has grounded ``PREMISE_FALSE`` — and only then suppress the mint. That is the
-concrete result K0c was built for: the goals minted/reinforced on a refuted premise (the Spwig/DayyanJames
-GitHub-identity confab) never get created.
+premise cluster the critic has grounded to a SUPPRESSING terminal — ``PREMISE_FALSE`` (refuted) or
+``PREMISE_ABANDONED`` (the K1.1a premise give-up: repeatedly ungroundable, see quest_premise_critic) — and
+only then suppress the mint. That is the concrete result K0c was built for: the goals minted/reinforced on
+a refuted or abandoned premise (the Spwig/DayyanJames GitHub-identity confab; an unachievable
+"cryptographically verify the authorship" premise) never get created.
 
 Deliberately NARROW — this is the admission half ONLY. It needs NO ``symbol_quests`` object, NO
 ``quest_id`` column, NO dedup rework, NO migration, NO CHECK constraint, so it is untouched by the
@@ -35,7 +37,13 @@ import math
 from datetime import datetime, timezone
 
 from . import config
-from .quest_premise_critic import V_FALSE
+from .quest_premise_critic import V_ABANDONED, V_FALSE
+
+# The decisive verdicts that SUPPRESS a mint: a refuted premise (V_FALSE) and a repeatedly-ungroundable one
+# retired by the premise give-up (V_ABANDONED, premise_giveup_enabled). Both are decisive "do not keep
+# minting goals on this premise"; every other verdict (TRUE_OPEN / UNKNOWN / NOT_CHECKABLE / unverdicted)
+# still ADMITS. V_ABANDONED simply never exists unless the give-up is armed, so this set is inert until then.
+_SUPPRESS_VERDICTS = frozenset({V_FALSE, V_ABANDONED})
 
 log = logging.getLogger(__name__)
 
@@ -180,10 +188,13 @@ async def _evaluate_inner(pool, embedding, *, objective, owner_scope, source_typ
         if not math.isfinite(sim) or sim < thr:    # non-finite sim must ADMIT, not slip past `<` (P2 #1)
             _counters["below_threshold"] += 1
             return None
-        if verdict != V_FALSE:                      # nearest premise is TRUE/UNKNOWN/NOT_CHECKABLE/unverdicted
-            # INVARIANT: ONLY a decisive PREMISE_FALSE suppresses. Every other verdict admits — including the
-            # Slice-2c PREMISE_NOT_CHECKABLE (an aspirational/internal premise is not refutable, so a goal
-            # near one is never collateral-suppressed). This is why Slice 2c needed no gate code change.
+        if verdict not in _SUPPRESS_VERDICTS:       # nearest premise is TRUE/UNKNOWN/NOT_CHECKABLE/unverdicted
+            # INVARIANT: ONLY a decisive SUPPRESSING verdict suppresses — a refuted PREMISE_FALSE or a
+            # give-up PREMISE_ABANDONED (premise_giveup_enabled; a premise the critic repeatedly failed to
+            # ground). Every other verdict admits — including the Slice-2c PREMISE_NOT_CHECKABLE (an
+            # aspirational/internal premise is not refutable, so a goal near one is never collateral-
+            # suppressed). V_ABANDONED is never produced unless the give-up is armed, so this is inert
+            # (byte-identical to the FALSE-only gate) until then.
             _counters["other_verdict"] += 1
             return None
         premise_id = int(row["id"])

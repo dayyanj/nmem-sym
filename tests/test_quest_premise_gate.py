@@ -156,6 +156,32 @@ async def test_shadow_only_records_but_not_enforced(_reset, monkeypatch):
 
 @pytest.mark.asyncio
 @pytestmark_db
+async def test_abandoned_premise_within_threshold_suppresses(_reset, monkeypatch):
+    # K1.1a give-up: a PREMISE_ABANDONED cluster (a premise the critic repeatedly failed to ground) must
+    # suppress a near goal exactly like PREMISE_FALSE — this is the payoff that stops the unachievable
+    # 'cryptographically verify authorship' premise from re-spawning goals from new angles.
+    monkeypatch.setattr(sym_config.settings, "quest_premise_critic_shadow", True)
+    monkeypatch.setattr(sym_config.settings, "quest_premise_gate_shadow", True)
+    monkeypatch.setattr(sym_config.settings, "quest_premise_gate_enforce", True)
+    pool = await _fresh_pool()
+    try:
+        aid = await _seed_cluster(pool, proposal_id="p1", desc="cryptographically verify Spwig authorship",
+                                  owner="michelle", verdict=qpc.V_ABANDONED)
+        out = await qpg.evaluate(pool, _vec("Spwig authorship signature"),
+                                 objective="verify the Spwig authorship signature",
+                                 owner_scope="michelle", source_type="drive_intent", proposal_id="g1")
+        assert out is not None and out["would_suppress"] and out["enforced"]
+        assert out["verdict"] == qpc.V_ABANDONED and out["premise_id"] == aid
+        assert qpg.counters()["enforced_suppress"] == 1
+    finally:
+        async with pool.acquire() as c:
+            await c.execute("DROP TABLE IF EXISTS quest_premise, quest_premise_observation, "
+                            "quest_premise_gate_observation")
+        await pool.close()
+
+
+@pytest.mark.asyncio
+@pytestmark_db
 async def test_true_open_and_below_threshold_admit(_reset, monkeypatch):
     monkeypatch.setattr(sym_config.settings, "quest_premise_critic_shadow", True)
     monkeypatch.setattr(sym_config.settings, "quest_premise_gate_shadow", True)
