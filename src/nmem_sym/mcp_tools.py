@@ -530,7 +530,14 @@ async def _memory_symbol_stats(state: Any) -> str:
 async def _memory_source_check(state: Any, text_span: str) -> str:
     """S2b: DETERMINISTIC recorded-text attestation. Answers only whether YOUR OWN recorded assistant
     message contains the exact character sequence ``text_span`` — recorded WORDS, occurrence NOT assessed.
-    Owner-scoped, fail-closed, gated by ``mode_attest()``; no model. Returns the attestation dict as JSON."""
+    Owner-scoped, fail-closed, gated by ``mode_attest()``; no model. Returns the attestation dict as JSON.
+
+    EXTERNAL MCP surface: this transport carries no authenticated interlocutor (no in-band ``principal``),
+    so the requester-scoped oracle (confidentiality gate v3) fails CLOSED here — it is routed through the
+    core with ``requester=None`` and yields a plain ``no_match`` without owner binding or any pool touch.
+    The agent's OWN cognition reaches the oracle through ``source_check_tools`` (which supplies the live
+    ``principal``), not this server. An external MCP binding needs an authenticated principal to become
+    useful (deferred)."""
     try:
         from nmem_sym import source_monitor_attest as A
     except Exception:  # noqa: BLE001
@@ -542,20 +549,10 @@ async def _memory_source_check(state: Any, text_span: str) -> str:
             return _dumps(A._neg(A.UNAVAILABLE, A.R_NOT_WIRED))
         if A.mode_attest() != "on":                       # execution-inert when off (no owner/pool touch)
             return _dumps(A._neg(A.UNAVAILABLE, A.R_DISABLED))
-        owner = ""
-        try:
-            owner = state.bridge.effective_owner() if state.bridge is not None else ""
-        except Exception:  # noqa: BLE001 — owner probe is best-effort
-            owner = ""
-        if not A.owner_ok(owner):   # exact-type check BEFORE touching the pool (Codex code-review P2)
-            return _dumps(A._neg(A.UNAVAILABLE, A.R_OWNER_UNRESOLVED))
-        pool = state.graph.pool
-
-        async def _fetch(sql, owner_key, span, limit):
-            return await pool.fetch(sql, owner_key, span, limit)
-
-        src = A.AttestSource(fetch=_fetch, owner_key=owner, canonical_owner=owner)
-        result = await A.attest_claim(owner=owner, text_span=text_span, source=src)
+        # No authenticated interlocutor on this transport → fail closed via the core (requester=None
+        # short-circuits to no_match BEFORE owner binding / source access), so the single source of truth
+        # for the negative stays in attest_claim and no pool is touched.
+        result = await A.attest_claim(owner="", text_span=text_span, source=None, requester=None)
         return _dumps(result)
     except Exception:  # noqa: BLE001
         log.exception("memory_source_check failed")

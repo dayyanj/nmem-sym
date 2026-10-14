@@ -65,39 +65,24 @@ async def test_not_wired(monkeypatch):
     assert out["status"] == "unavailable" and out["reason"] == "not_wired"
 
 
-async def test_owner_unresolved_does_not_hit_pool(monkeypatch):
-    monkeypatch.setattr(sym_config.settings, "source_attest", "on", raising=False)
-    pool = _Pool([_row("I shipped it")])
-    state = _State(enabled=True, graph=_Graph(pool), bridge=_Bridge(""))   # unresolved owner
-    out = json.loads(await _memory_source_check(state, "I shipped it"))
-    assert out["status"] == "unavailable" and out["reason"] == "owner_unresolved"
-    assert pool.calls == 0                                   # fail-closed: no DB hit
-
-
-async def test_truthy_non_str_owner_does_not_hit_pool(monkeypatch):
-    # effective_owner() returns a non-str truthy value → owner_ok rejects BEFORE the pool is touched
-    monkeypatch.setattr(sym_config.settings, "source_attest", "on", raising=False)
-    pool = _Pool([_row("x")])
-    state = _State(enabled=True, graph=_Graph(pool), bridge=_Bridge(123))
-    out = json.loads(await _memory_source_check(state, "x"))
-    assert out["status"] == "unavailable" and out["reason"] == "owner_unresolved"
-    assert pool.calls == 0
-
-
-async def test_enabled_well_formed_attestation(monkeypatch):
+# ── confidentiality gate v3: the EXTERNAL MCP surface carries no authenticated interlocutor, so it fails
+# closed to no_match (never owner-binds, never touches the pool), even for a verbatim-matching store. The
+# agent's own cognition reaches the oracle via nmem's source_check_tools (with a live principal). ─────────
+async def test_external_mcp_fails_closed_no_pool_hit_even_with_exact_match(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "source_attest", "on", raising=False)
     pool = _Pool([_row("I shipped the payment feature", agent="agent-a")])
     state = _State(enabled=True, graph=_Graph(pool), bridge=_Bridge("agent-a"))
     out = json.loads(await _memory_source_check(state, "I shipped the payment feature"))
-    assert out["status"] == "attested_text" and out["occurrence"] == "not_assessed"
-    assert out["recorded_message"] == "I shipped the payment feature"
-    assert out["render"].startswith("Recorded-text match only")
-    assert pool.calls == 1
+    # no principal → no_match, indistinguishable from a genuine miss; never attests
+    assert out["status"] == "no_match" and out["reason"] == "no_match_among_candidates"
+    assert "recorded_message" not in out
+    assert pool.calls == 0                                   # fail-closed: no DB hit, no owner bind
 
 
-async def test_enabled_no_match_well_formed(monkeypatch):
+async def test_external_mcp_no_match_is_well_formed(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "source_attest", "on", raising=False)
     pool = _Pool([])
     state = _State(enabled=True, graph=_Graph(pool), bridge=_Bridge("agent-a"))
     out = json.loads(await _memory_source_check(state, "never written this"))
     assert out["status"] == "no_match" and out["attestation_kind"] == "recorded_text_span"
+    assert out["occurrence"] == "not_assessed" and pool.calls == 0

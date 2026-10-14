@@ -24,8 +24,15 @@ than any occurrence. Hard rules (see nuanced-recall-S2b-build-spec.md v3, Codex-
 - **Ceiling leads the wire output** — the host truncates a tool result to outcome[:200]/content[:4000], so
   the non-occurrence ceiling is the FIRST field and the first sentence, and the whole serialized positive
   fits the budget.
+- **Requester-scoped (confidentiality gate v3)** — the candidate set is restricted IN SQL to rows the
+  current authenticated interlocutor was party to (`chat_messages.speaker == requester`), so a sensitive
+  exact utterance the agent made to someone else is structurally invisible to a third party (not by
+  detecting sensitivity). An absent/invalid requester fails closed to a plain `no_match`. This gives
+  PAYLOAD invariance against other-speaker rows, NOT timing/availability invariance.
 - **Owner-bound, fail-closed, SELECT-only, never-raises** (except CancelledError); fixed public error
-  codes; the model never supplies the owner. ARMING PRECONDITION: one human per agent (agent-scoped).
+  codes; the model never supplies the owner or the requester. This gate makes the oracle safe under a
+  SHARED agent, but is NOT sufficient for multi-human arming on its own — general-recall/memory-search
+  paths are an independent disclosure route (deferred audit).
 
 Flag ``NMEM_SYM_SOURCE_ATTEST`` ∈ {off, on}, default off → the MCP tool is execution-inert.
 """
@@ -131,7 +138,10 @@ def _iso(cat: object) -> str:
 
 
 # ── Injected, owner-bound, SELECT-only source (mirrors S0's binding contract) ──────────────────────────
-AttestFetch = Callable[[str, str, str, int], Awaitable[Sequence[Mapping]]]   # (sql, owner_key, span, limit)
+# (sql, owner_key, requester, span, limit) — a conforming reader MUST execute the supplied scope-before-
+# limit query faithfully; a reader that fetches unscoped top-N and discards in Python recreates the
+# candidate-displacement leak (Codex confidentiality-gate review P0a).
+AttestFetch = Callable[[str, str, str, str, int], Awaitable[Sequence[Mapping]]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,18 +151,25 @@ class AttestSource:
     canonical_owner: str    # the agent identity this source is bound to (checked against the call)
 
 
+# Confidentiality gate (requester-scoped oracle): the candidate set is restricted IN SQL to the rows the
+# current authenticated interlocutor (`$2` = requester, stored as `chat_messages.speaker`) was party to,
+# BEFORE ranking/LIMIT — so another person's rows are never fetched, ranked, or counted, and cannot
+# displace a visible candidate (Codex P0a) nor be confirmed via the exact-match oracle (Codex P0b). The
+# index (agent_id, speaker, id DESC) supports the added equality. `speaker` is selected only for a
+# defensive per-row re-check and is never surfaced in the result.
 # FTS is ONLY the candidate funnel; the RAW substring check in code is the authority. `left(content, N+1)`
 # bounds transfer; `length(content)` detects oversize without shipping it. role IN (assistant, proactive)
 # retrieves candidates — but ONLY an assistant row can be the POSITIVE (proactive is mixed-authorship).
 _ATTEST_SQL = f"""
-    SELECT id, agent_id, role, created_at,
+    SELECT id, agent_id, speaker, role, created_at,
            left(content, {_MAX_CONTENT + 1}) AS content, length(content) AS full_len
     FROM chat_messages
     WHERE agent_id = $1
+      AND speaker = $2
       AND role IN ('assistant', 'proactive')
-      AND to_tsvector('english', content) @@ plainto_tsquery('english', $2)
-    ORDER BY ts_rank_cd(to_tsvector('english', content), plainto_tsquery('english', $2)) DESC, id DESC
-    LIMIT $3
+      AND to_tsvector('english', content) @@ plainto_tsquery('english', $3)
+    ORDER BY ts_rank_cd(to_tsvector('english', content), plainto_tsquery('english', $3)) DESC, id DESC
+    LIMIT $4
 """
 
 
@@ -241,13 +258,25 @@ def _positive(content: str, message_id: int, cat: object, start: int, end: int, 
     }
 
 
-async def attest_claim(*, owner: str, text_span: str, source: object,
+async def attest_claim(*, owner: str, text_span: str, source: object, requester: object,
                        limit: int = _DEFAULT_LIMIT, timeout: float = _DEFAULT_TIMEOUT) -> dict:
-    """Deterministic recorded-text attestation. NEVER raises except ``CancelledError``. Returns a validated
-    JSON-ready dict whose ``status`` ∈ {attested_text, candidate_only, no_match, unavailable}. A positive
-    is constructed ONLY after owner binding, row shape, role=assistant, complete-context, raw substring,
-    verified offsets, and envelope-size all pass."""
+    """Deterministic, REQUESTER-SCOPED recorded-text attestation. NEVER raises except ``CancelledError``.
+    Returns a validated JSON-ready dict whose ``status`` ∈ {attested_text, candidate_only, no_match,
+    unavailable}. A positive is constructed ONLY after requester scope, owner binding, row shape,
+    role=assistant, complete-context, raw substring, verified offsets, and envelope-size all pass.
+
+    ``requester`` is the current authenticated interlocutor (host-supplied, never a model parameter). The
+    oracle only ever consults rows that person was party to (``chat_messages.speaker == requester``), so a
+    sensitive exact utterance the agent made to someone else is structurally invisible here — NOT by
+    detecting sensitivity. An absent/invalid requester (autonomous call, unauthenticated, external MCP
+    client) FAILS CLOSED to a plain ``no_match`` BEFORE any owner binding or I/O, indistinguishable from a
+    genuine in-scope miss (confidentiality-gate v3). Scope caveat: this gives PAYLOAD invariance against
+    other-speaker rows, not timing/availability invariance — see the build spec."""
     try:
+        if type(requester) is not str or not requester:
+            # Fail closed with no fetch and no owner binding: the absent-requester negative is byte-identical
+            # to a genuine in-scope miss, so it reveals nothing about the agent's wider history.
+            return _neg(NO_MATCH, R_NO_MATCH)
         if not owner_ok(owner):
             return _neg(UNAVAILABLE, R_OWNER_UNRESOLVED)
         bad = _valid_span(text_span)
@@ -258,8 +287,8 @@ async def attest_claim(*, owner: str, text_span: str, source: object,
             return _neg(UNAVAILABLE, R_BINDING_UNVERIFIED)
         lim, tmo = _norm_limit(limit), _norm_timeout(timeout)
         try:
-            rows = await asyncio.wait_for(source.fetch(_ATTEST_SQL, source.owner_key, text_span, lim),
-                                          timeout=tmo)
+            rows = await asyncio.wait_for(
+                source.fetch(_ATTEST_SQL, source.owner_key, requester, text_span, lim), timeout=tmo)
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001 — a read must never surface into the caller
@@ -280,8 +309,14 @@ async def attest_claim(*, owner: str, text_span: str, source: object,
                     continue
                 content, agent_id, role = g("content"), g("agent_id"), g("role")
                 full_len, mid, cat = g("full_len"), g("id"), g("created_at")
+                speaker = g("speaker")
                 if type(agent_id) is not str or not _str_eq(source.owner_key, agent_id):
                     continue                                   # defensive owner re-validation per row
+                # Defensive requester-scope re-check (belt over the SQL `speaker = $2` filter) — BEFORE any
+                # candidate/reason flag, so a non-conforming reader that returns another speaker's row can
+                # never influence even a negative status (Codex gate review P1).
+                if type(speaker) is not str or not _str_eq(requester, speaker):
+                    continue
                 if type(role) is not str:
                     continue
                 if type(content) is not str:
