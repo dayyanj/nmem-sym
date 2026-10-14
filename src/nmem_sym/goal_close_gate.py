@@ -420,11 +420,17 @@ async def decide_close_gate(
     in which case the caller MUST fail open (leave the close as the agent asserted). Never raises."""
     try:
         asof = now or datetime.now(timezone.utc)
-        await ensure_schema(pool)
-        async with pool.acquire(timeout=_ACQUIRE_TIMEOUT) as conn:
-            res = await asyncio.wait_for(
-                _read_and_decide(conn, goal_id, resolved_status, closure_path, owner_scope, asof),
-                timeout=_EVIDENCE_TIMEOUT)
+
+        async def _ensure_acquire_decide():
+            # ensure_schema (DDL + an implicit pool acquire) MUST sit INSIDE the bound too: now that the
+            # enforce is default-on and runs on EVERY achieved close, a cold-start schema lock / pool
+            # exhaustion here would otherwise stall the close before the narrow predicate even runs — the
+            # 'bounded + fail-open' guarantee has to cover schema init (codex MAJOR).
+            await ensure_schema(pool)
+            async with pool.acquire(timeout=_ACQUIRE_TIMEOUT) as conn:
+                return await _read_and_decide(conn, goal_id, resolved_status, closure_path, owner_scope, asof)
+
+        res = await asyncio.wait_for(_ensure_acquire_decide(), timeout=_EVIDENCE_TIMEOUT)
         if res is None:
             _enforce_counters["no_goal"] += 1
             return None
