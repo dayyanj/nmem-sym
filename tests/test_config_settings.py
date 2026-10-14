@@ -142,11 +142,6 @@ _DEFAULT_ON = {
     # default-on follows from drives_maturity_schedule being default-on.
     "drives_honest_discharge",
 
-    # Bucket-5 Phase-3 Stage-C evidence-gated close — GRADUATED default-on 2026-10-13 (validated on the
-    # reference agent: 33/33 enforced redirects correct over ~6d, 0 violations; narrow + bounded + fail-open;
-    # its OUTCOME_AXIS evidence dep is default-on). See config.py goal_close_gate_enforce.
-    "goal_close_gate_enforce",
-
     # ── v1.0.0 wild-test release — BATCH founder-graduation 2026-09-15 (not per-flag
     # evidence): the proven-in-testbed capability set turned on by default for wild
     # testing. Prod agents (AGENT_A/a reference deployment) migrate to the new system FRESH, so no
