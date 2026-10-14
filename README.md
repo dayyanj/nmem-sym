@@ -1,6 +1,8 @@
 # nmem-sym
 
 > ⚠️ **Experimental — under active development.** This project is mid-build: APIs, schemas, and behaviour may change without notice, and it is not yet recommended for production use.
+>
+> 🔒 **Do not share sensitive information** (passwords, financial or health details, anything confidential) with an agent built on this stack. Long-term recall is **not yet partitioned by person** — see [Privacy & confidentiality](#privacy--confidentiality-known-limitation).
 
 **Symbolic Cognition**: associative reasoning layer for AI agents.
 
@@ -250,6 +252,29 @@ Tested on the [nmem healthcare benchmark](https://github.com/dayyanj/nmem-bench)
 | Key win: Friday discharge pattern | 0% | 100% | +100% |
 
 Graph: 408 nodes, 1,131 edges. Activation latency: 1-15ms. See [full benchmark results](docs/benchmark-results.md).
+
+## Privacy & confidentiality (known limitation)
+
+**Do not share sensitive information with an agent built on this stack while it is experimental.**
+
+An agent distils what it learns from conversations into shared long-term memory and its reasoning
+graph, and surfaces that back into later turns. This cross-conversation recall is deliberate — it is
+what lets an agent stay useful over time — but it is **not yet partitioned by person**. If more than
+one human talks to the same agent, content from one person's conversation can surface in another
+person's session through general recall (memory search and the ambient context the agent assembles
+each turn). The memory stores carry no per-person access boundary today.
+
+Practical guidance while this is experimental:
+
+- Don't tell an agent passwords, API keys, financial or health details, or anything you would not
+  want repeated.
+- Don't rely on confidentiality between different people who share one agent — treat anything you
+  say as potentially visible to any other user of that same agent.
+- Running **one agent per person** avoids the cross-person exposure entirely (there is no second
+  person to surface content to); this is the same guidance as the multi-agent note above.
+
+This is a known gap. A fix has been designed and reviewed but is not yet implemented; person-scoped
+general recall is tracked for a future release.
 
 ## Documentation
 
