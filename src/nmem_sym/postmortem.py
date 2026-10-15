@@ -69,6 +69,23 @@ REMEDY_FOR_CLASS = {
     "policy_blocked": "respect_policy",
 }
 
+# WS3 (drive wheel-spin): the autonomy gate's denial grammar (nmem-act autonomy.py / chat_tools.py).
+# A TIGHT set so an agent's prose ABOUT allowlists can't trip the reclassify guard below.
+_GATE_DENIAL_PHRASES = (
+    "not in allowlist",
+    "denylisted",
+    "not permitted right now",
+    "blocked under read_only autonomy",
+)
+
+
+def _looks_like_gate_denial(ep: dict) -> bool:
+    """True if a failing episode is an autonomy-gate denial (structured stamp or tight phrase)."""
+    if (ep.get("block_kind") or "") == "governance":
+        return True
+    blob = f"{ep.get('actual_outcome') or ''} {ep.get('error_text') or ''}".lower()
+    return any(p in blob for p in _GATE_DENIAL_PHRASES)
+
 
 _SELECT_UNDISTILLED_SQL = f"""
 SELECT {_EPISODE_COLS}
@@ -246,6 +263,30 @@ async def distill_failures(
         # force policy_blocked so no remedy stage acquires around it.
         if ep.get("block_kind") == "governance":
             lesson["failure_class"] = "policy_blocked"
+        # WS3 defense-in-depth (drive wheel-spin): catch a free-text-only governance denial that
+        # arrived with block_kind absent. If the LLM mislabelled an autonomy-gate denial of a tool
+        # that ACTUALLY EXISTS in this agent's live registry as a capability gap, the remedy stage
+        # would spawn acquisition goals around a merely-gated REAL tool (the confab-to-remedy
+        # runaway). Reclassify to policy_blocked — but ONLY for a registered tool (a genuinely
+        # missing tool stays missing_capability). Gated shadow/enforce; fail-open.
+        elif (lesson.get("failure_class") in ("missing_capability", "external_precondition")
+              and (config.settings.gate_denial_reclass_shadow
+                   or config.settings.gate_denial_reclass_enforce)
+              and _looks_like_gate_denial(ep)):
+            gated_real = False
+            try:
+                from . import planning as _planning
+                descs = await _planning.live_descriptors(pool, agent_id)
+                gated_real = any((d.get("name") or "") == (ep.get("action_type") or "")
+                                 for d in descs)
+            except Exception:  # noqa: BLE001 — membership check is best-effort; never block the pass
+                gated_real = False
+            if gated_real and config.settings.gate_denial_reclass_enforce:
+                lesson["failure_class"] = "policy_blocked"
+            elif gated_real:
+                log.info("postmortem[gate-denial-reclass SHADOW] ep=%s would reclassify "
+                         "%s->policy_blocked (gated real tool %s)",
+                         ep.get("id"), lesson.get("failure_class"), ep.get("action_type"))
         remedy = REMEDY_FOR_CLASS.get(lesson["failure_class"], "")   # Phase B.1 classification
         persisted = (mode == "canary")   # canary "persists" by observing (log below)
         # T073: a remedy that hit a TRANSIENT LLM outage (`transient_error` — timeout/transport/parse)

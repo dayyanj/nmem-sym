@@ -5,7 +5,7 @@ Mock-pool + fake-embedder + monkeypatched LLM (house style). Default off = no-op
 import pytest
 
 from nmem_sym import config as sym_config
-from nmem_sym import failures, postmortem, remedy
+from nmem_sym import failures, planning, postmortem, remedy
 
 pytestmark = pytest.mark.asyncio
 
@@ -125,6 +125,85 @@ async def test_governance_block_forces_policy_blocked(_lesson, monkeypatch):
         pool, _Emb(), backends=["http://x"], model="m", mode="active")
     assert wrote[0]["failure_class"] == "policy_blocked"
     assert wrote[0]["remedy"] == "respect_policy"   # governance → respect_policy, never acquire
+
+
+# ── WS3 (drive wheel-spin): gate-denial reclassify guard ──────────────────────────────────────
+# A free-text-only autonomy-gate denial of a tool that EXISTS in the live registry must not be
+# distilled as a capability gap (which spawns acquisition goals around a merely-gated real tool).
+
+def _gate_ep(id, action="pursue_knowledge"):
+    return _ep(id=id, action=action, outcome=f"'{action}' not in allowlist")
+
+
+async def test_gate_denial_reclass_off_is_noop(_lesson, monkeypatch):
+    """Flags default-off: a gate-denial of a real tool is NOT reclassified (byte-identical)."""
+    wrote = []
+    async def spy(pool, emb, **k):
+        wrote.append(k); return True
+    monkeypatch.setattr(failures, "record_failure", spy)
+    monkeypatch.setattr(sym_config.settings, "gate_denial_reclass_shadow", False)
+    monkeypatch.setattr(sym_config.settings, "gate_denial_reclass_enforce", False)
+    pool = _Pool(rows=[_gate_ep(10)])
+    await postmortem.distill_failures(pool, _Emb(), backends=["http://x"], model="m", mode="active")
+    assert wrote[0]["failure_class"] == "external_precondition"   # unchanged
+
+
+async def test_gate_denial_reclass_shadow_logs_not_changes(_lesson, monkeypatch):
+    """Shadow: a gate-denial of a REGISTERED tool is observed but NOT mutated."""
+    wrote = []
+    async def spy(pool, emb, **k):
+        wrote.append(k); return True
+    monkeypatch.setattr(failures, "record_failure", spy)
+    monkeypatch.setattr(sym_config.settings, "gate_denial_reclass_shadow", True)
+    monkeypatch.setattr(sym_config.settings, "gate_denial_reclass_enforce", False)
+    async def fake_descs(pool, agent_id):
+        return [{"name": "pursue_knowledge"}]
+    monkeypatch.setattr(planning, "live_descriptors", fake_descs)
+    pool = _Pool(rows=[_gate_ep(11)])
+    await postmortem.distill_failures(pool, _Emb(), backends=["http://x"], model="m", mode="active")
+    assert wrote[0]["failure_class"] == "external_precondition"   # shadow does NOT mutate
+
+
+async def test_gate_denial_reclass_enforce_reclassifies_registered_tool(_lesson, monkeypatch):
+    """Enforce: a gate-denial of a REGISTERED tool is forced to policy_blocked (never acquire)."""
+    wrote = []
+    async def spy(pool, emb, **k):
+        wrote.append(k); return True
+    monkeypatch.setattr(failures, "record_failure", spy)
+    monkeypatch.setattr(sym_config.settings, "gate_denial_reclass_enforce", True)
+    async def fake_descs(pool, agent_id):
+        return [{"name": "pursue_knowledge"}]
+    monkeypatch.setattr(planning, "live_descriptors", fake_descs)
+    pool = _Pool(rows=[_gate_ep(12)])
+    await postmortem.distill_failures(pool, _Emb(), backends=["http://x"], model="m", mode="active")
+    assert wrote[0]["failure_class"] == "policy_blocked"
+    assert wrote[0]["remedy"] == "respect_policy"
+
+
+async def test_gate_denial_reclass_spares_genuinely_missing_tool(_lesson, monkeypatch):
+    """Invariant: a gate-denial phrase but the tool is NOT in the live registry → left as-is
+    (a genuinely-absent tool must still classify as a capability gap, not policy_blocked)."""
+    wrote = []
+    async def spy(pool, emb, **k):
+        wrote.append(k); return True
+    monkeypatch.setattr(failures, "record_failure", spy)
+    monkeypatch.setattr(sym_config.settings, "gate_denial_reclass_enforce", True)
+    async def fake_descs(pool, agent_id):
+        return []   # tool NOT registered
+    monkeypatch.setattr(planning, "live_descriptors", fake_descs)
+    pool = _Pool(rows=[_gate_ep(13, action="totally_made_up_tool")])
+    await postmortem.distill_failures(pool, _Emb(), backends=["http://x"], model="m", mode="active")
+    assert wrote[0]["failure_class"] == "external_precondition"   # NOT reclassified
+
+
+def test_looks_like_gate_denial_detector():
+    """Tight detector: gate grammar + governance stamp match; generic allowlist prose does not."""
+    assert postmortem._looks_like_gate_denial({"block_kind": "governance"})
+    assert postmortem._looks_like_gate_denial({"actual_outcome": "'x' not in allowlist"})
+    assert postmortem._looks_like_gate_denial({"error_text": "blocked under read_only autonomy"})
+    assert not postmortem._looks_like_gate_denial(
+        {"actual_outcome": "I should map the allowlist configuration to understand it"})
+    assert not postmortem._looks_like_gate_denial({"actual_outcome": "login required"})
 
 
 async def test_owner_scoped_when_agent_id_given(_lesson, monkeypatch):
