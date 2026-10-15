@@ -169,6 +169,11 @@ async def _ensure_table(pool) -> None:
                        "ADD COLUMN IF NOT EXISTS consolidated_procedure_id bigint")
     await pool.execute("ALTER TABLE symbol_self_observations "
                        "ADD COLUMN IF NOT EXISTS consolidated_at double precision")
+    # Metacognition (migration 084): optional structured claim {direction,population,scope} emitted at
+    # drafting when selfmodel_structured_claims is on — makes a hunch checkable by the Observed-corroboration
+    # checker without parsing prose. NULL with the flag off (self-heal ALTER).
+    await pool.execute("ALTER TABLE symbol_self_observations "
+                       "ADD COLUMN IF NOT EXISTS claim_form jsonb")
     # Phase 2.0 learning-spine ledger (migration 052 tracks the same).
     await pool.execute(INFLUENCES_TABLE_SQL)
     # Modulate 2.3c (migration 058): per-trial efficacy on the ledger row (self-heal ALTER).
@@ -237,9 +242,22 @@ def _decayed(strength: float, last_reinforced: float | None, now: float, tau_s: 
     return max(0.0, strength * math.exp(-dt / tau_s))
 
 
+def _clean_claim_form(claim_form) -> dict | None:
+    """Validate a drafted structured claim into a small clean dict {direction,population,scope} or None.
+    Storage-level hygiene only (short strings); the checker decides which values its oracles support."""
+    if not isinstance(claim_form, dict):
+        return None
+    out = {}
+    for k in ("direction", "population", "scope"):
+        v = claim_form.get(k)
+        if isinstance(v, str) and v.strip():
+            out[k] = v.strip()[:80]
+    return out if out.get("direction") else None       # a claim without a direction isn't adjudicable
+
+
 async def record_self_observation(pool, owner_agent: str, kind: str, subject: str, observation: str,
                                   *, evidence_refs: list | None = None, reasoning: str | None = None,
-                                  embedder=None) -> dict | None:
+                                  embedder=None, claim_form: dict | None = None) -> dict | None:
     """Fold ONE drafted self-observation into the store with damping. Reinforces the existing (owner,
     kind, subject) row if present (decay-then-EWMA-toward-1, merge evidence, bump count), else seeds a
     new 'forming' row. Marks 'integrated' once strength >= the integrate threshold. ``reasoning`` (the
@@ -253,6 +271,8 @@ async def record_self_observation(pool, owner_agent: str, kind: str, subject: st
     if kind not in _VALID_KINDS or not subject or not observation:
         return None
     reasoning_emb = _embed(embedder, reasoning) if reasoning else None
+    _cf = _clean_claim_form(claim_form)
+    claim_form_json = json.dumps(_cf) if _cf else None
     alpha = float(config.settings.reflection_evidence_alpha)
     tau_s = float(config.settings.reflection_decay_tau_s)
     thresh = float(config.settings.reflection_integrate_threshold)
@@ -288,10 +308,13 @@ async def record_self_observation(pool, owner_agent: str, kind: str, subject: st
         await pool.execute(
             "INSERT INTO symbol_self_observations"
             " (owner_agent, kind, subject, observation, reasoning, reasoning_embedding, strength,"
-            "  evidence_count, evidence_refs, status, first_seen, last_reinforced, created_at)"
-            " VALUES ($1,$2,$3,$4,$5,$6::vector,$7,$8,$9::jsonb,$10,$11,$11,$11)"
+            "  evidence_count, evidence_refs, status, claim_form, first_seen, last_reinforced, created_at)"
+            " VALUES ($1,$2,$3,$4,$5,$6::vector,$7,$8,$9::jsonb,$10,$11::jsonb,$12,$12,$12)"
             " ON CONFLICT (owner_agent, kind, subject) DO UPDATE SET"
             "  observation = EXCLUDED.observation,"
+            # claim_form tracks the latest DRAFTED structured claim; a bare corroboration (none emitted)
+            # keeps the prior claim rather than nulling it (mirrors reasoning's COALESCE).
+            "  claim_form = COALESCE(EXCLUDED.claim_form, symbol_self_observations.claim_form),"
             # A bare corroboration (no new reasoning) keeps the prior account+vector. But when NEW reasoning
             # arrives, the embedding must track it ATOMICALLY: take EXCLUDED.reasoning_embedding even if it
             # is NULL (a failed embed), so text and vector never diverge — a stale vector would silently
@@ -305,7 +328,7 @@ async def record_self_observation(pool, owner_agent: str, kind: str, subject: st
             "  evidence_refs = EXCLUDED.evidence_refs, status = EXCLUDED.status,"
             "  last_reinforced = EXCLUDED.last_reinforced",
             owner_agent, kind, subject, observation, reasoning, reasoning_emb, round(strength, 4), count,
-            json.dumps(merged), status, now)
+            json.dumps(merged), status, claim_form_json, now)
     except Exception as e:  # noqa: BLE001
         log.debug("record_self_observation upsert failed: %s", e)
         return None
@@ -481,6 +504,42 @@ _REFLECT_SCHEMA = {
     "required": ["observations"],
 }
 
+# Metacognition (selfmodel_structured_claims): augment the drafter to ALSO emit an optional structured
+# `claim` for CHECKABLE pattern observations, so the Observed-corroboration checker can adjudicate without
+# parsing prose. Additive paragraph + optional schema field — when the flag is off these are unused and
+# drafting is byte-identical.
+_REFLECT_SYSTEM_CLAIM = (
+    _REFLECT_SYSTEM + "\n"
+    "When — and ONLY when — an observation is a CHECKABLE RECURRING PATTERN (not a one-off, not a value or "
+    "a broad strength), ALSO include a `claim` object making it adjudicable against the record: "
+    "`direction` — for calibration, exactly 'over' or 'under' (confident); for a repetition/thrash pattern, "
+    "'recurs'. `population` — what it ranges over ('all_forecasts' for global calibration, or a named "
+    "area like 'github_access'). `scope` — 'global' for an across-the-board pattern, else the named domain. "
+    "OMIT `claim` entirely for strengths, values, one-offs, or anything you cannot state as an unambiguous "
+    "directional pattern — a missing `claim` is perfectly fine and better than a vague one."
+)
+
+_REFLECT_SCHEMA_CLAIM = {
+    "type": "object",
+    "properties": {"observations": {"type": "array", "items": {
+        "type": "object",
+        "properties": {
+            "kind": {"type": "string", "enum": list(_VALID_KINDS)},
+            "subject": {"type": "string"},
+            "observation": {"type": "string"},
+            "reasoning": {"type": "string"},
+            "evidence_refs": {"type": "array", "items": {"type": "string"}},
+            "claim": {"type": "object", "properties": {
+                "direction": {"type": "string"},
+                "population": {"type": "string"},
+                "scope": {"type": "string"},
+            }},
+        },
+        "required": ["kind", "subject", "observation", "reasoning"],
+    }}},
+    "required": ["observations"],
+}
+
 
 async def _gather_reasoning_digest(pool, owner_agent: str, *, limit: int = 25,
                                    isolated: bool = False) -> dict:
@@ -570,17 +629,23 @@ async def _llm_reflect(backends: list, model: str, prompt: str, timeout_s: float
     import asyncio
     import httpx
 
+    # Metacognition: when selfmodel_structured_claims is on, ask for the optional structured `claim`
+    # (byte-identical prompt/schema otherwise). Fail-open: a missing/malformed claim is simply ignored.
+    _structured = bool(config.settings.selfmodel_structured_claims)
+    _system = _REFLECT_SYSTEM_CLAIM if _structured else _REFLECT_SYSTEM
+    _schema = _REFLECT_SCHEMA_CLAIM if _structured else _REFLECT_SCHEMA
+
     async def _do() -> dict:
         async with httpx.AsyncClient() as client:
             resp = await client.post(
                 f"{backends[0]}/chat/completions",
                 json={"model": model,
-                      "messages": [{"role": "system", "content": _REFLECT_SYSTEM},
+                      "messages": [{"role": "system", "content": _system},
                                    {"role": "user", "content": prompt}],
                       "temperature": 0.3, "max_tokens": 900,   # +room for each observation's reasoning
                       "chat_template_kwargs": {"enable_thinking": False},
                       "response_format": {"type": "json_schema",
-                                          "json_schema": {"name": "self_reflection", "schema": _REFLECT_SCHEMA}}},
+                                          "json_schema": {"name": "self_reflection", "schema": _schema}}},
                 timeout=timeout_s)
             resp.raise_for_status()
         return resp.json()
@@ -691,7 +756,8 @@ async def reflect(pool, owner_agent: str, backends: list, model: str,
             continue                     # this account already recorded this cycle — never double-count it
         r = await record_self_observation(
             pool, owner_agent, kind, subject, o.get("observation") or "",
-            evidence_refs=o.get("evidence_refs"), reasoning=reasoning, embedder=embedder)
+            evidence_refs=o.get("evidence_refs"), reasoning=reasoning, embedder=embedder,
+            claim_form=o.get("claim"))
         if r is not None:
             n += 1
             run_touched.add(key)
@@ -2032,7 +2098,7 @@ async def resolve_surface_influences(pool, owner_agent: str, backends: list, mod
             # newest-first would score an in-flight pursuit 'untested' and lock it (cause is set once).
             rows = await pool.fetch(
                 "SELECT i.id, i.obs_kind, i.obs_subject, i.rung, i.injected_strategy, i.action_ref, i.created_at, "
-                "o.observation, o.reasoning "
+                "o.observation, o.reasoning, o.claim_form "
                 "FROM symbol_self_observation_influences i "
                 "JOIN symbol_self_observations o ON o.owner_agent = i.owner_agent "
                 "  AND o.kind = i.obs_kind AND o.subject = i.obs_subject "
@@ -2043,7 +2109,7 @@ async def resolve_surface_influences(pool, owner_agent: str, backends: list, mod
         else:                                            # legacy: oldest-first, no expiry (byte-identical)
             rows = await pool.fetch(
                 "SELECT i.id, i.obs_kind, i.obs_subject, i.rung, i.injected_strategy, i.action_ref, i.created_at, "
-                "o.observation, o.reasoning "
+                "o.observation, o.reasoning, o.claim_form "
                 "FROM symbol_self_observation_influences i "
                 "JOIN symbol_self_observations o ON o.owner_agent = i.owner_agent "
                 "  AND o.kind = i.obs_kind AND o.subject = i.obs_subject "
@@ -2063,7 +2129,8 @@ async def resolve_surface_influences(pool, owner_agent: str, backends: list, mod
         key = _norm_key(r["obs_kind"], r["obs_subject"])
         by_hunch.setdefault(key, []).append(int(r["id"]))
         details.setdefault(key, {"kind": key[0], "subject": key[1],
-                                 "observation": r["observation"], "reasoning": r["reasoning"]})
+                                 "observation": r["observation"], "reasoning": r["reasoning"],
+                                 "claim_form": r["claim_form"]})
         # efficacy applies to any influence that ACTUALLY INJECTED a corrective step — Modulate (always) and
         # Guard when it carried one (G4). Keyed on the INFLUENCE's injected_strategy, not the
         # observation's current one, so a stepless Guard is never credited a phantom step and a strategy

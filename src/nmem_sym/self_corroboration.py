@@ -133,6 +133,32 @@ def parse_claim(kind: str, subject: str, observation: str | None, reasoning: str
     return None, "unsupported_kind"
 
 
+def parse_claim_form(kind: str, claim_form: dict) -> tuple[ClaimForm | None, str]:
+    """Map a DRAFTED structured claim {direction,population,scope} to a checkable ClaimForm, or
+    (None, reason). Preferred over free-text parse_claim when present — direction/scope are explicit, so
+    the no_direction / scope_unspecified / ambiguous rejections that dominate prose parsing disappear.
+    Still bounded to the oracles we actually have (global calibration, recurrence/thrash)."""
+    if not isinstance(claim_form, dict):
+        return None, "no_claim_form"
+    direction = str(claim_form.get("direction") or "").strip().lower()
+    population = str(claim_form.get("population") or "").strip().lower()
+    scope = str(claim_form.get("scope") or "").strip().lower()
+    raw = json.dumps(claim_form, sort_keys=True)[:_CLAIM_SNAPSHOT_MAX]
+    if direction in ("recurs", "recurrence", "recurring", "repeats", "repeating"):
+        return ClaimForm(kind="bias", direction="recurs", population="global", scope="thrash", raw=raw), ""
+    over = direction in ("over", "overconfident", "over-confident", "overconfidence")
+    under = direction in ("under", "underconfident", "under-confident", "underconfidence")
+    if over or under:
+        # Phase-1 calibration oracle is GLOBAL only; a named/scoped calibration claim is deferred.
+        if scope and scope not in ("global", "overall", "all"):
+            return None, "scoped_unsupported"
+        if population and population not in ("all_forecasts", "global", "all", "forecasts"):
+            return None, "scoped_unsupported"
+        return ClaimForm(kind="calibration", direction=("over" if over else "under"),
+                         population="global", scope="all_forecasts", raw=raw), ""
+    return None, "unsupported_claim_form"
+
+
 # ---------------------------------------------------------------------------
 # Observed oracles — deterministic comparisons against recorded evidence.
 # Each returns (verdict, signal, basis) where verdict in {corroborated, contradicted, no_signal};
@@ -226,7 +252,21 @@ async def run_corroboration_check(pool, owner_agent: str, hunch: dict, llm_cause
         subject = str(hunch.get("subject") or "")
         observation = hunch.get("observation")
         reasoning = hunch.get("reasoning")
-        claim, reason = parse_claim(kind, subject, observation, reasoning)
+        # Prefer the DRAFTED structured claim (explicit direction/scope → no prose ambiguity); fall back to
+        # strict free-text parsing when the drafter emitted none (selfmodel_structured_claims off / older row).
+        claim_source = "text"
+        claim_form_raw = hunch.get("claim_form")
+        cf = None
+        if claim_form_raw is not None:
+            try:
+                cf = json.loads(claim_form_raw) if isinstance(claim_form_raw, str) else claim_form_raw
+            except Exception:  # noqa: BLE001 — malformed stored claim → fall back to text
+                cf = None
+        if isinstance(cf, dict):
+            claim, reason = parse_claim_form(kind, cf)
+            claim_source = "claim_form"
+        else:
+            claim, reason = parse_claim(kind, subject, observation, reasoning)
         if claim is None:
             verdict, signal, basis = "no_signal", "", {"reason": reason}
         else:
@@ -235,6 +275,7 @@ async def run_corroboration_check(pool, owner_agent: str, hunch: dict, llm_cause
             except Exception as e:  # noqa: BLE001 — oracle DB error is an audit outcome, not a baseline fault
                 log.debug("corroboration oracle failed (%s/%s): %s", kind, subject, e)
                 verdict, signal, basis = "check_error", "", {"error": type(e).__name__}
+        basis = {**basis, "claim_source": claim_source}
         no_signal_reason = str(basis.get("reason") or "") if verdict == "no_signal" else ""
         agree = _agree(llm_cause, verdict)
         claim_snapshot = (claim.raw if claim is not None
