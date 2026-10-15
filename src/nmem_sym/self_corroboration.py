@@ -96,6 +96,28 @@ _GLOBAL_TOKENS = ("systemic", "consistent", "chronic", "persistent", "generally"
 _THRASH_TOKENS = ("thrash", "repetitive", "repeated loop", "repeated attempts", "circl", "dead-end", "dead end",
                   "same approach", "spinning")
 
+# Resilience / failure-handling oracle (episode_resilience.v1). Her self-model is dominated by
+# "resilience to X" / "recovery from X" STRENGTH claims; the recorded substrate that bears on them is
+# goal-outcome-after-failure-mode. A claim is checkable iff it names a KNOWN failure mode. "resilient"
+# means "recovers from X at least as well as baseline"; a recovery rate far below baseline CONTRADICTS a
+# resilience claim (e.g. the agent fixates on a wall rather than routing around it).
+_RESILIENCE_TOKENS = ("resilien", "recover", "recovery", "persist", "robust", "withstand", "bounce back")
+# label -> (claim keywords that select this mode, reason_failed SQL ILIKE pattern on symbol_failures)
+_RESILIENCE_MODES = {
+    "auth_barrier":    (("auth", "permission", "token", "credential", "barrier", "access"), "%access token%"),
+    "repetitive_loop": (("loop", "thrash", "repetit", "circl", "dead-end", "dead end"), "%repetitive loop%"),
+    "verification":    (("verification", "verify", "verif"), "%without a passing verification%"),
+}
+_RESILIENCE_MIN_GOALS = 10        # min terminal goals that hit the mode before a verdict
+_RESILIENCE_CONTRADICT_RATIO = 0.5  # recovery < ratio*baseline => contradicted (clearly worse than typical)
+
+
+def _match_resilience_mode(blob: str) -> str | None:
+    for label, (kw, _pat) in _RESILIENCE_MODES.items():
+        if any(k in blob for k in kw):
+            return label
+    return None
+
 
 def parse_claim(kind: str, subject: str, observation: str | None, reasoning: str | None) -> tuple[ClaimForm | None, str]:
     """Parse a self-observation into a checkable complete claim form, or return (None, reason).
@@ -130,6 +152,18 @@ def parse_claim(kind: str, subject: str, observation: str | None, reasoning: str
                              raw=(observation or subject or "")[:_CLAIM_SNAPSHOT_MAX]), ""
         return None, "unsupported_subject"
 
+    if k == "strength":
+        # Only resilience/recovery claims that name a KNOWN failure mode are checkable (against
+        # goal-outcome-after-failure); skill/trait strengths with no outcome ledger stay no_signal.
+        if any(t in blob for t in _RESILIENCE_TOKENS):
+            mode = _match_resilience_mode(blob)
+            if mode:
+                return ClaimForm(kind="resilience", direction="resilient", population=mode,
+                                 scope="failure_handling",
+                                 raw=(observation or subject or "")[:_CLAIM_SNAPSHOT_MAX]), ""
+            return None, "unspecified_mode"
+        return None, "unsupported_subject"
+
     return None, "unsupported_kind"
 
 
@@ -146,6 +180,12 @@ def parse_claim_form(kind: str, claim_form: dict) -> tuple[ClaimForm | None, str
     raw = json.dumps(claim_form, sort_keys=True)[:_CLAIM_SNAPSHOT_MAX]
     if direction in ("recurs", "recurrence", "recurring", "repeats", "repeating"):
         return ClaimForm(kind="bias", direction="recurs", population="global", scope="thrash", raw=raw), ""
+    if direction in ("resilient", "recovers", "recovery", "robust", "persistent"):
+        mode = _match_resilience_mode(" ".join((population, scope, direction)))
+        if mode:
+            return ClaimForm(kind="resilience", direction="resilient", population=mode,
+                             scope="failure_handling", raw=raw), ""
+        return None, "unspecified_mode"
     over = direction in ("over", "overconfident", "over-confident", "overconfidence")
     under = direction in ("under", "underconfident", "under-confident", "underconfidence")
     if over or under:
@@ -222,11 +262,53 @@ async def _oracle_thrash(pool, owner: str, claim: ClaimForm) -> tuple[str, str, 
     return "no_signal", signal, {**basis, "reason": "no_recurrence_observed"}
 
 
+async def _oracle_resilience(pool, owner: str, claim: ClaimForm) -> tuple[str, str, dict]:
+    """Failure-handling: does the agent RECOVER from the claimed failure mode as well as it does overall?
+    Recovery = achieved / (achieved+failed+abandoned) among goals that HIT the mode (via symbol_failures
+    situation_key -> goal_id -> symbol_goals.status), vs the owner's baseline recovery. A resilience
+    strength claim is corroborated when recovery >= baseline, contradicted when recovery is clearly below
+    (< ratio*baseline — the agent fixates rather than routing around), else no_signal. Owner-scoped
+    (NULL-owner included for the single-tenant/isolated case, like the reflection digest)."""
+    mode = claim.population
+    signal = f"episode_resilience.v1:{mode}"
+    pat = (_RESILIENCE_MODES.get(mode) or (None, None))[1]
+    if not pat:
+        return "no_signal", signal, {"reason": "unspecified_mode"}
+    base = await pool.fetchrow(
+        "SELECT count(*) FILTER (WHERE status='achieved') a, "
+        "count(*) FILTER (WHERE status IN ('achieved','failed','abandoned')) t "
+        "FROM symbol_goals WHERE (owner_agent=$1 OR owner_agent IS NULL)", owner)
+    base_t = int(base["t"] or 0)
+    baseline = (int(base["a"] or 0) / base_t) if base_t else None
+    row = await pool.fetchrow(
+        "WITH hit AS (SELECT DISTINCT split_part(situation_key,'|',2)::bigint gid FROM symbol_failures "
+        " WHERE reason_failed ILIKE $2 AND split_part(situation_key,'|',2) ~ '^[0-9]+$') "
+        "SELECT count(*) FILTER (WHERE g.status='achieved') a, "
+        " count(*) FILTER (WHERE g.status IN ('achieved','failed','abandoned')) t "
+        "FROM symbol_goals g JOIN hit ON g.id=hit.gid WHERE (g.owner_agent=$1 OR g.owner_agent IS NULL)",
+        owner, pat)
+    t = int(row["t"] or 0)
+    rec = (int(row["a"] or 0) / t) if t else None
+    basis = {"mode": mode, "goals_hit_terminal": t, "recovered": int(row["a"] or 0),
+             "recovery_rate": round(rec, 3) if rec is not None else None,
+             "baseline_recovery": round(baseline, 3) if baseline is not None else None,
+             "min_goals": _RESILIENCE_MIN_GOALS}
+    if t < _RESILIENCE_MIN_GOALS or baseline is None or rec is None:
+        return "no_signal", signal, {**basis, "reason": "insufficient_samples"}
+    if rec >= baseline:
+        return "corroborated", signal, basis
+    if rec < _RESILIENCE_CONTRADICT_RATIO * baseline:
+        return "contradicted", signal, basis
+    return "no_signal", signal, {**basis, "reason": "within_band"}
+
+
 async def _observed_verdict(pool, owner: str, claim: ClaimForm) -> tuple[str, str, dict]:
     if claim.kind == "calibration":
         return await _oracle_calibration(pool, owner, claim)
     if claim.kind == "bias":
         return await _oracle_thrash(pool, owner, claim)
+    if claim.kind == "resilience":
+        return await _oracle_resilience(pool, owner, claim)
     return "no_signal", "", {"reason": "unsupported_kind"}
 
 
