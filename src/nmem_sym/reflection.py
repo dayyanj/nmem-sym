@@ -2112,6 +2112,20 @@ async def resolve_surface_influences(pool, owner_agent: str, backends: list, mod
         v = verdicts.get(i) or {}                        # {verdict, reason}; unjudged → abstain
         cause = v.get("verdict", "abstain") if isinstance(v, dict) else "abstain"
         reason = v.get("reason") if isinstance(v, dict) else None
+        # Metacognition PHASE-1 SHADOW (record-only, fail-open): independently check THIS hunch-judgment's
+        # LLM verdict against recorded Observed evidence, appending one audit row. Changes NOTHING here —
+        # no cause, no score, no belief; a failure is swallowed so baseline resolution is unperturbed
+        # (behaviour-equivalence). Gated by selfmodel_observed_check (default off). Spec §12/§7.
+        if config.settings.selfmodel_observed_check:
+            _ids = by_hunch[key]
+            try:
+                from . import self_corroboration
+                await self_corroboration.run_corroboration_check(
+                    pool, owner_agent, details[key], cause,
+                    scoring_influence_id=(_ids[0] if _ids else None),
+                    sibling_influence_ids=_ids[1:])
+            except Exception as e:  # noqa: BLE001 — defense-in-depth; the checker is itself fail-open
+                log.debug("selfmodel_observed_check wiring error: %s", e)
         for idx, iid in enumerate(by_hunch[key]):
             # score the hunch's ACCURACY at most ONCE per pass (first id); the rest are provenance-only.
             r = await resolve_influence(pool, iid, cause, score=(idx == 0), refute_reason=reason)
