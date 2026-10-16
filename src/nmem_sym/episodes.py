@@ -71,6 +71,15 @@ CREATE INDEX IF NOT EXISTS idx_episodes_postmortem
 -- owner-scoped trajectory read off a full history scan.
 CREATE INDEX IF NOT EXISTS idx_episodes_owner_created
     ON symbol_episodes (owner_agent, created_at DESC);
+-- Thrash detection (remedy._is_thrashing, default-OFF): the goal-scoped newest-first reads it makes.
+-- Two partial indexes matching its two reads, each keyed (goal_id, created_at DESC, id DESC) so the
+-- (created_at,id)-tuple cutoff + ORDER BY are index-served and neither read walks unrelated history:
+--   • failures — the same-way-repetition scan;
+--   • successes — the last-success reset watermark (a never-successful goal must not scan all history).
+CREATE INDEX IF NOT EXISTS idx_episodes_goal_fail
+    ON symbol_episodes (goal_id, created_at DESC, id DESC) WHERE status IN ('failure', 'error');
+CREATE INDEX IF NOT EXISTS idx_episodes_goal_success
+    ON symbol_episodes (goal_id, created_at DESC, id DESC) WHERE status = 'success';
 -- Source-monitoring (S2-pre): FTS GIN over the action text, matching the exact tsvector expression the
 -- source_monitor action leg filters + ranks on, so `@@` is index-accelerated instead of a seq scan.
 CREATE INDEX IF NOT EXISTS idx_episodes_fts ON symbol_episodes

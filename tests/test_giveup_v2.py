@@ -4,6 +4,7 @@ Covers: the scout reopening a shelved boundary on a registry-generation bump (de
 the cost), staying shelved when the environment is unchanged, shelving open topic-siblings, and the
 clear-on-success hook. Skips unless NMEM_SYM_TEST_DSN points at a throwaway Postgres.
 """
+import datetime as _dt
 import json
 import os
 
@@ -16,6 +17,7 @@ from nmem_sym import goals as goals_mod     # noqa: E402
 from nmem_sym import giveup                 # noqa: E402
 from nmem_sym import planning               # noqa: E402
 from nmem_sym import failures as failures_mod  # noqa: E402
+from nmem_sym import episodes as episodes_mod  # noqa: E402
 from nmem_sym import remedy as remedy_mod   # noqa: E402
 
 _DSN = os.environ.get("NMEM_SYM_TEST_DSN")
@@ -34,7 +36,7 @@ async def conn():
     c = await asyncpg.connect(_DSN)
     await c.execute("CREATE EXTENSION IF NOT EXISTS vector")
     _tables = ("symbol_goals", "drive_backoff", "symbol_giveup_topics",
-               "capability_registry", "symbol_failures")
+               "capability_registry", "symbol_failures", "symbol_episodes")
     for t in _tables:
         await c.execute(f"DROP TABLE IF EXISTS {t} CASCADE")
     await c.execute(goals_mod.GOALS_TABLE_SQL)
@@ -44,6 +46,7 @@ async def conn():
         await c.execute(f.read())
     await c.execute(planning.CAPABILITY_REGISTRY_TABLE_SQL)
     await c.execute(failures_mod.SYMBOL_FAILURES_TABLE_SQL)
+    await c.execute(episodes_mod.EPISODES_TABLE_SQL)
     giveup._table_ready = True
     try:
         yield c
@@ -196,48 +199,113 @@ async def test_undertaking_discharge_skips_shelved(conn, monkeypatch):
     assert await conn.fetchval("SELECT status FROM symbol_goals WHERE id=$1", gid) == "pending"
 
 
-# ── T123 v2 slice 3: thrashing detection ──────────────────────────────────────────
+# ── T123 v2 slice 3 (corrected 2026-10): thrashing = SAME-reason repetition over failure episodes ──
 
-async def _mk_failure(conn, *, goal_id, situation_key, emb, seen=1):
+async def _mk_fail_episode(conn, *, goal_id, error="", verif="", outcome="", status="failure",
+                           owner=_OWNER, age_s=0, at=None):
+    """One episode carrying per-attempt diagnostic fields — the substrate the corrected _is_thrashing
+    reads. ``age_s`` sets created_at = NOW() - age_s seconds so ordering / success-reset are deterministic
+    (rapid NOW() inserts can share a timestamp); pass an explicit ``at`` timestamptz to force an exact
+    equal-timestamp tie. The aggregate symbol_failures row is no longer read."""
+    created = "$8::timestamptz" if at is not None else "NOW() - make_interval(secs => $8)"
     await conn.execute(
-        "INSERT INTO symbol_failures (agent_id, situation_key, action_type, goal_id, "
-        "failure_signature, signature_embedding, seen_count, updated_at) "
-        "VALUES ($1,$2,'act',$3,'sig',$4::vector,$5,NOW())",
-        _OWNER, situation_key, goal_id, json.dumps(emb), seen)
+        "INSERT INTO symbol_episodes (proposal_id, source, action_type, status, goal_id, "
+        "error_text, verification_reason, actual_outcome, owner_agent, created_at) "
+        f"VALUES ($1,'act','act',$2,$3,$4,$5,$6,$7, {created})",
+        f"p{goal_id}-{age_s}-{(error or outcome or verif)[:8]}", status, goal_id,
+        error, verif, outcome, owner, (at if at is not None else float(age_s)))
 
 
 @pytest.fixture
 def _thrash_on(monkeypatch):
     monkeypatch.setattr(sym_config.settings, "giveup_thrash_detect", True)
-    monkeypatch.setattr(sym_config.settings, "giveup_thrash_similarity", 0.93)
     monkeypatch.setattr(sym_config.settings, "giveup_thrash_attempts", 3)
 
 
-async def test_is_thrashing_clustered_repetition(conn, _thrash_on):
-    # three near-identical failures on one goal → cluster seen_count sum 3 ≥ attempts(3)
+async def test_is_thrashing_same_reason_repetition(conn, _thrash_on):
+    # three failures the SAME way (identical reason) → thrash
     for i in range(3):
-        await _mk_failure(conn, goal_id=42, situation_key=f"s{i}", emb=_V1, seen=1)
+        await _mk_fail_episode(conn, goal_id=42, error="listing repositories needs an access token",
+                               age_s=10 - i)
     assert await remedy_mod._is_thrashing(conn, _OWNER, 42) is True
 
 
-async def test_is_thrashing_seen_count_intensity(conn, _thrash_on):
-    # a SINGLE situation retried 3× (seen_count=3) is also thrashing (intensity signal)
-    await _mk_failure(conn, goal_id=43, situation_key="only", emb=_V1, seen=3)
-    assert await remedy_mod._is_thrashing(conn, _OWNER, 43) is True
+async def test_is_thrashing_diversity_not_counted(conn, _thrash_on):
+    # THE REGRESSION: three failures for three UNRELATED reasons → largest same-group = 1 < 3 → NOT
+    # thrash. The old seen_count≥3 detector wrongly returned True here (diversity read as repetition).
+    await _mk_fail_episode(conn, goal_id=43, error="connection refused by service X", age_s=3)
+    await _mk_fail_episode(conn, goal_id=43, error="file not found: config.yaml", age_s=2)
+    await _mk_fail_episode(conn, goal_id=43, error="permission denied writing /data", age_s=1)
+    assert await remedy_mod._is_thrashing(conn, _OWNER, 43) is False
+
+
+async def test_is_thrashing_differing_verification_not_merged(conn, _thrash_on):
+    # codex P1: identical generic outcome but DIFFERENT verification failures must NOT be read as thrash
+    await _mk_fail_episode(conn, goal_id=48, outcome="Task completed", verif="correlation not sig", age_s=3)
+    await _mk_fail_episode(conn, goal_id=48, outcome="Task completed", verif="schema mismatch", age_s=2)
+    await _mk_fail_episode(conn, goal_id=48, outcome="Task completed", verif="missing citation", age_s=1)
+    assert await remedy_mod._is_thrashing(conn, _OWNER, 48) is False
 
 
 async def test_is_thrashing_below_threshold(conn, _thrash_on):
+    # only two same-way failures (< attempts(3)) → not yet thrash
     for i in range(2):
-        await _mk_failure(conn, goal_id=44, situation_key=f"s{i}", emb=_V1, seen=1)
+        await _mk_fail_episode(conn, goal_id=44, error="same wall every time", age_s=2 - i)
     assert await remedy_mod._is_thrashing(conn, _OWNER, 44) is False
 
 
-async def test_is_thrashing_dissimilar_last_strategy_not_counted(conn, _thrash_on):
-    # two V1 failures, then a genuinely-different (V2) most-recent one → cluster around V2 = just itself
-    await _mk_failure(conn, goal_id=45, situation_key="s1", emb=_V1, seen=1)
-    await _mk_failure(conn, goal_id=45, situation_key="s2", emb=_V1, seen=1)
-    await _mk_failure(conn, goal_id=45, situation_key="s3", emb=_V2, seen=1)
-    assert await remedy_mod._is_thrashing(conn, _OWNER, 45) is False   # a real new strategy, not thrash
+async def test_is_thrashing_recent_diversity_breaks_run(conn, _thrash_on):
+    # an older triple then a DIFFERENT most-recent failure (goal trying something new) → leading run = 1
+    # → NOT thrash. Guards the 'stale triple must not flag novelty' residual.
+    for i in range(3):
+        await _mk_fail_episode(conn, goal_id=45, error="the same repeated failure", age_s=4 - i)
+    await _mk_fail_episode(conn, goal_id=45, error="a one-off different failure", age_s=0)  # newest
+    assert await remedy_mod._is_thrashing(conn, _OWNER, 45) is False
+
+
+async def test_is_thrashing_interleaved_breaks_run(conn, _thrash_on):
+    # newest-first [A, A, B, A, A]: the B breaks the leading run of A at 2 (< 3) → not thrash
+    seq = ["A", "A", "B", "A", "A"]  # oldest→newest reversed below via descending age
+    for idx, r in enumerate(reversed(seq)):     # newest gets smallest age
+        await _mk_fail_episode(conn, goal_id=49, error=r, age_s=idx)
+    assert await remedy_mod._is_thrashing(conn, _OWNER, 49) is False
+
+
+async def test_is_thrashing_success_resets_the_run(conn, _thrash_on):
+    # three identical failures BEFORE an intervening success do NOT count (the success broke the run)
+    for i in range(3):
+        await _mk_fail_episode(conn, goal_id=46, error="the same wall", age_s=30 - i)
+    await _mk_fail_episode(conn, goal_id=46, outcome="done", status="success", age_s=10)
+    assert await remedy_mod._is_thrashing(conn, _OWNER, 46) is False
+    # ...but three identical failures AFTER the success do count
+    for i in range(3):
+        await _mk_fail_episode(conn, goal_id=46, error="the same wall", age_s=3 - i)
+    assert await remedy_mod._is_thrashing(conn, _OWNER, 46) is True
+
+
+async def test_is_thrashing_equal_timestamp_tie_counts_by_id(conn, _thrash_on):
+    # codex P2c: a success and later identical failures sharing the EXACT created_at must still count
+    # (the (created_at,id) tuple cutoff, not created_at alone). Failures inserted after get higher id.
+    tie = _dt.datetime(2026, 1, 1, tzinfo=_dt.timezone.utc)
+    await _mk_fail_episode(conn, goal_id=50, outcome="done", status="success", at=tie)
+    for _ in range(3):
+        await _mk_fail_episode(conn, goal_id=50, error="same wall at the tie", at=tie)
+    assert await remedy_mod._is_thrashing(conn, _OWNER, 50) is True
+
+
+async def test_is_thrashing_fetch_error_fails_open(_thrash_on):
+    # a real exception in the fetch (not merely empty history) must fail OPEN to False
+    class _BoomPool:
+        async def fetch(self, *a, **k):
+            raise RuntimeError("db hiccup")
+    assert await remedy_mod._is_thrashing(_BoomPool(), _OWNER, 42) is False
+
+
+async def test_is_thrashing_owner_scoped(conn, _thrash_on):
+    # another owner's identical failures on the same goal_id must not leak into this owner's count
+    for i in range(3):
+        await _mk_fail_episode(conn, goal_id=47, error="shared wall", owner="other_agent", age_s=3 - i)
+    assert await remedy_mod._is_thrashing(conn, _OWNER, 47) is False
 
 
 async def test_is_thrashing_empty_history_fails_open(conn, _thrash_on):

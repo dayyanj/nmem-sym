@@ -167,30 +167,96 @@ def _structural_boundary(lesson: dict) -> bool:
             or any(m in text for m in _FS_MARKERS))
 
 
+# Baseline cap on how many of a goal's recent failure episodes the thrash check scans. The effective
+# scan is max(this, giveup_thrash_attempts) so a threshold above the baseline can still be reached.
+_THRASH_EPISODE_SCAN = 20
+_THRASH_WS = re.compile(r"\s+")
+_THRASH_FIELD_SEP = "\x1f"
+
+
+def _normalize_reason(text: str) -> str:
+    """Normalize ONE failure-reason field for same-way grouping: lowercase + whitespace collapsed +
+    stripped. Deliberately does NOT drop digits or truncate — an ``HTTP 401`` vs ``404``, an exit code,
+    or a distinguishing suffix must stay DISTINCT so two genuinely-different failures never merge into a
+    false 'same way'. Under-merging is the safe direction for a give-up trigger (keep trying rather than
+    wrongly abandon). Pure; unit-tested. Blank → ''."""
+    return _THRASH_WS.sub(" ", (text or "").lower()).strip()
+
+
+def _episode_reason_key(error_text, verification_reason, actual_outcome) -> str:
+    """Compose a failure episode's identity for same-way grouping from its diagnostic fields, each
+    normalized and joined so a DIFFERENCE in ANY field keeps episodes DISTINCT — e.g. a distinct
+    ``verification_reason`` behind an identical generic ``actual_outcome='Task completed'`` must not be
+    merged. All-blank → '' (cannot establish sameness → ignored). Pure; unit-tested."""
+    parts = [_normalize_reason(error_text), _normalize_reason(verification_reason),
+             _normalize_reason(actual_outcome)]
+    return _THRASH_FIELD_SEP.join(parts) if any(parts) else ""
+
+
+def _leading_same_run(keys) -> int:
+    """How many of the MOST-RECENT failures (``keys`` newest-first) share the newest failure's reason —
+    the length of the leading run of identical keys. This asks 'is the goal stuck the same way RIGHT
+    NOW', not 'did it ever fail the same way N times in the window': a more recent DIFFERENT failure (the
+    goal trying something new) breaks the run, so a goal that thrashed then diversified is not flagged.
+    A blank newest key → 0 (cannot establish sameness). Pure; unit-tested."""
+    head = None
+    n = 0
+    for k in keys:
+        if head is None:
+            if not k:
+                return 0            # newest failure carries no usable reason
+            head = k
+        if k == head:
+            n += 1
+        else:
+            break                   # a different (or blank) more-recent-than-this key breaks the run
+    return n
+
+
 async def _is_thrashing(pool, agent_id: str, goal_id) -> bool:
-    """T123 v2 slice 3: is this goal THRASHING — repeatedly failing the SAME way despite 'different
-    strategies' (the illusion-of-agency)? One pgvector query, no re-embed: cluster the goal's
-    symbol_failures around its MOST-RECENT signature and SUM seen_count over that cluster; a sum ≥
-    giveup_thrash_attempts is repetition, not novelty (the seen_count weighting also folds in the
-    somatic-marker/INTENSITY signal). Fails OPEN to False (no history / no failure table → normal
-    remedy)."""
+    """T123 v2 slice 3 (corrected 2026-10): is this goal THRASHING — repeatedly failing the SAME way
+    (not merely failing OFTEN)?
+
+    Reads the goal's FAILURE EPISODES from ``symbol_episodes`` newest-first and asks whether the LEADING
+    RUN of episodes sharing the newest failure's composite reason key (error_text + verification_reason +
+    actual_outcome, each normalized) reaches ``giveup_thrash_attempts`` — counting only failures SINCE
+    the goal's most recent SUCCESS (an intervening success breaks the run; the cutoff is the success's
+    ``(created_at, id)`` so failures sharing its timestamp still count). The old implementation clustered
+    ``symbol_failures`` by signature embedding — but that aggregate keys on ``action_type|goal_id`` and
+    OVERWRITES the signature on every recurrence while bumping a lifetime ``seen_count``
+    (failures.py:108-140); in practice a goal has exactly one such row, so the 'cluster' was the single
+    row matching itself and the check reduced to ``seen_count ≥ N`` — failure VOLUME, blind to sameness.
+    It therefore fired on three DIFFERENT failures (legitimate strategy diversity) as readily as on three
+    identical ones (a live audit measured ~61% of trips on distinct-reason goals). Episodes retain the
+    per-attempt reasons the aggregate discards, so they are the correct substrate.
+
+    Intentionally CONSERVATIVE: any differing diagnostic field — or a more-recent different failure, or an
+    intervening success — keeps the goal from tripping (keep trying rather than wrongly abandon). Fails
+    OPEN to False (no history / missing table → normal remedy)."""
+    attempts = int(config.settings.giveup_thrash_attempts)
+    scan = max(int(_THRASH_EPISODE_SCAN), attempts)   # ensure a high threshold is still reachable
     try:
-        n = await pool.fetchval(
+        rows = await pool.fetch(
             """
-            WITH q AS (
-                SELECT signature_embedding AS e FROM symbol_failures
-                WHERE goal_id = $1 AND ($2::text = '' OR agent_id = $2)
-                  AND signature_embedding IS NOT NULL
-                ORDER BY updated_at DESC LIMIT 1)
-            SELECT COALESCE(SUM(f.seen_count), 0) FROM symbol_failures f, q
-            WHERE f.goal_id = $1 AND ($2::text = '' OR f.agent_id = $2)
-              AND f.signature_embedding IS NOT NULL
-              AND 1 - (f.signature_embedding <=> q.e) >= $3
+            WITH last_success AS (
+                SELECT created_at, id FROM symbol_episodes
+                WHERE goal_id = $1 AND ($2::text = '' OR owner_agent = $2)
+                  AND status = 'success'
+                ORDER BY created_at DESC, id DESC LIMIT 1)
+            SELECT e.error_text, e.verification_reason, e.actual_outcome
+            FROM symbol_episodes e LEFT JOIN last_success s ON TRUE
+            WHERE e.goal_id = $1 AND ($2::text = '' OR e.owner_agent = $2)
+              AND e.status IN ('failure', 'error')
+              AND (s.created_at IS NULL OR (e.created_at, e.id) > (s.created_at, s.id))
+            ORDER BY e.created_at DESC, e.id DESC
+            LIMIT $3
             """,
-            goal_id, agent_id or "", float(config.settings.giveup_thrash_similarity))
+            goal_id, agent_id or "", int(scan))
     except Exception:  # noqa: BLE001 — fail open: no history / missing table → not thrashing
         return False
-    return int(n or 0) >= int(config.settings.giveup_thrash_attempts)
+    keys = [_episode_reason_key(r["error_text"], r["verification_reason"], r["actual_outcome"])
+            for r in rows]
+    return _leading_same_run(keys) >= attempts
 
 
 async def _give_up_or_shelve(pool, agent_id: str, goal_id, boundary_key: str, lesson: dict) -> str:
