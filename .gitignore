@@ -13,3 +13,8 @@ build/
 /_design/
 .dev_docs/
 CLAUDE.md
+
+# Internal Claude Code plans/working notes — never public
+docs/.claude_code/
+# Internal design docs live in .dev_docs/, not docs/
+docs/bucket*-design.md
