@@ -75,7 +75,7 @@ class _Pool:
             # the single-statement atomicity. Checked BEFORE the resolve_influence CTE (both start "WITH claim
             # AS"). Returns the OUTER update's status string (record_efficacy reads it): "UPDATE 1" iff the
             # claim won AND the obs row exists (deltas may be 0 for untested/sibling), else "UPDATE 0".
-            (iid, efficacy, reason, now, trials_delta, score_delta) = args
+            (iid, efficacy, reason, now, trials_delta, score_delta, count_trial) = args
             inf = self.influences.get(iid)
             if inf is not None and inf.get("rung") in ("modulate", "guard") and inf.get("efficacy") is None:
                 inf.update(efficacy=efficacy, efficacy_reason=reason, efficacy_at=now)
@@ -83,6 +83,14 @@ class _Pool:
                 if r is not None:
                     r["corrective_efficacy_trials"] = (r.get("corrective_efficacy_trials") or 0) + trials_delta
                     r["corrective_efficacy_score"] = (r.get("corrective_efficacy_score") or 0.0) + score_delta
+                    # 2.9 enforcement: ignore-streak — only on the counted pass; +1 on not_applied, reset on any
+                    # engaged verdict, unchanged on untested (mirrors the SQL CASE).
+                    if count_trial:
+                        cur = r.get("corrective_not_applied_streak") or 0
+                        if efficacy == "not_applied":
+                            r["corrective_not_applied_streak"] = cur + 1
+                        elif efficacy in ("helped", "neutral", "hurt", "inconclusive"):
+                            r["corrective_not_applied_streak"] = 0
                     return "UPDATE 1"
             return "UPDATE 0"
         elif "WITH claim AS" in sql:                                          # resolve_influence (ATOMIC, claim-first)
@@ -306,6 +314,7 @@ class _Pool:
                                 "obs_subject": inf["obs_subject"], "rung": inf["rung"],
                                 "action_ref": inf.get("action_ref"), "created_at": inf.get("created_at"),
                                 "observation": obs.get("observation"), "reasoning": obs.get("reasoning"),
+                                "claim_form": obs.get("claim_form"),      # SELECT o.claim_form (f89c66b)
                                 "injected_strategy": inf.get("injected_strategy")})
             # fresh-first: newest created_at first; legacy: oldest id first.
             out.sort(key=(lambda r: (r.get("created_at") or 0)) if fresh else (lambda r: r["id"]),
@@ -1542,6 +1551,34 @@ async def test_record_efficacy_untested_stamps_but_is_not_a_trial():
     assert pool.influences[iid]["efficacy"] == "untested"              # stamped for observability
     track = await refl.corrective_efficacy(pool, "m", "drift", "x")
     assert track["trials"] == 0 and track["rate"] is None              # untested ≠ a trial (like abstain)
+
+
+@pytest.mark.asyncio
+async def test_not_applied_streak_increments_and_resets():
+    # 2.9 enforcement foundation: the consecutive-ignore streak bumps on not_applied, resets the moment the
+    # step is engaged (inconclusive counts as engaged), and untested leaves it unchanged. Only the counted pass.
+    pool = _Pool()
+    _seed_modulate_obs(pool, kind="bias", subject="x", corrective_strategy="[verify] y")
+
+    async def _stamp(eff, count=True):
+        iid = await refl.record_influence(pool, "m", "bias", "x",
+                                          action_ref=f"r{eff}{count}{time.time()}",
+                                          rung="modulate", confidence=0.5)
+        await refl.record_efficacy(pool, iid, eff, count_trial=count)
+
+    def _streak():
+        return pool.rows[("m", "bias", "x")].get("corrective_not_applied_streak") or 0
+
+    await _stamp("not_applied"); await _stamp("not_applied"); await _stamp("not_applied")
+    assert _streak() == 3                                   # three ignores in a row
+    await _stamp("untested")
+    assert _streak() == 3                                   # unknown doesn't touch it
+    await _stamp("not_applied", count=False)
+    assert _streak() == 3                                   # sibling (uncounted) pass doesn't multiply it
+    await _stamp("inconclusive")
+    assert _streak() == 0                                   # engaged at last → reset
+    await _stamp("not_applied")
+    assert _streak() == 1                                   # climbs again from a clean slate
 
 
 @pytest.mark.asyncio

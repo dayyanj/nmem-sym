@@ -47,6 +47,12 @@ SELF_OBSERVATIONS_TABLE_SQL = (
     # only when BOTH accurate AND efficacious; an accurate-but-expensive strategy must not become a default).
     " corrective_efficacy_trials integer NOT NULL DEFAULT 0,"   # helped+neutral+hurt (inconclusive/not_applied/untested excluded)
     " corrective_efficacy_score double precision NOT NULL DEFAULT 0,"  # Σ (+1 helped / 0 neutral / -1 hurt)
+    # Phase 2.9 enforcement backstop: the CONSECUTIVE-ignore streak — bumped on each `not_applied` verdict,
+    # RESET to 0 the moment the step is engaged at all (helped/neutral/hurt/inconclusive; `untested` leaves it
+    # unchanged — unknown isn't evidence of ignoring). This is the DEFIANCE trigger the escalation tiers read:
+    # a step the agent keeps being given and NOT taking. Durable (survives the ledger prune) so it measures
+    # cross-pursuit ignoring, not a within-run stall (the execution kernel owns that).
+    " corrective_not_applied_streak integer NOT NULL DEFAULT 0,"
     # Consolidation 2.5a: once a validated hunch+strategy graduates into a durable symbol_procedure, this
     # links it (PROVENANCE). The C2 single-voice retirement (rungs skipping a consolidated hunch) rides 2.5b,
     # once the procedure is wired to surface in the same deliberation channel the proposition uses.
@@ -164,6 +170,9 @@ async def _ensure_table(pool) -> None:
                        "ADD COLUMN IF NOT EXISTS corrective_efficacy_trials integer NOT NULL DEFAULT 0")
     await pool.execute("ALTER TABLE symbol_self_observations "
                        "ADD COLUMN IF NOT EXISTS corrective_efficacy_score double precision NOT NULL DEFAULT 0")
+    # Phase 2.9 enforcement backstop: the consecutive-ignore streak (self-heal ALTER).
+    await pool.execute("ALTER TABLE symbol_self_observations "
+                       "ADD COLUMN IF NOT EXISTS corrective_not_applied_streak integer NOT NULL DEFAULT 0")
     # Consolidation 2.5a (migration 061): link a graduated hunch to its procedure (self-heal ALTER).
     await pool.execute("ALTER TABLE symbol_self_observations "
                        "ADD COLUMN IF NOT EXISTS consolidated_procedure_id bigint")
@@ -1540,12 +1549,21 @@ async def record_efficacy(pool, influence_id: int, efficacy: str, *, reason: str
             " RETURNING owner_agent, obs_kind, obs_subject) "
             "UPDATE symbol_self_observations o "
             " SET corrective_efficacy_trials = o.corrective_efficacy_trials + $5,"
-            "     corrective_efficacy_score = o.corrective_efficacy_score + $6 "
+            "     corrective_efficacy_score = o.corrective_efficacy_score + $6,"
+            # 2.9 enforcement: the consecutive-ignore streak — only on the COUNTED pass ($7), so sibling
+            # provenance influences of the same hunch don't multiply it. not_applied → +1; any ENGAGED
+            # verdict (helped/neutral/hurt/inconclusive) → reset to 0; untested (unknown) → unchanged.
+            "     corrective_not_applied_streak = CASE"
+            "        WHEN $7 = false THEN o.corrective_not_applied_streak"
+            "        WHEN $2 = 'not_applied' THEN o.corrective_not_applied_streak + 1"
+            "        WHEN $2 IN ('helped','neutral','hurt','inconclusive') THEN 0"
+            "        ELSE o.corrective_not_applied_streak END "
             "FROM claim "
             "WHERE o.owner_agent = claim.owner_agent AND o.kind = claim.obs_kind"
             " AND o.subject = claim.obs_subject",
             int(influence_id), efficacy, (str(reason)[:400] if reason else None), now,
-            (1 if bump else 0), (_EFFICACY_TRIAL.get(efficacy, 0.0) if bump else 0.0))
+            (1 if bump else 0), (_EFFICACY_TRIAL.get(efficacy, 0.0) if bump else 0.0),
+            bool(count_trial))
         # The trailing UPDATE reports rows matched; when the hunch row exists AND the claim won it is "UPDATE 1".
         # A won claim on a hunch with a 0/0 bump (untested/sibling) is still "UPDATE 1" (deltas add 0). A LOST
         # claim (already stamped) touches nothing → "UPDATE 0". Treat any non-zero as stamped.
