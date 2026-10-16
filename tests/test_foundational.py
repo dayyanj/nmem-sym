@@ -281,8 +281,12 @@ async def test_db_apply_ltd_protects_foundational_edge(db):
 
 
 @_dbonly
-async def test_db_recompute_marks_self_model_and_pins(db):
-    # a self-model node → foundational after recompute; a plain node → not; an explicit pin → yes
+async def test_db_recompute_marks_self_model_and_pins(db, monkeypatch):
+    # legacy (flag-off) by-type path: a self-model node → foundational after recompute; a plain node →
+    # not; an explicit pin → yes. Explicit now that foundational_self_requires_anchor is default-ON
+    # (armed, self node_types no longer confer foundational — covered by
+    # test_recompute_foundational_armed_drops_self_types); this exercises the by-type derivation.
+    monkeypatch.setattr(sym_config.settings, "foundational_self_requires_anchor", False)
     s = await db.fetchval("INSERT INTO symbol_nodes (label, node_type) VALUES ('obs','self_observation') RETURNING id")
     p = await db.fetchval("INSERT INTO symbol_nodes (label) VALUES ('plain') RETURNING id")
     await foundational.recompute_foundational(db)
