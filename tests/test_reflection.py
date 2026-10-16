@@ -59,7 +59,7 @@ class _Pool:
             return None
         if "INSERT INTO symbol_self_observations" in sql:
             (owner, kind, subject, observation, reasoning, reasoning_emb,
-             strength, count, refs_json, status, now) = args
+             strength, count, refs_json, status, claim_form, now) = args
             prev = self.rows.get((owner, kind, subject), {})
             self.rows[(owner, kind, subject)] = {
                 "strength": strength, "evidence_count": count, "evidence_refs": refs_json,
@@ -69,7 +69,9 @@ class _Pool:
                 # failed embed nulls the vector rather than keeping the stale one.
                 "reasoning": reasoning if reasoning is not None else prev.get("reasoning"),
                 "reasoning_embedding": (reasoning_emb if reasoning is not None
-                                        else prev.get("reasoning_embedding"))}
+                                        else prev.get("reasoning_embedding")),
+                # claim_form COALESCEs like reasoning — a bare corroboration keeps the prior claim.
+                "claim_form": claim_form if claim_form is not None else prev.get("claim_form")}
         elif "WITH claim AS" in sql and "SET efficacy" in sql:                # record_efficacy (ATOMIC stamp + rollup)
             # Claim the modulate ledger row (efficacy IS NULL) and, iff won, bump the obs rollup — mirroring
             # the single-statement atomicity. Checked BEFORE the resolve_influence CTE (both start "WITH claim
