@@ -229,7 +229,7 @@ _DEFAULT_ON = {
     #  foundational_self_requires_anchor — armed fleet-wide 2026-10-06, flip held (0 foundational),
     #    98/125 self-nodes faded, no harm; the rumination root-fix (dep foundational_guard_enabled on).
     #  emotion_concern_affect — healthy live affect read (frustration-not-boredom), low risk.
-    #  ask_human_enabled / ask_answer_integration — proven on Michelle (10 queries answered); fleet-wide
+    #  ask_human_enabled / ask_answer_integration — proven on a reference deployment (10 queries answered); fleet-wide
     #    means any agent may proactively ASK the operator (accepted).
     "foundational_self_requires_anchor", "emotion_concern_affect",
     "ask_human_enabled", "ask_answer_integration",

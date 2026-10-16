@@ -12,10 +12,10 @@ from nmem_sym import quest_premise_gate as qpg
 
 
 class _Emb:
-    """Deterministic orthogonal embedder (same as the critic tests): spwig→axis0, weather→axis1, else→2."""
+    """Deterministic orthogonal embedder (same as the critic tests): acme→axis0, weather→axis1, else→2."""
     def embed(self, text):
         t = (text or "").lower()
-        idx = 0 if "spwig" in t else 1 if "weather" in t else 2
+        idx = 0 if "acme" in t else 1 if "weather" in t else 2
         v = [0.0] * 384
         v[idx] = 1.0
         return v
@@ -56,7 +56,7 @@ def test_active_and_enforce_flags(monkeypatch):
 @pytest.mark.asyncio
 async def test_off_is_noop(_reset, monkeypatch):
     monkeypatch.setattr(sym_config.settings, "quest_premise_gate_shadow", False)
-    out = await qpg.evaluate(None, _vec("spwig"), objective="x", owner_scope="o")
+    out = await qpg.evaluate(None, _vec("acme"), objective="x", owner_scope="o")
     assert out is None and qpg.counters()["disabled_skips"] == 1   # returns before touching the pool
 
 
@@ -65,7 +65,7 @@ async def test_threshold_ge_one_disables(_reset, monkeypatch):
     # codex P2 #3: the documented >=1.0 disable must actually stop suppression (pool=None proves no query).
     monkeypatch.setattr(sym_config.settings, "quest_premise_gate_shadow", True)
     monkeypatch.setattr(sym_config.settings, "quest_premise_gate_similarity", 1.0)
-    out = await qpg.evaluate(None, _vec("spwig"), objective="x", owner_scope="o")
+    out = await qpg.evaluate(None, _vec("acme"), objective="x", owner_scope="o")
     assert out is None and qpg.counters()["disabled_skips"] == 1
 
 
@@ -113,10 +113,10 @@ async def test_false_premise_within_threshold_suppresses(_reset, monkeypatch):
     pool = await _fresh_pool()
     try:
         fid = await _seed_cluster(pool, proposal_id="p1", desc="access Spwig/nmem repo",
-                                  owner="michelle", verdict=qpc.V_FALSE)
-        # a new goal whose objective is in the same (spwig) bucket → nearest cluster is the FALSE one, sim 1.0
+                                  owner="agent-a", verdict=qpc.V_FALSE)
+        # a new goal whose objective is in the same (acme) bucket → nearest cluster is the FALSE one, sim 1.0
         out = await qpg.evaluate(pool, _vec("Spwig commit authors"), objective="find Spwig commit authors",
-                                 owner_scope="michelle", source_type="drive_intent", proposal_id="g1")
+                                 owner_scope="agent-a", source_type="drive_intent", proposal_id="g1")
         assert out is not None and out["would_suppress"] and out["enforced"]
         assert out["verdict"] == qpc.V_FALSE and out["premise_id"] == fid
         async with pool.acquire() as c:
@@ -140,9 +140,9 @@ async def test_shadow_only_records_but_not_enforced(_reset, monkeypatch):
     pool = await _fresh_pool()
     try:
         await _seed_cluster(pool, proposal_id="p1", desc="access Spwig/nmem repo",
-                            owner="michelle", verdict=qpc.V_FALSE)
-        out = await qpg.evaluate(pool, _vec("spwig"), objective="spwig thing",
-                                 owner_scope="michelle", proposal_id="g1")
+                            owner="agent-a", verdict=qpc.V_FALSE)
+        out = await qpg.evaluate(pool, _vec("acme"), objective="acme thing",
+                                 owner_scope="agent-a", proposal_id="g1")
         assert out is not None and out["would_suppress"] is True and out["enforced"] is False
         async with pool.acquire() as c:
             row = await c.fetchrow("SELECT would_suppress, enforced FROM quest_premise_gate_observation")
@@ -166,10 +166,10 @@ async def test_abandoned_premise_within_threshold_suppresses(_reset, monkeypatch
     pool = await _fresh_pool()
     try:
         aid = await _seed_cluster(pool, proposal_id="p1", desc="cryptographically verify Spwig authorship",
-                                  owner="michelle", verdict=qpc.V_ABANDONED)
+                                  owner="agent-a", verdict=qpc.V_ABANDONED)
         out = await qpg.evaluate(pool, _vec("Spwig authorship signature"),
                                  objective="verify the Spwig authorship signature",
-                                 owner_scope="michelle", source_type="drive_intent", proposal_id="g1")
+                                 owner_scope="agent-a", source_type="drive_intent", proposal_id="g1")
         assert out is not None and out["would_suppress"] and out["enforced"]
         assert out["verdict"] == qpc.V_ABANDONED and out["premise_id"] == aid
         assert qpg.counters()["enforced_suppress"] == 1
@@ -188,17 +188,17 @@ async def test_true_open_and_below_threshold_admit(_reset, monkeypatch):
     monkeypatch.setattr(sym_config.settings, "quest_premise_gate_enforce", True)
     pool = await _fresh_pool()
     try:
-        # a TRUE_OPEN spwig cluster + a FALSE weather cluster
-        await _seed_cluster(pool, proposal_id="p1", desc="spwig exists", owner="michelle",
+        # a TRUE_OPEN acme cluster + a FALSE weather cluster
+        await _seed_cluster(pool, proposal_id="p1", desc="acme exists", owner="agent-a",
                             verdict=qpc.V_TRUE_OPEN)
-        await _seed_cluster(pool, proposal_id="p2", desc="the weather today", owner="michelle",
+        await _seed_cluster(pool, proposal_id="p2", desc="the weather today", owner="agent-a",
                             verdict=qpc.V_FALSE)
-        # goal in the spwig bucket → nearest cluster is TRUE_OPEN (sim 1.0) → NOT suppressed (other_verdict)
-        out = await qpg.evaluate(pool, _vec("spwig"), objective="spwig thing", owner_scope="michelle")
+        # goal in the acme bucket → nearest cluster is TRUE_OPEN (sim 1.0) → NOT suppressed (other_verdict)
+        out = await qpg.evaluate(pool, _vec("acme"), objective="acme thing", owner_scope="agent-a")
         assert out is None and qpg.counters()["other_verdict"] == 1
-        # goal in the 'other' bucket (axis 2) → nearest cluster (spwig or weather) sim 0 → below threshold
+        # goal in the 'other' bucket (axis 2) → nearest cluster (acme or weather) sim 0 → below threshold
         out2 = await qpg.evaluate(pool, _vec("quantum physics"), objective="study physics",
-                                  owner_scope="michelle")
+                                  owner_scope="agent-a")
         assert out2 is None and qpg.counters()["below_threshold"] == 1
     finally:
         async with pool.acquire() as c:
@@ -217,9 +217,9 @@ async def test_not_checkable_nearest_cluster_admits(_reset, monkeypatch):
     monkeypatch.setattr(sym_config.settings, "quest_premise_gate_enforce", True)
     pool = await _fresh_pool()
     try:
-        await _seed_cluster(pool, proposal_id="p1", desc="spwig skill mastery", owner="michelle",
+        await _seed_cluster(pool, proposal_id="p1", desc="acme skill mastery", owner="agent-a",
                             verdict=qpc.V_NOT_CHECKABLE)
-        out = await qpg.evaluate(pool, _vec("spwig"), objective="spwig skill thing", owner_scope="michelle")
+        out = await qpg.evaluate(pool, _vec("acme"), objective="acme skill thing", owner_scope="agent-a")
         assert out is None and qpg.counters()["other_verdict"] == 1   # nearest is NOT_CHECKABLE → admit
     finally:
         async with pool.acquire() as c:
@@ -235,9 +235,9 @@ async def test_no_cluster_for_owner_admits(_reset, monkeypatch):
     monkeypatch.setattr(sym_config.settings, "quest_premise_gate_shadow", True)
     pool = await _fresh_pool()
     try:
-        await _seed_cluster(pool, proposal_id="p1", desc="spwig", owner="other-agent", verdict=qpc.V_FALSE)
-        out = await qpg.evaluate(pool, _vec("spwig"), objective="spwig thing", owner_scope="michelle")
-        assert out is None and qpg.counters()["no_cluster"] == 1   # owner-scoped: no michelle cluster
+        await _seed_cluster(pool, proposal_id="p1", desc="acme", owner="other-agent", verdict=qpc.V_FALSE)
+        out = await qpg.evaluate(pool, _vec("acme"), objective="acme thing", owner_scope="agent-a")
+        assert out is None and qpg.counters()["no_cluster"] == 1   # owner-scoped: no agent-a cluster
     finally:
         async with pool.acquire() as c:
             await c.execute("DROP TABLE IF EXISTS quest_premise, quest_premise_observation, "

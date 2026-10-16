@@ -14,7 +14,7 @@
 #
 # SRC_DSN  read-only source (the agent's live Postgres)         e.g. postgresql://user@host:5432/nmem
 # DST_DSN  an EMPTY, ISOLATED target DB (created by you)        e.g. postgresql://nmem:throwaway@127.0.0.1:55433/snap
-# OWNER    the agent's effective owner id (for the manifest)    e.g. michelle
+# OWNER    the agent's effective owner id (for the manifest)    e.g. agent-a
 # CUTOFF   ISO timestamp the snapshot represents (default: now in UTC, recorded, not enforced)
 #
 # Emits the manifest JSON on stdout. Refuses to run if SRC == DST.

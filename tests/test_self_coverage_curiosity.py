@@ -4,7 +4,7 @@
 `self_model.coverage_gap` drive event carrying `region=<domain>` — feeding the previously emitter-less
 `_NOVELTY_FEEDS` entry so a region-keyed novelty concern forms. Default-OFF → no emit (byte-identical).
 A STANDING gap is NOT re-minted every cycle (cross-cycle memory) — the anti-churn guard. Mock-stub units
-over the emit logic; live concern-formation is verified on the Michelle canary.
+over the emit logic; live concern-formation is verified on the a live canary.
 """
 import pytest
 

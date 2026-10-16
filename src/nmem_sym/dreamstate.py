@@ -252,7 +252,7 @@ async def decay_salience(pool: asyncpg.Pool) -> int:
     salience *= DECAY_FACTOR for nodes stale beyond STALE_DAYS.
     Floor at SALIENCE_FLOOR (never fully invisible, still reachable by dreamstate).
     """
-    # Asymmetric mortality (Michelle's refinement): when armed, a NEGATIVE self-assessment becomes
+    # Asymmetric mortality (a refinement from live testing): when armed, a NEGATIVE self-assessment becomes
     # decay-eligible after a SHORT grace ($5 — highly sensitive, stale negatives fade fast) and a POSITIVE
     # one after a LONG grace ($6 — inertia, a genuine strength isn't erased by a quiet spell). Neutral self
     # nodes + all world nodes keep the global grace ($3). When $4 is false the CASE always yields $3 →

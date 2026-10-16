@@ -35,7 +35,7 @@ import sys as _sys  # noqa: E402
 _sys.modules["source_monitor_replay"] = R
 _spec.loader.exec_module(R)
 
-OWNER = "michelle-test"
+OWNER = "agent-a-test"
 
 _CHAT_DDL = [
     """CREATE TABLE IF NOT EXISTS chat_messages (
@@ -63,21 +63,21 @@ async def _fresh_corpus(pool):
         ids["own_assistant"] = await conn.fetchval(
             "INSERT INTO chat_messages (agent_id, speaker, role, content, turn_id) "
             "VALUES ($1,$2,'assistant',$3,'t1') RETURNING id",
-            OWNER, "dayyan", "I fixed the authentication bug in the login flow")
+            OWNER, "owner-1", "I fixed the authentication bug in the login flow")
         ids["own_proactive"] = await conn.fetchval(
             "INSERT INTO chat_messages (agent_id, speaker, role, content) "
             "VALUES ($1,$2,'proactive',$3) RETURNING id",
-            OWNER, "dayyan", "I deployed the payment service to staging earlier")
+            OWNER, "owner-1", "I deployed the payment service to staging earlier")
         # a PEER turn (role='user') with overlapping words — must NOT count as the owner's utterance
         ids["peer_user"] = await conn.fetchval(
             "INSERT INTO chat_messages (agent_id, speaker, role, content) "
             "VALUES ($1,$2,'user',$3) RETURNING id",
-            OWNER, "dayyan", "Bob fixed the authentication bug, right?")
+            OWNER, "owner-1", "Bob fixed the authentication bug, right?")
         # a DIFFERENT agent's assistant turn — must NOT be returned under OWNER
         ids["other_agent"] = await conn.fetchval(
             "INSERT INTO chat_messages (agent_id, speaker, role, content) "
             "VALUES ('other-agent',$1,'assistant',$2) RETURNING id",
-            "dayyan", "I fixed the authentication bug in a totally separate project")
+            "owner-1", "I fixed the authentication bug in a totally separate project")
 
         ids["ep_success"] = await conn.fetchval(
             "INSERT INTO symbol_episodes (proposal_id, status, action_type, actual_outcome, "

@@ -147,11 +147,11 @@ async def test_divergent_owner_key_makes_that_leg_unavailable():
     # chat owner key resolves, episodes owner key is empty (the persona-vs-"default" divergence) →
     # episodes leg unavailable, no cross-attribution; chat leg searched.
     chat = _src([{"id": 1, "role": "assistant", "created_at": None, "content": "hello"}],
-                owner_key="michelle", canonical_owner="michelle")
+                owner_key="agent-a", canonical_owner="agent-a")
     # episodes bound to the same canonical owner but with an UNRESOLVED store key (the persona-vs-
     # "default" divergence) → that leg is unavailable, no cross-attribution.
-    episodes = sm.Source(fetch=_fetch_returning([]), owner_key="", canonical_owner="michelle")
-    ev = await sm.collect_evidence(owner="michelle", claim="hello", chat=chat, episodes=episodes)
+    episodes = sm.Source(fetch=_fetch_returning([]), owner_key="", canonical_owner="agent-a")
+    ev = await sm.collect_evidence(owner="agent-a", claim="hello", chat=chat, episodes=episodes)
     assert sm.LEG_UTTERANCE in ev.coverage["sources_queried"]
     assert sm.LEG_ACTION in ev.coverage["sources_unavailable"]
 

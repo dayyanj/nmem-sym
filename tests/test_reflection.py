@@ -2683,7 +2683,7 @@ async def test_consolidated_steps_surface_the_graduated_procedure(monkeypatch):
     async def fake_similar(pool_, owner, qvec, **k):
         return [hit]
     monkeypatch.setattr(refl, "find_similar_self_observations", fake_similar)
-    out = await refl.consolidated_steps_for_decision(pool, "m", "exploring the DJ-AI repo", embedder=_Emb())
+    out = await refl.consolidated_steps_for_decision(pool, "m", "exploring the example repo", embedder=_Emb())
     assert out and out[0]["procedure_id"] == 42
     assert "project_grep" in out[0]["action"]
     # inert when the flag is off

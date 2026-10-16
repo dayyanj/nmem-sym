@@ -6,7 +6,7 @@ at `create_goal` (the sole insert, BEFORE dedup), look up whether the new goal's
 premise cluster the critic has grounded to a SUPPRESSING terminal — ``PREMISE_FALSE`` (refuted) or
 ``PREMISE_ABANDONED`` (the K1.1a premise give-up: repeatedly ungroundable, see quest_premise_critic) — and
 only then suppress the mint. That is the concrete result K0c was built for: the goals minted/reinforced on
-a refuted or abandoned premise (the Spwig/DayyanJames GitHub-identity confab; an unachievable
+a refuted or abandoned premise (a refuted self-identity premise; an unachievable
 "cryptographically verify the authorship" premise) never get created.
 
 Deliberately NARROW — this is the admission half ONLY. It needs NO ``symbol_quests`` object, NO

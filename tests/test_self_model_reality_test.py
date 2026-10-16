@@ -3,7 +3,7 @@
 Covers `_extract_pred_domain` and `reality_test_prediction_beliefs` (the flip-to-positive backstop):
 default-OFF is a no-op; a belief contradicted by current resolved accuracy is archived and a calibrated
 positive asserted; a domain with no current evidence is left untested (conservative). Mock-pool units;
-the honest-denominator half (collect_stats) and the live flips are verified on the Michelle canary.
+the honest-denominator half (collect_stats) and the live flips are verified on the a live canary.
 """
 import pytest
 
