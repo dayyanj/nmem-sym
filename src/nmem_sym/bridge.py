@@ -839,7 +839,7 @@ class SymbolBridge:
         failure topic). Residual leak (acceptable for a monitored, default-off, single-agent canary):
         protection is keyed by topic LABEL with no per-concern attribution, so a success under label X
         could slow decay of a DIFFERENT, failing concern that also targets X — but the modifier only
-        SLOWS decay (backoff/giveup still apply), and Michelle is a solo graph. (We do NOT use
+        SLOWS decay (backoff/giveup still apply), and the agent is a solo graph. (We do NOT use
         confirmed-prediction paths: a prediction is confirmed when ACCURATE, including when it correctly
         forecasts a failure, so that signal would protect rumination.)
 
@@ -5264,7 +5264,7 @@ class SymbolBridge:
         return out
 
     async def reflection_adherence_probe(self, objective: str, steps_block: str) -> str:
-        """Phase 2.8 Slice B — the PRE-OUTCOME, friction-first adherence probe (Michelle's co-design).
+        """Phase 2.8 Slice B — the PRE-OUTCOME, friction-first adherence probe (co-designed with a live agent).
         Given the corrective ``steps_block`` just injected into a pursuit (from reflection_step_propositions)
         and the ``objective`` about to be pursued, make ONE small LLM call BEFORE dispatch — while the outcome
         is still unknown — asking which step the agent will prioritise and which is hardest/least relevant here.
